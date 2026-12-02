@@ -70,14 +70,7 @@ struct PaletteItem {
     action: PaletteAction,
 }
 
-#[cfg(target_os = "macos")]
-const MOD_KEY: &str = "Cmd";
-#[cfg(not(target_os = "macos"))]
 const MOD_KEY: &str = "Ctrl";
-
-#[cfg(target_os = "macos")]
-const PANEL_SHORTCUT: &str = "Cmd+J/K, F5/F6";
-#[cfg(not(target_os = "macos"))]
 const PANEL_SHORTCUT: &str = "Ctrl+J/K, F5/F6";
 
 const PALETTE_ITEMS: &[PaletteItem] = &[
