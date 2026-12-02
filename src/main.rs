@@ -1,5 +1,6 @@
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use git2::{DiffFormat, IndexAddOption, Repository};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
@@ -12,9 +13,12 @@ use std::{
     io::{Read, Write},
     path::Path,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tui_term::widget::PseudoTerminal;
 use vt100::Parser;
@@ -80,13 +84,26 @@ impl App {
     }
 
     fn refresh_git(&mut self) {
+        self.refresh_git_with_scroll(true);
+    }
+
+    fn refresh_git_auto(&mut self) {
+        self.refresh_git_with_scroll(false);
+    }
+
+    fn refresh_git_with_scroll(&mut self, reset_scroll: bool) {
         self.files = get_modified_files();
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
         self.diff_lines = get_git_diff();
         self.history = get_git_history();
-        self.diff_scroll = 0;
+        if reset_scroll {
+            self.diff_scroll = 0;
+        } else {
+            let max_scroll = u16::try_from(self.diff_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+            self.diff_scroll = self.diff_scroll.min(max_scroll);
+        }
     }
 
     fn git_commit_all(&mut self) {
@@ -208,6 +225,57 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+fn is_relevant_path(path: &Path) -> bool {
+    let mut components = path.components().map(|c| c.as_os_str());
+    let mut in_git = false;
+    let mut after_git: Vec<&std::ffi::OsStr> = Vec::new();
+
+    for comp in &mut components {
+        if in_git {
+            after_git.push(comp);
+        } else if comp == "target" || comp == "node_modules" || comp == ".DS_Store" {
+            return false;
+        } else if comp == ".git" {
+            in_git = true;
+        }
+    }
+
+    if !in_git {
+        return true;
+    }
+
+    match after_git.first().and_then(|s| s.to_str()) {
+        Some("index" | "HEAD" | "MERGE_HEAD" | "refs") => true,
+        _ => false,
+    }
+}
+
+fn is_relevant_git_event(event: &notify::Event) -> bool {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    event.paths.iter().any(|p| is_relevant_path(p))
+}
+
+fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
+    let dirty = Arc::new(AtomicBool::new(false));
+    let dirty_clone = Arc::clone(&dirty);
+
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(event) = res {
+            if is_relevant_git_event(&event) {
+                dirty_clone.store(true, Ordering::Relaxed);
+            }
+        }
+    })
+    .ok()?;
+
+    watcher
+        .watch(Path::new("."), RecursiveMode::Recursive)
+        .ok()?;
+    Some((watcher, dirty))
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
 
@@ -241,8 +309,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    let git_watcher = start_git_watcher();
+    let mut pending_git_refresh: Option<Instant> = None;
+
     let mut terminal = ratatui::init();
     loop {
+        if let Some((_, ref dirty)) = git_watcher {
+            if dirty.swap(false, Ordering::Relaxed) {
+                pending_git_refresh = Some(Instant::now());
+            }
+            if let Some(since) = pending_git_refresh {
+                if since.elapsed() >= Duration::from_millis(200) {
+                    pending_git_refresh = None;
+                    app.refresh_git_auto();
+                }
+            }
+        }
+
         terminal.draw(|f| {
             let main_rows = Layout::default()
                 .direction(Direction::Vertical)
@@ -594,4 +677,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     ratatui::restore();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_relevant_path;
+    use std::path::Path;
+
+    #[test]
+    fn filters_noisy_and_accepts_relevant_paths() {
+        assert!(is_relevant_path(Path::new("src/main.rs")));
+        assert!(is_relevant_path(Path::new(".git/index")));
+        assert!(is_relevant_path(Path::new(".git/HEAD")));
+        assert!(is_relevant_path(Path::new(".git/refs/heads/main")));
+
+        assert!(!is_relevant_path(Path::new(".git/index.lock")));
+        assert!(!is_relevant_path(Path::new(".git/objects/ab/cdef")));
+        assert!(!is_relevant_path(Path::new("target/debug/micro-ide")));
+        assert!(!is_relevant_path(Path::new("node_modules/pkg/index.js")));
+        assert!(!is_relevant_path(Path::new(".DS_Store")));
+    }
 }
