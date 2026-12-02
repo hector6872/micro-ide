@@ -50,6 +50,90 @@ enum Focus {
     Term,
 }
 
+#[derive(Clone, Copy)]
+enum PaletteAction {
+    CommitAll,
+    GitPush,
+    GitPull,
+    GitRefresh,
+    EditSelected,
+    FocusFiles,
+    FocusHistory,
+    FocusDiff,
+    FocusTerm,
+    Quit,
+}
+
+struct PaletteItem {
+    label: &'static str,
+    shortcut: &'static str,
+    action: PaletteAction,
+}
+
+const PALETTE_ITEMS: &[PaletteItem] = &[
+    PaletteItem {
+        label: "Git: Commit All",
+        shortcut: "F2",
+        action: PaletteAction::CommitAll,
+    },
+    PaletteItem {
+        label: "Git: Push",
+        shortcut: "F3",
+        action: PaletteAction::GitPush,
+    },
+    PaletteItem {
+        label: "Git: Pull",
+        shortcut: "F4",
+        action: PaletteAction::GitPull,
+    },
+    PaletteItem {
+        label: "Git: Refresh",
+        shortcut: "r",
+        action: PaletteAction::GitRefresh,
+    },
+    PaletteItem {
+        label: "File: Edit Selected",
+        shortcut: "Enter",
+        action: PaletteAction::EditSelected,
+    },
+    PaletteItem {
+        label: "View: Focus Files",
+        shortcut: "Tab",
+        action: PaletteAction::FocusFiles,
+    },
+    PaletteItem {
+        label: "View: Focus History",
+        shortcut: "Tab",
+        action: PaletteAction::FocusHistory,
+    },
+    PaletteItem {
+        label: "View: Focus Diff",
+        shortcut: "Tab",
+        action: PaletteAction::FocusDiff,
+    },
+    PaletteItem {
+        label: "View: Focus Terminal",
+        shortcut: "Tab",
+        action: PaletteAction::FocusTerm,
+    },
+    PaletteItem {
+        label: "App: Quit",
+        shortcut: "Ctrl+Q",
+        action: PaletteAction::Quit,
+    },
+];
+
+fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return PALETTE_ITEMS.iter().collect();
+    }
+    PALETTE_ITEMS
+        .iter()
+        .filter(|item| item.label.to_lowercase().contains(&q))
+        .collect()
+}
+
 struct App {
     files: Vec<String>,
     selected_file: usize,
@@ -62,6 +146,10 @@ struct App {
     editing_file: Option<String>,
     editor_buf: String,
     diff_scroll: u16,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+    should_quit: bool,
 }
 
 impl App {
@@ -78,9 +166,37 @@ impl App {
             editing_file: None,
             editor_buf: String::new(),
             diff_scroll: 0,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            should_quit: false,
         };
         app.refresh_git();
         app
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::CommitAll => self.commit_popup = true,
+            PaletteAction::GitPush => self.run_git_cmd(&["push"]),
+            PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
+            PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::EditSelected => {
+                if let Some(path) = self.files.get(self.selected_file).cloned() {
+                    self.editor_buf = fs::read_to_string(&path)
+                        .unwrap_or_default()
+                        .replace("\r\n", "\n");
+                    self.editing_file = Some(path);
+                } else {
+                    self.status_msg = "No modified file selected".into();
+                }
+            }
+            PaletteAction::FocusFiles => self.focus = Focus::Files,
+            PaletteAction::FocusHistory => self.focus = Focus::History,
+            PaletteAction::FocusDiff => self.focus = Focus::Diff,
+            PaletteAction::FocusTerm => self.focus = Focus::Term,
+            PaletteAction::Quit => self.should_quit = true,
+        }
     }
 
     fn refresh_git(&mut self) {
@@ -330,66 +446,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let main_rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Length(3),      // Top shortcut bar
-                    Constraint::Percentage(62), // Middle area
+                    Constraint::Percentage(65), // Top area: Files + History + Diff
                     Constraint::Fill(1),        // Bottom terminal
                 ])
                 .split(f.area());
 
-            // 1. Quick actions bar
-            let shortcuts = Paragraph::new(Line::from(vec![
-                Span::styled(
-                    " [F2] ",
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("Commit All "),
-                Span::styled(
-                    "[F3] ",
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("Git Push "),
-                Span::styled(
-                    "[F4] ",
-                    Style::default()
-                        .fg(Color::Cyan)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("Git Pull "),
-                Span::styled(
-                    "[R] ",
-                    Style::default()
-                        .fg(Color::Blue)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("Refresh "),
-                Span::styled(
-                    "[Ctrl+Q] ",
-                    Style::default()
-                        .fg(Color::Red)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw("Quit | "),
-                Span::styled(&app.status_msg, Style::default().fg(Color::Gray)),
-            ]))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Quick Actions "),
-            );
-            f.render_widget(shortcuts, main_rows[0]);
-
-            // 2. Middle columns
+            // 1. Top columns
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
                     Constraint::Percentage(32), // Left: Files + History
                     Constraint::Percentage(68), // Right: Git Diff
                 ])
-                .split(main_rows[1]);
+                .split(main_rows[0]);
 
             let left_rows = Layout::default()
                 .direction(Direction::Vertical)
@@ -455,9 +524,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
             f.render_widget(diff_widget, cols[1]);
 
-            // 3. Integrated terminal (resize PTY if area changes)
-            let inner_rows = main_rows[2].height.saturating_sub(2).max(1);
-            let inner_cols = main_rows[2].width.saturating_sub(2).max(1);
+            // 2. Integrated terminal (resize PTY if area changes)
+            let inner_rows = main_rows[1].height.saturating_sub(2).max(1);
+            let inner_cols = main_rows[1].width.saturating_sub(2).max(1);
             if (inner_rows, inner_cols) != term_size {
                 term_size = (inner_rows, inner_cols);
                 let _ = pair.master.resize(PtySize {
@@ -471,11 +540,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let screen = parser.lock().unwrap();
             let term_widget = PseudoTerminal::new(screen.screen()).block(
                 Block::default()
-                    .title(format!(" Terminal ({shell_name}) "))
+                    .title(format!(
+                        " Terminal ({shell_name}) | Ctrl+P / Cmd+P: Command Palette "
+                    ))
+                    .title_bottom(
+                        Line::from(format!(" {} ", app.status_msg))
+                            .style(Style::default().fg(Color::Gray)),
+                    )
                     .borders(Borders::ALL)
                     .border_style(border(app.focus == Focus::Term)),
             );
-            f.render_widget(term_widget, main_rows[2]);
+            f.render_widget(term_widget, main_rows[1]);
 
             // Floating quick editor popup
             if let Some(ref path) = app.editing_file {
@@ -503,6 +578,71 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .border_style(Style::default().fg(Color::Yellow)),
                 );
                 f.render_widget(input, area);
+            }
+
+            // Command palette popup
+            if app.palette_open {
+                let area = centered_rect(55, 45, f.area());
+                f.render_widget(Clear, area);
+
+                let block = Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Command Palette (Enter: run | Esc: close) ")
+                    .border_style(Style::default().fg(Color::Cyan));
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(2), Constraint::Fill(1)])
+                    .split(inner);
+
+                let query_widget = Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        "> ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(app.palette_query.as_str()),
+                ]))
+                .block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(Style::default().fg(Color::DarkGray)),
+                );
+                f.render_widget(query_widget, chunks[0]);
+
+                let matches = filtered_palette_items(&app.palette_query);
+                let items: Vec<ListItem> = if matches.is_empty() {
+                    vec![ListItem::new("  (No matching commands)")]
+                } else {
+                    matches
+                        .iter()
+                        .map(|item| {
+                            ListItem::new(Line::from(vec![
+                                Span::raw(format!("{} ", item.label)),
+                                Span::styled(
+                                    format!("[{}]", item.shortcut),
+                                    Style::default().fg(Color::DarkGray),
+                                ),
+                            ]))
+                        })
+                        .collect()
+                };
+                let list = List::new(items)
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("> ");
+                let mut state = ListState::default();
+                if !matches.is_empty() {
+                    state.select(Some(app.palette_selected.min(matches.len() - 1)));
+                }
+                f.render_stateful_widget(list, chunks[1], &mut state);
             }
         })?;
 
@@ -559,7 +699,70 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
 
-                // 3. Global shortcuts
+                // 3. If the command palette is open
+                if app.palette_open {
+                    let is_palette_toggle = (key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER))
+                        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'));
+                    if is_palette_toggle || key.code == KeyCode::Esc {
+                        app.palette_open = false;
+                        app.palette_query.clear();
+                        app.palette_selected = 0;
+                        continue;
+                    }
+
+                    let matches = filtered_palette_items(&app.palette_query);
+                    match key.code {
+                        KeyCode::Down => {
+                            if !matches.is_empty() {
+                                app.palette_selected =
+                                    (app.palette_selected + 1).min(matches.len() - 1);
+                            }
+                        }
+                        KeyCode::Up => {
+                            app.palette_selected = app.palette_selected.saturating_sub(1);
+                        }
+                        KeyCode::Enter => {
+                            if let Some(item) = matches
+                                .get(app.palette_selected.min(matches.len().saturating_sub(1)))
+                            {
+                                let action = item.action;
+                                app.palette_open = false;
+                                app.palette_query.clear();
+                                app.palette_selected = 0;
+                                app.execute_palette_action(action);
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            app.palette_query.pop();
+                            app.palette_selected = 0;
+                        }
+                        KeyCode::Char(c)
+                            if !key.modifiers.intersects(
+                                KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                            ) =>
+                        {
+                            app.palette_query.push(c);
+                            app.palette_selected = 0;
+                        }
+                        _ => {}
+                    }
+                    if app.should_quit {
+                        break;
+                    }
+                    continue;
+                }
+
+                // 4. Global shortcuts
+                if (key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::SUPER))
+                    && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
+                {
+                    app.palette_open = true;
+                    app.palette_query.clear();
+                    app.palette_selected = 0;
+                    continue;
+                }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
                     break;
                 }
@@ -681,7 +884,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_relevant_path;
+    use super::{filtered_palette_items, is_relevant_path, PALETTE_ITEMS};
     use std::path::Path;
 
     #[test]
@@ -696,5 +899,14 @@ mod tests {
         assert!(!is_relevant_path(Path::new("target/debug/micro-ide")));
         assert!(!is_relevant_path(Path::new("node_modules/pkg/index.js")));
         assert!(!is_relevant_path(Path::new(".DS_Store")));
+    }
+
+    #[test]
+    fn palette_filtering_matches_case_insensitively() {
+        assert_eq!(filtered_palette_items("").len(), PALETTE_ITEMS.len());
+        let git_matches = filtered_palette_items("push");
+        assert_eq!(git_matches.len(), 1);
+        assert_eq!(git_matches[0].label, "Git: Push");
+        assert!(filtered_palette_items("nonexistent").is_empty());
     }
 }
