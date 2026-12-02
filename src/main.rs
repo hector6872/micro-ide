@@ -24,7 +24,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use tui_term::widget::PseudoTerminal;
 use vt100::Parser;
@@ -140,7 +140,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Settings: Reload",
-        shortcut: "F8",
+        shortcut: "",
         action: PaletteAction::ReloadSettings,
     },
     PaletteItem {
@@ -328,10 +328,6 @@ fn ensure_settings_file(path: &Path) {
     }
 }
 
-fn file_mtime(path: &Path) -> Option<SystemTime> {
-    fs::metadata(path).ok().and_then(|m| m.modified().ok())
-}
-
 struct App {
     files: Vec<String>,
     selected_file: usize,
@@ -351,21 +347,19 @@ struct App {
     should_quit: bool,
     settings: Settings,
     settings_path: PathBuf,
-    settings_mtime: Option<SystemTime>,
 }
 
 impl App {
     fn new() -> Self {
         let settings_path = settings_file_path();
         ensure_settings_file(&settings_path);
-        let settings_mtime = file_mtime(&settings_path);
         let (settings, init_status) = match fs::read_to_string(&settings_path)
             .map_err(|e| e.to_string())
             .and_then(|raw| Settings::from_json_str(&raw))
         {
             Ok(s) => (
                 s,
-                format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse | F8: reload settings"),
+                format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse on/off"),
             ),
             Err(e) => (
                 Settings::default(),
@@ -392,7 +386,6 @@ impl App {
             should_quit: false,
             settings,
             settings_path,
-            settings_mtime,
         };
         app.refresh_git();
         app
@@ -401,7 +394,6 @@ impl App {
     fn reload_settings(&mut self) {
         self.settings_path = settings_file_path();
         ensure_settings_file(&self.settings_path);
-        self.settings_mtime = file_mtime(&self.settings_path);
         match fs::read_to_string(&self.settings_path)
             .map_err(|e| e.to_string())
             .and_then(|raw| Settings::from_json_str(&raw))
@@ -414,13 +406,6 @@ impl App {
             Err(e) => {
                 self.status_msg = format!("Settings error: {e}");
             }
-        }
-    }
-
-    fn check_settings_reload(&mut self) {
-        let current = file_mtime(&self.settings_path);
-        if current.is_some() && current != self.settings_mtime {
-            self.reload_settings();
         }
     }
 
@@ -798,14 +783,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history_area = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
-    let mut last_settings_check = Instant::now();
     loop {
         if matches!(child.try_wait(), Ok(Some(_))) {
             break;
-        }
-        if last_settings_check.elapsed() >= Duration::from_millis(500) {
-            last_settings_check = Instant::now();
-            app.check_settings_reload();
         }
         if let Some((_, ref dirty)) = git_watcher {
             if dirty.swap(false, Ordering::Relaxed) {
@@ -990,8 +970,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Span::styled(" Panels  ·  ", Style::default().add_modifier(Modifier::DIM)),
                 Span::styled("F2", Style::default().fg(app.settings.status_color)),
                 Span::styled(" Commit  ·  ", Style::default().add_modifier(Modifier::DIM)),
-                Span::styled("F8", Style::default().fg(app.settings.status_color)),
-                Span::styled(" Reload  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled("F3", Style::default().fg(app.settings.status_color)),
+                Span::styled(" Push  ·  ", Style::default().add_modifier(Modifier::DIM)),
                 Span::styled("Ctrl+Q", Style::default().fg(app.settings.status_color)),
                 Span::styled(" Quit ", Style::default().add_modifier(Modifier::DIM)),
             ]))
@@ -1067,13 +1047,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matches
                         .iter()
                         .map(|item| {
-                            ListItem::new(Line::from(vec![
-                                Span::raw(format!("{} ", item.label)),
-                                Span::styled(
+                            let mut spans = vec![Span::raw(format!("{} ", item.label))];
+                            if !item.shortcut.is_empty() {
+                                spans.push(Span::styled(
                                     format!("[{}]", item.shortcut),
                                     Style::default().fg(Color::DarkGray),
-                                ),
-                            ]))
+                                ));
+                            }
+                            ListItem::new(Line::from(spans))
                         })
                         .collect()
                 };
@@ -1305,10 +1286,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     KeyCode::F(7) => {
                         app.toggle_mouse();
-                        continue;
-                    }
-                    KeyCode::F(8) => {
-                        app.reload_settings();
                         continue;
                     }
                     _ => {}

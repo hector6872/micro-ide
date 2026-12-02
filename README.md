@@ -12,7 +12,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust (~
 - **Floating quick editor**: fast inline editing for the selected file (`Ctrl+S` saves and refreshes the diff).
 - **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing and normal `Tab` autocompletion.
 - **Minimalist borderless UI**: clean single-line dividers between panels, theme-adaptive active panel headers, and a dedicated bottom status & shortcut bar.
-- **Configurable `settings.json` with live reload**: customize UI/diff colors and panel proportions, edit `settings.json` inline (`Ctrl+,`), and reload automatically when edited externally or manually via `F8` / Command Palette.
+- **Configurable `settings.json`**: customize UI/diff colors and panel proportions, edit `settings.json` inline (`Ctrl+,`, auto-reloaded on `Ctrl+S`), or reload external edits via `Settings: Reload` in the Command Palette.
 - **Quick Git actions**: Commit All (`F2`), Git Push (`F3`), Git Pull (`F4`), and manual Refresh (`r`).
 
 ---
@@ -112,7 +112,6 @@ micro-ide
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
-| `F8` | Reload `settings.json` |
 | `Ctrl+,` | Open `settings.json` in the floating editor (`Ctrl+S` saves and applies immediately) |
 | `r` (in Files / History / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
@@ -127,7 +126,7 @@ micro-ide
 - **macOS / Linux**: `~/.config/micro-ide/settings.json`
 - **Windows**: `%APPDATA%\micro-ide\settings.json`
 
-Changes saved from the built-in editor (`Ctrl+S`), edited externally (checked automatically every 500 ms), or triggered via `F8` / Command Palette (`Settings: Reload`) apply immediately.
+Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editing `settings.json` from an external editor, run `Settings: Reload` in the Command Palette (`Ctrl+P`) when you're ready to apply them.
 
 Default configuration:
 
