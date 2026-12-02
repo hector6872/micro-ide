@@ -109,10 +109,11 @@ micro-ide
 | `F2` | Open the `Commit All` message popup |
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |
+| `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `r` (in Files / History / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
 
-> **Tip (selecting text with the mouse):** Because mouse capture is enabled, hold `Option` (`⌥`) on macOS (or `Shift` on Linux) while dragging to select and copy text directly from the terminal.
+> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F7`** to temporarily turn mouse capture OFF.
 
 ---
 

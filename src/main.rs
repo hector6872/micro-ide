@@ -67,6 +67,7 @@ enum PaletteAction {
     FocusHistory,
     FocusDiff,
     FocusTerm,
+    ToggleMouse,
     Quit,
 }
 
@@ -126,6 +127,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::FocusTerm,
     },
     PaletteItem {
+        label: "View: Toggle Mouse Capture",
+        shortcut: "F7",
+        action: PaletteAction::ToggleMouse,
+    },
+    PaletteItem {
         label: "App: Quit",
         shortcut: "Ctrl+Q",
         action: PaletteAction::Quit,
@@ -158,6 +164,7 @@ struct App {
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
+    mouse_enabled: bool,
     should_quit: bool,
 }
 
@@ -169,7 +176,7 @@ impl App {
             diff_lines: Vec::new(),
             history: Vec::new(),
             focus: Focus::Files,
-            status_msg: format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | Enter on file: edit"),
+            status_msg: format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse on/off"),
             commit_popup: false,
             commit_msg: String::new(),
             editing_file: None,
@@ -178,10 +185,22 @@ impl App {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            mouse_enabled: true,
             should_quit: false,
         };
         app.refresh_git();
         app
+    }
+
+    fn toggle_mouse(&mut self) {
+        self.mouse_enabled = !self.mouse_enabled;
+        if self.mouse_enabled {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+            self.status_msg = "Mouse capture: ON (F7 to disable for text selection)".into();
+        } else {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            self.status_msg = "Mouse capture: OFF (native text selection enabled, F7 to re-enable)".into();
+        }
     }
 
     fn execute_palette_action(&mut self, action: PaletteAction) {
@@ -204,6 +223,7 @@ impl App {
             PaletteAction::FocusHistory => self.focus = Focus::History,
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
             PaletteAction::FocusTerm => self.focus = Focus::Term,
+            PaletteAction::ToggleMouse => self.toggle_mouse(),
             PaletteAction::Quit => self.should_quit = true,
         }
     }
@@ -716,7 +736,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 #[cfg(target_os = "macos")]
                                 {
                                     app.status_msg =
-                                        "Tip: hold Option (⌥) + drag to select/copy text".into();
+                                        "Tip: hold Fn (or Option/Shift) + drag to select/copy text"
+                                            .into();
                                 }
                                 #[cfg(not(target_os = "macos"))]
                                 {
@@ -888,6 +909,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     KeyCode::F(6) => {
                         app.focus_next();
+                        continue;
+                    }
+                    KeyCode::F(7) => {
+                        app.toggle_mouse();
                         continue;
                     }
                     _ => {}
