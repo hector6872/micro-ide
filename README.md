@@ -11,6 +11,8 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust (~
 - **Command Palette**: press `Ctrl+P` or `Cmd+P` from any panel (including the integrated terminal) to filter and run Git, navigation, and app commands.
 - **Floating quick editor**: fast inline editing for the selected file (`Ctrl+S` saves and refreshes the diff).
 - **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing and normal `Tab` autocompletion.
+- **Minimalist borderless UI**: clean single-line dividers between panels, theme-adaptive active panel headers, and a dedicated bottom status & shortcut bar.
+- **Configurable `settings.json` with live reload**: customize UI/diff colors and panel proportions, edit `settings.json` inline (`Ctrl+,`), and reload automatically when edited externally or manually via `F8` / Command Palette.
 - **Quick Git actions**: Commit All (`F2`), Git Push (`F3`), Git Pull (`F4`), and manual Refresh (`r`).
 
 ---
@@ -110,10 +112,42 @@ micro-ide
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
+| `F8` | Reload `settings.json` |
+| `Ctrl+,` | Open `settings.json` in the floating editor (`Ctrl+S` saves and applies immediately) |
 | `r` (in Files / History / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
 
 > **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F7`** to temporarily turn mouse capture OFF.
+
+---
+
+## Configuration (`settings.json`)
+
+`micro-ide` looks for `.micro-ide/settings.json` in the current repository first, and otherwise creates and uses:
+- **macOS / Linux**: `~/.config/micro-ide/settings.json`
+- **Windows**: `%APPDATA%\micro-ide\settings.json`
+
+Changes saved from the built-in editor (`Ctrl+S`), edited externally (checked automatically every 500 ms), or triggered via `F8` / Command Palette (`Settings: Reload`) apply immediately.
+
+Default configuration:
+
+```json
+{
+  "accent_color": "yellow",
+  "palette_color": "cyan",
+  "divider_color": "darkgray",
+  "status_color": "gray",
+  "diff_add_color": "green",
+  "diff_del_color": "red",
+  "diff_hunk_color": "cyan",
+  "top_height_percent": 65,
+  "sidebar_width_percent": 32,
+  "files_height_percent": 45
+}
+```
+
+- **Colors**: supports standard terminal names (`yellow`, `cyan`, `darkgray`, `reset`, etc.), `#RRGGBB` hex values, or 256-color indices (`"0"`–`"255"`).
+- **Layout percentages**: `top_height_percent`, `sidebar_width_percent`, and `files_height_percent` are clamped to `20`–`80`.
 
 ---
 

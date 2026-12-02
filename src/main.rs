@@ -17,14 +17,14 @@ use ratatui::{
 use std::{
     fs,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tui_term::widget::PseudoTerminal;
 use vt100::Parser;
@@ -68,6 +68,8 @@ enum PaletteAction {
     FocusDiff,
     FocusTerm,
     ToggleMouse,
+    EditSettings,
+    ReloadSettings,
     Quit,
 }
 
@@ -132,6 +134,16 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::ToggleMouse,
     },
     PaletteItem {
+        label: "Settings: Edit (settings.json)",
+        shortcut: "Ctrl+,",
+        action: PaletteAction::EditSettings,
+    },
+    PaletteItem {
+        label: "Settings: Reload",
+        shortcut: "F8",
+        action: PaletteAction::ReloadSettings,
+    },
+    PaletteItem {
         label: "App: Quit",
         shortcut: "Ctrl+Q",
         action: PaletteAction::Quit,
@@ -147,6 +159,177 @@ fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
         .iter()
         .filter(|item| item.label.to_lowercase().contains(&q))
         .collect()
+}
+
+#[derive(Clone)]
+struct Settings {
+    accent_color: Color,
+    palette_color: Color,
+    divider_color: Color,
+    status_color: Color,
+    diff_add_color: Color,
+    diff_del_color: Color,
+    diff_hunk_color: Color,
+    top_height_percent: u16,
+    sidebar_width_percent: u16,
+    files_height_percent: u16,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            accent_color: Color::Yellow,
+            palette_color: Color::Cyan,
+            divider_color: Color::DarkGray,
+            status_color: Color::Gray,
+            diff_add_color: Color::Green,
+            diff_del_color: Color::Red,
+            diff_hunk_color: Color::Cyan,
+            top_height_percent: 65,
+            sidebar_width_percent: 32,
+            files_height_percent: 45,
+        }
+    }
+}
+
+impl Settings {
+    fn default_json() -> &'static str {
+        r#"{
+  "accent_color": "yellow",
+  "palette_color": "cyan",
+  "divider_color": "darkgray",
+  "status_color": "gray",
+  "diff_add_color": "green",
+  "diff_del_color": "red",
+  "diff_hunk_color": "cyan",
+  "top_height_percent": 65,
+  "sidebar_width_percent": 32,
+  "files_height_percent": 45
+}
+"#
+    }
+
+    fn from_json_str(raw: &str) -> Result<Self, String> {
+        let mut s = Self::default();
+        let trimmed = raw.trim();
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or_else(|| "Expected JSON object".to_string())?;
+
+        for line in inner.split(',') {
+            let entry = line.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = entry
+                .split_once(':')
+                .ok_or_else(|| format!("Invalid entry: {entry}"))?;
+            let key = unquote_json(k_raw.trim())?;
+            let val = v_raw.trim();
+
+            match key {
+                "accent_color" => s.accent_color = parse_color(unquote_json(val)?)?,
+                "palette_color" => s.palette_color = parse_color(unquote_json(val)?)?,
+                "divider_color" => s.divider_color = parse_color(unquote_json(val)?)?,
+                "status_color" => s.status_color = parse_color(unquote_json(val)?)?,
+                "diff_add_color" => s.diff_add_color = parse_color(unquote_json(val)?)?,
+                "diff_del_color" => s.diff_del_color = parse_color(unquote_json(val)?)?,
+                "diff_hunk_color" => s.diff_hunk_color = parse_color(unquote_json(val)?)?,
+                "top_height_percent" => {
+                    s.top_height_percent = parse_percent(val, "top_height_percent")?;
+                }
+                "sidebar_width_percent" => {
+                    s.sidebar_width_percent = parse_percent(val, "sidebar_width_percent")?;
+                }
+                "files_height_percent" => {
+                    s.files_height_percent = parse_percent(val, "files_height_percent")?;
+                }
+                _ => {}
+            }
+        }
+        Ok(s)
+    }
+}
+
+fn unquote_json(s: &str) -> Result<&str, String> {
+    s.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .ok_or_else(|| format!("Expected quoted string: {s}"))
+}
+
+fn parse_percent(val: &str, name: &str) -> Result<u16, String> {
+    let n: u16 = val
+        .parse()
+        .map_err(|_| format!("Invalid number for {name}: {val}"))?;
+    Ok(n.clamp(20, 80))
+}
+
+fn parse_color(spec: &str) -> Result<Color, String> {
+    let s = spec.trim().to_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            return Ok(Color::Rgb(r, g, b));
+        }
+        return Err(format!("Expected #RRGGBB hex color: {spec}"));
+    }
+    if let Ok(idx) = s.parse::<u8>() {
+        return Ok(Color::Indexed(idx));
+    }
+    match s.as_str() {
+        "black" => Ok(Color::Black),
+        "red" => Ok(Color::Red),
+        "green" => Ok(Color::Green),
+        "yellow" => Ok(Color::Yellow),
+        "blue" => Ok(Color::Blue),
+        "magenta" => Ok(Color::Magenta),
+        "cyan" => Ok(Color::Cyan),
+        "gray" | "grey" => Ok(Color::Gray),
+        "darkgray" | "darkgrey" | "dark_gray" => Ok(Color::DarkGray),
+        "lightred" | "light_red" => Ok(Color::LightRed),
+        "lightgreen" | "light_green" => Ok(Color::LightGreen),
+        "lightyellow" | "light_yellow" => Ok(Color::LightYellow),
+        "lightblue" | "light_blue" => Ok(Color::LightBlue),
+        "lightmagenta" | "light_magenta" => Ok(Color::LightMagenta),
+        "lightcyan" | "light_cyan" => Ok(Color::LightCyan),
+        "white" => Ok(Color::White),
+        "reset" | "default" => Ok(Color::Reset),
+        _ => Err(format!("Unknown color: {spec}")),
+    }
+}
+
+fn settings_file_path() -> PathBuf {
+    let local = PathBuf::from(".micro-ide/settings.json");
+    if local.exists() {
+        return local;
+    }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata).join("micro-ide").join("settings.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("micro-ide")
+            .join("settings.json");
+    }
+    local
+}
+
+fn ensure_settings_file(path: &Path) {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, Settings::default_json());
+    }
+}
+
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 
 struct App {
@@ -166,17 +349,37 @@ struct App {
     palette_selected: usize,
     mouse_enabled: bool,
     should_quit: bool,
+    settings: Settings,
+    settings_path: PathBuf,
+    settings_mtime: Option<SystemTime>,
 }
 
 impl App {
     fn new() -> Self {
+        let settings_path = settings_file_path();
+        ensure_settings_file(&settings_path);
+        let settings_mtime = file_mtime(&settings_path);
+        let (settings, init_status) = match fs::read_to_string(&settings_path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| Settings::from_json_str(&raw))
+        {
+            Ok(s) => (
+                s,
+                format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse | F8: reload settings"),
+            ),
+            Err(e) => (
+                Settings::default(),
+                format!("Settings error (using defaults): {e}"),
+            ),
+        };
+
         let mut app = Self {
             files: Vec::new(),
             selected_file: 0,
             diff_lines: Vec::new(),
             history: Vec::new(),
             focus: Focus::Files,
-            status_msg: format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse on/off"),
+            status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
             editing_file: None,
@@ -187,9 +390,48 @@ impl App {
             palette_selected: 0,
             mouse_enabled: true,
             should_quit: false,
+            settings,
+            settings_path,
+            settings_mtime,
         };
         app.refresh_git();
         app
+    }
+
+    fn reload_settings(&mut self) {
+        self.settings_path = settings_file_path();
+        ensure_settings_file(&self.settings_path);
+        self.settings_mtime = file_mtime(&self.settings_path);
+        match fs::read_to_string(&self.settings_path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| Settings::from_json_str(&raw))
+        {
+            Ok(s) => {
+                self.settings = s;
+                self.diff_lines = get_git_diff(&self.settings);
+                self.status_msg = format!("Settings reloaded ({})", self.settings_path.display());
+            }
+            Err(e) => {
+                self.status_msg = format!("Settings error: {e}");
+            }
+        }
+    }
+
+    fn check_settings_reload(&mut self) {
+        let current = file_mtime(&self.settings_path);
+        if current.is_some() && current != self.settings_mtime {
+            self.reload_settings();
+        }
+    }
+
+    fn open_settings_editor(&mut self) {
+        self.settings_path = settings_file_path();
+        ensure_settings_file(&self.settings_path);
+        let path_str = self.settings_path.to_string_lossy().to_string();
+        self.editor_buf = fs::read_to_string(&self.settings_path)
+            .unwrap_or_else(|_| Settings::default_json().to_string())
+            .replace("\r\n", "\n");
+        self.editing_file = Some(path_str);
     }
 
     fn toggle_mouse(&mut self) {
@@ -224,6 +466,8 @@ impl App {
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
             PaletteAction::FocusTerm => self.focus = Focus::Term,
             PaletteAction::ToggleMouse => self.toggle_mouse(),
+            PaletteAction::EditSettings => self.open_settings_editor(),
+            PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::Quit => self.should_quit = true,
         }
     }
@@ -259,7 +503,7 @@ impl App {
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
-        self.diff_lines = get_git_diff();
+        self.diff_lines = get_git_diff(&self.settings);
         self.history = get_git_history();
         if reset_scroll {
             self.diff_scroll = 0;
@@ -322,7 +566,7 @@ fn get_modified_files() -> Vec<String> {
         .collect()
 }
 
-fn get_git_diff() -> Vec<Line<'static>> {
+fn get_git_diff(settings: &Settings) -> Vec<Line<'static>> {
     let Ok(repo) = Repository::open(".") else {
         return vec![Line::from("Not a Git repository")];
     };
@@ -333,9 +577,9 @@ fn get_git_diff() -> Vec<Line<'static>> {
     let _ = diff.print(DiffFormat::Patch, |_, _, line| {
         let text = String::from_utf8_lossy(line.content()).trim_end().to_string();
         let color = match line.origin() {
-            '+' => Color::Green,
-            '-' => Color::Red,
-            '@' => Color::Cyan,
+            '+' => settings.diff_add_color,
+            '-' => settings.diff_del_color,
+            '@' => settings.diff_hunk_color,
             _ => Color::Reset,
         };
         lines.push(Line::from(Span::styled(
@@ -375,6 +619,7 @@ fn split_panel_with_header(
     title: &str,
     hint: Option<&str>,
     active: bool,
+    accent: Color,
 ) -> Rect {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -386,13 +631,13 @@ fn split_panel_with_header(
             Span::styled(
                 "▶ ",
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {title} "),
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(accent)
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             ),
         ]
@@ -553,9 +798,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history_area = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
+    let mut last_settings_check = Instant::now();
     loop {
         if matches!(child.try_wait(), Ok(Some(_))) {
             break;
+        }
+        if last_settings_check.elapsed() >= Duration::from_millis(500) {
+            last_settings_check = Instant::now();
+            app.check_settings_reload();
         }
         if let Some((_, ref dirty)) = git_watcher {
             if dirty.swap(false, Ordering::Relaxed) {
@@ -573,9 +823,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let main_rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Percentage(65), // Top area: Files + History + Diff
-                    Constraint::Fill(1),        // Bottom terminal
-                    Constraint::Length(1),      // Bottom status & shortcuts bar
+                    Constraint::Percentage(app.settings.top_height_percent), // Top area: Files + History + Diff
+                    Constraint::Fill(1),                                     // Bottom terminal
+                    Constraint::Length(1),                                   // Bottom status & shortcuts bar
                 ])
                 .split(f.area());
 
@@ -583,15 +833,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let cols = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
-                    Constraint::Percentage(32), // Left: Files + History
-                    Constraint::Percentage(68), // Right: Git Diff
+                    Constraint::Percentage(app.settings.sidebar_width_percent), // Left: Files + History
+                    Constraint::Fill(1),                                        // Right: Git Diff
                 ])
                 .split(main_rows[0]);
 
             // Single vertical divider between left sidebar and diff
             let left_block = Block::default()
                 .borders(Borders::RIGHT)
-                .border_style(Style::default().fg(Color::DarkGray))
+                .border_style(Style::default().fg(app.settings.divider_color))
                 .padding(Padding::horizontal(1));
             let left_inner = left_block.inner(cols[0]);
             f.render_widget(left_block, cols[0]);
@@ -599,9 +849,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let left_rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
-                    Constraint::Percentage(45), // Modified files
-                    Constraint::Length(1),      // Breathing room
-                    Constraint::Fill(1),        // History
+                    Constraint::Percentage(app.settings.files_height_percent), // Modified files
+                    Constraint::Length(1),                                     // Breathing room
+                    Constraint::Fill(1),                                       // History
                 ])
                 .split(left_inner);
 
@@ -620,6 +870,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "FILES",
                 Some("Enter: edit"),
                 app.focus == Focus::Files,
+                app.settings.accent_color,
             );
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
@@ -649,11 +900,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "HISTORY",
                 None,
                 app.focus == Focus::History,
+                app.settings.accent_color,
             );
             let history_items: Vec<ListItem> = app
                 .history
                 .iter()
-                .map(|h| ListItem::new(Span::styled(h.as_str(), Style::default().fg(Color::Gray))))
+                .map(|h| {
+                    ListItem::new(Span::styled(
+                        h.as_str(),
+                        Style::default().fg(app.settings.status_color),
+                    ))
+                })
                 .collect();
             let history_widget = List::new(history_items);
             f.render_widget(history_widget, history_body);
@@ -665,6 +922,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "GIT DIFF",
                 Some("↑/↓ scroll"),
                 app.focus == Focus::Diff,
+                app.settings.accent_color,
             );
             let diff_widget =
                 Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
@@ -673,7 +931,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 2. Integrated terminal (single top divider + header)
             let term_block = Block::default()
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(Color::DarkGray))
+                .border_style(Style::default().fg(app.settings.divider_color))
                 .padding(Padding::horizontal(1));
             let term_inner = term_block.inner(main_rows[1]);
             f.render_widget(term_block, main_rows[1]);
@@ -685,6 +943,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &term_title,
                 None,
                 app.focus == Focus::Term,
+                app.settings.accent_color,
             );
 
             let inner_rows = term_body.height.max(1);
@@ -711,21 +970,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let status_left = Paragraph::new(Line::from(vec![
                 Span::raw(" "),
-                Span::styled(app.status_msg.as_str(), Style::default().fg(Color::Gray)),
+                Span::styled(
+                    app.status_msg.as_str(),
+                    Style::default().fg(app.settings.status_color),
+                ),
             ]));
             f.render_widget(status_left, status_cols[0]);
 
             let shortcuts = Paragraph::new(Line::from(vec![
-                Span::styled(format!("{MOD_KEY}+P"), Style::default().fg(Color::Gray)),
-                Span::styled(" Palette  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::styled(format!("{MOD_KEY}+J/K"), Style::default().fg(Color::Gray)),
-                Span::styled(" Panels  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::styled("F2", Style::default().fg(Color::Gray)),
-                Span::styled(" Commit  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::styled("F3", Style::default().fg(Color::Gray)),
-                Span::styled(" Push  ·  ", Style::default().fg(Color::DarkGray)),
-                Span::styled("Ctrl+Q", Style::default().fg(Color::Gray)),
-                Span::styled(" Quit ", Style::default().fg(Color::DarkGray)),
+                Span::styled(
+                    format!("{MOD_KEY}+P"),
+                    Style::default().fg(app.settings.status_color),
+                ),
+                Span::styled(" Palette  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    format!("{MOD_KEY}+J/K"),
+                    Style::default().fg(app.settings.status_color),
+                ),
+                Span::styled(" Panels  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled("F2", Style::default().fg(app.settings.status_color)),
+                Span::styled(" Commit  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled("F8", Style::default().fg(app.settings.status_color)),
+                Span::styled(" Reload  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled("Ctrl+Q", Style::default().fg(app.settings.status_color)),
+                Span::styled(" Quit ", Style::default().add_modifier(Modifier::DIM)),
             ]))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
@@ -738,7 +1006,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let editor = Paragraph::new(app.editor_buf.as_str()).block(popup_block(
                     &title,
                     Some("Ctrl+S: save & close | Esc: cancel"),
-                    Color::Yellow,
+                    app.settings.accent_color,
                 ));
                 f.render_widget(editor, area);
             }
@@ -750,7 +1018,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let input = Paragraph::new(app.commit_msg.as_str()).block(popup_block(
                     "COMMIT MESSAGE",
                     Some("Enter: confirm | Esc: cancel"),
-                    Color::Yellow,
+                    app.settings.accent_color,
                 ));
                 f.render_widget(input, area);
             }
@@ -763,7 +1031,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let block = popup_block(
                     "COMMAND PALETTE",
                     Some("Enter: run | Esc: close"),
-                    Color::Cyan,
+                    app.settings.palette_color,
                 );
                 let inner = block.inner(area);
                 f.render_widget(block, area);
@@ -777,7 +1045,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Span::styled(
                         "› ",
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(app.settings.palette_color)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(app.palette_query.as_str()),
@@ -785,7 +1053,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .block(
                     Block::default()
                         .borders(Borders::BOTTOM)
-                        .border_style(Style::default().fg(Color::DarkGray)),
+                        .border_style(Style::default().fg(app.settings.divider_color)),
                 );
                 f.render_widget(query_widget, chunks[0]);
 
@@ -891,8 +1159,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let _ = fs::write(&path, &app.editor_buf);
                         app.editing_file = None;
-                        app.refresh_git();
-                        app.status_msg = format!("{path} saved");
+                        if Path::new(&path) == app.settings_path {
+                            app.reload_settings();
+                        } else {
+                            app.refresh_git();
+                            app.status_msg = format!("{path} saved");
+                        }
                     } else {
                         match key.code {
                             KeyCode::Esc => {
@@ -1003,6 +1275,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.focus_prev();
                     continue;
                 }
+                if has_cmd_or_ctrl && key.code == KeyCode::Char(',') {
+                    app.open_settings_editor();
+                    continue;
+                }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
                     break;
                 }
@@ -1029,6 +1305,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     KeyCode::F(7) => {
                         app.toggle_mouse();
+                        continue;
+                    }
+                    KeyCode::F(8) => {
+                        app.reload_settings();
                         continue;
                     }
                     _ => {}
@@ -1133,7 +1413,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{filtered_palette_items, is_relevant_path, PALETTE_ITEMS};
+    use super::{
+        filtered_palette_items, is_relevant_path, parse_color, Settings, PALETTE_ITEMS,
+    };
+    use ratatui::style::Color;
     use std::path::Path;
 
     #[test]
@@ -1157,5 +1440,30 @@ mod tests {
         assert_eq!(git_matches.len(), 1);
         assert_eq!(git_matches[0].label, "Git: Push");
         assert!(filtered_palette_items("nonexistent").is_empty());
+    }
+
+    #[test]
+    fn parses_named_and_hex_colors() {
+        assert_eq!(parse_color("yellow").unwrap(), Color::Yellow);
+        assert_eq!(parse_color("DarkGray").unwrap(), Color::DarkGray);
+        assert_eq!(parse_color("#ff8800").unwrap(), Color::Rgb(255, 136, 0));
+        assert_eq!(parse_color("42").unwrap(), Color::Indexed(42));
+        assert!(parse_color("notacolor").is_err());
+    }
+
+    #[test]
+    fn parses_settings_json_and_clamps_percentages() {
+        let json = r##"{
+            "accent_color": "#00d7ff",
+            "divider_color": "blue",
+            "top_height_percent": 95,
+            "sidebar_width_percent": 10
+        }"##;
+        let s = Settings::from_json_str(json).unwrap();
+        assert_eq!(s.accent_color, Color::Rgb(0, 215, 255));
+        assert_eq!(s.divider_color, Color::Blue);
+        assert_eq!(s.top_height_percent, 80);
+        assert_eq!(s.sidebar_width_percent, 20);
+        assert_eq!(s.palette_color, Color::Cyan);
     }
 }
