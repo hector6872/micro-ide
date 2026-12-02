@@ -135,7 +135,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Settings: Edit (settings.json)",
-        shortcut: "Ctrl+,",
+        shortcut: "",
         action: PaletteAction::EditSettings,
     },
     PaletteItem {
@@ -1254,10 +1254,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
                     app.focus_prev();
-                    continue;
-                }
-                if has_cmd_or_ctrl && key.code == KeyCode::Char(',') {
-                    app.open_settings_editor();
                     continue;
                 }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
