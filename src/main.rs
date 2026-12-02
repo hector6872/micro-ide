@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph},
 };
 use std::{
     fs,
@@ -705,7 +705,8 @@ fn popup_block<'a>(title: &'a str, hint: Option<&'a str>, accent: Color) -> Bloc
     }
     Block::default()
         .title(Line::from(spans))
-        .borders(Borders::TOP | Borders::BOTTOM)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent))
         .padding(Padding::new(2, 2, 1, 0))
 }
