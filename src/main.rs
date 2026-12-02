@@ -428,7 +428,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shell_name = shell_display_name(&shell_cmd);
     let pty_system = native_pty_system();
     let mut term_size = (12u16, 120u16);
-    let pair = pty_system.openpty(PtySize {
+    let portable_pty::PtyPair { master, slave } = pty_system.openpty(PtySize {
         rows: term_size.0,
         cols: term_size.1,
         pixel_width: 0,
@@ -436,10 +436,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     let mut cmd = CommandBuilder::new(&shell_cmd);
     cmd.cwd(std::env::current_dir()?);
-    let _child = pair.slave.spawn_command(cmd)?;
+    let mut child = slave.spawn_command(cmd)?;
+    drop(slave);
 
-    let mut reader = pair.master.try_clone_reader()?;
-    let mut writer = pair.master.take_writer()?;
+    let mut reader = master.try_clone_reader()?;
+    let mut writer = master.take_writer()?;
     let parser = Arc::new(Mutex::new(Parser::new(term_size.0, term_size.1, 0)));
     let parser_clone = Arc::clone(&parser);
 
@@ -458,6 +459,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut terminal = ratatui::init();
     loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
         if let Some((_, ref dirty)) = git_watcher {
             if dirty.swap(false, Ordering::Relaxed) {
                 pending_git_refresh = Some(Instant::now());
@@ -557,7 +561,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let inner_cols = main_rows[1].width.saturating_sub(2).max(1);
             if (inner_rows, inner_cols) != term_size {
                 term_size = (inner_rows, inner_cols);
-                let _ = pair.master.resize(PtySize {
+                let _ = master.resize(PtySize {
                     rows: inner_rows,
                     cols: inner_cols,
                     pixel_width: 0,
