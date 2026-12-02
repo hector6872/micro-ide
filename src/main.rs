@@ -1105,13 +1105,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let tab_size = app.settings.tab_size;
                 let (cur_row, cur_col) =
                     line_col_from_offset(&app.editor_buf, app.editor_cursor, tab_size);
+                let total_lines = app.editor_buf.split('\n').count();
+                let indent_label = if app.settings.insert_spaces {
+                    format!("Spaces: {tab_size}")
+                } else {
+                    format!("Tab: {tab_size}")
+                };
                 let title = format!("EDITING · {path}");
-                let hint = format!(
-                    "Ln {}, Col {} | Ctrl+S: save & close | Esc: cancel",
+                let bottom_info = format!(
+                    " Ln {}/{total_lines}, Col {}  ·  {indent_label} ",
                     cur_row + 1,
                     cur_col + 1
                 );
-                let block = popup_block(&title, Some(&hint), app.settings.accent_color);
+                let block = popup_block(
+                    &title,
+                    Some("Ctrl+S: save & close | Esc: cancel"),
+                    app.settings.accent_color,
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        bottom_info,
+                        Style::default().add_modifier(Modifier::DIM),
+                    ))
+                    .alignment(Alignment::Right),
+                );
                 editor_inner_area = block.inner(area);
                 let display_buf = app.editor_buf.replace('\t', &" ".repeat(tab_size));
                 let editor = Paragraph::new(display_buf)
@@ -1693,13 +1710,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_editor_cursor_visible, filtered_palette_items, is_relevant_path,
-        line_col_from_offset, next_char_boundary, offset_from_line_col, parse_color,
-        prev_char_boundary, Settings, PALETTE_ITEMS,
+        ensure_editor_cursor_visible, filtered_palette_items, is_relevant_git_event,
+        is_relevant_path, line_col_from_offset, next_char_boundary, offset_from_line_col,
+        parse_color, prev_char_boundary, App, Focus, PaletteAction, Settings, PALETTE_ITEMS,
     };
+    use notify::event::{AccessKind, CreateKind, EventKind};
+    use notify::Event;
     use ratatui::layout::Rect;
     use ratatui::style::Color;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    fn test_app() -> App {
+        App {
+            files: Vec::new(),
+            selected_file: 0,
+            diff_lines: Vec::new(),
+            history: Vec::new(),
+            focus: Focus::Files,
+            status_msg: String::new(),
+            commit_popup: false,
+            commit_msg: String::new(),
+            editing_file: None,
+            editor_buf: String::new(),
+            editor_cursor: 0,
+            editor_scroll: (0, 0),
+            diff_scroll: 0,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            mouse_enabled: true,
+            should_quit: false,
+            settings: Settings::default(),
+            settings_path: PathBuf::new(),
+        }
+    }
 
     #[test]
     fn filters_noisy_and_accepts_relevant_paths() {
@@ -1790,5 +1834,83 @@ mod tests {
         let cursor_line1 = offset_from_line_col(buf, 1, 0, 4);
         ensure_editor_cursor_visible(buf, cursor_line1, &mut scroll, viewport, 4);
         assert_eq!(scroll, (1, 0));
+    }
+
+    #[test]
+    fn settings_default_json_parses_cleanly_and_rejects_invalid_inputs() {
+        let parsed = Settings::from_json_str(Settings::default_json()).unwrap();
+        let defaults = Settings::default();
+        assert_eq!(parsed.accent_color, defaults.accent_color);
+        assert_eq!(parsed.palette_color, defaults.palette_color);
+        assert_eq!(parsed.top_height_percent, defaults.top_height_percent);
+        assert_eq!(parsed.sidebar_width_percent, defaults.sidebar_width_percent);
+        assert_eq!(parsed.files_height_percent, defaults.files_height_percent);
+        assert_eq!(parsed.tab_size, defaults.tab_size);
+        assert_eq!(parsed.insert_spaces, defaults.insert_spaces);
+
+        let clamped = Settings::from_json_str(r#"{ "tab_size": 0 }"#).unwrap();
+        assert_eq!(clamped.tab_size, 1);
+        let clamped_max = Settings::from_json_str(r#"{ "tab_size": 99 }"#).unwrap();
+        assert_eq!(clamped_max.tab_size, 16);
+
+        assert!(Settings::from_json_str("[]").is_err());
+        assert!(Settings::from_json_str(r#"{ "insert_spaces": "yes" }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "tab_size": "two" }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ broken }"#).is_err());
+    }
+
+    #[test]
+    fn git_watcher_ignores_access_events() {
+        let access_event = Event {
+            kind: EventKind::Access(AccessKind::Any),
+            paths: vec![PathBuf::from("src/main.rs")],
+            attrs: Default::default(),
+        };
+        assert!(!is_relevant_git_event(&access_event));
+
+        let create_relevant = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![PathBuf::from("src/main.rs")],
+            attrs: Default::default(),
+        };
+        assert!(is_relevant_git_event(&create_relevant));
+
+        let create_noisy = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![PathBuf::from("target/debug/micro-ide")],
+            attrs: Default::default(),
+        };
+        assert!(!is_relevant_git_event(&create_noisy));
+    }
+
+    #[test]
+    fn app_focus_cycles_editor_normalizes_crlf_and_palette_actions_work() {
+        let mut app = test_app();
+        assert!(app.focus == Focus::Files);
+        app.focus_next();
+        assert!(app.focus == Focus::History);
+        app.focus_next();
+        assert!(app.focus == Focus::Diff);
+        app.focus_next();
+        assert!(app.focus == Focus::Term);
+        app.focus_next();
+        assert!(app.focus == Focus::Files);
+        app.focus_prev();
+        assert!(app.focus == Focus::Term);
+
+        app.editor_cursor = 5;
+        app.editor_scroll = (3, 4);
+        app.open_editor("a.txt".into(), "line1\r\nline2\r\n".into());
+        assert_eq!(app.editing_file.as_deref(), Some("a.txt"));
+        assert_eq!(app.editor_buf, "line1\nline2\n");
+        assert_eq!(app.editor_cursor, 0);
+        assert_eq!(app.editor_scroll, (0, 0));
+
+        app.execute_palette_action(PaletteAction::EditSelected);
+        assert_eq!(app.status_msg, "No modified file selected");
+        app.execute_palette_action(PaletteAction::CommitAll);
+        assert!(app.commit_popup);
+        app.execute_palette_action(PaletteAction::Quit);
+        assert!(app.should_quit);
     }
 }
