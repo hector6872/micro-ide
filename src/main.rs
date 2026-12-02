@@ -173,6 +173,8 @@ struct Settings {
     top_height_percent: u16,
     sidebar_width_percent: u16,
     files_height_percent: u16,
+    tab_size: usize,
+    insert_spaces: bool,
 }
 
 impl Default for Settings {
@@ -188,6 +190,8 @@ impl Default for Settings {
             top_height_percent: 65,
             sidebar_width_percent: 32,
             files_height_percent: 45,
+            tab_size: 2,
+            insert_spaces: true,
         }
     }
 }
@@ -204,7 +208,9 @@ impl Settings {
   "diff_hunk_color": "cyan",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
-  "files_height_percent": 45
+  "files_height_percent": 45,
+  "tab_size": 2,
+  "insert_spaces": true
 }
 "#
     }
@@ -244,6 +250,19 @@ impl Settings {
                 }
                 "files_height_percent" => {
                     s.files_height_percent = parse_percent(val, "files_height_percent")?;
+                }
+                "tab_size" => {
+                    let n: usize = val
+                        .parse()
+                        .map_err(|_| format!("Invalid number for tab_size: {val}"))?;
+                    s.tab_size = n.clamp(1, 16);
+                }
+                "insert_spaces" => {
+                    s.insert_spaces = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
+                    };
                 }
                 _ => {}
             }
@@ -339,6 +358,8 @@ struct App {
     commit_msg: String,
     editing_file: Option<String>,
     editor_buf: String,
+    editor_cursor: usize,
+    editor_scroll: (u16, u16),
     diff_scroll: u16,
     palette_open: bool,
     palette_query: String,
@@ -378,6 +399,8 @@ impl App {
             commit_msg: String::new(),
             editing_file: None,
             editor_buf: String::new(),
+            editor_cursor: 0,
+            editor_scroll: (0, 0),
             diff_scroll: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -409,14 +432,20 @@ impl App {
         }
     }
 
+    fn open_editor(&mut self, path: String, content: String) {
+        self.editor_buf = content.replace("\r\n", "\n");
+        self.editor_cursor = 0;
+        self.editor_scroll = (0, 0);
+        self.editing_file = Some(path);
+    }
+
     fn open_settings_editor(&mut self) {
         self.settings_path = settings_file_path();
         ensure_settings_file(&self.settings_path);
         let path_str = self.settings_path.to_string_lossy().to_string();
-        self.editor_buf = fs::read_to_string(&self.settings_path)
-            .unwrap_or_else(|_| Settings::default_json().to_string())
-            .replace("\r\n", "\n");
-        self.editing_file = Some(path_str);
+        let content = fs::read_to_string(&self.settings_path)
+            .unwrap_or_else(|_| Settings::default_json().to_string());
+        self.open_editor(path_str, content);
     }
 
     fn toggle_mouse(&mut self) {
@@ -438,10 +467,8 @@ impl App {
             PaletteAction::GitRefresh => self.refresh_git(),
             PaletteAction::EditSelected => {
                 if let Some(path) = self.files.get(self.selected_file).cloned() {
-                    self.editor_buf = fs::read_to_string(&path)
-                        .unwrap_or_default()
-                        .replace("\r\n", "\n");
-                    self.editing_file = Some(path);
+                    let content = fs::read_to_string(&path).unwrap_or_default();
+                    self.open_editor(path, content);
                 } else {
                     self.status_msg = "No modified file selected".into();
                 }
@@ -689,6 +716,98 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+fn line_col_from_offset(buf: &str, offset: usize, tab_size: usize) -> (usize, usize) {
+    let mut clamped = offset.min(buf.len());
+    while clamped > 0 && !buf.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let before = &buf[..clamped];
+    let line = before.matches('\n').count();
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let col = before[line_start..]
+        .chars()
+        .map(|c| if c == '\t' { tab_size } else { 1 })
+        .sum();
+    (line, col)
+}
+
+fn offset_from_line_col(buf: &str, target_line: usize, target_col: usize, tab_size: usize) -> usize {
+    let mut offset = 0;
+    let lines: Vec<&str> = buf.split('\n').collect();
+    let line_idx = target_line.min(lines.len().saturating_sub(1));
+    for line in &lines[..line_idx] {
+        offset += line.len() + 1;
+    }
+    let line = lines[line_idx];
+    let mut col = 0;
+    let mut col_bytes = line.len();
+    for (idx, c) in line.char_indices() {
+        let w = if c == '\t' { tab_size } else { 1 };
+        if col + w > target_col {
+            col_bytes = idx;
+            break;
+        }
+        col += w;
+    }
+    offset + col_bytes
+}
+
+fn prev_char_boundary(buf: &str, offset: usize) -> usize {
+    let mut pos = offset.min(buf.len());
+    if pos == 0 {
+        return 0;
+    }
+    pos -= 1;
+    while pos > 0 && !buf.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn next_char_boundary(buf: &str, offset: usize) -> usize {
+    let mut pos = offset.min(buf.len());
+    if pos >= buf.len() {
+        return buf.len();
+    }
+    pos += 1;
+    while pos < buf.len() && !buf.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos
+}
+
+fn ensure_editor_cursor_visible(
+    buf: &str,
+    cursor: usize,
+    scroll: &mut (u16, u16),
+    viewport: Rect,
+    tab_size: usize,
+) {
+    if viewport.width == 0 || viewport.height == 0 {
+        return;
+    }
+    let (row, col) = line_col_from_offset(buf, cursor, tab_size);
+    let vh = viewport.height as usize;
+    let vw = viewport.width as usize;
+
+    let mut sy = scroll.0 as usize;
+    if row < sy {
+        sy = row;
+    } else if row >= sy + vh {
+        sy = row - vh + 1;
+    }
+
+    let mut sx = scroll.1 as usize;
+    if col < sx {
+        sx = col;
+    } else if col >= sx + vw {
+        sx = col - vw + 1;
+    }
+
+    scroll.0 = sy as u16;
+    scroll.1 = sx as u16;
+}
+
 fn is_relevant_path(path: &Path) -> bool {
     let mut components = path.components().map(|c| c.as_os_str());
     let mut in_git = false;
@@ -783,6 +902,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history_area = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
+    let mut editor_inner_area = Rect::default();
     loop {
         if matches!(child.try_wait(), Ok(Some(_))) {
             break;
@@ -982,13 +1102,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref path) = app.editing_file {
                 let area = centered_rect(75, 70, f.area());
                 f.render_widget(Clear, area);
+                let tab_size = app.settings.tab_size;
+                let (cur_row, cur_col) =
+                    line_col_from_offset(&app.editor_buf, app.editor_cursor, tab_size);
                 let title = format!("EDITING · {path}");
-                let editor = Paragraph::new(app.editor_buf.as_str()).block(popup_block(
-                    &title,
-                    Some("Ctrl+S: save & close | Esc: cancel"),
-                    app.settings.accent_color,
-                ));
+                let hint = format!(
+                    "Ln {}, Col {} | Ctrl+S: save & close | Esc: cancel",
+                    cur_row + 1,
+                    cur_col + 1
+                );
+                let block = popup_block(&title, Some(&hint), app.settings.accent_color);
+                editor_inner_area = block.inner(area);
+                let display_buf = app.editor_buf.replace('\t', &" ".repeat(tab_size));
+                let editor = Paragraph::new(display_buf)
+                    .scroll(app.editor_scroll)
+                    .block(block);
                 f.render_widget(editor, area);
+
+                if editor_inner_area.width > 0 && editor_inner_area.height > 0 {
+                    let scroll_y = app.editor_scroll.0 as usize;
+                    let scroll_x = app.editor_scroll.1 as usize;
+                    let vh = editor_inner_area.height as usize;
+                    let vw = editor_inner_area.width as usize;
+                    if cur_row >= scroll_y
+                        && cur_row < scroll_y + vh
+                        && cur_col >= scroll_x
+                        && cur_col < scroll_x + vw
+                    {
+                        let cx = editor_inner_area.x + (cur_col - scroll_x) as u16;
+                        let cy = editor_inner_area.y + (cur_row - scroll_y) as u16;
+                        f.set_cursor_position(Position::new(cx, cy));
+                    }
+                }
+            } else {
+                editor_inner_area = Rect::default();
             }
 
             // Commit popup
@@ -1077,7 +1224,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if event::poll(Duration::from_millis(30))? {
             match event::read()? {
                 Event::Mouse(mouse) => {
-                    if app.editing_file.is_none() && !app.commit_popup && !app.palette_open {
+                    if app.editing_file.is_some() && !app.commit_popup && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                if editor_inner_area.contains(pos) {
+                                    let clicked_row = app.editor_scroll.0 as usize
+                                        + (mouse.row - editor_inner_area.y) as usize;
+                                    let clicked_col = app.editor_scroll.1 as usize
+                                        + (mouse.column - editor_inner_area.x) as usize;
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        clicked_row,
+                                        clicked_col,
+                                        app.settings.tab_size,
+                                    );
+                                    ensure_editor_cursor_visible(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        &mut app.editor_scroll,
+                                        editor_inner_area,
+                                        app.settings.tab_size,
+                                    );
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
+                            }
+                            MouseEventKind::ScrollDown => {
+                                let max_scroll =
+                                    app.editor_buf.split('\n').count().saturating_sub(1) as u16;
+                                app.editor_scroll.0 =
+                                    app.editor_scroll.0.saturating_add(3).min(max_scroll);
+                            }
+                            _ => {}
+                        }
+                    } else if app.editing_file.is_none() && !app.commit_popup && !app.palette_open {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
@@ -1147,17 +1329,143 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.status_msg = format!("{path} saved");
                         }
                     } else {
+                        let tab_size = app.settings.tab_size;
+                        let mut moved_or_edited = true;
                         match key.code {
                             KeyCode::Esc => {
                                 app.editing_file = None;
                                 app.status_msg = "Edit canceled".into();
+                                moved_or_edited = false;
                             }
-                            KeyCode::Char(c) => app.editor_buf.push(c),
-                            KeyCode::Enter => app.editor_buf.push('\n'),
+                            KeyCode::Left => {
+                                app.editor_cursor =
+                                    prev_char_boundary(&app.editor_buf, app.editor_cursor);
+                            }
+                            KeyCode::Right => {
+                                app.editor_cursor =
+                                    next_char_boundary(&app.editor_buf, app.editor_cursor);
+                            }
+                            KeyCode::Up => {
+                                let (row, col) = line_col_from_offset(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    tab_size,
+                                );
+                                app.editor_cursor = offset_from_line_col(
+                                    &app.editor_buf,
+                                    row.saturating_sub(1),
+                                    col,
+                                    tab_size,
+                                );
+                            }
+                            KeyCode::Down => {
+                                let (row, col) = line_col_from_offset(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    tab_size,
+                                );
+                                app.editor_cursor = offset_from_line_col(
+                                    &app.editor_buf,
+                                    row + 1,
+                                    col,
+                                    tab_size,
+                                );
+                            }
+                            KeyCode::Home => {
+                                let (row, _) = line_col_from_offset(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    tab_size,
+                                );
+                                app.editor_cursor =
+                                    offset_from_line_col(&app.editor_buf, row, 0, tab_size);
+                            }
+                            KeyCode::End => {
+                                let (row, _) = line_col_from_offset(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    tab_size,
+                                );
+                                app.editor_cursor = offset_from_line_col(
+                                    &app.editor_buf,
+                                    row,
+                                    usize::MAX,
+                                    tab_size,
+                                );
+                            }
+                            KeyCode::PageUp => {
+                                let (row, col) = line_col_from_offset(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    tab_size,
+                                );
+                                let step = editor_inner_area.height.saturating_sub(1).max(1) as usize;
+                                app.editor_cursor = offset_from_line_col(
+                                    &app.editor_buf,
+                                    row.saturating_sub(step),
+                                    col,
+                                    tab_size,
+                                );
+                            }
+                            KeyCode::PageDown => {
+                                let (row, col) = line_col_from_offset(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    tab_size,
+                                );
+                                let step = editor_inner_area.height.saturating_sub(1).max(1) as usize;
+                                app.editor_cursor = offset_from_line_col(
+                                    &app.editor_buf,
+                                    row + step,
+                                    col,
+                                    tab_size,
+                                );
+                            }
+                            KeyCode::Char(c) => {
+                                app.editor_buf.insert(app.editor_cursor, c);
+                                app.editor_cursor += c.len_utf8();
+                            }
+                            KeyCode::Enter => {
+                                app.editor_buf.insert(app.editor_cursor, '\n');
+                                app.editor_cursor += 1;
+                            }
+                            KeyCode::Tab => {
+                                if app.settings.insert_spaces {
+                                    let spaces = " ".repeat(tab_size);
+                                    app.editor_buf.insert_str(app.editor_cursor, &spaces);
+                                    app.editor_cursor += spaces.len();
+                                } else {
+                                    app.editor_buf.insert(app.editor_cursor, '\t');
+                                    app.editor_cursor += 1;
+                                }
+                            }
                             KeyCode::Backspace => {
-                                app.editor_buf.pop();
+                                if app.editor_cursor > 0 {
+                                    let prev =
+                                        prev_char_boundary(&app.editor_buf, app.editor_cursor);
+                                    app.editor_buf.drain(prev..app.editor_cursor);
+                                    app.editor_cursor = prev;
+                                }
                             }
-                            _ => {}
+                            KeyCode::Delete => {
+                                if app.editor_cursor < app.editor_buf.len() {
+                                    let next =
+                                        next_char_boundary(&app.editor_buf, app.editor_cursor);
+                                    app.editor_buf.drain(app.editor_cursor..next);
+                                }
+                            }
+                            _ => {
+                                moved_or_edited = false;
+                            }
+                        }
+                        if moved_or_edited {
+                            ensure_editor_cursor_visible(
+                                &app.editor_buf,
+                                app.editor_cursor,
+                                &mut app.editor_scroll,
+                                editor_inner_area,
+                                tab_size,
+                            );
                         }
                     }
                     continue;
@@ -1301,10 +1609,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         KeyCode::Enter => {
                             if let Some(path) = app.files.get(app.selected_file).cloned() {
-                                app.editor_buf = fs::read_to_string(&path)
-                                    .unwrap_or_default()
-                                    .replace("\r\n", "\n");
-                                app.editing_file = Some(path);
+                                let content = fs::read_to_string(&path).unwrap_or_default();
+                                app.open_editor(path, content);
                             }
                         }
                         KeyCode::Char('r') => app.refresh_git(),
@@ -1387,8 +1693,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        filtered_palette_items, is_relevant_path, parse_color, Settings, PALETTE_ITEMS,
+        ensure_editor_cursor_visible, filtered_palette_items, is_relevant_path,
+        line_col_from_offset, next_char_boundary, offset_from_line_col, parse_color,
+        prev_char_boundary, Settings, PALETTE_ITEMS,
     };
+    use ratatui::layout::Rect;
     use ratatui::style::Color;
     use std::path::Path;
 
@@ -1438,5 +1747,48 @@ mod tests {
         assert_eq!(s.top_height_percent, 80);
         assert_eq!(s.sidebar_width_percent, 20);
         assert_eq!(s.palette_color, Color::Cyan);
+        assert_eq!(s.tab_size, 2);
+        assert!(s.insert_spaces);
+
+        let tab_json = r#"{ "tab_size": 4, "insert_spaces": false }"#;
+        let ts = Settings::from_json_str(tab_json).unwrap();
+        assert_eq!(ts.tab_size, 4);
+        assert!(!ts.insert_spaces);
+    }
+
+    #[test]
+    fn editor_cursor_line_col_and_utf8_boundaries() {
+        let buf = "hola\nmundo 🌍\n\tfin";
+        assert_eq!(line_col_from_offset(buf, 0, 4), (0, 0));
+        assert_eq!(line_col_from_offset(buf, 4, 4), (0, 4));
+        assert_eq!(line_col_from_offset(buf, 5, 4), (1, 0));
+        // "mundo " is 6 bytes, 🌍 is 4 bytes
+        assert_eq!(line_col_from_offset(buf, 11, 4), (1, 6));
+        assert_eq!(line_col_from_offset(buf, 15, 4), (1, 7));
+        // "\t" on line 2 expands to tab_size (4) visual columns
+        assert_eq!(line_col_from_offset(buf, 17, 4), (2, 4));
+
+        assert_eq!(offset_from_line_col(buf, 0, 2, 4), 2);
+        assert_eq!(offset_from_line_col(buf, 1, 99, 4), 15);
+        assert_eq!(offset_from_line_col(buf, 2, 2, 4), 16);
+        assert_eq!(offset_from_line_col(buf, 2, 4, 4), 17);
+        assert_eq!(offset_from_line_col(buf, 99, 99, 4), buf.len());
+
+        assert_eq!(prev_char_boundary(buf, 15), 11);
+        assert_eq!(next_char_boundary(buf, 11), 15);
+    }
+
+    #[test]
+    fn editor_scroll_keeps_cursor_in_viewport() {
+        let buf = "0\n1\n2\n3\n4\n5";
+        let viewport = Rect::new(0, 0, 10, 3);
+        let mut scroll = (0, 0);
+        let cursor_line5 = offset_from_line_col(buf, 5, 0, 4);
+        ensure_editor_cursor_visible(buf, cursor_line5, &mut scroll, viewport, 4);
+        assert_eq!(scroll, (3, 0));
+
+        let cursor_line1 = offset_from_line_col(buf, 1, 0, 4);
+        ensure_editor_cursor_visible(buf, cursor_line1, &mut scroll, viewport, 4);
+        assert_eq!(scroll, (1, 0));
     }
 }
