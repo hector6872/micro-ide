@@ -70,6 +70,16 @@ struct PaletteItem {
     action: PaletteAction,
 }
 
+#[cfg(target_os = "macos")]
+const MOD_KEY: &str = "Cmd";
+#[cfg(not(target_os = "macos"))]
+const MOD_KEY: &str = "Ctrl";
+
+#[cfg(target_os = "macos")]
+const PANEL_SHORTCUT: &str = "Cmd+J/K, F5/F6";
+#[cfg(not(target_os = "macos"))]
+const PANEL_SHORTCUT: &str = "Ctrl+J/K, F5/F6";
+
 const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
         label: "Git: Commit All",
@@ -98,22 +108,22 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "View: Focus Files",
-        shortcut: "Tab",
+        shortcut: PANEL_SHORTCUT,
         action: PaletteAction::FocusFiles,
     },
     PaletteItem {
         label: "View: Focus History",
-        shortcut: "Tab",
+        shortcut: PANEL_SHORTCUT,
         action: PaletteAction::FocusHistory,
     },
     PaletteItem {
         label: "View: Focus Diff",
-        shortcut: "Tab",
+        shortcut: PANEL_SHORTCUT,
         action: PaletteAction::FocusDiff,
     },
     PaletteItem {
         label: "View: Focus Terminal",
-        shortcut: "Tab",
+        shortcut: PANEL_SHORTCUT,
         action: PaletteAction::FocusTerm,
     },
     PaletteItem {
@@ -160,7 +170,7 @@ impl App {
             diff_lines: Vec::new(),
             history: Vec::new(),
             focus: Focus::Files,
-            status_msg: "Ready | Tab: switch panel | Enter on file: edit".into(),
+            status_msg: format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | Enter on file: edit"),
             commit_popup: false,
             commit_msg: String::new(),
             editing_file: None,
@@ -197,6 +207,24 @@ impl App {
             PaletteAction::FocusTerm => self.focus = Focus::Term,
             PaletteAction::Quit => self.should_quit = true,
         }
+    }
+
+    fn focus_prev(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files => Focus::Term,
+            Focus::History => Focus::Files,
+            Focus::Diff => Focus::History,
+            Focus::Term => Focus::Diff,
+        };
+    }
+
+    fn focus_next(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files => Focus::History,
+            Focus::History => Focus::Diff,
+            Focus::Diff => Focus::Term,
+            Focus::Term => Focus::Files,
+        };
     }
 
     fn refresh_git(&mut self) {
@@ -541,7 +569,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let term_widget = PseudoTerminal::new(screen.screen()).block(
                 Block::default()
                     .title(format!(
-                        " Terminal ({shell_name}) | Ctrl+P / Cmd+P: Command Palette "
+                        " Terminal ({shell_name}) | {MOD_KEY}+P: Palette | {MOD_KEY}+J/K or F5/F6: Panels "
                     ))
                     .title_bottom(
                         Line::from(format!(" {} ", app.status_msg))
@@ -754,13 +782,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
 
                 // 4. Global shortcuts
-                if (key.modifiers.contains(KeyModifiers::CONTROL)
-                    || key.modifiers.contains(KeyModifiers::SUPER))
-                    && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
-                {
+                let has_cmd_or_ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
+                    || key.modifiers.contains(KeyModifiers::SUPER);
+                if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
                     app.palette_open = true;
                     app.palette_query.clear();
                     app.palette_selected = 0;
+                    continue;
+                }
+                if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J')) {
+                    app.focus_next();
+                    continue;
+                }
+                if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
+                    app.focus_prev();
                     continue;
                 }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
@@ -779,13 +814,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.run_git_cmd(&["pull"]);
                         continue;
                     }
-                    KeyCode::Tab => {
-                        app.focus = match app.focus {
-                            Focus::Files => Focus::History,
-                            Focus::History => Focus::Diff,
-                            Focus::Diff => Focus::Term,
-                            Focus::Term => Focus::Files,
-                        };
+                    KeyCode::F(5) => {
+                        app.focus_prev();
+                        continue;
+                    }
+                    KeyCode::F(6) => {
+                        app.focus_next();
                         continue;
                     }
                     _ => {}
@@ -836,6 +870,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 KeyCode::Enter => {
                                     let _ = write!(writer, "\r");
+                                }
+                                KeyCode::Tab => {
+                                    let _ = write!(writer, "\t");
                                 }
                                 KeyCode::Backspace => {
                                     let _ = write!(writer, "\x7f");

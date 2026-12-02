@@ -7,9 +7,11 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust (~
 - **Modified files (`git status`)**: navigable list to open any changed file in the floating quick editor.
 - **Commit history (`git log`)**: displays the latest 25 commits in the repository.
 - **Live Git Diff**: full working tree diff with scrolling and syntax coloring.
+- **Automatic Git refresh**: watches the repository with `notify` (debounced) to automatically update modified files, diff, and history while preserving your diff scroll position.
+- **Command Palette**: press `Ctrl+P` or `Cmd+P` from any panel (including the integrated terminal) to filter and run Git, navigation, and app commands.
 - **Floating quick editor**: fast inline editing for the selected file (`Ctrl+S` saves and refreshes the diff).
-- **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing.
-- **Quick Git actions**: Commit All (`F2`), Git Push (`F3`), Git Pull (`F4`), and Refresh (`R`).
+- **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing and normal `Tab` autocompletion.
+- **Quick Git actions**: Commit All (`F2`), Git Push (`F3`), Git Pull (`F4`), and manual Refresh (`r`).
 
 ---
 
@@ -90,17 +92,22 @@ micro-ide
 
 ### Keyboard Shortcuts
 
+*(The UI displays `Cmd` on macOS and `Ctrl` on Windows/Linux; both `Cmd` and `Ctrl` are accepted for `P`, `J`, and `K`.)*
+
 | Shortcut | Action |
 | --- | --- |
-| `Tab` | Switch focus between panels (Files → History → Diff → Terminal) |
-| `↑` / `↓` or `j` / `k` | Navigate the file list or scroll the Git Diff |
-| `Enter` (in Files) | Open the floating quick editor for the selected file |
+| `Ctrl+P` / `Cmd+P` | Open or close the Command Palette (works from any panel, including Terminal) |
+| `Ctrl+J` / `Cmd+J` or `F6` | Switch focus to the next panel (Files → History → Diff → Terminal) |
+| `Ctrl+K` / `Cmd+K` or `F5` | Switch focus to the previous panel (Files ← History ← Diff ← Terminal) |
+| `Tab` (in Terminal) | Send `Tab` to the shell for command autocompletion |
+| `↑` / `↓` or `j` / `k` | Navigate the file list, scroll the Git Diff, or navigate Command Palette results (`↑` / `↓`) |
+| `Enter` | Open the floating quick editor (in Files), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+S` (in Editor) | Save changes, close the editor, and refresh the diff |
-| `Esc` | Cancel and close the floating editor or commit popup |
+| `Esc` | Cancel and close the Command Palette, floating editor, or commit popup |
 | `F2` | Open the `Commit All` message popup |
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |
-| `R` | Refresh status, diff, and history |
+| `r` (in Files / History / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` | Quit `micro-ide` |
 
 ---
