@@ -1,1 +1,110 @@
 # micro-ide
+
+A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust (~15–25 MB RAM) to review Git changes, make quick edits, and use an integrated terminal in a single binary.
+
+## Features
+
+- **Modified files (`git status`)**: navigable list to open any changed file in the floating quick editor.
+- **Commit history (`git log`)**: displays the latest 25 commits in the repository.
+- **Live Git Diff**: full working tree diff with scrolling and syntax coloring.
+- **Floating quick editor**: fast inline editing for the selected file (`Ctrl+S` saves and refreshes the diff).
+- **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing.
+- **Quick Git actions**: Commit All (`F2`), Git Push (`F3`), Git Pull (`F4`), and Refresh (`R`).
+
+---
+
+## Requirements & Installing Rust
+
+You need **Rust** (`cargo` and `rustc`) and a C compiler (to statically compile `libgit2` into the binary).
+
+### macOS
+
+1. Install Xcode Command Line Tools (if not already installed):
+   ```bash
+   xcode-select --install
+   ```
+2. Install Rust with **Homebrew** or **rustup**:
+   ```bash
+   # Option A: Homebrew
+   brew install rust
+
+   # Option B: rustup (recommended for managing toolchains)
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+### Linux
+
+1. Make sure you have a C compiler (`gcc` or `clang`) and `pkg-config` (e.g., on Debian/Ubuntu):
+   ```bash
+   sudo apt update && sudo apt install -y build-essential pkg-config
+   ```
+2. Install Rust with `rustup`:
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+### Windows
+
+1. Install **Microsoft C++ Build Tools** (Visual Studio Build Tools with the *Desktop development with C++* workload).
+2. Install Rust by downloading and running `rustup-init.exe` from [rustup.rs](https://rustup.rs/) or via `winget`:
+   ```powershell
+   winget install Rustlang.Rustup
+   ```
+
+---
+
+## Building & Installing
+
+Clone or enter the project directory and build in release mode:
+
+```bash
+cargo build --release
+```
+
+The compiled binary will be located at:
+- **macOS / Linux**: `target/release/micro-ide`
+- **Windows**: `target\release\micro-ide.exe`
+
+### Global installation
+
+**macOS / Linux:**
+```bash
+sudo cp target/release/micro-ide /usr/local/bin/
+```
+*(Alternative without `sudo` using Cargo: `cargo install --path .`, provided `~/.cargo/bin` is in your `PATH`.)*
+
+**Windows:**
+```powershell
+cargo install --path .
+```
+
+---
+
+## Usage
+
+Navigate to any Git repository in your terminal and run:
+
+```bash
+micro-ide
+```
+
+### Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `Tab` | Switch focus between panels (Files → History → Diff → Terminal) |
+| `↑` / `↓` or `j` / `k` | Navigate the file list or scroll the Git Diff |
+| `Enter` (in Files) | Open the floating quick editor for the selected file |
+| `Ctrl+S` (in Editor) | Save changes, close the editor, and refresh the diff |
+| `Esc` | Cancel and close the floating editor or commit popup |
+| `F2` | Open the `Commit All` message popup |
+| `F3` | Run `git push` |
+| `F4` | Run `git pull` |
+| `R` | Refresh status, diff, and history |
+| `Ctrl+Q` | Quit `micro-ide` |
+
+---
+
+## License
+
+This project is licensed under the MIT License — see [LICENSE.md](LICENSE.md) for details.

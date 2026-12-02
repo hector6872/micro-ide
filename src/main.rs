@@ -1,0 +1,597 @@
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use git2::{DiffFormat, IndexAddOption, Repository};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    process::Command,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+use tui_term::widget::PseudoTerminal;
+use vt100::Parser;
+
+fn default_shell() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+    }
+}
+
+fn shell_display_name(shell_path: &str) -> String {
+    Path::new(shell_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(shell_path)
+        .to_string()
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Focus {
+    Files,
+    History,
+    Diff,
+    Term,
+}
+
+struct App {
+    files: Vec<String>,
+    selected_file: usize,
+    diff_lines: Vec<Line<'static>>,
+    history: Vec<String>,
+    focus: Focus,
+    status_msg: String,
+    commit_popup: bool,
+    commit_msg: String,
+    editing_file: Option<String>,
+    editor_buf: String,
+    diff_scroll: u16,
+}
+
+impl App {
+    fn new() -> Self {
+        let mut app = Self {
+            files: Vec::new(),
+            selected_file: 0,
+            diff_lines: Vec::new(),
+            history: Vec::new(),
+            focus: Focus::Files,
+            status_msg: "Ready | Tab: switch panel | Enter on file: edit".into(),
+            commit_popup: false,
+            commit_msg: String::new(),
+            editing_file: None,
+            editor_buf: String::new(),
+            diff_scroll: 0,
+        };
+        app.refresh_git();
+        app
+    }
+
+    fn refresh_git(&mut self) {
+        self.files = get_modified_files();
+        if self.selected_file >= self.files.len() {
+            self.selected_file = self.files.len().saturating_sub(1);
+        }
+        self.diff_lines = get_git_diff();
+        self.history = get_git_history();
+        self.diff_scroll = 0;
+    }
+
+    fn git_commit_all(&mut self) {
+        let res = (|| -> Result<String, git2::Error> {
+            let repo = Repository::open(".")?;
+            let mut index = repo.index()?;
+            index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
+            index.write()?;
+            let tree_id = index.write_tree()?;
+            let tree = repo.find_tree(tree_id)?;
+            let sig = repo.signature()?;
+            let parent = repo.head()?.peel_to_commit()?;
+            let oid = repo.commit(Some("HEAD"), &sig, &sig, &self.commit_msg, &tree, &[&parent])?;
+            Ok(oid.to_string()[..7].to_string())
+        })();
+
+        match res {
+            Ok(hash) => {
+                self.status_msg = format!("Commit {hash} created");
+                self.commit_msg.clear();
+                self.refresh_git();
+            }
+            Err(e) => self.status_msg = format!("Commit error: {}", e.message()),
+        }
+    }
+
+    fn run_git_cmd(&mut self, args: &[&str]) {
+        self.status_msg = format!("Running git {}...", args.join(" "));
+        match Command::new("git").args(args).output() {
+            Ok(out) if out.status.success() => {
+                self.status_msg = format!("git {} OK", args.join(" "));
+                self.refresh_git();
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                self.status_msg = format!("Error: {}", err.lines().next().unwrap_or("failed"));
+            }
+            Err(e) => self.status_msg = format!("Error: {e}"),
+        }
+    }
+}
+
+fn get_modified_files() -> Vec<String> {
+    let Ok(repo) = Repository::open(".") else {
+        return vec![];
+    };
+    let Ok(statuses) = repo.statuses(None) else {
+        return vec![];
+    };
+    statuses
+        .iter()
+        .filter_map(|entry| entry.path().map(String::from))
+        .collect()
+}
+
+fn get_git_diff() -> Vec<Line<'static>> {
+    let Ok(repo) = Repository::open(".") else {
+        return vec![Line::from("Not a Git repository")];
+    };
+    let Ok(diff) = repo.diff_index_to_workdir(None, None) else {
+        return vec![Line::from("No changes")];
+    };
+    let mut lines = Vec::new();
+    let _ = diff.print(DiffFormat::Patch, |_, _, line| {
+        let text = String::from_utf8_lossy(line.content()).trim_end().to_string();
+        let color = match line.origin() {
+            '+' => Color::Green,
+            '-' => Color::Red,
+            '@' => Color::Cyan,
+            _ => Color::Reset,
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{}{}", line.origin(), text),
+            Style::default().fg(color),
+        )));
+        true
+    });
+    if lines.is_empty() {
+        lines.push(Line::from("Clean working tree"));
+    }
+    lines
+}
+
+fn get_git_history() -> Vec<String> {
+    let Ok(repo) = Repository::open(".") else {
+        return vec![];
+    };
+    let Ok(mut revwalk) = repo.revwalk() else {
+        return vec![];
+    };
+    let _ = revwalk.push_head();
+    revwalk
+        .take(25)
+        .filter_map(|oid| {
+            let commit = repo.find_commit(oid.ok()?).ok()?;
+            let hash = &commit.id().to_string()[..7];
+            let msg = commit.summary().unwrap_or("");
+            Some(format!("{hash} {msg}"))
+        })
+        .collect()
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = App::new();
+
+    // Start PTY with the system's default shell
+    let shell_cmd = default_shell();
+    let shell_name = shell_display_name(&shell_cmd);
+    let pty_system = native_pty_system();
+    let mut term_size = (12u16, 120u16);
+    let pair = pty_system.openpty(PtySize {
+        rows: term_size.0,
+        cols: term_size.1,
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+    let mut cmd = CommandBuilder::new(&shell_cmd);
+    cmd.cwd(std::env::current_dir()?);
+    let _child = pair.slave.spawn_command(cmd)?;
+
+    let mut reader = pair.master.try_clone_reader()?;
+    let mut writer = pair.master.take_writer()?;
+    let parser = Arc::new(Mutex::new(Parser::new(term_size.0, term_size.1, 0)));
+    let parser_clone = Arc::clone(&parser);
+
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            parser_clone.lock().unwrap().process(&buf[..n]);
+        }
+    });
+
+    let mut terminal = ratatui::init();
+    loop {
+        terminal.draw(|f| {
+            let main_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),      // Top shortcut bar
+                    Constraint::Percentage(62), // Middle area
+                    Constraint::Fill(1),        // Bottom terminal
+                ])
+                .split(f.area());
+
+            // 1. Quick actions bar
+            let shortcuts = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    " [F2] ",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("Commit All "),
+                Span::styled(
+                    "[F3] ",
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("Git Push "),
+                Span::styled(
+                    "[F4] ",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("Git Pull "),
+                Span::styled(
+                    "[R] ",
+                    Style::default()
+                        .fg(Color::Blue)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("Refresh "),
+                Span::styled(
+                    "[Ctrl+Q] ",
+                    Style::default()
+                        .fg(Color::Red)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("Quit | "),
+                Span::styled(&app.status_msg, Style::default().fg(Color::Gray)),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Quick Actions "),
+            );
+            f.render_widget(shortcuts, main_rows[0]);
+
+            // 2. Middle columns
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(32), // Left: Files + History
+                    Constraint::Percentage(68), // Right: Git Diff
+                ])
+                .split(main_rows[1]);
+
+            let left_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(45), // Modified files
+                    Constraint::Percentage(55), // History
+                ])
+                .split(cols[0]);
+
+            let border = |active: bool| {
+                Style::default().fg(if active {
+                    Color::Yellow
+                } else {
+                    Color::DarkGray
+                })
+            };
+
+            // Modified files panel
+            let file_items: Vec<ListItem> = if app.files.is_empty() {
+                vec![ListItem::new("(No changes)")]
+            } else {
+                app.files.iter().map(|p| ListItem::new(p.as_str())).collect()
+            };
+            let files_widget = List::new(file_items)
+                .highlight_style(
+                    Style::default()
+                        .bg(Color::DarkGray)
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("> ")
+                .block(
+                    Block::default()
+                        .title(" Files (Enter: edit) ")
+                        .borders(Borders::ALL)
+                        .border_style(border(app.focus == Focus::Files)),
+                );
+            let mut list_state = ListState::default();
+            if !app.files.is_empty() {
+                list_state.select(Some(app.selected_file));
+            }
+            f.render_stateful_widget(files_widget, left_rows[0], &mut list_state);
+
+            // History panel
+            let history_items: Vec<ListItem> =
+                app.history.iter().map(|h| ListItem::new(h.as_str())).collect();
+            let history_widget = List::new(history_items).block(
+                Block::default()
+                    .title(" History ")
+                    .borders(Borders::ALL)
+                    .border_style(border(app.focus == Focus::History)),
+            );
+            f.render_widget(history_widget, left_rows[1]);
+
+            // Git Diff panel
+            let diff_widget = Paragraph::new(app.diff_lines.clone())
+                .scroll((app.diff_scroll, 0))
+                .block(
+                    Block::default()
+                        .title(" Git Diff (↑/↓ scroll) ")
+                        .borders(Borders::ALL)
+                        .border_style(border(app.focus == Focus::Diff)),
+                );
+            f.render_widget(diff_widget, cols[1]);
+
+            // 3. Integrated terminal (resize PTY if area changes)
+            let inner_rows = main_rows[2].height.saturating_sub(2).max(1);
+            let inner_cols = main_rows[2].width.saturating_sub(2).max(1);
+            if (inner_rows, inner_cols) != term_size {
+                term_size = (inner_rows, inner_cols);
+                let _ = pair.master.resize(PtySize {
+                    rows: inner_rows,
+                    cols: inner_cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+                parser.lock().unwrap().screen_mut().set_size(inner_rows, inner_cols);
+            }
+            let screen = parser.lock().unwrap();
+            let term_widget = PseudoTerminal::new(screen.screen()).block(
+                Block::default()
+                    .title(format!(" Terminal ({shell_name}) "))
+                    .borders(Borders::ALL)
+                    .border_style(border(app.focus == Focus::Term)),
+            );
+            f.render_widget(term_widget, main_rows[2]);
+
+            // Floating quick editor popup
+            if let Some(ref path) = app.editing_file {
+                let area = centered_rect(75, 70, f.area());
+                f.render_widget(Clear, area);
+                let editor = Paragraph::new(app.editor_buf.as_str()).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(format!(
+                            " Editing: {path} (Ctrl+S: save & close | Esc: cancel) "
+                        ))
+                        .border_style(Style::default().fg(Color::Yellow)),
+                );
+                f.render_widget(editor, area);
+            }
+
+            // Commit popup
+            if app.commit_popup {
+                let area = centered_rect(50, 15, f.area());
+                f.render_widget(Clear, area);
+                let input = Paragraph::new(app.commit_msg.as_str()).block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Commit Message (Enter: confirm | Esc: cancel) ")
+                        .border_style(Style::default().fg(Color::Yellow)),
+                );
+                f.render_widget(input, area);
+            }
+        })?;
+
+        if event::poll(Duration::from_millis(30))? {
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                // 1. If the floating editor is open
+                if let Some(path) = app.editing_file.clone() {
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('s')
+                    {
+                        let _ = fs::write(&path, &app.editor_buf);
+                        app.editing_file = None;
+                        app.refresh_git();
+                        app.status_msg = format!("{path} saved");
+                    } else {
+                        match key.code {
+                            KeyCode::Esc => {
+                                app.editing_file = None;
+                                app.status_msg = "Edit canceled".into();
+                            }
+                            KeyCode::Char(c) => app.editor_buf.push(c),
+                            KeyCode::Enter => app.editor_buf.push('\n'),
+                            KeyCode::Backspace => {
+                                app.editor_buf.pop();
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+
+                // 2. If the commit popup is open
+                if app.commit_popup {
+                    match key.code {
+                        KeyCode::Enter => {
+                            app.commit_popup = false;
+                            if !app.commit_msg.trim().is_empty() {
+                                app.git_commit_all();
+                            }
+                        }
+                        KeyCode::Esc => {
+                            app.commit_popup = false;
+                            app.commit_msg.clear();
+                        }
+                        KeyCode::Char(c) => app.commit_msg.push(c),
+                        KeyCode::Backspace => {
+                            app.commit_msg.pop();
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+
+                // 3. Global shortcuts
+                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
+                    break;
+                }
+                match key.code {
+                    KeyCode::F(2) => {
+                        app.commit_popup = true;
+                        continue;
+                    }
+                    KeyCode::F(3) => {
+                        app.run_git_cmd(&["push"]);
+                        continue;
+                    }
+                    KeyCode::F(4) => {
+                        app.run_git_cmd(&["pull"]);
+                        continue;
+                    }
+                    KeyCode::Tab => {
+                        app.focus = match app.focus {
+                            Focus::Files => Focus::History,
+                            Focus::History => Focus::Diff,
+                            Focus::Diff => Focus::Term,
+                            Focus::Term => Focus::Files,
+                        };
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                // 4. Controls for the active panel
+                match app.focus {
+                    Focus::Files => match key.code {
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if !app.files.is_empty() {
+                                app.selected_file =
+                                    (app.selected_file + 1).min(app.files.len() - 1);
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            app.selected_file = app.selected_file.saturating_sub(1);
+                        }
+                        KeyCode::Enter => {
+                            if let Some(path) = app.files.get(app.selected_file).cloned() {
+                                app.editor_buf = fs::read_to_string(&path)
+                                    .unwrap_or_default()
+                                    .replace("\r\n", "\n");
+                                app.editing_file = Some(path);
+                            }
+                        }
+                        KeyCode::Char('r') => app.refresh_git(),
+                        _ => {}
+                    },
+                    Focus::Diff => match key.code {
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            app.diff_scroll = app.diff_scroll.saturating_add(1)
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            app.diff_scroll = app.diff_scroll.saturating_sub(1)
+                        }
+                        KeyCode::Char('r') => app.refresh_git(),
+                        _ => {}
+                    },
+                    Focus::Term => {
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('c')
+                        {
+                            let _ = write!(writer, "\x03");
+                        } else {
+                            match key.code {
+                                KeyCode::Char(c) => {
+                                    let _ = write!(writer, "{c}");
+                                }
+                                KeyCode::Enter => {
+                                    let _ = write!(writer, "\r");
+                                }
+                                KeyCode::Backspace => {
+                                    let _ = write!(writer, "\x7f");
+                                }
+                                KeyCode::Up => {
+                                    let _ = write!(writer, "\x1b[A");
+                                }
+                                KeyCode::Down => {
+                                    let _ = write!(writer, "\x1b[B");
+                                }
+                                KeyCode::Right => {
+                                    let _ = write!(writer, "\x1b[C");
+                                }
+                                KeyCode::Left => {
+                                    let _ = write!(writer, "\x1b[D");
+                                }
+                                KeyCode::Home => {
+                                    let _ = write!(writer, "\x1b[H");
+                                }
+                                KeyCode::End => {
+                                    let _ = write!(writer, "\x1b[F");
+                                }
+                                KeyCode::Delete => {
+                                    let _ = write!(writer, "\x1b[3~");
+                                }
+                                KeyCode::Esc => {
+                                    let _ = write!(writer, "\x1b");
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Focus::History => {
+                        if key.code == KeyCode::Char('r') {
+                            app.refresh_git();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    ratatui::restore();
+    Ok(())
+}

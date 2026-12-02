@@ -1,0 +1,12 @@
+[package]
+name = "micro-ide"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ratatui = "0.30"
+crossterm = "0.29"
+git2 = { version = "0.20", default-features = false }
+portable-pty = "0.9"
+vt100 = "0.16"
+tui-term = "0.3"
