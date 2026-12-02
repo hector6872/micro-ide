@@ -671,6 +671,19 @@ fn split_panel_with_header(
     chunks[1]
 }
 
+fn dim_background(f: &mut ratatui::Frame) {
+    let area = f.area();
+    let buf = f.buffer_mut();
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+                cell.set_style(dim);
+            }
+        }
+    }
+}
+
 fn popup_block<'a>(title: &'a str, hint: Option<&'a str>, accent: Color) -> Block<'a> {
     let mut spans = vec![
         Span::styled(
@@ -1097,6 +1110,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
+
+            if app.editing_file.is_some() || app.commit_popup || app.palette_open {
+                dim_background(f);
+            }
 
             // Floating quick editor popup
             if let Some(ref path) = app.editing_file {
