@@ -9,10 +9,10 @@ use git2::{DiffFormat, IndexAddOption, Repository};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Position, Rect},
+    layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph},
 };
 use std::{
     fs,
@@ -369,6 +369,77 @@ fn get_git_history() -> Vec<String> {
         .collect()
 }
 
+fn split_panel_with_header(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    title: &str,
+    hint: Option<&str>,
+    active: bool,
+) -> Rect {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Fill(1)])
+        .split(area);
+
+    let mut spans = if active {
+        vec![
+            Span::styled(
+                "▶ ",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {title} "),
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            ),
+        ]
+    } else {
+        vec![
+            Span::raw("  "),
+            Span::styled(title, Style::default().add_modifier(Modifier::DIM)),
+        ]
+    };
+
+    if let Some(h) = hint {
+        spans.push(Span::styled(
+            format!("  {h}"),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+
+    f.render_widget(Paragraph::new(Line::from(spans)), chunks[0]);
+    chunks[1]
+}
+
+fn popup_block<'a>(title: &'a str, hint: Option<&'a str>, accent: Color) -> Block<'a> {
+    let mut spans = vec![
+        Span::styled(
+            "▶ ",
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {title} "),
+            Style::default()
+                .fg(accent)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        ),
+    ];
+    if let Some(h) = hint {
+        spans.push(Span::styled(
+            format!("  {h}"),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    Block::default()
+        .title(Line::from(spans))
+        .borders(Borders::TOP | Borders::BOTTOM)
+        .border_style(Style::default().fg(accent))
+        .padding(Padding::new(2, 2, 1, 0))
+}
+
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
         .direction(Direction::Vertical)
@@ -504,6 +575,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .constraints([
                     Constraint::Percentage(65), // Top area: Files + History + Diff
                     Constraint::Fill(1),        // Bottom terminal
+                    Constraint::Length(1),      // Bottom status & shortcuts bar
                 ])
                 .split(f.area());
 
@@ -516,78 +588,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ])
                 .split(main_rows[0]);
 
+            // Single vertical divider between left sidebar and diff
+            let left_block = Block::default()
+                .borders(Borders::RIGHT)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .padding(Padding::horizontal(1));
+            let left_inner = left_block.inner(cols[0]);
+            f.render_widget(left_block, cols[0]);
+
             let left_rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Percentage(45), // Modified files
-                    Constraint::Percentage(55), // History
+                    Constraint::Length(1),      // Breathing room
+                    Constraint::Fill(1),        // History
                 ])
-                .split(cols[0]);
+                .split(left_inner);
+
+            let diff_block = Block::default().padding(Padding::horizontal(1));
+            let diff_inner = diff_block.inner(cols[1]);
 
             files_area = left_rows[0];
-            history_area = left_rows[1];
+            history_area = left_rows[2];
             diff_area = cols[1];
             term_area = main_rows[1];
 
-            let border = |active: bool| {
-                Style::default().fg(if active {
-                    Color::Yellow
-                } else {
-                    Color::DarkGray
-                })
-            };
-
             // Modified files panel
+            let files_body = split_panel_with_header(
+                f,
+                left_rows[0],
+                "FILES",
+                Some("Enter: edit"),
+                app.focus == Focus::Files,
+            );
             let file_items: Vec<ListItem> = if app.files.is_empty() {
-                vec![ListItem::new("(No changes)")]
+                vec![ListItem::new(Span::styled(
+                    "  (No changes)",
+                    Style::default().fg(Color::DarkGray),
+                ))]
             } else {
                 app.files.iter().map(|p| ListItem::new(p.as_str())).collect()
             };
             let files_widget = List::new(file_items)
-                .highlight_style(
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                )
-                .highlight_symbol("> ")
-                .block(
-                    Block::default()
-                        .title(" Files (Enter: edit) ")
-                        .borders(Borders::ALL)
-                        .border_style(border(app.focus == Focus::Files)),
-                );
+                .highlight_style(if app.focus == Focus::Files {
+                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD)
+                })
+                .highlight_symbol("› ");
             let mut list_state = ListState::default();
             if !app.files.is_empty() {
                 list_state.select(Some(app.selected_file));
             }
-            f.render_stateful_widget(files_widget, left_rows[0], &mut list_state);
+            f.render_stateful_widget(files_widget, files_body, &mut list_state);
 
             // History panel
-            let history_items: Vec<ListItem> =
-                app.history.iter().map(|h| ListItem::new(h.as_str())).collect();
-            let history_widget = List::new(history_items).block(
-                Block::default()
-                    .title(" History ")
-                    .borders(Borders::ALL)
-                    .border_style(border(app.focus == Focus::History)),
+            let history_body = split_panel_with_header(
+                f,
+                left_rows[2],
+                "HISTORY",
+                None,
+                app.focus == Focus::History,
             );
-            f.render_widget(history_widget, left_rows[1]);
+            let history_items: Vec<ListItem> = app
+                .history
+                .iter()
+                .map(|h| ListItem::new(Span::styled(h.as_str(), Style::default().fg(Color::Gray))))
+                .collect();
+            let history_widget = List::new(history_items);
+            f.render_widget(history_widget, history_body);
 
             // Git Diff panel
-            let diff_widget = Paragraph::new(app.diff_lines.clone())
-                .scroll((app.diff_scroll, 0))
-                .block(
-                    Block::default()
-                        .title(" Git Diff (↑/↓ scroll) ")
-                        .borders(Borders::ALL)
-                        .border_style(border(app.focus == Focus::Diff)),
-                );
-            f.render_widget(diff_widget, cols[1]);
+            let diff_body = split_panel_with_header(
+                f,
+                diff_inner,
+                "GIT DIFF",
+                Some("↑/↓ scroll"),
+                app.focus == Focus::Diff,
+            );
+            let diff_widget =
+                Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
+            f.render_widget(diff_widget, diff_body);
 
-            // 2. Integrated terminal (resize PTY if area changes)
-            let inner_rows = main_rows[1].height.saturating_sub(2).max(1);
-            let inner_cols = main_rows[1].width.saturating_sub(2).max(1);
+            // 2. Integrated terminal (single top divider + header)
+            let term_block = Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(Color::DarkGray))
+                .padding(Padding::horizontal(1));
+            let term_inner = term_block.inner(main_rows[1]);
+            f.render_widget(term_block, main_rows[1]);
+
+            let term_title = format!("TERMINAL · {shell_name}");
+            let term_body = split_panel_with_header(
+                f,
+                term_inner,
+                &term_title,
+                None,
+                app.focus == Focus::Term,
+            );
+
+            let inner_rows = term_body.height.max(1);
+            let inner_cols = term_body.width.max(1);
             if (inner_rows, inner_cols) != term_size {
                 term_size = (inner_rows, inner_cols);
                 let _ = master.resize(PtySize {
@@ -599,32 +700,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 parser.lock().unwrap().screen_mut().set_size(inner_rows, inner_cols);
             }
             let screen = parser.lock().unwrap();
-            let term_widget = PseudoTerminal::new(screen.screen()).block(
-                Block::default()
-                    .title(format!(
-                        " Terminal ({shell_name}) | {MOD_KEY}+P: Palette | {MOD_KEY}+J/K or F5/F6: Panels "
-                    ))
-                    .title_bottom(
-                        Line::from(format!(" {} ", app.status_msg))
-                            .style(Style::default().fg(Color::Gray)),
-                    )
-                    .borders(Borders::ALL)
-                    .border_style(border(app.focus == Focus::Term)),
-            );
-            f.render_widget(term_widget, main_rows[1]);
+            let term_widget = PseudoTerminal::new(screen.screen());
+            f.render_widget(term_widget, term_body);
+
+            // 3. Borderless bottom status & shortcuts bar
+            let status_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .split(main_rows[2]);
+
+            let status_left = Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(app.status_msg.as_str(), Style::default().fg(Color::Gray)),
+            ]));
+            f.render_widget(status_left, status_cols[0]);
+
+            let shortcuts = Paragraph::new(Line::from(vec![
+                Span::styled(format!("{MOD_KEY}+P"), Style::default().fg(Color::Gray)),
+                Span::styled(" Palette  ·  ", Style::default().fg(Color::DarkGray)),
+                Span::styled(format!("{MOD_KEY}+J/K"), Style::default().fg(Color::Gray)),
+                Span::styled(" Panels  ·  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("F2", Style::default().fg(Color::Gray)),
+                Span::styled(" Commit  ·  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("F3", Style::default().fg(Color::Gray)),
+                Span::styled(" Push  ·  ", Style::default().fg(Color::DarkGray)),
+                Span::styled("Ctrl+Q", Style::default().fg(Color::Gray)),
+                Span::styled(" Quit ", Style::default().fg(Color::DarkGray)),
+            ]))
+            .alignment(Alignment::Right);
+            f.render_widget(shortcuts, status_cols[1]);
 
             // Floating quick editor popup
             if let Some(ref path) = app.editing_file {
                 let area = centered_rect(75, 70, f.area());
                 f.render_widget(Clear, area);
-                let editor = Paragraph::new(app.editor_buf.as_str()).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(format!(
-                            " Editing: {path} (Ctrl+S: save & close | Esc: cancel) "
-                        ))
-                        .border_style(Style::default().fg(Color::Yellow)),
-                );
+                let title = format!("EDITING · {path}");
+                let editor = Paragraph::new(app.editor_buf.as_str()).block(popup_block(
+                    &title,
+                    Some("Ctrl+S: save & close | Esc: cancel"),
+                    Color::Yellow,
+                ));
                 f.render_widget(editor, area);
             }
 
@@ -632,12 +747,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if app.commit_popup {
                 let area = centered_rect(50, 15, f.area());
                 f.render_widget(Clear, area);
-                let input = Paragraph::new(app.commit_msg.as_str()).block(
-                    Block::default()
-                        .borders(Borders::ALL)
-                        .title(" Commit Message (Enter: confirm | Esc: cancel) ")
-                        .border_style(Style::default().fg(Color::Yellow)),
-                );
+                let input = Paragraph::new(app.commit_msg.as_str()).block(popup_block(
+                    "COMMIT MESSAGE",
+                    Some("Enter: confirm | Esc: cancel"),
+                    Color::Yellow,
+                ));
                 f.render_widget(input, area);
             }
 
@@ -646,10 +760,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let area = centered_rect(55, 45, f.area());
                 f.render_widget(Clear, area);
 
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .title(" Command Palette (Enter: run | Esc: close) ")
-                    .border_style(Style::default().fg(Color::Cyan));
+                let block = popup_block(
+                    "COMMAND PALETTE",
+                    Some("Enter: run | Esc: close"),
+                    Color::Cyan,
+                );
                 let inner = block.inner(area);
                 f.render_widget(block, area);
 
@@ -660,7 +775,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let query_widget = Paragraph::new(Line::from(vec![
                     Span::styled(
-                        "> ",
+                        "› ",
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),
@@ -676,7 +791,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let matches = filtered_palette_items(&app.palette_query);
                 let items: Vec<ListItem> = if matches.is_empty() {
-                    vec![ListItem::new("  (No matching commands)")]
+                    vec![ListItem::new(Span::styled(
+                        "  (No matching commands)",
+                        Style::default().fg(Color::DarkGray),
+                    ))]
                 } else {
                     matches
                         .iter()
@@ -698,7 +816,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .fg(Color::White)
                             .add_modifier(Modifier::BOLD),
                     )
-                    .highlight_symbol("> ");
+                    .highlight_symbol("› ");
                 let mut state = ListState::default();
                 if !matches.is_empty() {
                     state.select(Some(app.palette_selected.min(matches.len() - 1)));
@@ -716,9 +834,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 if files_area.contains(pos) {
                                     app.focus = Focus::Files;
-                                    if mouse.row > files_area.y
-                                        && mouse.row < files_area.bottom().saturating_sub(1)
-                                    {
+                                    if mouse.row > files_area.y && mouse.row < files_area.bottom() {
                                         let idx = (mouse.row - files_area.y - 1) as usize;
                                         if idx < app.files.len() {
                                             app.selected_file = idx;
