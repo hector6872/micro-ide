@@ -1,9 +1,15 @@
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::{
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEventKind,
+    },
+    execute,
+};
 use git2::{DiffFormat, IndexAddOption, Repository};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
@@ -451,6 +457,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_git_refresh: Option<Instant> = None;
 
     let mut terminal = ratatui::init();
+    execute!(std::io::stdout(), EnableMouseCapture)?;
+    let mut files_area = Rect::default();
+    let mut history_area = Rect::default();
+    let mut diff_area = Rect::default();
+    let mut term_area = Rect::default();
     loop {
         if matches!(child.try_wait(), Ok(Some(_))) {
             break;
@@ -492,6 +503,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Constraint::Percentage(55), // History
                 ])
                 .split(cols[0]);
+
+            files_area = left_rows[0];
+            history_area = left_rows[1];
+            diff_area = cols[1];
+            term_area = main_rows[1];
 
             let border = |active: bool| {
                 Style::default().fg(if active {
@@ -672,7 +688,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })?;
 
         if event::poll(Duration::from_millis(30))? {
-            if let Event::Key(key) = event::read()? {
+            match event::read()? {
+                Event::Mouse(mouse) => {
+                    if app.editing_file.is_none() && !app.commit_popup && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                if files_area.contains(pos) {
+                                    app.focus = Focus::Files;
+                                    if mouse.row > files_area.y
+                                        && mouse.row < files_area.bottom().saturating_sub(1)
+                                    {
+                                        let idx = (mouse.row - files_area.y - 1) as usize;
+                                        if idx < app.files.len() {
+                                            app.selected_file = idx;
+                                        }
+                                    }
+                                } else if history_area.contains(pos) {
+                                    app.focus = Focus::History;
+                                } else if diff_area.contains(pos) {
+                                    app.focus = Focus::Diff;
+                                } else if term_area.contains(pos) {
+                                    app.focus = Focus::Term;
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    app.status_msg =
+                                        "Tip: hold Option (⌥) + drag to select/copy text".into();
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    app.status_msg =
+                                        "Tip: hold Shift + drag to select/copy text".into();
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                if diff_area.contains(pos) {
+                                    app.diff_scroll = app.diff_scroll.saturating_sub(3);
+                                } else if files_area.contains(pos) && !app.files.is_empty() {
+                                    app.selected_file = app.selected_file.saturating_sub(1);
+                                }
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if diff_area.contains(pos) {
+                                    app.diff_scroll = app.diff_scroll.saturating_add(3);
+                                } else if files_area.contains(pos) && !app.files.is_empty() {
+                                    app.selected_file =
+                                        (app.selected_file + 1).min(app.files.len() - 1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Event::Key(key) => {
                 if key.kind == KeyEventKind::Release {
                     continue;
                 }
@@ -908,10 +979,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                }
+                _ => {}
             }
         }
     }
 
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     Ok(())
 }

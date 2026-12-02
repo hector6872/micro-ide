@@ -90,15 +90,17 @@ Navigate to any Git repository in your terminal and run:
 micro-ide
 ```
 
-### Keyboard Shortcuts
+### Keyboard Shortcuts & Mouse
 
-*(The UI displays `Cmd` on macOS and `Ctrl` on Windows/Linux; both `Cmd` and `Ctrl` are accepted for `P`, `J`, and `K`.)*
+*(Use `Ctrl` on all platforms, including macOS, since macOS terminal emulators intercept `Cmd+K` / `Cmd+P` at the window level.)*
 
-| Shortcut | Action |
+| Shortcut / Action | Description |
 | --- | --- |
-| `Ctrl+P` / `Cmd+P` | Open or close the Command Palette (works from any panel, including Terminal) |
-| `Ctrl+J` / `Cmd+J` or `F6` | Switch focus to the next panel (Files → History → Diff → Terminal) |
-| `Ctrl+K` / `Cmd+K` or `F5` | Switch focus to the previous panel (Files ← History ← Diff ← Terminal) |
+| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, or `Terminal`) and select a file in `Files` |
+| `Mouse Wheel` (in `Diff` / `Files`) | Scroll the Git Diff or move through the modified files list |
+| `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal) |
+| `Ctrl+J` or `F6` | Switch focus to the next panel (Files → History → Diff → Terminal) |
+| `Ctrl+K` or `F5` | Switch focus to the previous panel (Files ← History ← Diff ← Terminal) |
 | `Tab` (in Terminal) | Send `Tab` to the shell for command autocompletion |
 | `↑` / `↓` or `j` / `k` | Navigate the file list, scroll the Git Diff, or navigate Command Palette results (`↑` / `↓`) |
 | `Enter` | Open the floating quick editor (in Files), run the selected command (in Command Palette), or confirm commit |
@@ -108,7 +110,9 @@ micro-ide
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |
 | `r` (in Files / History / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
-| `Ctrl+Q` | Quit `micro-ide` |
+| `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
+
+> **Tip (selecting text with the mouse):** Because mouse capture is enabled, hold `Option` (`⌥`) on macOS (or `Shift` on Linux) while dragging to select and copy text directly from the terminal.
 
 ---
 
