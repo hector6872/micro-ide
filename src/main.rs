@@ -54,6 +54,7 @@ enum Focus {
     History,
     Diff,
     Term,
+    Agent,
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +68,10 @@ enum PaletteAction {
     FocusHistory,
     FocusDiff,
     FocusTerm,
+    FocusAgent,
+    ToggleAgentPanel,
+    ToggleAgentPosition,
+    StopAgent,
     ToggleMouse,
     EditSettings,
     ReloadSettings,
@@ -129,6 +134,26 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::FocusTerm,
     },
     PaletteItem {
+        label: "View: Focus Agent Panel",
+        shortcut: PANEL_SHORTCUT,
+        action: PaletteAction::FocusAgent,
+    },
+    PaletteItem {
+        label: "Agent: Toggle Side Panel",
+        shortcut: "F8",
+        action: PaletteAction::ToggleAgentPanel,
+    },
+    PaletteItem {
+        label: "Agent: Toggle Position (Left/Right)",
+        shortcut: "",
+        action: PaletteAction::ToggleAgentPosition,
+    },
+    PaletteItem {
+        label: "Agent: Stop Active Command",
+        shortcut: "",
+        action: PaletteAction::StopAgent,
+    },
+    PaletteItem {
         label: "View: Toggle Mouse Capture",
         shortcut: "F7",
         action: PaletteAction::ToggleMouse,
@@ -161,18 +186,45 @@ fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
         .collect()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AgentPanelPosition {
+    Left,
+    Right,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct AgentLauncher {
+    name: String,
+    command: String,
+}
+
 #[derive(Clone)]
 struct Settings {
     accent_color: Color,
     palette_color: Color,
+    palette_select_bg: Color,
+    palette_select_fg: Color,
     divider_color: Color,
     status_color: Color,
+    muted_color: Color,
+    stop_color: Color,
     diff_add_color: Color,
     diff_del_color: Color,
     diff_hunk_color: Color,
     top_height_percent: u16,
     sidebar_width_percent: u16,
     files_height_percent: u16,
+    status_left_width_percent: u16,
+    editor_width_percent: u16,
+    editor_height_percent: u16,
+    commit_width_percent: u16,
+    commit_height_percent: u16,
+    palette_width_percent: u16,
+    palette_height_percent: u16,
+    agent_panel_open: bool,
+    agent_panel_width_percent: u16,
+    agent_panel_position: AgentPanelPosition,
+    agent_launchers: Vec<AgentLauncher>,
     tab_size: usize,
     insert_spaces: bool,
 }
@@ -182,14 +234,42 @@ impl Default for Settings {
         Self {
             accent_color: Color::Yellow,
             palette_color: Color::Cyan,
+            palette_select_bg: Color::DarkGray,
+            palette_select_fg: Color::White,
             divider_color: Color::DarkGray,
             status_color: Color::Gray,
+            muted_color: Color::DarkGray,
+            stop_color: Color::Red,
             diff_add_color: Color::Green,
             diff_del_color: Color::Red,
             diff_hunk_color: Color::Cyan,
             top_height_percent: 65,
             sidebar_width_percent: 32,
             files_height_percent: 45,
+            status_left_width_percent: 45,
+            editor_width_percent: 75,
+            editor_height_percent: 70,
+            commit_width_percent: 50,
+            commit_height_percent: 15,
+            palette_width_percent: 55,
+            palette_height_percent: 45,
+            agent_panel_open: true,
+            agent_panel_width_percent: 32,
+            agent_panel_position: AgentPanelPosition::Right,
+            agent_launchers: vec![
+                AgentLauncher {
+                    name: "Claude".to_string(),
+                    command: "claude".to_string(),
+                },
+                AgentLauncher {
+                    name: "Antigravity".to_string(),
+                    command: "agy".to_string(),
+                },
+                AgentLauncher {
+                    name: "Codex".to_string(),
+                    command: "codex".to_string(),
+                },
+            ],
             tab_size: 2,
             insert_spaces: true,
         }
@@ -201,14 +281,33 @@ impl Settings {
         r#"{
   "accent_color": "yellow",
   "palette_color": "cyan",
+  "palette_select_bg": "darkgray",
+  "palette_select_fg": "white",
   "divider_color": "darkgray",
   "status_color": "gray",
+  "muted_color": "darkgray",
+  "stop_color": "red",
   "diff_add_color": "green",
   "diff_del_color": "red",
   "diff_hunk_color": "cyan",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
   "files_height_percent": 45,
+  "status_left_width_percent": 45,
+  "editor_width_percent": 75,
+  "editor_height_percent": 70,
+  "commit_width_percent": 50,
+  "commit_height_percent": 15,
+  "palette_width_percent": 55,
+  "palette_height_percent": 45,
+  "agent_panel_open": true,
+  "agent_panel_width_percent": 32,
+  "agent_panel_position": "right",
+  "agent_launchers": [
+    { "name": "Claude", "command": "claude" },
+    { "name": "Antigravity", "command": "agy" },
+    { "name": "Codex", "command": "codex" }
+  ],
   "tab_size": 2,
   "insert_spaces": true
 }
@@ -223,22 +322,24 @@ impl Settings {
             .and_then(|v| v.strip_suffix('}'))
             .ok_or_else(|| "Expected JSON object".to_string())?;
 
-        for line in inner.split(',') {
-            let entry = line.trim();
+        for entry in split_json_top_level(inner, ',')? {
+            let entry = entry.trim();
             if entry.is_empty() {
                 continue;
             }
-            let (k_raw, v_raw) = entry
-                .split_once(':')
-                .ok_or_else(|| format!("Invalid entry: {entry}"))?;
+            let (k_raw, v_raw) = split_json_key_value(entry)?;
             let key = unquote_json(k_raw.trim())?;
             let val = v_raw.trim();
 
             match key {
                 "accent_color" => s.accent_color = parse_color(unquote_json(val)?)?,
                 "palette_color" => s.palette_color = parse_color(unquote_json(val)?)?,
+                "palette_select_bg" => s.palette_select_bg = parse_color(unquote_json(val)?)?,
+                "palette_select_fg" => s.palette_select_fg = parse_color(unquote_json(val)?)?,
                 "divider_color" => s.divider_color = parse_color(unquote_json(val)?)?,
                 "status_color" => s.status_color = parse_color(unquote_json(val)?)?,
+                "muted_color" => s.muted_color = parse_color(unquote_json(val)?)?,
+                "stop_color" => s.stop_color = parse_color(unquote_json(val)?)?,
                 "diff_add_color" => s.diff_add_color = parse_color(unquote_json(val)?)?,
                 "diff_del_color" => s.diff_del_color = parse_color(unquote_json(val)?)?,
                 "diff_hunk_color" => s.diff_hunk_color = parse_color(unquote_json(val)?)?,
@@ -250,6 +351,60 @@ impl Settings {
                 }
                 "files_height_percent" => {
                     s.files_height_percent = parse_percent(val, "files_height_percent")?;
+                }
+                "status_left_width_percent" => {
+                    s.status_left_width_percent =
+                        parse_percent(val, "status_left_width_percent")?;
+                }
+                "editor_width_percent" => {
+                    s.editor_width_percent =
+                        parse_percent_range(val, "editor_width_percent", 10, 95)?;
+                }
+                "editor_height_percent" => {
+                    s.editor_height_percent =
+                        parse_percent_range(val, "editor_height_percent", 10, 95)?;
+                }
+                "commit_width_percent" => {
+                    s.commit_width_percent =
+                        parse_percent_range(val, "commit_width_percent", 10, 95)?;
+                }
+                "commit_height_percent" => {
+                    s.commit_height_percent =
+                        parse_percent_range(val, "commit_height_percent", 10, 95)?;
+                }
+                "palette_width_percent" => {
+                    s.palette_width_percent =
+                        parse_percent_range(val, "palette_width_percent", 10, 95)?;
+                }
+                "palette_height_percent" => {
+                    s.palette_height_percent =
+                        parse_percent_range(val, "palette_height_percent", 10, 95)?;
+                }
+                "agent_panel_open" => {
+                    s.agent_panel_open = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("Invalid boolean for agent_panel_open: {val}")),
+                    };
+                }
+                "agent_panel_width_percent" => {
+                    s.agent_panel_width_percent =
+                        parse_percent(val, "agent_panel_width_percent")?;
+                }
+                "agent_panel_position" => {
+                    s.agent_panel_position = match unquote_json(val)?.trim().to_lowercase().as_str()
+                    {
+                        "left" => AgentPanelPosition::Left,
+                        "right" => AgentPanelPosition::Right,
+                        other => {
+                            return Err(format!(
+                                "Invalid agent_panel_position: {other} (expected left or right)"
+                            ))
+                        }
+                    };
+                }
+                "agent_launchers" => {
+                    s.agent_launchers = parse_agent_launchers(val)?;
                 }
                 "tab_size" => {
                     let n: usize = val
@@ -271,6 +426,152 @@ impl Settings {
     }
 }
 
+/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays).
+fn split_json_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    for (idx, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth = depth
+                    .checked_sub(1)
+                    .ok_or_else(|| "Unexpected closing bracket in JSON".to_string())?;
+            }
+            c if c == delimiter && depth == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if in_string || depth != 0 {
+        return Err("Unterminated string or bracket in JSON".to_string());
+    }
+    parts.push(&input[start..]);
+    Ok(parts)
+}
+
+fn split_json_key_value(entry: &str) -> Result<(&str, &str), String> {
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in entry.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            ':' => return Ok((&entry[..idx], &entry[idx + 1..])),
+            _ => {}
+        }
+    }
+    Err(format!("Invalid entry: {entry}"))
+}
+
+fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
+    let trimmed = val.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| "Expected JSON array for agent_launchers".to_string())?;
+
+    let mut launchers = Vec::new();
+    for item in split_json_top_level(inner, ',')? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let obj_inner = item
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or_else(|| format!("Expected JSON object in agent_launchers: {item}"))?;
+        let mut name: Option<String> = None;
+        let mut command: Option<String> = None;
+        for field in split_json_top_level(obj_inner, ',')? {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = split_json_key_value(field)?;
+            let k = unquote_json(k_raw.trim())?;
+            let v = unquote_json(v_raw.trim())?;
+            match k {
+                "name" => name = Some(v.to_string()),
+                "command" => command = Some(v.to_string()),
+                _ => {}
+            }
+        }
+        let name = name
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| format!("Missing 'name' in agent_launchers item: {item}"))?;
+        let command = command
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| format!("Missing 'command' in agent_launchers item: {item}"))?;
+        launchers.push(AgentLauncher { name, command });
+    }
+    Ok(launchers)
+}
+
+fn upsert_json_bool(raw: &str, key: &str, value: bool) -> Option<String> {
+    let val_str = if value { "true" } else { "false" };
+    let needle = format!("\"{key}\"");
+    if let Some(key_pos) = raw.find(&needle) {
+        let after_key = &raw[key_pos + needle.len()..];
+        let colon_rel = after_key.find(':')?;
+        let val_start = key_pos + needle.len() + colon_rel + 1;
+        let rest = &raw[val_start..];
+        let ws_len = rest.len() - rest.trim_start().len();
+        let abs_val_start = val_start + ws_len;
+        let trimmed = rest.trim_start();
+        let old_len = if trimmed.starts_with("true") {
+            4
+        } else if trimmed.starts_with("false") {
+            5
+        } else {
+            return None;
+        };
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push_str(&raw[..abs_val_start]);
+        out.push_str(val_str);
+        out.push_str(&raw[abs_val_start + old_len..]);
+        return Some(out);
+    }
+
+    let close_brace = raw.rfind('}')?;
+    let before = raw[..close_brace].trim_end();
+    let needs_comma = !before.ends_with('{') && !before.ends_with(',');
+    let mut out = String::with_capacity(raw.len() + 32);
+    out.push_str(before);
+    if needs_comma {
+        out.push(',');
+    }
+    out.push_str(&format!("\n  \"{key}\": {val_str}\n"));
+    out.push_str(&raw[close_brace..]);
+    Some(out)
+}
+
 fn unquote_json(s: &str) -> Result<&str, String> {
     s.strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
@@ -278,10 +579,14 @@ fn unquote_json(s: &str) -> Result<&str, String> {
 }
 
 fn parse_percent(val: &str, name: &str) -> Result<u16, String> {
+    parse_percent_range(val, name, 20, 80)
+}
+
+fn parse_percent_range(val: &str, name: &str, min: u16, max: u16) -> Result<u16, String> {
     let n: u16 = val
         .parse()
         .map_err(|_| format!("Invalid number for {name}: {val}"))?;
-    Ok(n.clamp(20, 80))
+    Ok(n.clamp(min, max))
 }
 
 fn parse_color(spec: &str) -> Result<Color, String> {
@@ -368,6 +673,11 @@ struct App {
     palette_selected: usize,
     mouse_enabled: bool,
     should_quit: bool,
+    agent_panel_open: bool,
+    agent_selected_launcher: usize,
+    agent_active_launcher: Option<usize>,
+    agent_pending_launch: Option<usize>,
+    agent_pending_stop: bool,
     settings: Settings,
     settings_path: PathBuf,
 }
@@ -409,6 +719,11 @@ impl App {
             palette_selected: 0,
             mouse_enabled: true,
             should_quit: false,
+            agent_panel_open: settings.agent_panel_open,
+            agent_selected_launcher: 0,
+            agent_active_launcher: None,
+            agent_pending_launch: None,
+            agent_pending_stop: false,
             settings,
             settings_path,
         };
@@ -424,6 +739,10 @@ impl App {
             .and_then(|raw| Settings::from_json_str(&raw))
         {
             Ok(s) => {
+                self.agent_panel_open = s.agent_panel_open;
+                if !self.agent_panel_open && self.focus == Focus::Agent {
+                    self.focus = Focus::Files;
+                }
                 self.settings = s;
                 self.update_diff_for_selected(false);
                 self.status_msg = format!("Settings reloaded ({})", self.settings_path.display());
@@ -462,6 +781,62 @@ impl App {
         }
     }
 
+    fn persist_agent_panel_open(&mut self) {
+        self.settings.agent_panel_open = self.agent_panel_open;
+        if self.settings_path.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+            if let Some(updated) = upsert_json_bool(&raw, "agent_panel_open", self.agent_panel_open)
+            {
+                let _ = fs::write(&self.settings_path, updated);
+            }
+        }
+    }
+
+    fn toggle_agent_panel(&mut self) {
+        self.agent_panel_open = !self.agent_panel_open;
+        if self.agent_panel_open {
+            self.focus = Focus::Agent;
+            self.status_msg = "Agent panel opened (F8 to hide)".into();
+        } else {
+            if self.focus == Focus::Agent {
+                self.focus = Focus::Files;
+            }
+            self.status_msg = "Agent panel hidden (F8 to show)".into();
+        }
+        self.persist_agent_panel_open();
+    }
+
+    fn toggle_agent_position(&mut self) {
+        self.settings.agent_panel_position = match self.settings.agent_panel_position {
+            AgentPanelPosition::Left => AgentPanelPosition::Right,
+            AgentPanelPosition::Right => AgentPanelPosition::Left,
+        };
+        let side = match self.settings.agent_panel_position {
+            AgentPanelPosition::Left => "left",
+            AgentPanelPosition::Right => "right",
+        };
+        if !self.agent_panel_open {
+            self.agent_panel_open = true;
+            self.focus = Focus::Agent;
+            self.persist_agent_panel_open();
+        }
+        self.status_msg = format!("Agent panel positioned on {side}");
+    }
+
+    fn request_launch_agent(&mut self, index: usize) {
+        if index < self.settings.agent_launchers.len() {
+            if !self.agent_panel_open {
+                self.agent_panel_open = true;
+                self.persist_agent_panel_open();
+            }
+            self.focus = Focus::Agent;
+            self.agent_selected_launcher = index;
+            self.agent_pending_launch = Some(index);
+        }
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
         match action {
             PaletteAction::CommitAll => self.commit_popup = true,
@@ -473,6 +848,16 @@ impl App {
             PaletteAction::FocusHistory => self.focus = Focus::History,
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
             PaletteAction::FocusTerm => self.focus = Focus::Term,
+            PaletteAction::FocusAgent => {
+                if !self.agent_panel_open {
+                    self.agent_panel_open = true;
+                    self.persist_agent_panel_open();
+                }
+                self.focus = Focus::Agent;
+            }
+            PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
+            PaletteAction::ToggleAgentPosition => self.toggle_agent_position(),
+            PaletteAction::StopAgent => self.agent_pending_stop = true,
             PaletteAction::ToggleMouse => self.toggle_mouse(),
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
@@ -499,10 +884,17 @@ impl App {
 
     fn focus_prev(&mut self) {
         self.focus = match self.focus {
-            Focus::Files => Focus::Term,
+            Focus::Files => {
+                if self.agent_panel_open {
+                    Focus::Agent
+                } else {
+                    Focus::Term
+                }
+            }
             Focus::History => Focus::Files,
             Focus::Diff => Focus::History,
             Focus::Term => Focus::Diff,
+            Focus::Agent => Focus::Term,
         };
     }
 
@@ -511,7 +903,14 @@ impl App {
             Focus::Files => Focus::History,
             Focus::History => Focus::Diff,
             Focus::Diff => Focus::Term,
-            Focus::Term => Focus::Files,
+            Focus::Term => {
+                if self.agent_panel_open {
+                    Focus::Agent
+                } else {
+                    Focus::Files
+                }
+            }
+            Focus::Agent => Focus::Files,
         };
     }
 
@@ -928,39 +1327,155 @@ fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
     Some((watcher, dirty))
 }
 
+struct PtySession {
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    parser: Arc<Mutex<Parser>>,
+    size: (u16, u16),
+}
+
+impl PtySession {
+    fn spawn(command: Option<&str>, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
+        let pty_system = native_pty_system();
+        let rows = size.0.max(1);
+        let cols = size.1.max(1);
+        let portable_pty::PtyPair { master, slave } = pty_system.openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+
+        let shell_cmd = default_shell();
+        let mut cmd = if let Some(command_str) = command {
+            #[cfg(windows)]
+            {
+                let mut c = CommandBuilder::new("cmd.exe");
+                c.args(["/C", command_str]);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = CommandBuilder::new(&shell_cmd);
+                c.args(["-lc", command_str]);
+                c
+            }
+        } else {
+            CommandBuilder::new(&shell_cmd)
+        };
+        cmd.cwd(std::env::current_dir()?);
+
+        let child = slave.spawn_command(cmd)?;
+        drop(slave);
+
+        let mut reader = master.try_clone_reader()?;
+        let writer = master.take_writer()?;
+        let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 0)));
+        let parser_clone = Arc::clone(&parser);
+
+        thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                parser_clone.lock().unwrap().process(&buf[..n]);
+            }
+        });
+
+        Ok(Self {
+            master,
+            writer,
+            child,
+            parser,
+            size: (rows, cols),
+        })
+    }
+
+    fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    fn resize_if_needed(&mut self, rows: u16, cols: u16) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        if (rows, cols) != self.size {
+            self.size = (rows, cols);
+            let _ = self.master.resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+            self.parser.lock().unwrap().screen_mut().set_size(rows, cols);
+        }
+    }
+
+    fn kill(&mut self) {
+        let _ = self.child.kill();
+    }
+
+    fn write_key(&mut self, key: &crossterm::event::KeyEvent) {
+        write_key_to_writer(&mut *self.writer, key);
+    }
+}
+
+fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        let _ = write!(writer, "\x03");
+        return;
+    }
+    match key.code {
+        KeyCode::Char(c) => {
+            let _ = write!(writer, "{c}");
+        }
+        KeyCode::Enter => {
+            let _ = write!(writer, "\r");
+        }
+        KeyCode::Tab => {
+            let _ = write!(writer, "\t");
+        }
+        KeyCode::Backspace => {
+            let _ = write!(writer, "\x7f");
+        }
+        KeyCode::Up => {
+            let _ = write!(writer, "\x1b[A");
+        }
+        KeyCode::Down => {
+            let _ = write!(writer, "\x1b[B");
+        }
+        KeyCode::Right => {
+            let _ = write!(writer, "\x1b[C");
+        }
+        KeyCode::Left => {
+            let _ = write!(writer, "\x1b[D");
+        }
+        KeyCode::Home => {
+            let _ = write!(writer, "\x1b[H");
+        }
+        KeyCode::End => {
+            let _ = write!(writer, "\x1b[F");
+        }
+        KeyCode::Delete => {
+            let _ = write!(writer, "\x1b[3~");
+        }
+        KeyCode::Esc => {
+            let _ = write!(writer, "\x1b");
+        }
+        _ => {}
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
 
     // Start PTY with the system's default shell
     let shell_cmd = default_shell();
     let shell_name = shell_display_name(&shell_cmd);
-    let pty_system = native_pty_system();
-    let mut term_size = (12u16, 120u16);
-    let portable_pty::PtyPair { master, slave } = pty_system.openpty(PtySize {
-        rows: term_size.0,
-        cols: term_size.1,
-        pixel_width: 0,
-        pixel_height: 0,
-    })?;
-    let mut cmd = CommandBuilder::new(&shell_cmd);
-    cmd.cwd(std::env::current_dir()?);
-    let mut child = slave.spawn_command(cmd)?;
-    drop(slave);
-
-    let mut reader = master.try_clone_reader()?;
-    let mut writer = master.take_writer()?;
-    let parser = Arc::new(Mutex::new(Parser::new(term_size.0, term_size.1, 0)));
-    let parser_clone = Arc::clone(&parser);
-
-    thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            parser_clone.lock().unwrap().process(&buf[..n]);
-        }
-    });
+    let mut main_pty = PtySession::spawn(None, (12, 120))?;
+    let mut agent_pty: Option<PtySession> = None;
+    let mut agent_last_size = (24u16, 40u16);
 
     let git_watcher = start_git_watcher();
     let mut pending_git_refresh: Option<Instant> = None;
@@ -971,10 +1486,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history_area = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
+    let mut agent_area = Rect::default();
+    let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut editor_inner_area = Rect::default();
     loop {
-        if matches!(child.try_wait(), Ok(Some(_))) {
+        if main_pty.has_exited() {
             break;
+        }
+        if let Some(ref mut pty) = agent_pty {
+            if pty.has_exited() {
+                agent_pty = None;
+                app.agent_active_launcher = None;
+                app.status_msg = "Agent command exited".into();
+            }
+        }
+        if app.agent_pending_stop {
+            app.agent_pending_stop = false;
+            if let Some(mut pty) = agent_pty.take() {
+                pty.kill();
+                app.agent_active_launcher = None;
+                app.status_msg = "Agent command stopped".into();
+            }
+        }
+        if let Some(idx) = app.agent_pending_launch.take() {
+            if let Some(launcher) = app.settings.agent_launchers.get(idx).cloned() {
+                if let Some(mut old) = agent_pty.take() {
+                    old.kill();
+                }
+                match PtySession::spawn(Some(&launcher.command), agent_last_size) {
+                    Ok(pty) => {
+                        agent_pty = Some(pty);
+                        app.agent_active_launcher = Some(idx);
+                        app.status_msg = format!("Launched {} ({})", launcher.name, launcher.command);
+                    }
+                    Err(err) => {
+                        app.agent_active_launcher = None;
+                        app.status_msg = format!("Failed to launch {}: {err}", launcher.name);
+                    }
+                }
+            }
         }
         if let Some((_, ref dirty)) = git_watcher {
             if dirty.swap(false, Ordering::Relaxed) {
@@ -989,14 +1539,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         terminal.draw(|f| {
+            let root_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Fill(1),   // Main workspace (+ optional agent side panel)
+                    Constraint::Length(1), // Bottom status & shortcuts bar
+                ])
+                .split(f.area());
+
+            let (ide_area, opt_agent_area) = if app.agent_panel_open {
+                let w = app.settings.agent_panel_width_percent;
+                match app.settings.agent_panel_position {
+                    AgentPanelPosition::Left => {
+                        let h = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Percentage(w), Constraint::Fill(1)])
+                            .split(root_rows[0]);
+                        (h[1], Some(h[0]))
+                    }
+                    AgentPanelPosition::Right => {
+                        let h = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Fill(1), Constraint::Percentage(w)])
+                            .split(root_rows[0]);
+                        (h[0], Some(h[1]))
+                    }
+                }
+            } else {
+                (root_rows[0], None)
+            };
+
             let main_rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
                     Constraint::Percentage(app.settings.top_height_percent), // Top area: Files + History + Diff
                     Constraint::Fill(1),                                     // Bottom terminal
-                    Constraint::Length(1), // Bottom status & shortcuts bar
                 ])
-                .split(f.area());
+                .split(ide_area);
 
             // 1. Top columns
             let cols = Layout::default()
@@ -1044,7 +1623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
                     "  (No changes)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(app.settings.muted_color),
                 ))]
             } else {
                 app.files
@@ -1117,31 +1696,159 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.settings.accent_color,
             );
 
-            let inner_rows = term_body.height.max(1);
-            let inner_cols = term_body.width.max(1);
-            if (inner_rows, inner_cols) != term_size {
-                term_size = (inner_rows, inner_cols);
-                let _ = master.resize(PtySize {
-                    rows: inner_rows,
-                    cols: inner_cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
-                parser
-                    .lock()
-                    .unwrap()
-                    .screen_mut()
-                    .set_size(inner_rows, inner_cols);
+            main_pty.resize_if_needed(term_body.height, term_body.width);
+            {
+                let screen = main_pty.parser.lock().unwrap();
+                let term_widget = PseudoTerminal::new(screen.screen());
+                f.render_widget(term_widget, term_body);
             }
-            let screen = parser.lock().unwrap();
-            let term_widget = PseudoTerminal::new(screen.screen());
-            f.render_widget(term_widget, term_body);
+
+            // 2b. Optional collapsible Agent side panel
+            agent_quick_hits.clear();
+            if let Some(a_area) = opt_agent_area {
+                agent_area = a_area;
+                let side_border = match app.settings.agent_panel_position {
+                    AgentPanelPosition::Left => Borders::RIGHT,
+                    AgentPanelPosition::Right => Borders::LEFT,
+                };
+                let agent_block = Block::default()
+                    .borders(side_border)
+                    .border_style(Style::default().fg(app.settings.divider_color))
+                    .padding(Padding::horizontal(1));
+                let agent_inner = agent_block.inner(a_area);
+                f.render_widget(agent_block, a_area);
+
+                let active_title = if agent_pty.is_some() {
+                    app.agent_active_launcher
+                        .and_then(|i| app.settings.agent_launchers.get(i))
+                        .map(|l| format!("AGENT · {}", l.name))
+                        .unwrap_or_else(|| "AGENT".to_string())
+                } else {
+                    "AGENT".to_string()
+                };
+
+                let agent_rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .split(agent_inner);
+                let header_row = agent_rows[0];
+                let agent_body = agent_rows[1];
+
+                if agent_pty.is_some() {
+                    let stop_label = "× Stop";
+                    let stop_w = stop_label.chars().count() as u16;
+                    let header_cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Fill(1), Constraint::Length(stop_w)])
+                        .split(header_row);
+                    split_panel_with_header(
+                        f,
+                        header_cols[0],
+                        &active_title,
+                        None,
+                        app.focus == Focus::Agent,
+                        app.settings.accent_color,
+                    );
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            stop_label,
+                            Style::default()
+                                .fg(app.settings.stop_color)
+                                .add_modifier(Modifier::BOLD),
+                        )),
+                        header_cols[1],
+                    );
+                    agent_quick_hits.push((header_cols[1], None));
+
+                    agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
+                    if let Some(ref mut pty) = agent_pty {
+                        pty.resize_if_needed(agent_body.height, agent_body.width);
+                        let screen = pty.parser.lock().unwrap();
+                        let widget = PseudoTerminal::new(screen.screen());
+                        f.render_widget(widget, agent_body);
+                    }
+                } else {
+                    split_panel_with_header(
+                        f,
+                        header_row,
+                        &active_title,
+                        None,
+                        app.focus == Focus::Agent,
+                        app.settings.accent_color,
+                    );
+                    agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
+
+                    if app.settings.agent_launchers.is_empty() {
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                "  (No agent_launchers configured in settings.json)",
+                                Style::default().fg(app.settings.muted_color),
+                            )),
+                            agent_body,
+                        );
+                    } else {
+                        let selected = app
+                            .agent_selected_launcher
+                            .min(app.settings.agent_launchers.len() - 1);
+                        let items: Vec<ListItem> = app
+                            .settings
+                            .agent_launchers
+                            .iter()
+                            .enumerate()
+                            .map(|(i, launcher)| {
+                                let row_y = agent_body.y.saturating_add(i as u16);
+                                if row_y < agent_body.bottom() {
+                                    agent_quick_hits.push((
+                                        Rect::new(agent_body.x, row_y, agent_body.width, 1),
+                                        Some(i),
+                                    ));
+                                }
+                                if i == selected && app.focus == Focus::Agent {
+                                    ListItem::new(format!(
+                                        "[{}] {}  ({})",
+                                        i + 1,
+                                        launcher.name,
+                                        launcher.command
+                                    ))
+                                } else {
+                                    ListItem::new(Line::from(vec![
+                                        Span::styled(
+                                            format!("[{}] ", i + 1),
+                                            Style::default().fg(app.settings.accent_color),
+                                        ),
+                                        Span::raw(launcher.name.as_str()),
+                                        Span::styled(
+                                            format!("  ({})", launcher.command),
+                                            Style::default().fg(app.settings.muted_color),
+                                        ),
+                                    ]))
+                                }
+                            })
+                            .collect();
+                        let list = List::new(items)
+                            .highlight_style(if app.focus == Focus::Agent {
+                                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                            } else {
+                                Style::default().add_modifier(Modifier::BOLD)
+                            })
+                            .highlight_symbol("› ");
+                        let mut state = ListState::default();
+                        state.select(Some(selected));
+                        f.render_stateful_widget(list, agent_body, &mut state);
+                    }
+                }
+            } else {
+                agent_area = Rect::default();
+            }
 
             // 3. Borderless bottom status & shortcuts bar
             let status_cols = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-                .split(main_rows[2]);
+                .constraints([
+                    Constraint::Percentage(app.settings.status_left_width_percent),
+                    Constraint::Fill(1),
+                ])
+                .split(root_rows[1]);
 
             let status_left = Paragraph::new(Line::from(vec![
                 Span::raw(" "),
@@ -1170,6 +1877,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Span::styled(" Commit  ·  ", Style::default().add_modifier(Modifier::DIM)),
                 Span::styled("F3", Style::default().fg(app.settings.status_color)),
                 Span::styled(" Push  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled("F8", Style::default().fg(app.settings.status_color)),
+                Span::styled(" Agent  ·  ", Style::default().add_modifier(Modifier::DIM)),
                 Span::styled("Ctrl+Q", Style::default().fg(app.settings.status_color)),
                 Span::styled(" Quit ", Style::default().add_modifier(Modifier::DIM)),
             ]))
@@ -1182,7 +1891,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Floating quick editor popup
             if let Some(ref path) = app.editing_file {
-                let area = centered_rect(75, 70, f.area());
+                let area = centered_rect(
+                    app.settings.editor_width_percent,
+                    app.settings.editor_height_percent,
+                    f.area(),
+                );
                 f.render_widget(Clear, area);
                 let tab_size = app.settings.tab_size;
                 let (cur_row, cur_col) =
@@ -1239,7 +1952,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Commit popup
             if app.commit_popup {
-                let area = centered_rect(50, 15, f.area());
+                let area = centered_rect(
+                    app.settings.commit_width_percent,
+                    app.settings.commit_height_percent,
+                    f.area(),
+                );
                 f.render_widget(Clear, area);
                 let input = Paragraph::new(app.commit_msg.as_str()).block(popup_block(
                     "COMMIT MESSAGE",
@@ -1251,7 +1968,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Command palette popup
             if app.palette_open {
-                let area = centered_rect(55, 45, f.area());
+                let area = centered_rect(
+                    app.settings.palette_width_percent,
+                    app.settings.palette_height_percent,
+                    f.area(),
+                );
                 f.render_widget(Clear, area);
 
                 let block = popup_block(
@@ -1287,7 +2008,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let items: Vec<ListItem> = if matches.is_empty() {
                     vec![ListItem::new(Span::styled(
                         "  (No matching commands)",
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(app.settings.muted_color),
                     ))]
                 } else {
                     matches
@@ -1297,7 +2018,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if !item.shortcut.is_empty() {
                                 spans.push(Span::styled(
                                     format!("[{}]", item.shortcut),
-                                    Style::default().fg(Color::DarkGray),
+                                    Style::default().fg(app.settings.muted_color),
                                 ));
                             }
                             ListItem::new(Line::from(spans))
@@ -1307,8 +2028,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let list = List::new(items)
                     .highlight_style(
                         Style::default()
-                            .bg(Color::DarkGray)
-                            .fg(Color::White)
+                            .bg(app.settings.palette_select_bg)
+                            .fg(app.settings.palette_select_fg)
                             .add_modifier(Modifier::BOLD),
                     )
                     .highlight_symbol("› ");
@@ -1362,7 +2083,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
-                                if files_area.contains(pos) {
+                                if let Some((_, action)) =
+                                    agent_quick_hits.iter().find(|(r, _)| r.contains(pos))
+                                {
+                                    app.focus = Focus::Agent;
+                                    match action {
+                                        Some(idx) => app.request_launch_agent(*idx),
+                                        None => app.agent_pending_stop = true,
+                                    }
+                                } else if agent_area.contains(pos) {
+                                    app.focus = Focus::Agent;
+                                } else if files_area.contains(pos) {
                                     app.focus = Focus::Files;
                                     if mouse.row > files_area.y && mouse.row < files_area.bottom() {
                                         let idx = (mouse.row - files_area.y - 1) as usize;
@@ -1703,6 +2434,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.toggle_mouse();
                             continue;
                         }
+                        KeyCode::F(8) => {
+                            app.toggle_agent_panel();
+                            continue;
+                        }
                         _ => {}
                     }
 
@@ -1730,47 +2465,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             _ => {}
                         },
                         Focus::Term => {
-                            if key.modifiers.contains(KeyModifiers::CONTROL)
-                                && key.code == KeyCode::Char('c')
-                            {
-                                let _ = write!(writer, "\x03");
-                            } else {
+                            main_pty.write_key(&key);
+                        }
+                        Focus::Agent => {
+                            if let Some(ref mut pty) = agent_pty {
+                                pty.write_key(&key);
+                            } else if !app.settings.agent_launchers.is_empty() {
+                                let max_idx = app.settings.agent_launchers.len() - 1;
                                 match key.code {
-                                    KeyCode::Char(c) => {
-                                        let _ = write!(writer, "{c}");
+                                    KeyCode::Down | KeyCode::Char('j') => {
+                                        app.agent_selected_launcher =
+                                            (app.agent_selected_launcher + 1).min(max_idx);
+                                    }
+                                    KeyCode::Up | KeyCode::Char('k') => {
+                                        app.agent_selected_launcher =
+                                            app.agent_selected_launcher.saturating_sub(1);
                                     }
                                     KeyCode::Enter => {
-                                        let _ = write!(writer, "\r");
+                                        let idx = app.agent_selected_launcher.min(max_idx);
+                                        app.request_launch_agent(idx);
                                     }
-                                    KeyCode::Tab => {
-                                        let _ = write!(writer, "\t");
-                                    }
-                                    KeyCode::Backspace => {
-                                        let _ = write!(writer, "\x7f");
-                                    }
-                                    KeyCode::Up => {
-                                        let _ = write!(writer, "\x1b[A");
-                                    }
-                                    KeyCode::Down => {
-                                        let _ = write!(writer, "\x1b[B");
-                                    }
-                                    KeyCode::Right => {
-                                        let _ = write!(writer, "\x1b[C");
-                                    }
-                                    KeyCode::Left => {
-                                        let _ = write!(writer, "\x1b[D");
-                                    }
-                                    KeyCode::Home => {
-                                        let _ = write!(writer, "\x1b[H");
-                                    }
-                                    KeyCode::End => {
-                                        let _ = write!(writer, "\x1b[F");
-                                    }
-                                    KeyCode::Delete => {
-                                        let _ = write!(writer, "\x1b[3~");
-                                    }
-                                    KeyCode::Esc => {
-                                        let _ = write!(writer, "\x1b");
+                                    KeyCode::Char(c @ '1'..='9') => {
+                                        let idx = (c as usize) - ('1' as usize);
+                                        app.request_launch_agent(idx);
                                     }
                                     _ => {}
                                 }
@@ -1798,7 +2515,8 @@ mod tests {
     use super::{
         ensure_editor_cursor_visible, filtered_palette_items, is_relevant_git_event,
         is_relevant_path, line_col_from_offset, next_char_boundary, offset_from_line_col,
-        parse_color, prev_char_boundary, App, Focus, PaletteAction, Settings, PALETTE_ITEMS,
+        parse_color, prev_char_boundary, AgentLauncher, AgentPanelPosition, App, Focus,
+        PaletteAction, Settings, PALETTE_ITEMS,
     };
     use notify::event::{AccessKind, CreateKind, EventKind};
     use notify::Event;
@@ -1826,6 +2544,11 @@ mod tests {
             palette_selected: 0,
             mouse_enabled: true,
             should_quit: false,
+            agent_panel_open: false,
+            agent_selected_launcher: 0,
+            agent_active_launcher: None,
+            agent_pending_launch: None,
+            agent_pending_stop: false,
             settings: Settings::default(),
             settings_path: PathBuf::new(),
         }
@@ -1928,9 +2651,34 @@ mod tests {
         let defaults = Settings::default();
         assert_eq!(parsed.accent_color, defaults.accent_color);
         assert_eq!(parsed.palette_color, defaults.palette_color);
+        assert_eq!(parsed.palette_select_bg, defaults.palette_select_bg);
+        assert_eq!(parsed.palette_select_fg, defaults.palette_select_fg);
+        assert_eq!(parsed.muted_color, defaults.muted_color);
+        assert_eq!(parsed.stop_color, defaults.stop_color);
         assert_eq!(parsed.top_height_percent, defaults.top_height_percent);
         assert_eq!(parsed.sidebar_width_percent, defaults.sidebar_width_percent);
         assert_eq!(parsed.files_height_percent, defaults.files_height_percent);
+        assert_eq!(
+            parsed.status_left_width_percent,
+            defaults.status_left_width_percent
+        );
+        assert_eq!(parsed.editor_width_percent, defaults.editor_width_percent);
+        assert_eq!(parsed.editor_height_percent, defaults.editor_height_percent);
+        assert_eq!(parsed.commit_width_percent, defaults.commit_width_percent);
+        assert_eq!(parsed.commit_height_percent, defaults.commit_height_percent);
+        assert_eq!(parsed.palette_width_percent, defaults.palette_width_percent);
+        assert_eq!(
+            parsed.palette_height_percent,
+            defaults.palette_height_percent
+        );
+        assert_eq!(parsed.agent_panel_open, defaults.agent_panel_open);
+        assert!(parsed.agent_panel_open);
+        assert_eq!(
+            parsed.agent_panel_width_percent,
+            defaults.agent_panel_width_percent
+        );
+        assert_eq!(parsed.agent_panel_position, defaults.agent_panel_position);
+        assert_eq!(parsed.agent_launchers, defaults.agent_launchers);
         assert_eq!(parsed.tab_size, defaults.tab_size);
         assert_eq!(parsed.insert_spaces, defaults.insert_spaces);
 
@@ -2032,5 +2780,77 @@ mod tests {
 
         app.select_file(99);
         assert_eq!(app.selected_file, 1);
+    }
+
+    #[test]
+    fn parses_agent_panel_settings_and_launchers() {
+        let json = r#"{
+            "agent_panel_width_percent": 40,
+            "agent_panel_position": "left",
+            "agent_launchers": [
+                { "name": "Claude", "command": "claude --continue" },
+                { "name": "Antigravity", "command": "agy" }
+            ]
+        }"#;
+        let s = Settings::from_json_str(json).unwrap();
+        assert_eq!(s.agent_panel_width_percent, 40);
+        assert_eq!(s.agent_panel_position, AgentPanelPosition::Left);
+        assert_eq!(
+            s.agent_launchers,
+            vec![
+                AgentLauncher {
+                    name: "Claude".into(),
+                    command: "claude --continue".into()
+                },
+                AgentLauncher {
+                    name: "Antigravity".into(),
+                    command: "agy".into()
+                },
+            ]
+        );
+
+        assert!(Settings::from_json_str(r#"{ "agent_panel_position": "top" }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "agent_launchers": "claude" }"#).is_err());
+        assert!(
+            Settings::from_json_str(r#"{ "agent_launchers": [{ "name": "OnlyName" }] }"#).is_err()
+        );
+        assert!(Settings::from_json_str(r#"{ "agent_panel_open": "yes" }"#).is_err());
+
+        let updated = super::upsert_json_bool(Settings::default_json(), "agent_panel_open", false)
+            .unwrap();
+        assert!(!Settings::from_json_str(&updated).unwrap().agent_panel_open);
+
+        let added = super::upsert_json_bool(r#"{ "tab_size": 4 }"#, "agent_panel_open", false)
+            .unwrap();
+        let parsed_added = Settings::from_json_str(&added).unwrap();
+        assert_eq!(parsed_added.tab_size, 4);
+        assert!(!parsed_added.agent_panel_open);
+    }
+
+    #[test]
+    fn agent_panel_toggles_focus_cycles_and_position_switches() {
+        let mut app = test_app();
+        assert!(!app.agent_panel_open);
+        assert_eq!(app.settings.agent_panel_position, AgentPanelPosition::Right);
+
+        app.execute_palette_action(PaletteAction::ToggleAgentPanel);
+        assert!(app.agent_panel_open);
+        assert!(app.focus == Focus::Agent);
+
+        app.focus_next();
+        assert!(app.focus == Focus::Files);
+        app.focus_prev();
+        assert!(app.focus == Focus::Agent);
+        app.focus_prev();
+        assert!(app.focus == Focus::Term);
+
+        app.execute_palette_action(PaletteAction::ToggleAgentPosition);
+        assert_eq!(app.settings.agent_panel_position, AgentPanelPosition::Left);
+
+        app.execute_palette_action(PaletteAction::FocusAgent);
+        assert!(app.focus == Focus::Agent);
+        app.execute_palette_action(PaletteAction::ToggleAgentPanel);
+        assert!(!app.agent_panel_open);
+        assert!(app.focus == Focus::Files);
     }
 }
