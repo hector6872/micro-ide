@@ -12,7 +12,9 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap},
+    widgets::{
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+    },
 };
 use std::{
     fs,
@@ -421,8 +423,7 @@ impl Settings {
                     s.files_height_percent = parse_percent(val, "files_height_percent")?;
                 }
                 "status_left_width_percent" => {
-                    s.status_left_width_percent =
-                        parse_percent(val, "status_left_width_percent")?;
+                    s.status_left_width_percent = parse_percent(val, "status_left_width_percent")?;
                 }
                 "editor_width_percent" => {
                     s.editor_width_percent =
@@ -456,8 +457,7 @@ impl Settings {
                     };
                 }
                 "agent_panel_width_percent" => {
-                    s.agent_panel_width_percent =
-                        parse_percent(val, "agent_panel_width_percent")?;
+                    s.agent_panel_width_percent = parse_percent(val, "agent_panel_width_percent")?;
                 }
                 "agent_panel_position" => {
                     s.agent_panel_position = match unquote_json(val)?.trim().to_lowercase().as_str()
@@ -793,11 +793,7 @@ fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<Stri
     let before = raw[..close_brace].trim_end();
     let needs_comma = !before.ends_with('{') && !before.ends_with(',');
     let mut out = String::with_capacity(
-        raw.len()
-            + missing_entries
-                .iter()
-                .map(|s| s.len() + 2)
-                .sum::<usize>(),
+        raw.len() + missing_entries.iter().map(|s| s.len() + 2).sum::<usize>(),
     );
     out.push_str(before);
     if needs_comma {
@@ -1587,7 +1583,9 @@ impl PtySession {
     /// Wait briefly for the PTY reader thread to flush trailing error output, then return non-empty lines.
     fn collect_output_summary(&self) -> String {
         let start = Instant::now();
-        while !self.reader_done.load(Ordering::Acquire) && start.elapsed() < Duration::from_millis(50) {
+        while !self.reader_done.load(Ordering::Acquire)
+            && start.elapsed() < Duration::from_millis(50)
+        {
             thread::sleep(Duration::from_millis(5));
         }
         let screen = self.parser.lock().unwrap();
@@ -1612,7 +1610,11 @@ impl PtySession {
                 pixel_width: 0,
                 pixel_height: 0,
             });
-            self.parser.lock().unwrap().screen_mut().set_size(rows, cols);
+            self.parser
+                .lock()
+                .unwrap()
+                .screen_mut()
+                .set_size(rows, cols);
         }
     }
 
@@ -1779,7 +1781,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         agent_pty = Some(pty);
                         app.agent_active_launcher = Some(idx);
                         app.agent_error = None;
-                        app.status_msg = format!("Launched {} ({})", launcher.name, launcher.command);
+                        app.status_msg =
+                            format!("Launched {} ({})", launcher.name, launcher.command);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
@@ -2183,7 +2186,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Span::styled(" Push  ·  ", Style::default().add_modifier(Modifier::DIM)),
                 Span::styled("F8", Style::default().fg(app.settings.theme.status_color)),
                 Span::styled(" Agent  ·  ", Style::default().add_modifier(Modifier::DIM)),
-                Span::styled("Ctrl+Q", Style::default().fg(app.settings.theme.status_color)),
+                Span::styled(
+                    "Ctrl+Q",
+                    Style::default().fg(app.settings.theme.status_color),
+                ),
                 Span::styled(" Quit ", Style::default().add_modifier(Modifier::DIM)),
             ]))
             .alignment(Alignment::Right);
@@ -2294,11 +2300,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.render_widget(Block::default().style(base_style), area);
                 }
 
-                let block = popup_block(
-                    "COMMAND PALETTE",
-                    None,
-                    app.settings.theme.palette_color,
-                );
+                let block = popup_block("COMMAND PALETTE", None, app.settings.theme.palette_color);
                 let inner = block.inner(area);
                 f.render_widget(block, area);
 
@@ -3202,12 +3204,12 @@ mod tests {
         );
         assert!(Settings::from_json_str(r#"{ "agent_panel_open": "yes" }"#).is_err());
 
-        let updated = super::upsert_json_bool(Settings::default_json(), "agent_panel_open", false)
-            .unwrap();
+        let updated =
+            super::upsert_json_bool(Settings::default_json(), "agent_panel_open", false).unwrap();
         assert!(!Settings::from_json_str(&updated).unwrap().agent_panel_open);
 
-        let added = super::upsert_json_bool(r#"{ "tab_size": 4 }"#, "agent_panel_open", false)
-            .unwrap();
+        let added =
+            super::upsert_json_bool(r#"{ "tab_size": 4 }"#, "agent_panel_open", false).unwrap();
         let parsed_added = Settings::from_json_str(&added).unwrap();
         assert_eq!(parsed_added.tab_size, 4);
         assert!(!parsed_added.agent_panel_open);
@@ -3249,11 +3251,8 @@ mod tests {
 
     #[test]
     fn nonexistent_agent_command_reports_failure_and_output() {
-        let mut pty = super::PtySession::spawn(
-            Some("micro_ide_nonexistent_cmd_99999"),
-            (24, 80),
-        )
-        .expect("shell should spawn");
+        let mut pty = super::PtySession::spawn(Some("micro_ide_nonexistent_cmd_99999"), (24, 80))
+            .expect("shell should spawn");
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         let status = loop {
