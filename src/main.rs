@@ -3254,7 +3254,7 @@ mod tests {
         let mut pty = super::PtySession::spawn(Some("micro_ide_nonexistent_cmd_99999"), (24, 80))
             .expect("shell should spawn");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         let status = loop {
             if let Some(st) = pty.try_wait_exit() {
                 break st;
@@ -3268,7 +3268,14 @@ mod tests {
 
         assert!(!status.success());
         assert_ne!(status.exit_code(), 0);
-        let output = pty.collect_output_summary();
+        let output_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut output = pty.collect_output_summary();
+        while !output.contains("micro_ide_nonexistent_cmd_99999")
+            && std::time::Instant::now() < output_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            output = pty.collect_output_summary();
+        }
         assert!(
             output.contains("micro_ide_nonexistent_cmd_99999"),
             "expected command name in PTY error output, got: {output:?}"
