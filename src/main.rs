@@ -995,7 +995,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f,
                 left_rows[0],
                 "FILES",
-                Some("Enter: edit"),
+                None,
                 app.focus == Focus::Files,
                 app.settings.accent_color,
             );
@@ -1047,7 +1047,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f,
                 diff_inner,
                 "GIT DIFF",
-                Some("↑/↓ scroll"),
+                None,
                 app.focus == Focus::Diff,
                 app.settings.accent_color,
             );
