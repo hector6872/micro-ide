@@ -2296,7 +2296,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let block = popup_block(
                     "COMMAND PALETTE",
-                    Some("Enter: run | Esc: close"),
+                    None,
                     app.settings.theme.palette_color,
                 );
                 let inner = block.inner(area);
