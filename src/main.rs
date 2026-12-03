@@ -5,7 +5,7 @@ use crossterm::{
     },
     execute,
 };
-use git2::{DiffFormat, IndexAddOption, Repository};
+use git2::{DiffFormat, IndexAddOption, Repository, StatusOptions};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ratatui::{
@@ -465,14 +465,7 @@ impl App {
             PaletteAction::GitPush => self.run_git_cmd(&["push"]),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
-            PaletteAction::EditSelected => {
-                if let Some(path) = self.files.get(self.selected_file).cloned() {
-                    let content = fs::read_to_string(&path).unwrap_or_default();
-                    self.open_editor(path, content);
-                } else {
-                    self.status_msg = "No modified file selected".into();
-                }
-            }
+            PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
             PaletteAction::FocusHistory => self.focus = Focus::History,
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
@@ -481,6 +474,23 @@ impl App {
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::Quit => self.should_quit = true,
+        }
+    }
+
+    fn open_selected_file(&mut self) {
+        let Some(path) = self.files.get(self.selected_file).cloned() else {
+            self.status_msg = "No modified file selected".into();
+            return;
+        };
+        if path.ends_with('/') || Path::new(&path).is_dir() {
+            self.status_msg = format!("Cannot edit directory: {path}");
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(content) => self.open_editor(path, content),
+            Err(err) => {
+                self.status_msg = format!("Cannot open {path}: {err}");
+            }
         }
     }
 
@@ -569,12 +579,15 @@ fn get_modified_files() -> Vec<String> {
     let Ok(repo) = Repository::open(".") else {
         return vec![];
     };
-    let Ok(statuses) = repo.statuses(None) else {
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
         return vec![];
     };
     statuses
         .iter()
         .filter_map(|entry| entry.path().map(String::from))
+        .filter(|path| !path.ends_with('/') && !Path::new(path).is_dir())
         .collect()
 }
 
@@ -1355,13 +1368,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('s')
                     {
-                        let _ = fs::write(&path, &app.editor_buf);
-                        app.editing_file = None;
-                        if Path::new(&path) == app.settings_path {
-                            app.reload_settings();
+                        if let Err(err) = fs::write(&path, &app.editor_buf) {
+                            app.status_msg = format!("Failed to save {path}: {err}");
                         } else {
-                            app.refresh_git();
-                            app.status_msg = format!("{path} saved");
+                            app.editing_file = None;
+                            if Path::new(&path) == app.settings_path {
+                                app.reload_settings();
+                            } else {
+                                app.refresh_git();
+                                app.status_msg = format!("{path} saved");
+                            }
                         }
                     } else {
                         let tab_size = app.settings.tab_size;
@@ -1642,12 +1658,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         KeyCode::Up | KeyCode::Char('k') => {
                             app.selected_file = app.selected_file.saturating_sub(1);
                         }
-                        KeyCode::Enter => {
-                            if let Some(path) = app.files.get(app.selected_file).cloned() {
-                                let content = fs::read_to_string(&path).unwrap_or_default();
-                                app.open_editor(path, content);
-                            }
-                        }
+                        KeyCode::Enter => app.open_selected_file(),
                         KeyCode::Char('r') => app.refresh_git(),
                         _ => {}
                     },
@@ -1930,5 +1941,21 @@ mod tests {
         assert!(app.commit_popup);
         app.execute_palette_action(PaletteAction::Quit);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn open_selected_file_refuses_directories() {
+        let mut app = test_app();
+        app.files = vec!["target/".into(), "src".into()];
+
+        app.selected_file = 0;
+        app.open_selected_file();
+        assert!(app.editing_file.is_none());
+        assert_eq!(app.status_msg, "Cannot edit directory: target/");
+
+        app.selected_file = 1;
+        app.open_selected_file();
+        assert!(app.editing_file.is_none());
+        assert_eq!(app.status_msg, "Cannot edit directory: src");
     }
 }
