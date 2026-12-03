@@ -6,7 +6,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust (~
 
 - **Modified files (`git status`)**: navigable list to open any changed file in the floating quick editor.
 - **Commit history (`git log`)**: displays the latest 25 commits in the repository.
-- **Live Git Diff**: full working tree diff with scrolling and syntax coloring.
+- **Live Git Diff**: displays the diff for the selected file in `FILES` (including untracked file contents) with scrolling and syntax coloring.
 - **Automatic Git refresh**: watches the repository with `notify` (debounced) to automatically update modified files, diff, and history while preserving your diff scroll position.
 - **Command Palette**: press `Ctrl+P` or `Cmd+P` from any panel (including the integrated terminal) to filter and run Git, navigation, and app commands.
 - **Floating quick editor**: fast inline editing for the selected file (`Ctrl+S` saves and refreshes the diff).
@@ -98,8 +98,8 @@ micro-ide
 
 | Shortcut / Action | Description |
 | --- | --- |
-| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, or `Terminal`) and select a file in `Files` |
-| `Mouse Wheel` (in `Diff` / `Files`) | Scroll the Git Diff or move through the modified files list |
+| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, or `Terminal`) and select a file in `Files` (updating `Git Diff`) |
+| `Mouse Wheel` (in `Diff` / `Files`) | Scroll the Git Diff or move through the modified files list (updating `Git Diff`) |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal) |
 | `Ctrl+K` or `F6` | Switch focus to the next panel (Files → History → Diff → Terminal) |
 | `Ctrl+J` or `F5` | Switch focus to the previous panel (Files ← History ← Diff ← Terminal) |
@@ -112,7 +112,7 @@ micro-ide
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
-| `r` (in Files / History / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
+| `r` (in Files / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
 
 > **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F7`** to temporarily turn mouse capture OFF.
@@ -140,12 +140,15 @@ Default configuration:
   "diff_hunk_color": "cyan",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
-  "files_height_percent": 45
+  "files_height_percent": 45,
+  "tab_size": 2,
+  "insert_spaces": true
 }
 ```
 
 - **Colors**: supports standard terminal names (`yellow`, `cyan`, `darkgray`, `reset`, etc.), `#RRGGBB` hex values, or 256-color indices (`"0"`–`"255"`).
 - **Layout percentages**: `top_height_percent`, `sidebar_width_percent`, and `files_height_percent` are clamped to `20`–`80`.
+- **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
 
 ---
 
