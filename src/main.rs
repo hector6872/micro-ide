@@ -327,7 +327,9 @@ fn settings_file_path() -> PathBuf {
     }
     #[cfg(windows)]
     if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata).join("micro-ide").join("settings.json");
+        return PathBuf::from(appdata)
+            .join("micro-ide")
+            .join("settings.json");
     }
     if let Ok(home) = std::env::var("HOME") {
         return PathBuf::from(home)
@@ -455,7 +457,8 @@ impl App {
             self.status_msg = "Mouse capture: ON (F7 to disable for text selection)".into();
         } else {
             let _ = execute!(std::io::stdout(), DisableMouseCapture);
-            self.status_msg = "Mouse capture: OFF (native text selection enabled, F7 to re-enable)".into();
+            self.status_msg =
+                "Mouse capture: OFF (native text selection enabled, F7 to re-enable)".into();
         }
     }
 
@@ -563,7 +566,14 @@ impl App {
             let tree = repo.find_tree(tree_id)?;
             let sig = repo.signature()?;
             let parent = repo.head()?.peel_to_commit()?;
-            let oid = repo.commit(Some("HEAD"), &sig, &sig, &self.commit_msg, &tree, &[&parent])?;
+            let oid = repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                &self.commit_msg,
+                &tree,
+                &[&parent],
+            )?;
             Ok(oid.to_string()[..7].to_string())
         })();
 
@@ -623,7 +633,9 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
     };
     let mut lines = Vec::new();
     let _ = diff.print(DiffFormat::Patch, |_, _, line| {
-        let text = String::from_utf8_lossy(line.content()).trim_end().to_string();
+        let text = String::from_utf8_lossy(line.content())
+            .trim_end()
+            .to_string();
         let color = match line.origin() {
             '+' => settings.diff_add_color,
             '-' => settings.diff_del_color,
@@ -682,9 +694,7 @@ fn split_panel_with_header(
         vec![
             Span::styled(
                 "▶ ",
-                Style::default()
-                    .fg(accent)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {title} "),
@@ -785,7 +795,12 @@ fn line_col_from_offset(buf: &str, offset: usize, tab_size: usize) -> (usize, us
     (line, col)
 }
 
-fn offset_from_line_col(buf: &str, target_line: usize, target_col: usize, tab_size: usize) -> usize {
+fn offset_from_line_col(
+    buf: &str,
+    target_line: usize,
+    target_col: usize,
+    tab_size: usize,
+) -> usize {
     let mut offset = 0;
     let lines: Vec<&str> = buf.split('\n').collect();
     let line_idx = target_line.min(lines.len().saturating_sub(1));
@@ -881,10 +896,10 @@ fn is_relevant_path(path: &Path) -> bool {
         return true;
     }
 
-    match after_git.first().and_then(|s| s.to_str()) {
-        Some("index" | "HEAD" | "MERGE_HEAD" | "refs") => true,
-        _ => false,
-    }
+    matches!(
+        after_git.first().and_then(|s| s.to_str()),
+        Some("index" | "HEAD" | "MERGE_HEAD" | "refs")
+    )
 }
 
 fn is_relevant_git_event(event: &notify::Event) -> bool {
@@ -979,7 +994,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .constraints([
                     Constraint::Percentage(app.settings.top_height_percent), // Top area: Files + History + Diff
                     Constraint::Fill(1),                                     // Bottom terminal
-                    Constraint::Length(1),                                   // Bottom status & shortcuts bar
+                    Constraint::Length(1), // Bottom status & shortcuts bar
                 ])
                 .split(f.area());
 
@@ -1032,7 +1047,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Style::default().fg(Color::DarkGray),
                 ))]
             } else {
-                app.files.iter().map(|p| ListItem::new(p.as_str())).collect()
+                app.files
+                    .iter()
+                    .map(|p| ListItem::new(p.as_str()))
+                    .collect()
             };
             let files_widget = List::new(file_items)
                 .highlight_style(if app.focus == Focus::Files {
@@ -1078,8 +1096,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.focus == Focus::Diff,
                 app.settings.accent_color,
             );
-            let diff_widget =
-                Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
+            let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
             f.render_widget(diff_widget, diff_body);
 
             // 2. Integrated terminal (single top divider + header)
@@ -1110,7 +1127,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     pixel_width: 0,
                     pixel_height: 0,
                 });
-                parser.lock().unwrap().screen_mut().set_size(inner_rows, inner_cols);
+                parser
+                    .lock()
+                    .unwrap()
+                    .screen_mut()
+                    .set_size(inner_rows, inner_cols);
             }
             let screen = parser.lock().unwrap();
             let term_widget = PseudoTerminal::new(screen.screen());
@@ -1136,7 +1157,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     format!("{MOD_KEY}+P"),
                     Style::default().fg(app.settings.status_color),
                 ),
-                Span::styled(" Palette  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Palette  ·  ",
+                    Style::default().add_modifier(Modifier::DIM),
+                ),
                 Span::styled(
                     format!("{MOD_KEY}+J/K"),
                     Style::default().fg(app.settings.status_color),
@@ -1386,368 +1410,378 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Event::Key(key) => {
-                if key.kind == KeyEventKind::Release {
-                    continue;
-                }
-                // 1. If the floating editor is open
-                if let Some(path) = app.editing_file.clone() {
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.code == KeyCode::Char('s')
-                    {
-                        if let Err(err) = fs::write(&path, &app.editor_buf) {
-                            app.status_msg = format!("Failed to save {path}: {err}");
-                        } else {
-                            app.editing_file = None;
-                            if Path::new(&path) == app.settings_path {
-                                app.reload_settings();
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    // 1. If the floating editor is open
+                    if let Some(path) = app.editing_file.clone() {
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('s')
+                        {
+                            if let Err(err) = fs::write(&path, &app.editor_buf) {
+                                app.status_msg = format!("Failed to save {path}: {err}");
                             } else {
-                                app.refresh_git();
-                                app.status_msg = format!("{path} saved");
+                                app.editing_file = None;
+                                if Path::new(&path) == app.settings_path {
+                                    app.reload_settings();
+                                } else {
+                                    app.refresh_git();
+                                    app.status_msg = format!("{path} saved");
+                                }
+                            }
+                        } else {
+                            let tab_size = app.settings.tab_size;
+                            let mut moved_or_edited = true;
+                            match key.code {
+                                KeyCode::Esc => {
+                                    app.editing_file = None;
+                                    app.status_msg = "Edit canceled".into();
+                                    moved_or_edited = false;
+                                }
+                                KeyCode::Left => {
+                                    app.editor_cursor =
+                                        prev_char_boundary(&app.editor_buf, app.editor_cursor);
+                                }
+                                KeyCode::Right => {
+                                    app.editor_cursor =
+                                        next_char_boundary(&app.editor_buf, app.editor_cursor);
+                                }
+                                KeyCode::Up => {
+                                    let (row, col) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row.saturating_sub(1),
+                                        col,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::Down => {
+                                    let (row, col) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row + 1,
+                                        col,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::Home => {
+                                    let (row, _) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    app.editor_cursor =
+                                        offset_from_line_col(&app.editor_buf, row, 0, tab_size);
+                                }
+                                KeyCode::End => {
+                                    let (row, _) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row,
+                                        usize::MAX,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::PageUp => {
+                                    let (row, col) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    let step =
+                                        editor_inner_area.height.saturating_sub(1).max(1) as usize;
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row.saturating_sub(step),
+                                        col,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::PageDown => {
+                                    let (row, col) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    let step =
+                                        editor_inner_area.height.saturating_sub(1).max(1) as usize;
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row + step,
+                                        col,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::Char(c) => {
+                                    app.editor_buf.insert(app.editor_cursor, c);
+                                    app.editor_cursor += c.len_utf8();
+                                }
+                                KeyCode::Enter => {
+                                    app.editor_buf.insert(app.editor_cursor, '\n');
+                                    app.editor_cursor += 1;
+                                }
+                                KeyCode::Tab => {
+                                    if app.settings.insert_spaces {
+                                        let spaces = " ".repeat(tab_size);
+                                        app.editor_buf.insert_str(app.editor_cursor, &spaces);
+                                        app.editor_cursor += spaces.len();
+                                    } else {
+                                        app.editor_buf.insert(app.editor_cursor, '\t');
+                                        app.editor_cursor += 1;
+                                    }
+                                }
+                                KeyCode::Backspace => {
+                                    if app.editor_cursor > 0 {
+                                        let prev =
+                                            prev_char_boundary(&app.editor_buf, app.editor_cursor);
+                                        app.editor_buf.drain(prev..app.editor_cursor);
+                                        app.editor_cursor = prev;
+                                    }
+                                }
+                                KeyCode::Delete => {
+                                    if app.editor_cursor < app.editor_buf.len() {
+                                        let next =
+                                            next_char_boundary(&app.editor_buf, app.editor_cursor);
+                                        app.editor_buf.drain(app.editor_cursor..next);
+                                    }
+                                }
+                                _ => {
+                                    moved_or_edited = false;
+                                }
+                            }
+                            if moved_or_edited {
+                                ensure_editor_cursor_visible(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    &mut app.editor_scroll,
+                                    editor_inner_area,
+                                    tab_size,
+                                );
                             }
                         }
-                    } else {
-                        let tab_size = app.settings.tab_size;
-                        let mut moved_or_edited = true;
+                        continue;
+                    }
+
+                    // 2. If the commit popup is open
+                    if app.commit_popup {
                         match key.code {
+                            KeyCode::Enter => {
+                                app.commit_popup = false;
+                                if !app.commit_msg.trim().is_empty() {
+                                    app.git_commit_all();
+                                }
+                            }
                             KeyCode::Esc => {
-                                app.editing_file = None;
-                                app.status_msg = "Edit canceled".into();
-                                moved_or_edited = false;
+                                app.commit_popup = false;
+                                app.commit_msg.clear();
                             }
-                            KeyCode::Left => {
-                                app.editor_cursor =
-                                    prev_char_boundary(&app.editor_buf, app.editor_cursor);
+                            KeyCode::Char(c) => app.commit_msg.push(c),
+                            KeyCode::Backspace => {
+                                app.commit_msg.pop();
                             }
-                            KeyCode::Right => {
-                                app.editor_cursor =
-                                    next_char_boundary(&app.editor_buf, app.editor_cursor);
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // 3. If the command palette is open
+                    if app.palette_open {
+                        let is_palette_toggle = (key.modifiers.contains(KeyModifiers::CONTROL)
+                            || key.modifiers.contains(KeyModifiers::SUPER))
+                            && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'));
+                        if is_palette_toggle || key.code == KeyCode::Esc {
+                            app.palette_open = false;
+                            app.palette_query.clear();
+                            app.palette_selected = 0;
+                            continue;
+                        }
+
+                        let matches = filtered_palette_items(&app.palette_query);
+                        match key.code {
+                            KeyCode::Down => {
+                                if !matches.is_empty() {
+                                    app.palette_selected =
+                                        (app.palette_selected + 1).min(matches.len() - 1);
+                                }
                             }
                             KeyCode::Up => {
-                                let (row, col) = line_col_from_offset(
-                                    &app.editor_buf,
-                                    app.editor_cursor,
-                                    tab_size,
-                                );
-                                app.editor_cursor = offset_from_line_col(
-                                    &app.editor_buf,
-                                    row.saturating_sub(1),
-                                    col,
-                                    tab_size,
-                                );
-                            }
-                            KeyCode::Down => {
-                                let (row, col) = line_col_from_offset(
-                                    &app.editor_buf,
-                                    app.editor_cursor,
-                                    tab_size,
-                                );
-                                app.editor_cursor = offset_from_line_col(
-                                    &app.editor_buf,
-                                    row + 1,
-                                    col,
-                                    tab_size,
-                                );
-                            }
-                            KeyCode::Home => {
-                                let (row, _) = line_col_from_offset(
-                                    &app.editor_buf,
-                                    app.editor_cursor,
-                                    tab_size,
-                                );
-                                app.editor_cursor =
-                                    offset_from_line_col(&app.editor_buf, row, 0, tab_size);
-                            }
-                            KeyCode::End => {
-                                let (row, _) = line_col_from_offset(
-                                    &app.editor_buf,
-                                    app.editor_cursor,
-                                    tab_size,
-                                );
-                                app.editor_cursor = offset_from_line_col(
-                                    &app.editor_buf,
-                                    row,
-                                    usize::MAX,
-                                    tab_size,
-                                );
-                            }
-                            KeyCode::PageUp => {
-                                let (row, col) = line_col_from_offset(
-                                    &app.editor_buf,
-                                    app.editor_cursor,
-                                    tab_size,
-                                );
-                                let step = editor_inner_area.height.saturating_sub(1).max(1) as usize;
-                                app.editor_cursor = offset_from_line_col(
-                                    &app.editor_buf,
-                                    row.saturating_sub(step),
-                                    col,
-                                    tab_size,
-                                );
-                            }
-                            KeyCode::PageDown => {
-                                let (row, col) = line_col_from_offset(
-                                    &app.editor_buf,
-                                    app.editor_cursor,
-                                    tab_size,
-                                );
-                                let step = editor_inner_area.height.saturating_sub(1).max(1) as usize;
-                                app.editor_cursor = offset_from_line_col(
-                                    &app.editor_buf,
-                                    row + step,
-                                    col,
-                                    tab_size,
-                                );
-                            }
-                            KeyCode::Char(c) => {
-                                app.editor_buf.insert(app.editor_cursor, c);
-                                app.editor_cursor += c.len_utf8();
+                                app.palette_selected = app.palette_selected.saturating_sub(1);
                             }
                             KeyCode::Enter => {
-                                app.editor_buf.insert(app.editor_cursor, '\n');
-                                app.editor_cursor += 1;
-                            }
-                            KeyCode::Tab => {
-                                if app.settings.insert_spaces {
-                                    let spaces = " ".repeat(tab_size);
-                                    app.editor_buf.insert_str(app.editor_cursor, &spaces);
-                                    app.editor_cursor += spaces.len();
-                                } else {
-                                    app.editor_buf.insert(app.editor_cursor, '\t');
-                                    app.editor_cursor += 1;
+                                if let Some(item) = matches
+                                    .get(app.palette_selected.min(matches.len().saturating_sub(1)))
+                                {
+                                    let action = item.action;
+                                    app.palette_open = false;
+                                    app.palette_query.clear();
+                                    app.palette_selected = 0;
+                                    app.execute_palette_action(action);
                                 }
                             }
                             KeyCode::Backspace => {
-                                if app.editor_cursor > 0 {
-                                    let prev =
-                                        prev_char_boundary(&app.editor_buf, app.editor_cursor);
-                                    app.editor_buf.drain(prev..app.editor_cursor);
-                                    app.editor_cursor = prev;
-                                }
+                                app.palette_query.pop();
+                                app.palette_selected = 0;
                             }
-                            KeyCode::Delete => {
-                                if app.editor_cursor < app.editor_buf.len() {
-                                    let next =
-                                        next_char_boundary(&app.editor_buf, app.editor_cursor);
-                                    app.editor_buf.drain(app.editor_cursor..next);
-                                }
+                            KeyCode::Char(c)
+                                if !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                                ) =>
+                            {
+                                app.palette_query.push(c);
+                                app.palette_selected = 0;
                             }
-                            _ => {
-                                moved_or_edited = false;
-                            }
+                            _ => {}
                         }
-                        if moved_or_edited {
-                            ensure_editor_cursor_visible(
-                                &app.editor_buf,
-                                app.editor_cursor,
-                                &mut app.editor_scroll,
-                                editor_inner_area,
-                                tab_size,
-                            );
+                        if app.should_quit {
+                            break;
                         }
+                        continue;
                     }
-                    continue;
-                }
 
-                // 2. If the commit popup is open
-                if app.commit_popup {
-                    match key.code {
-                        KeyCode::Enter => {
-                            app.commit_popup = false;
-                            if !app.commit_msg.trim().is_empty() {
-                                app.git_commit_all();
-                            }
-                        }
-                        KeyCode::Esc => {
-                            app.commit_popup = false;
-                            app.commit_msg.clear();
-                        }
-                        KeyCode::Char(c) => app.commit_msg.push(c),
-                        KeyCode::Backspace => {
-                            app.commit_msg.pop();
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                // 3. If the command palette is open
-                if app.palette_open {
-                    let is_palette_toggle = (key.modifiers.contains(KeyModifiers::CONTROL)
-                        || key.modifiers.contains(KeyModifiers::SUPER))
-                        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'));
-                    if is_palette_toggle || key.code == KeyCode::Esc {
-                        app.palette_open = false;
+                    // 4. Global shortcuts
+                    let has_cmd_or_ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER);
+                    if has_cmd_or_ctrl
+                        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
+                    {
+                        app.palette_open = true;
                         app.palette_query.clear();
                         app.palette_selected = 0;
                         continue;
                     }
-
-                    let matches = filtered_palette_items(&app.palette_query);
-                    match key.code {
-                        KeyCode::Down => {
-                            if !matches.is_empty() {
-                                app.palette_selected =
-                                    (app.palette_selected + 1).min(matches.len() - 1);
-                            }
-                        }
-                        KeyCode::Up => {
-                            app.palette_selected = app.palette_selected.saturating_sub(1);
-                        }
-                        KeyCode::Enter => {
-                            if let Some(item) = matches
-                                .get(app.palette_selected.min(matches.len().saturating_sub(1)))
-                            {
-                                let action = item.action;
-                                app.palette_open = false;
-                                app.palette_query.clear();
-                                app.palette_selected = 0;
-                                app.execute_palette_action(action);
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            app.palette_query.pop();
-                            app.palette_selected = 0;
-                        }
-                        KeyCode::Char(c)
-                            if !key.modifiers.intersects(
-                                KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
-                            ) =>
-                        {
-                            app.palette_query.push(c);
-                            app.palette_selected = 0;
-                        }
-                        _ => {}
-                    }
-                    if app.should_quit {
-                        break;
-                    }
-                    continue;
-                }
-
-                // 4. Global shortcuts
-                let has_cmd_or_ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
-                    || key.modifiers.contains(KeyModifiers::SUPER);
-                if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
-                    app.palette_open = true;
-                    app.palette_query.clear();
-                    app.palette_selected = 0;
-                    continue;
-                }
-                if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J')) {
-                    app.focus_prev();
-                    continue;
-                }
-                if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
-                    app.focus_next();
-                    continue;
-                }
-                if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
-                    break;
-                }
-                match key.code {
-                    KeyCode::F(2) => {
-                        app.commit_popup = true;
-                        continue;
-                    }
-                    KeyCode::F(3) => {
-                        app.run_git_cmd(&["push"]);
-                        continue;
-                    }
-                    KeyCode::F(4) => {
-                        app.run_git_cmd(&["pull"]);
-                        continue;
-                    }
-                    KeyCode::F(5) => {
+                    if has_cmd_or_ctrl
+                        && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J'))
+                    {
                         app.focus_prev();
                         continue;
                     }
-                    KeyCode::F(6) => {
+                    if has_cmd_or_ctrl
+                        && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
+                    {
                         app.focus_next();
                         continue;
                     }
-                    KeyCode::F(7) => {
-                        app.toggle_mouse();
-                        continue;
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('q')
+                    {
+                        break;
                     }
-                    _ => {}
-                }
+                    match key.code {
+                        KeyCode::F(2) => {
+                            app.commit_popup = true;
+                            continue;
+                        }
+                        KeyCode::F(3) => {
+                            app.run_git_cmd(&["push"]);
+                            continue;
+                        }
+                        KeyCode::F(4) => {
+                            app.run_git_cmd(&["pull"]);
+                            continue;
+                        }
+                        KeyCode::F(5) => {
+                            app.focus_prev();
+                            continue;
+                        }
+                        KeyCode::F(6) => {
+                            app.focus_next();
+                            continue;
+                        }
+                        KeyCode::F(7) => {
+                            app.toggle_mouse();
+                            continue;
+                        }
+                        _ => {}
+                    }
 
-                // 4. Controls for the active panel
-                match app.focus {
-                    Focus::Files => match key.code {
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            app.select_file(app.selected_file + 1);
+                    // 4. Controls for the active panel
+                    match app.focus {
+                        Focus::Files => match key.code {
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                app.select_file(app.selected_file + 1);
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                app.select_file(app.selected_file.saturating_sub(1));
+                            }
+                            KeyCode::Enter => app.open_selected_file(),
+                            KeyCode::Char('r') => app.refresh_git(),
+                            _ => {}
+                        },
+                        Focus::Diff => match key.code {
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                app.diff_scroll = app.diff_scroll.saturating_add(1)
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                app.diff_scroll = app.diff_scroll.saturating_sub(1)
+                            }
+                            KeyCode::Char('r') => app.refresh_git(),
+                            _ => {}
+                        },
+                        Focus::Term => {
+                            if key.modifiers.contains(KeyModifiers::CONTROL)
+                                && key.code == KeyCode::Char('c')
+                            {
+                                let _ = write!(writer, "\x03");
+                            } else {
+                                match key.code {
+                                    KeyCode::Char(c) => {
+                                        let _ = write!(writer, "{c}");
+                                    }
+                                    KeyCode::Enter => {
+                                        let _ = write!(writer, "\r");
+                                    }
+                                    KeyCode::Tab => {
+                                        let _ = write!(writer, "\t");
+                                    }
+                                    KeyCode::Backspace => {
+                                        let _ = write!(writer, "\x7f");
+                                    }
+                                    KeyCode::Up => {
+                                        let _ = write!(writer, "\x1b[A");
+                                    }
+                                    KeyCode::Down => {
+                                        let _ = write!(writer, "\x1b[B");
+                                    }
+                                    KeyCode::Right => {
+                                        let _ = write!(writer, "\x1b[C");
+                                    }
+                                    KeyCode::Left => {
+                                        let _ = write!(writer, "\x1b[D");
+                                    }
+                                    KeyCode::Home => {
+                                        let _ = write!(writer, "\x1b[H");
+                                    }
+                                    KeyCode::End => {
+                                        let _ = write!(writer, "\x1b[F");
+                                    }
+                                    KeyCode::Delete => {
+                                        let _ = write!(writer, "\x1b[3~");
+                                    }
+                                    KeyCode::Esc => {
+                                        let _ = write!(writer, "\x1b");
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            app.select_file(app.selected_file.saturating_sub(1));
-                        }
-                        KeyCode::Enter => app.open_selected_file(),
-                        KeyCode::Char('r') => app.refresh_git(),
-                        _ => {}
-                    },
-                    Focus::Diff => match key.code {
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            app.diff_scroll = app.diff_scroll.saturating_add(1)
-                        }
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            app.diff_scroll = app.diff_scroll.saturating_sub(1)
-                        }
-                        KeyCode::Char('r') => app.refresh_git(),
-                        _ => {}
-                    },
-                    Focus::Term => {
-                        if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && key.code == KeyCode::Char('c')
-                        {
-                            let _ = write!(writer, "\x03");
-                        } else {
-                            match key.code {
-                                KeyCode::Char(c) => {
-                                    let _ = write!(writer, "{c}");
-                                }
-                                KeyCode::Enter => {
-                                    let _ = write!(writer, "\r");
-                                }
-                                KeyCode::Tab => {
-                                    let _ = write!(writer, "\t");
-                                }
-                                KeyCode::Backspace => {
-                                    let _ = write!(writer, "\x7f");
-                                }
-                                KeyCode::Up => {
-                                    let _ = write!(writer, "\x1b[A");
-                                }
-                                KeyCode::Down => {
-                                    let _ = write!(writer, "\x1b[B");
-                                }
-                                KeyCode::Right => {
-                                    let _ = write!(writer, "\x1b[C");
-                                }
-                                KeyCode::Left => {
-                                    let _ = write!(writer, "\x1b[D");
-                                }
-                                KeyCode::Home => {
-                                    let _ = write!(writer, "\x1b[H");
-                                }
-                                KeyCode::End => {
-                                    let _ = write!(writer, "\x1b[F");
-                                }
-                                KeyCode::Delete => {
-                                    let _ = write!(writer, "\x1b[3~");
-                                }
-                                KeyCode::Esc => {
-                                    let _ = write!(writer, "\x1b");
-                                }
-                                _ => {}
+                        Focus::History => {
+                            if key.code == KeyCode::Char('r') {
+                                app.refresh_git();
                             }
                         }
                     }
-                    Focus::History => {
-                        if key.code == KeyCode::Char('r') {
-                            app.refresh_git();
-                        }
-                    }
-                }
                 }
                 _ => {}
             }
