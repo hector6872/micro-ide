@@ -236,6 +236,25 @@ impl Default for Theme {
 }
 
 impl Theme {
+    fn default_json() -> &'static str {
+        r#"{
+  "bg_color": "reset",
+  "fg_color": "reset",
+  "accent_color": "yellow",
+  "palette_color": "cyan",
+  "palette_select_bg": "darkgray",
+  "palette_select_fg": "white",
+  "divider_color": "darkgray",
+  "status_color": "gray",
+  "muted_color": "darkgray",
+  "stop_color": "red",
+  "diff_add_color": "green",
+  "diff_del_color": "red",
+  "diff_hunk_color": "cyan"
+}
+"#
+    }
+
     fn from_json_str(raw: &str) -> Result<Self, String> {
         let mut t = Self::default();
         let trimmed = raw.trim();
@@ -337,7 +356,7 @@ impl Default for Settings {
 impl Settings {
     fn default_json() -> &'static str {
         r#"{
-  "theme": "",
+  "theme": "themes/default.json",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
   "files_height_percent": 45,
@@ -744,6 +763,14 @@ fn ensure_settings_file(path: &Path) {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::write(path, Settings::default_json());
+    }
+    if let Some(parent) = path.parent() {
+        let themes_dir = parent.join("themes");
+        let default_theme_path = themes_dir.join("default.json");
+        if !default_theme_path.exists() {
+            let _ = fs::create_dir_all(&themes_dir);
+            let _ = fs::write(&default_theme_path, Theme::default_json());
+        }
     }
 }
 
@@ -2822,8 +2849,11 @@ mod tests {
     fn settings_default_json_parses_cleanly_and_rejects_invalid_inputs() {
         let parsed = Settings::from_json_str(Settings::default_json()).unwrap();
         let defaults = Settings::default();
-        assert_eq!(parsed.theme_path, defaults.theme_path);
+        assert_eq!(parsed.theme_path.as_deref(), Some("themes/default.json"));
         assert_eq!(parsed.theme, defaults.theme);
+
+        let parsed_theme = Theme::from_json_str(Theme::default_json()).unwrap();
+        assert_eq!(parsed_theme, Theme::default());
         assert_eq!(parsed.top_height_percent, defaults.top_height_percent);
         assert_eq!(parsed.sidebar_width_percent, defaults.sidebar_width_percent);
         assert_eq!(parsed.files_height_percent, defaults.files_height_percent);

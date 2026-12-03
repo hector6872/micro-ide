@@ -1,0 +1,15 @@
+{
+  "bg_color": "reset",
+  "fg_color": "reset",
+  "accent_color": "yellow",
+  "palette_color": "cyan",
+  "palette_select_bg": "darkgray",
+  "palette_select_fg": "white",
+  "divider_color": "darkgray",
+  "status_color": "gray",
+  "muted_color": "darkgray",
+  "stop_color": "red",
+  "diff_add_color": "green",
+  "diff_del_color": "red",
+  "diff_hunk_color": "cyan"
+}
