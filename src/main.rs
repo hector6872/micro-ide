@@ -1503,7 +1503,7 @@ fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
 
 struct PtySession {
     master: Box<dyn portable_pty::MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     parser: Arc<Mutex<Parser>>,
     reader_done: Arc<AtomicBool>,
@@ -1545,7 +1545,8 @@ impl PtySession {
         drop(slave);
 
         let mut reader = master.try_clone_reader()?;
-        let writer = master.take_writer()?;
+        let writer = Arc::new(Mutex::new(master.take_writer()?));
+        let writer_clone = Arc::clone(&writer);
         let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 0)));
         let parser_clone = Arc::clone(&parser);
         let reader_done = Arc::new(AtomicBool::new(false));
@@ -1553,11 +1554,34 @@ impl PtySession {
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
+            let mut dsr_state: u8 = 0;
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
+                let mut dsr_requests = 0usize;
+                for &b in &buf[..n] {
+                    dsr_state = match (dsr_state, b) {
+                        (_, 0x1b) => 1,
+                        (1, b'[') => 2,
+                        (2, b'6') => 3,
+                        (3, b'n') => {
+                            dsr_requests += 1;
+                            0
+                        }
+                        _ => 0,
+                    };
+                }
                 parser_clone.lock().unwrap().process(&buf[..n]);
+                if dsr_requests > 0 {
+                    let (row, col) = parser_clone.lock().unwrap().screen().cursor_position();
+                    if let Ok(mut w) = writer_clone.lock() {
+                        for _ in 0..dsr_requests {
+                            let _ = write!(w, "\x1b[{};{}R", row + 1, col + 1);
+                        }
+                        let _ = w.flush();
+                    }
+                }
             }
             reader_done_clone.store(true, Ordering::Release);
         });
@@ -1623,7 +1647,9 @@ impl PtySession {
     }
 
     fn write_key(&mut self, key: &crossterm::event::KeyEvent) {
-        write_key_to_writer(&mut *self.writer, key);
+        if let Ok(mut w) = self.writer.lock() {
+            write_key_to_writer(&mut **w, key);
+        }
     }
 }
 
