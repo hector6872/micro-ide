@@ -1,0 +1,2036 @@
+use crossterm::{
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEventKind,
+    },
+    execute,
+};
+use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, StatusOptions};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+use ratatui::{
+    layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph},
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use tui_term::widget::PseudoTerminal;
+use vt100::Parser;
+
+fn default_shell() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
+    }
+}
+
+fn shell_display_name(shell_path: &str) -> String {
+    Path::new(shell_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(shell_path)
+        .to_string()
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Focus {
+    Files,
+    History,
+    Diff,
+    Term,
+}
+
+#[derive(Clone, Copy)]
+enum PaletteAction {
+    CommitAll,
+    GitPush,
+    GitPull,
+    GitRefresh,
+    EditSelected,
+    FocusFiles,
+    FocusHistory,
+    FocusDiff,
+    FocusTerm,
+    ToggleMouse,
+    EditSettings,
+    ReloadSettings,
+    Quit,
+}
+
+struct PaletteItem {
+    label: &'static str,
+    shortcut: &'static str,
+    action: PaletteAction,
+}
+
+const MOD_KEY: &str = "Ctrl";
+const PANEL_SHORTCUT: &str = "Ctrl+J/K, F5/F6";
+
+const PALETTE_ITEMS: &[PaletteItem] = &[
+    PaletteItem {
+        label: "Git: Commit All",
+        shortcut: "F2",
+        action: PaletteAction::CommitAll,
+    },
+    PaletteItem {
+        label: "Git: Push",
+        shortcut: "F3",
+        action: PaletteAction::GitPush,
+    },
+    PaletteItem {
+        label: "Git: Pull",
+        shortcut: "F4",
+        action: PaletteAction::GitPull,
+    },
+    PaletteItem {
+        label: "Git: Refresh",
+        shortcut: "r",
+        action: PaletteAction::GitRefresh,
+    },
+    PaletteItem {
+        label: "File: Edit Selected",
+        shortcut: "Enter",
+        action: PaletteAction::EditSelected,
+    },
+    PaletteItem {
+        label: "View: Focus Files",
+        shortcut: PANEL_SHORTCUT,
+        action: PaletteAction::FocusFiles,
+    },
+    PaletteItem {
+        label: "View: Focus History",
+        shortcut: PANEL_SHORTCUT,
+        action: PaletteAction::FocusHistory,
+    },
+    PaletteItem {
+        label: "View: Focus Diff",
+        shortcut: PANEL_SHORTCUT,
+        action: PaletteAction::FocusDiff,
+    },
+    PaletteItem {
+        label: "View: Focus Terminal",
+        shortcut: PANEL_SHORTCUT,
+        action: PaletteAction::FocusTerm,
+    },
+    PaletteItem {
+        label: "View: Toggle Mouse Capture",
+        shortcut: "F7",
+        action: PaletteAction::ToggleMouse,
+    },
+    PaletteItem {
+        label: "Settings: Edit (settings.json)",
+        shortcut: "",
+        action: PaletteAction::EditSettings,
+    },
+    PaletteItem {
+        label: "Settings: Reload",
+        shortcut: "",
+        action: PaletteAction::ReloadSettings,
+    },
+    PaletteItem {
+        label: "App: Quit",
+        shortcut: "Ctrl+Q",
+        action: PaletteAction::Quit,
+    },
+];
+
+fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return PALETTE_ITEMS.iter().collect();
+    }
+    PALETTE_ITEMS
+        .iter()
+        .filter(|item| item.label.to_lowercase().contains(&q))
+        .collect()
+}
+
+#[derive(Clone)]
+struct Settings {
+    accent_color: Color,
+    palette_color: Color,
+    divider_color: Color,
+    status_color: Color,
+    diff_add_color: Color,
+    diff_del_color: Color,
+    diff_hunk_color: Color,
+    top_height_percent: u16,
+    sidebar_width_percent: u16,
+    files_height_percent: u16,
+    tab_size: usize,
+    insert_spaces: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            accent_color: Color::Yellow,
+            palette_color: Color::Cyan,
+            divider_color: Color::DarkGray,
+            status_color: Color::Gray,
+            diff_add_color: Color::Green,
+            diff_del_color: Color::Red,
+            diff_hunk_color: Color::Cyan,
+            top_height_percent: 65,
+            sidebar_width_percent: 32,
+            files_height_percent: 45,
+            tab_size: 2,
+            insert_spaces: true,
+        }
+    }
+}
+
+impl Settings {
+    fn default_json() -> &'static str {
+        r#"{
+  "accent_color": "yellow",
+  "palette_color": "cyan",
+  "divider_color": "darkgray",
+  "status_color": "gray",
+  "diff_add_color": "green",
+  "diff_del_color": "red",
+  "diff_hunk_color": "cyan",
+  "top_height_percent": 65,
+  "sidebar_width_percent": 32,
+  "files_height_percent": 45,
+  "tab_size": 2,
+  "insert_spaces": true
+}
+"#
+    }
+
+    fn from_json_str(raw: &str) -> Result<Self, String> {
+        let mut s = Self::default();
+        let trimmed = raw.trim();
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or_else(|| "Expected JSON object".to_string())?;
+
+        for line in inner.split(',') {
+            let entry = line.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = entry
+                .split_once(':')
+                .ok_or_else(|| format!("Invalid entry: {entry}"))?;
+            let key = unquote_json(k_raw.trim())?;
+            let val = v_raw.trim();
+
+            match key {
+                "accent_color" => s.accent_color = parse_color(unquote_json(val)?)?,
+                "palette_color" => s.palette_color = parse_color(unquote_json(val)?)?,
+                "divider_color" => s.divider_color = parse_color(unquote_json(val)?)?,
+                "status_color" => s.status_color = parse_color(unquote_json(val)?)?,
+                "diff_add_color" => s.diff_add_color = parse_color(unquote_json(val)?)?,
+                "diff_del_color" => s.diff_del_color = parse_color(unquote_json(val)?)?,
+                "diff_hunk_color" => s.diff_hunk_color = parse_color(unquote_json(val)?)?,
+                "top_height_percent" => {
+                    s.top_height_percent = parse_percent(val, "top_height_percent")?;
+                }
+                "sidebar_width_percent" => {
+                    s.sidebar_width_percent = parse_percent(val, "sidebar_width_percent")?;
+                }
+                "files_height_percent" => {
+                    s.files_height_percent = parse_percent(val, "files_height_percent")?;
+                }
+                "tab_size" => {
+                    let n: usize = val
+                        .parse()
+                        .map_err(|_| format!("Invalid number for tab_size: {val}"))?;
+                    s.tab_size = n.clamp(1, 16);
+                }
+                "insert_spaces" => {
+                    s.insert_spaces = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
+                    };
+                }
+                _ => {}
+            }
+        }
+        Ok(s)
+    }
+}
+
+fn unquote_json(s: &str) -> Result<&str, String> {
+    s.strip_prefix('"')
+        .and_then(|v| v.strip_suffix('"'))
+        .ok_or_else(|| format!("Expected quoted string: {s}"))
+}
+
+fn parse_percent(val: &str, name: &str) -> Result<u16, String> {
+    let n: u16 = val
+        .parse()
+        .map_err(|_| format!("Invalid number for {name}: {val}"))?;
+    Ok(n.clamp(20, 80))
+}
+
+fn parse_color(spec: &str) -> Result<Color, String> {
+    let s = spec.trim().to_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            return Ok(Color::Rgb(r, g, b));
+        }
+        return Err(format!("Expected #RRGGBB hex color: {spec}"));
+    }
+    if let Ok(idx) = s.parse::<u8>() {
+        return Ok(Color::Indexed(idx));
+    }
+    match s.as_str() {
+        "black" => Ok(Color::Black),
+        "red" => Ok(Color::Red),
+        "green" => Ok(Color::Green),
+        "yellow" => Ok(Color::Yellow),
+        "blue" => Ok(Color::Blue),
+        "magenta" => Ok(Color::Magenta),
+        "cyan" => Ok(Color::Cyan),
+        "gray" | "grey" => Ok(Color::Gray),
+        "darkgray" | "darkgrey" | "dark_gray" => Ok(Color::DarkGray),
+        "lightred" | "light_red" => Ok(Color::LightRed),
+        "lightgreen" | "light_green" => Ok(Color::LightGreen),
+        "lightyellow" | "light_yellow" => Ok(Color::LightYellow),
+        "lightblue" | "light_blue" => Ok(Color::LightBlue),
+        "lightmagenta" | "light_magenta" => Ok(Color::LightMagenta),
+        "lightcyan" | "light_cyan" => Ok(Color::LightCyan),
+        "white" => Ok(Color::White),
+        "reset" | "default" => Ok(Color::Reset),
+        _ => Err(format!("Unknown color: {spec}")),
+    }
+}
+
+fn settings_file_path() -> PathBuf {
+    let local = PathBuf::from(".micro-ide/settings.json");
+    if local.exists() {
+        return local;
+    }
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return PathBuf::from(appdata)
+            .join("micro-ide")
+            .join("settings.json");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("micro-ide")
+            .join("settings.json");
+    }
+    local
+}
+
+fn ensure_settings_file(path: &Path) {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, Settings::default_json());
+    }
+}
+
+struct App {
+    files: Vec<String>,
+    selected_file: usize,
+    diff_lines: Vec<Line<'static>>,
+    history: Vec<String>,
+    focus: Focus,
+    status_msg: String,
+    commit_popup: bool,
+    commit_msg: String,
+    editing_file: Option<String>,
+    editor_buf: String,
+    editor_cursor: usize,
+    editor_scroll: (u16, u16),
+    diff_scroll: u16,
+    palette_open: bool,
+    palette_query: String,
+    palette_selected: usize,
+    mouse_enabled: bool,
+    should_quit: bool,
+    settings: Settings,
+    settings_path: PathBuf,
+}
+
+impl App {
+    fn new() -> Self {
+        let settings_path = settings_file_path();
+        ensure_settings_file(&settings_path);
+        let (settings, init_status) = match fs::read_to_string(&settings_path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| Settings::from_json_str(&raw))
+        {
+            Ok(s) => (
+                s,
+                format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse on/off"),
+            ),
+            Err(e) => (
+                Settings::default(),
+                format!("Settings error (using defaults): {e}"),
+            ),
+        };
+
+        let mut app = Self {
+            files: Vec::new(),
+            selected_file: 0,
+            diff_lines: Vec::new(),
+            history: Vec::new(),
+            focus: Focus::Files,
+            status_msg: init_status,
+            commit_popup: false,
+            commit_msg: String::new(),
+            editing_file: None,
+            editor_buf: String::new(),
+            editor_cursor: 0,
+            editor_scroll: (0, 0),
+            diff_scroll: 0,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            mouse_enabled: true,
+            should_quit: false,
+            settings,
+            settings_path,
+        };
+        app.refresh_git();
+        app
+    }
+
+    fn reload_settings(&mut self) {
+        self.settings_path = settings_file_path();
+        ensure_settings_file(&self.settings_path);
+        match fs::read_to_string(&self.settings_path)
+            .map_err(|e| e.to_string())
+            .and_then(|raw| Settings::from_json_str(&raw))
+        {
+            Ok(s) => {
+                self.settings = s;
+                self.update_diff_for_selected(false);
+                self.status_msg = format!("Settings reloaded ({})", self.settings_path.display());
+            }
+            Err(e) => {
+                self.status_msg = format!("Settings error: {e}");
+            }
+        }
+    }
+
+    fn open_editor(&mut self, path: String, content: String) {
+        self.editor_buf = content.replace("\r\n", "\n");
+        self.editor_cursor = 0;
+        self.editor_scroll = (0, 0);
+        self.editing_file = Some(path);
+    }
+
+    fn open_settings_editor(&mut self) {
+        self.settings_path = settings_file_path();
+        ensure_settings_file(&self.settings_path);
+        let path_str = self.settings_path.to_string_lossy().to_string();
+        let content = fs::read_to_string(&self.settings_path)
+            .unwrap_or_else(|_| Settings::default_json().to_string());
+        self.open_editor(path_str, content);
+    }
+
+    fn toggle_mouse(&mut self) {
+        self.mouse_enabled = !self.mouse_enabled;
+        if self.mouse_enabled {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+            self.status_msg = "Mouse capture: ON (F7 to disable for text selection)".into();
+        } else {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            self.status_msg =
+                "Mouse capture: OFF (native text selection enabled, F7 to re-enable)".into();
+        }
+    }
+
+    fn execute_palette_action(&mut self, action: PaletteAction) {
+        match action {
+            PaletteAction::CommitAll => self.commit_popup = true,
+            PaletteAction::GitPush => self.run_git_cmd(&["push"]),
+            PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
+            PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::EditSelected => self.open_selected_file(),
+            PaletteAction::FocusFiles => self.focus = Focus::Files,
+            PaletteAction::FocusHistory => self.focus = Focus::History,
+            PaletteAction::FocusDiff => self.focus = Focus::Diff,
+            PaletteAction::FocusTerm => self.focus = Focus::Term,
+            PaletteAction::ToggleMouse => self.toggle_mouse(),
+            PaletteAction::EditSettings => self.open_settings_editor(),
+            PaletteAction::ReloadSettings => self.reload_settings(),
+            PaletteAction::Quit => self.should_quit = true,
+        }
+    }
+
+    fn open_selected_file(&mut self) {
+        let Some(path) = self.files.get(self.selected_file).cloned() else {
+            self.status_msg = "No modified file selected".into();
+            return;
+        };
+        if path.ends_with('/') || Path::new(&path).is_dir() {
+            self.status_msg = format!("Cannot edit directory: {path}");
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(content) => self.open_editor(path, content),
+            Err(err) => {
+                self.status_msg = format!("Cannot open {path}: {err}");
+            }
+        }
+    }
+
+    fn focus_prev(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files => Focus::Term,
+            Focus::History => Focus::Files,
+            Focus::Diff => Focus::History,
+            Focus::Term => Focus::Diff,
+        };
+    }
+
+    fn focus_next(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files => Focus::History,
+            Focus::History => Focus::Diff,
+            Focus::Diff => Focus::Term,
+            Focus::Term => Focus::Files,
+        };
+    }
+
+    fn refresh_git(&mut self) {
+        self.refresh_git_with_scroll(true);
+    }
+
+    fn refresh_git_auto(&mut self) {
+        self.refresh_git_with_scroll(false);
+    }
+
+    fn refresh_git_with_scroll(&mut self, reset_scroll: bool) {
+        self.files = get_modified_files();
+        if self.selected_file >= self.files.len() {
+            self.selected_file = self.files.len().saturating_sub(1);
+        }
+        self.history = get_git_history();
+        self.update_diff_for_selected(reset_scroll);
+    }
+
+    fn select_file(&mut self, idx: usize) {
+        if self.files.is_empty() {
+            self.selected_file = 0;
+            return;
+        }
+        let clamped = idx.min(self.files.len() - 1);
+        if clamped != self.selected_file {
+            self.selected_file = clamped;
+            self.update_diff_for_selected(true);
+        }
+    }
+
+    fn update_diff_for_selected(&mut self, reset_scroll: bool) {
+        let selected = self.files.get(self.selected_file).map(String::as_str);
+        self.diff_lines = get_git_diff(&self.settings, selected);
+        if reset_scroll {
+            self.diff_scroll = 0;
+        } else {
+            let max_scroll =
+                u16::try_from(self.diff_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+            self.diff_scroll = self.diff_scroll.min(max_scroll);
+        }
+    }
+
+    fn git_commit_all(&mut self) {
+        let res = (|| -> Result<String, git2::Error> {
+            let repo = Repository::open(".")?;
+            let mut index = repo.index()?;
+            index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
+            index.write()?;
+            let tree_id = index.write_tree()?;
+            let tree = repo.find_tree(tree_id)?;
+            let sig = repo.signature()?;
+            let parent = repo.head()?.peel_to_commit()?;
+            let oid = repo.commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                &self.commit_msg,
+                &tree,
+                &[&parent],
+            )?;
+            Ok(oid.to_string()[..7].to_string())
+        })();
+
+        match res {
+            Ok(hash) => {
+                self.status_msg = format!("Commit {hash} created");
+                self.commit_msg.clear();
+                self.refresh_git();
+            }
+            Err(e) => self.status_msg = format!("Commit error: {}", e.message()),
+        }
+    }
+
+    fn run_git_cmd(&mut self, args: &[&str]) {
+        self.status_msg = format!("Running git {}...", args.join(" "));
+        match Command::new("git").args(args).output() {
+            Ok(out) if out.status.success() => {
+                self.status_msg = format!("git {} OK", args.join(" "));
+                self.refresh_git();
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr);
+                self.status_msg = format!("Error: {}", err.lines().next().unwrap_or("failed"));
+            }
+            Err(e) => self.status_msg = format!("Error: {e}"),
+        }
+    }
+}
+
+fn get_modified_files() -> Vec<String> {
+    let Ok(repo) = Repository::open(".") else {
+        return vec![];
+    };
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
+        return vec![];
+    };
+    statuses
+        .iter()
+        .filter_map(|entry| entry.path().map(String::from))
+        .filter(|path| !path.ends_with('/') && !Path::new(path).is_dir())
+        .collect()
+}
+
+fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
+    let Ok(repo) = Repository::open(".") else {
+        return vec![Line::from("Not a Git repository")];
+    };
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true).show_untracked_content(true);
+    if let Some(path) = selected_path {
+        opts.pathspec(path);
+    }
+    let Ok(diff) = repo.diff_index_to_workdir(None, Some(&mut opts)) else {
+        return vec![Line::from("No changes")];
+    };
+    let mut lines = Vec::new();
+    let _ = diff.print(DiffFormat::Patch, |_, _, line| {
+        let text = String::from_utf8_lossy(line.content())
+            .trim_end()
+            .to_string();
+        let color = match line.origin() {
+            '+' => settings.diff_add_color,
+            '-' => settings.diff_del_color,
+            '@' => settings.diff_hunk_color,
+            _ => Color::Reset,
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{}{}", line.origin(), text),
+            Style::default().fg(color),
+        )));
+        true
+    });
+    if lines.is_empty() {
+        if let Some(path) = selected_path {
+            lines.push(Line::from(format!("No diff for {path}")));
+        } else {
+            lines.push(Line::from("Clean working tree"));
+        }
+    }
+    lines
+}
+
+fn get_git_history() -> Vec<String> {
+    let Ok(repo) = Repository::open(".") else {
+        return vec![];
+    };
+    let Ok(mut revwalk) = repo.revwalk() else {
+        return vec![];
+    };
+    let _ = revwalk.push_head();
+    revwalk
+        .take(25)
+        .filter_map(|oid| {
+            let commit = repo.find_commit(oid.ok()?).ok()?;
+            let hash = &commit.id().to_string()[..7];
+            let msg = commit.summary().unwrap_or("");
+            Some(format!("{hash} {msg}"))
+        })
+        .collect()
+}
+
+fn split_panel_with_header(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    title: &str,
+    hint: Option<&str>,
+    active: bool,
+    accent: Color,
+) -> Rect {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Fill(1)])
+        .split(area);
+
+    let mut spans = if active {
+        vec![
+            Span::styled(
+                "▶ ",
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {title} "),
+                Style::default()
+                    .fg(accent)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            ),
+        ]
+    } else {
+        vec![
+            Span::raw("  "),
+            Span::styled(title, Style::default().add_modifier(Modifier::DIM)),
+        ]
+    };
+
+    if let Some(h) = hint {
+        spans.push(Span::styled(
+            format!("  {h}"),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+
+    f.render_widget(Paragraph::new(Line::from(spans)), chunks[0]);
+    chunks[1]
+}
+
+fn dim_background(f: &mut ratatui::Frame) {
+    let area = f.area();
+    let buf = f.buffer_mut();
+    let dim = Style::default().add_modifier(Modifier::DIM);
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut(Position::new(x, y)) {
+                cell.set_style(dim);
+            }
+        }
+    }
+}
+
+fn popup_block<'a>(title: &'a str, hint: Option<&'a str>, accent: Color) -> Block<'a> {
+    let mut spans = vec![
+        Span::styled(
+            "▶ ",
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {title} "),
+            Style::default()
+                .fg(accent)
+                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        ),
+    ];
+    if let Some(h) = hint {
+        spans.push(Span::styled(
+            format!("  {h}"),
+            Style::default().add_modifier(Modifier::DIM),
+        ));
+    }
+    Block::default()
+        .title(Line::from(spans))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(accent))
+        .padding(Padding::new(2, 2, 1, 0))
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
+}
+
+fn line_col_from_offset(buf: &str, offset: usize, tab_size: usize) -> (usize, usize) {
+    let mut clamped = offset.min(buf.len());
+    while clamped > 0 && !buf.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let before = &buf[..clamped];
+    let line = before.matches('\n').count();
+    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let col = before[line_start..]
+        .chars()
+        .map(|c| if c == '\t' { tab_size } else { 1 })
+        .sum();
+    (line, col)
+}
+
+fn offset_from_line_col(
+    buf: &str,
+    target_line: usize,
+    target_col: usize,
+    tab_size: usize,
+) -> usize {
+    let mut offset = 0;
+    let lines: Vec<&str> = buf.split('\n').collect();
+    let line_idx = target_line.min(lines.len().saturating_sub(1));
+    for line in &lines[..line_idx] {
+        offset += line.len() + 1;
+    }
+    let line = lines[line_idx];
+    let mut col = 0;
+    let mut col_bytes = line.len();
+    for (idx, c) in line.char_indices() {
+        let w = if c == '\t' { tab_size } else { 1 };
+        if col + w > target_col {
+            col_bytes = idx;
+            break;
+        }
+        col += w;
+    }
+    offset + col_bytes
+}
+
+fn prev_char_boundary(buf: &str, offset: usize) -> usize {
+    let mut pos = offset.min(buf.len());
+    if pos == 0 {
+        return 0;
+    }
+    pos -= 1;
+    while pos > 0 && !buf.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn next_char_boundary(buf: &str, offset: usize) -> usize {
+    let mut pos = offset.min(buf.len());
+    if pos >= buf.len() {
+        return buf.len();
+    }
+    pos += 1;
+    while pos < buf.len() && !buf.is_char_boundary(pos) {
+        pos += 1;
+    }
+    pos
+}
+
+fn ensure_editor_cursor_visible(
+    buf: &str,
+    cursor: usize,
+    scroll: &mut (u16, u16),
+    viewport: Rect,
+    tab_size: usize,
+) {
+    if viewport.width == 0 || viewport.height == 0 {
+        return;
+    }
+    let (row, col) = line_col_from_offset(buf, cursor, tab_size);
+    let vh = viewport.height as usize;
+    let vw = viewport.width as usize;
+
+    let mut sy = scroll.0 as usize;
+    if row < sy {
+        sy = row;
+    } else if row >= sy + vh {
+        sy = row - vh + 1;
+    }
+
+    let mut sx = scroll.1 as usize;
+    if col < sx {
+        sx = col;
+    } else if col >= sx + vw {
+        sx = col - vw + 1;
+    }
+
+    scroll.0 = sy as u16;
+    scroll.1 = sx as u16;
+}
+
+fn is_relevant_path(path: &Path) -> bool {
+    let mut components = path.components().map(|c| c.as_os_str());
+    let mut in_git = false;
+    let mut after_git: Vec<&std::ffi::OsStr> = Vec::new();
+
+    for comp in &mut components {
+        if in_git {
+            after_git.push(comp);
+        } else if comp == "target" || comp == "node_modules" || comp == ".DS_Store" {
+            return false;
+        } else if comp == ".git" {
+            in_git = true;
+        }
+    }
+
+    if !in_git {
+        return true;
+    }
+
+    matches!(
+        after_git.first().and_then(|s| s.to_str()),
+        Some("index" | "HEAD" | "MERGE_HEAD" | "refs")
+    )
+}
+
+fn is_relevant_git_event(event: &notify::Event) -> bool {
+    if matches!(event.kind, EventKind::Access(_)) {
+        return false;
+    }
+    event.paths.iter().any(|p| is_relevant_path(p))
+}
+
+fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
+    let dirty = Arc::new(AtomicBool::new(false));
+    let dirty_clone = Arc::clone(&dirty);
+
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(event) = res {
+            if is_relevant_git_event(&event) {
+                dirty_clone.store(true, Ordering::Relaxed);
+            }
+        }
+    })
+    .ok()?;
+
+    watcher
+        .watch(Path::new("."), RecursiveMode::Recursive)
+        .ok()?;
+    Some((watcher, dirty))
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut app = App::new();
+
+    // Start PTY with the system's default shell
+    let shell_cmd = default_shell();
+    let shell_name = shell_display_name(&shell_cmd);
+    let pty_system = native_pty_system();
+    let mut term_size = (12u16, 120u16);
+    let portable_pty::PtyPair { master, slave } = pty_system.openpty(PtySize {
+        rows: term_size.0,
+        cols: term_size.1,
+        pixel_width: 0,
+        pixel_height: 0,
+    })?;
+    let mut cmd = CommandBuilder::new(&shell_cmd);
+    cmd.cwd(std::env::current_dir()?);
+    let mut child = slave.spawn_command(cmd)?;
+    drop(slave);
+
+    let mut reader = master.try_clone_reader()?;
+    let mut writer = master.take_writer()?;
+    let parser = Arc::new(Mutex::new(Parser::new(term_size.0, term_size.1, 0)));
+    let parser_clone = Arc::clone(&parser);
+
+    thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            parser_clone.lock().unwrap().process(&buf[..n]);
+        }
+    });
+
+    let git_watcher = start_git_watcher();
+    let mut pending_git_refresh: Option<Instant> = None;
+
+    let mut terminal = ratatui::init();
+    execute!(std::io::stdout(), EnableMouseCapture)?;
+    let mut files_area = Rect::default();
+    let mut history_area = Rect::default();
+    let mut diff_area = Rect::default();
+    let mut term_area = Rect::default();
+    let mut editor_inner_area = Rect::default();
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            break;
+        }
+        if let Some((_, ref dirty)) = git_watcher {
+            if dirty.swap(false, Ordering::Relaxed) {
+                pending_git_refresh = Some(Instant::now());
+            }
+            if let Some(since) = pending_git_refresh {
+                if since.elapsed() >= Duration::from_millis(200) {
+                    pending_git_refresh = None;
+                    app.refresh_git_auto();
+                }
+            }
+        }
+
+        terminal.draw(|f| {
+            let main_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(app.settings.top_height_percent), // Top area: Files + History + Diff
+                    Constraint::Fill(1),                                     // Bottom terminal
+                    Constraint::Length(1), // Bottom status & shortcuts bar
+                ])
+                .split(f.area());
+
+            // 1. Top columns
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(app.settings.sidebar_width_percent), // Left: Files + History
+                    Constraint::Fill(1),                                        // Right: Git Diff
+                ])
+                .split(main_rows[0]);
+
+            // Single vertical divider between left sidebar and diff
+            let left_block = Block::default()
+                .borders(Borders::RIGHT)
+                .border_style(Style::default().fg(app.settings.divider_color))
+                .padding(Padding::horizontal(1));
+            let left_inner = left_block.inner(cols[0]);
+            f.render_widget(left_block, cols[0]);
+
+            let left_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(app.settings.files_height_percent), // Modified files
+                    Constraint::Length(1),                                     // Breathing room
+                    Constraint::Fill(1),                                       // History
+                ])
+                .split(left_inner);
+
+            let diff_block = Block::default().padding(Padding::horizontal(1));
+            let diff_inner = diff_block.inner(cols[1]);
+
+            files_area = left_rows[0];
+            history_area = left_rows[2];
+            diff_area = cols[1];
+            term_area = main_rows[1];
+
+            // Modified files panel
+            let files_body = split_panel_with_header(
+                f,
+                left_rows[0],
+                "FILES",
+                None,
+                app.focus == Focus::Files,
+                app.settings.accent_color,
+            );
+            let file_items: Vec<ListItem> = if app.files.is_empty() {
+                vec![ListItem::new(Span::styled(
+                    "  (No changes)",
+                    Style::default().fg(Color::DarkGray),
+                ))]
+            } else {
+                app.files
+                    .iter()
+                    .map(|p| ListItem::new(p.as_str()))
+                    .collect()
+            };
+            let files_widget = List::new(file_items)
+                .highlight_style(if app.focus == Focus::Files {
+                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD)
+                })
+                .highlight_symbol("› ");
+            let mut list_state = ListState::default();
+            if !app.files.is_empty() {
+                list_state.select(Some(app.selected_file));
+            }
+            f.render_stateful_widget(files_widget, files_body, &mut list_state);
+
+            // History panel
+            let history_body = split_panel_with_header(
+                f,
+                left_rows[2],
+                "HISTORY",
+                None,
+                app.focus == Focus::History,
+                app.settings.accent_color,
+            );
+            let history_items: Vec<ListItem> = app
+                .history
+                .iter()
+                .map(|h| {
+                    ListItem::new(Span::styled(
+                        h.as_str(),
+                        Style::default().fg(app.settings.status_color),
+                    ))
+                })
+                .collect();
+            let history_widget = List::new(history_items);
+            f.render_widget(history_widget, history_body);
+
+            // Git Diff panel
+            let diff_body = split_panel_with_header(
+                f,
+                diff_inner,
+                "GIT DIFF",
+                None,
+                app.focus == Focus::Diff,
+                app.settings.accent_color,
+            );
+            let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
+            f.render_widget(diff_widget, diff_body);
+
+            // 2. Integrated terminal (single top divider + header)
+            let term_block = Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(app.settings.divider_color))
+                .padding(Padding::horizontal(1));
+            let term_inner = term_block.inner(main_rows[1]);
+            f.render_widget(term_block, main_rows[1]);
+
+            let term_title = format!("TERMINAL · {shell_name}");
+            let term_body = split_panel_with_header(
+                f,
+                term_inner,
+                &term_title,
+                None,
+                app.focus == Focus::Term,
+                app.settings.accent_color,
+            );
+
+            let inner_rows = term_body.height.max(1);
+            let inner_cols = term_body.width.max(1);
+            if (inner_rows, inner_cols) != term_size {
+                term_size = (inner_rows, inner_cols);
+                let _ = master.resize(PtySize {
+                    rows: inner_rows,
+                    cols: inner_cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+                parser
+                    .lock()
+                    .unwrap()
+                    .screen_mut()
+                    .set_size(inner_rows, inner_cols);
+            }
+            let screen = parser.lock().unwrap();
+            let term_widget = PseudoTerminal::new(screen.screen());
+            f.render_widget(term_widget, term_body);
+
+            // 3. Borderless bottom status & shortcuts bar
+            let status_cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .split(main_rows[2]);
+
+            let status_left = Paragraph::new(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    app.status_msg.as_str(),
+                    Style::default().fg(app.settings.status_color),
+                ),
+            ]));
+            f.render_widget(status_left, status_cols[0]);
+
+            let shortcuts = Paragraph::new(Line::from(vec![
+                Span::styled(
+                    format!("{MOD_KEY}+P"),
+                    Style::default().fg(app.settings.status_color),
+                ),
+                Span::styled(
+                    " Palette  ·  ",
+                    Style::default().add_modifier(Modifier::DIM),
+                ),
+                Span::styled(
+                    format!("{MOD_KEY}+J/K"),
+                    Style::default().fg(app.settings.status_color),
+                ),
+                Span::styled(" Panels  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled("F2", Style::default().fg(app.settings.status_color)),
+                Span::styled(" Commit  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled("F3", Style::default().fg(app.settings.status_color)),
+                Span::styled(" Push  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled("Ctrl+Q", Style::default().fg(app.settings.status_color)),
+                Span::styled(" Quit ", Style::default().add_modifier(Modifier::DIM)),
+            ]))
+            .alignment(Alignment::Right);
+            f.render_widget(shortcuts, status_cols[1]);
+
+            if app.editing_file.is_some() || app.commit_popup || app.palette_open {
+                dim_background(f);
+            }
+
+            // Floating quick editor popup
+            if let Some(ref path) = app.editing_file {
+                let area = centered_rect(75, 70, f.area());
+                f.render_widget(Clear, area);
+                let tab_size = app.settings.tab_size;
+                let (cur_row, cur_col) =
+                    line_col_from_offset(&app.editor_buf, app.editor_cursor, tab_size);
+                let total_lines = app.editor_buf.split('\n').count();
+                let indent_label = if app.settings.insert_spaces {
+                    format!("Spaces: {tab_size}")
+                } else {
+                    format!("Tab: {tab_size}")
+                };
+                let title = format!("EDITING · {path}");
+                let bottom_info = format!(
+                    " Ln {}/{total_lines}, Col {}  ·  {indent_label} ",
+                    cur_row + 1,
+                    cur_col + 1
+                );
+                let block = popup_block(
+                    &title,
+                    Some("Ctrl+S: save & close | Esc: cancel"),
+                    app.settings.accent_color,
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        bottom_info,
+                        Style::default().add_modifier(Modifier::DIM),
+                    ))
+                    .alignment(Alignment::Right),
+                );
+                editor_inner_area = block.inner(area);
+                let display_buf = app.editor_buf.replace('\t', &" ".repeat(tab_size));
+                let editor = Paragraph::new(display_buf)
+                    .scroll(app.editor_scroll)
+                    .block(block);
+                f.render_widget(editor, area);
+
+                if editor_inner_area.width > 0 && editor_inner_area.height > 0 {
+                    let scroll_y = app.editor_scroll.0 as usize;
+                    let scroll_x = app.editor_scroll.1 as usize;
+                    let vh = editor_inner_area.height as usize;
+                    let vw = editor_inner_area.width as usize;
+                    if cur_row >= scroll_y
+                        && cur_row < scroll_y + vh
+                        && cur_col >= scroll_x
+                        && cur_col < scroll_x + vw
+                    {
+                        let cx = editor_inner_area.x + (cur_col - scroll_x) as u16;
+                        let cy = editor_inner_area.y + (cur_row - scroll_y) as u16;
+                        f.set_cursor_position(Position::new(cx, cy));
+                    }
+                }
+            } else {
+                editor_inner_area = Rect::default();
+            }
+
+            // Commit popup
+            if app.commit_popup {
+                let area = centered_rect(50, 15, f.area());
+                f.render_widget(Clear, area);
+                let input = Paragraph::new(app.commit_msg.as_str()).block(popup_block(
+                    "COMMIT MESSAGE",
+                    Some("Enter: confirm | Esc: cancel"),
+                    app.settings.accent_color,
+                ));
+                f.render_widget(input, area);
+            }
+
+            // Command palette popup
+            if app.palette_open {
+                let area = centered_rect(55, 45, f.area());
+                f.render_widget(Clear, area);
+
+                let block = popup_block(
+                    "COMMAND PALETTE",
+                    Some("Enter: run | Esc: close"),
+                    app.settings.palette_color,
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(2), Constraint::Fill(1)])
+                    .split(inner);
+
+                let query_widget = Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        "› ",
+                        Style::default()
+                            .fg(app.settings.palette_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(app.palette_query.as_str()),
+                ]))
+                .block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(Style::default().fg(app.settings.divider_color)),
+                );
+                f.render_widget(query_widget, chunks[0]);
+
+                let matches = filtered_palette_items(&app.palette_query);
+                let items: Vec<ListItem> = if matches.is_empty() {
+                    vec![ListItem::new(Span::styled(
+                        "  (No matching commands)",
+                        Style::default().fg(Color::DarkGray),
+                    ))]
+                } else {
+                    matches
+                        .iter()
+                        .map(|item| {
+                            let mut spans = vec![Span::raw(format!("{} ", item.label))];
+                            if !item.shortcut.is_empty() {
+                                spans.push(Span::styled(
+                                    format!("[{}]", item.shortcut),
+                                    Style::default().fg(Color::DarkGray),
+                                ));
+                            }
+                            ListItem::new(Line::from(spans))
+                        })
+                        .collect()
+                };
+                let list = List::new(items)
+                    .highlight_style(
+                        Style::default()
+                            .bg(Color::DarkGray)
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("› ");
+                let mut state = ListState::default();
+                if !matches.is_empty() {
+                    state.select(Some(app.palette_selected.min(matches.len() - 1)));
+                }
+                f.render_stateful_widget(list, chunks[1], &mut state);
+            }
+        })?;
+
+        if event::poll(Duration::from_millis(30))? {
+            match event::read()? {
+                Event::Mouse(mouse) => {
+                    if app.editing_file.is_some() && !app.commit_popup && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                if editor_inner_area.contains(pos) {
+                                    let clicked_row = app.editor_scroll.0 as usize
+                                        + (mouse.row - editor_inner_area.y) as usize;
+                                    let clicked_col = app.editor_scroll.1 as usize
+                                        + (mouse.column - editor_inner_area.x) as usize;
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        clicked_row,
+                                        clicked_col,
+                                        app.settings.tab_size,
+                                    );
+                                    ensure_editor_cursor_visible(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        &mut app.editor_scroll,
+                                        editor_inner_area,
+                                        app.settings.tab_size,
+                                    );
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
+                            }
+                            MouseEventKind::ScrollDown => {
+                                let max_scroll =
+                                    app.editor_buf.split('\n').count().saturating_sub(1) as u16;
+                                app.editor_scroll.0 =
+                                    app.editor_scroll.0.saturating_add(3).min(max_scroll);
+                            }
+                            _ => {}
+                        }
+                    } else if app.editing_file.is_none() && !app.commit_popup && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                if files_area.contains(pos) {
+                                    app.focus = Focus::Files;
+                                    if mouse.row > files_area.y && mouse.row < files_area.bottom() {
+                                        let idx = (mouse.row - files_area.y - 1) as usize;
+                                        if idx < app.files.len() {
+                                            app.select_file(idx);
+                                        }
+                                    }
+                                } else if history_area.contains(pos) {
+                                    app.focus = Focus::History;
+                                } else if diff_area.contains(pos) {
+                                    app.focus = Focus::Diff;
+                                } else if term_area.contains(pos) {
+                                    app.focus = Focus::Term;
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                #[cfg(target_os = "macos")]
+                                {
+                                    app.status_msg =
+                                        "Tip: hold Fn (or Option/Shift) + drag to select/copy text"
+                                            .into();
+                                }
+                                #[cfg(not(target_os = "macos"))]
+                                {
+                                    app.status_msg =
+                                        "Tip: hold Shift + drag to select/copy text".into();
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                if diff_area.contains(pos) {
+                                    app.diff_scroll = app.diff_scroll.saturating_sub(3);
+                                } else if files_area.contains(pos) && !app.files.is_empty() {
+                                    app.select_file(app.selected_file.saturating_sub(1));
+                                }
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if diff_area.contains(pos) {
+                                    app.diff_scroll = app.diff_scroll.saturating_add(3);
+                                } else if files_area.contains(pos) && !app.files.is_empty() {
+                                    app.select_file(app.selected_file + 1);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Event::Key(key) => {
+                    if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    // 1. If the floating editor is open
+                    if let Some(path) = app.editing_file.clone() {
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('s')
+                        {
+                            if let Err(err) = fs::write(&path, &app.editor_buf) {
+                                app.status_msg = format!("Failed to save {path}: {err}");
+                            } else {
+                                app.editing_file = None;
+                                if Path::new(&path) == app.settings_path {
+                                    app.reload_settings();
+                                } else {
+                                    app.refresh_git();
+                                    app.status_msg = format!("{path} saved");
+                                }
+                            }
+                        } else {
+                            let tab_size = app.settings.tab_size;
+                            let mut moved_or_edited = true;
+                            match key.code {
+                                KeyCode::Esc => {
+                                    app.editing_file = None;
+                                    app.status_msg = "Edit canceled".into();
+                                    moved_or_edited = false;
+                                }
+                                KeyCode::Left => {
+                                    app.editor_cursor =
+                                        prev_char_boundary(&app.editor_buf, app.editor_cursor);
+                                }
+                                KeyCode::Right => {
+                                    app.editor_cursor =
+                                        next_char_boundary(&app.editor_buf, app.editor_cursor);
+                                }
+                                KeyCode::Up => {
+                                    let (row, col) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row.saturating_sub(1),
+                                        col,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::Down => {
+                                    let (row, col) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row + 1,
+                                        col,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::Home => {
+                                    let (row, _) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    app.editor_cursor =
+                                        offset_from_line_col(&app.editor_buf, row, 0, tab_size);
+                                }
+                                KeyCode::End => {
+                                    let (row, _) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row,
+                                        usize::MAX,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::PageUp => {
+                                    let (row, col) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    let step =
+                                        editor_inner_area.height.saturating_sub(1).max(1) as usize;
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row.saturating_sub(step),
+                                        col,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::PageDown => {
+                                    let (row, col) = line_col_from_offset(
+                                        &app.editor_buf,
+                                        app.editor_cursor,
+                                        tab_size,
+                                    );
+                                    let step =
+                                        editor_inner_area.height.saturating_sub(1).max(1) as usize;
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        row + step,
+                                        col,
+                                        tab_size,
+                                    );
+                                }
+                                KeyCode::Char(c) => {
+                                    app.editor_buf.insert(app.editor_cursor, c);
+                                    app.editor_cursor += c.len_utf8();
+                                }
+                                KeyCode::Enter => {
+                                    app.editor_buf.insert(app.editor_cursor, '\n');
+                                    app.editor_cursor += 1;
+                                }
+                                KeyCode::Tab => {
+                                    if app.settings.insert_spaces {
+                                        let spaces = " ".repeat(tab_size);
+                                        app.editor_buf.insert_str(app.editor_cursor, &spaces);
+                                        app.editor_cursor += spaces.len();
+                                    } else {
+                                        app.editor_buf.insert(app.editor_cursor, '\t');
+                                        app.editor_cursor += 1;
+                                    }
+                                }
+                                KeyCode::Backspace => {
+                                    if app.editor_cursor > 0 {
+                                        let prev =
+                                            prev_char_boundary(&app.editor_buf, app.editor_cursor);
+                                        app.editor_buf.drain(prev..app.editor_cursor);
+                                        app.editor_cursor = prev;
+                                    }
+                                }
+                                KeyCode::Delete => {
+                                    if app.editor_cursor < app.editor_buf.len() {
+                                        let next =
+                                            next_char_boundary(&app.editor_buf, app.editor_cursor);
+                                        app.editor_buf.drain(app.editor_cursor..next);
+                                    }
+                                }
+                                _ => {
+                                    moved_or_edited = false;
+                                }
+                            }
+                            if moved_or_edited {
+                                ensure_editor_cursor_visible(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    &mut app.editor_scroll,
+                                    editor_inner_area,
+                                    tab_size,
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
+                    // 2. If the commit popup is open
+                    if app.commit_popup {
+                        match key.code {
+                            KeyCode::Enter => {
+                                app.commit_popup = false;
+                                if !app.commit_msg.trim().is_empty() {
+                                    app.git_commit_all();
+                                }
+                            }
+                            KeyCode::Esc => {
+                                app.commit_popup = false;
+                                app.commit_msg.clear();
+                            }
+                            KeyCode::Char(c) => app.commit_msg.push(c),
+                            KeyCode::Backspace => {
+                                app.commit_msg.pop();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // 3. If the command palette is open
+                    if app.palette_open {
+                        let is_palette_toggle = (key.modifiers.contains(KeyModifiers::CONTROL)
+                            || key.modifiers.contains(KeyModifiers::SUPER))
+                            && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'));
+                        if is_palette_toggle || key.code == KeyCode::Esc {
+                            app.palette_open = false;
+                            app.palette_query.clear();
+                            app.palette_selected = 0;
+                            continue;
+                        }
+
+                        let matches = filtered_palette_items(&app.palette_query);
+                        match key.code {
+                            KeyCode::Down => {
+                                if !matches.is_empty() {
+                                    app.palette_selected =
+                                        (app.palette_selected + 1).min(matches.len() - 1);
+                                }
+                            }
+                            KeyCode::Up => {
+                                app.palette_selected = app.palette_selected.saturating_sub(1);
+                            }
+                            KeyCode::Enter => {
+                                if let Some(item) = matches
+                                    .get(app.palette_selected.min(matches.len().saturating_sub(1)))
+                                {
+                                    let action = item.action;
+                                    app.palette_open = false;
+                                    app.palette_query.clear();
+                                    app.palette_selected = 0;
+                                    app.execute_palette_action(action);
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                app.palette_query.pop();
+                                app.palette_selected = 0;
+                            }
+                            KeyCode::Char(c)
+                                if !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                                ) =>
+                            {
+                                app.palette_query.push(c);
+                                app.palette_selected = 0;
+                            }
+                            _ => {}
+                        }
+                        if app.should_quit {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    // 4. Global shortcuts
+                    let has_cmd_or_ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
+                        || key.modifiers.contains(KeyModifiers::SUPER);
+                    if has_cmd_or_ctrl
+                        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
+                    {
+                        app.palette_open = true;
+                        app.palette_query.clear();
+                        app.palette_selected = 0;
+                        continue;
+                    }
+                    if has_cmd_or_ctrl
+                        && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J'))
+                    {
+                        app.focus_prev();
+                        continue;
+                    }
+                    if has_cmd_or_ctrl
+                        && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
+                    {
+                        app.focus_next();
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('q')
+                    {
+                        break;
+                    }
+                    match key.code {
+                        KeyCode::F(2) => {
+                            app.commit_popup = true;
+                            continue;
+                        }
+                        KeyCode::F(3) => {
+                            app.run_git_cmd(&["push"]);
+                            continue;
+                        }
+                        KeyCode::F(4) => {
+                            app.run_git_cmd(&["pull"]);
+                            continue;
+                        }
+                        KeyCode::F(5) => {
+                            app.focus_prev();
+                            continue;
+                        }
+                        KeyCode::F(6) => {
+                            app.focus_next();
+                            continue;
+                        }
+                        KeyCode::F(7) => {
+                            app.toggle_mouse();
+                            continue;
+                        }
+                        _ => {}
+                    }
+
+                    // 4. Controls for the active panel
+                    match app.focus {
+                        Focus::Files => match key.code {
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                app.select_file(app.selected_file + 1);
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                app.select_file(app.selected_file.saturating_sub(1));
+                            }
+                            KeyCode::Enter => app.open_selected_file(),
+                            KeyCode::Char('r') => app.refresh_git(),
+                            _ => {}
+                        },
+                        Focus::Diff => match key.code {
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                app.diff_scroll = app.diff_scroll.saturating_add(1)
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                app.diff_scroll = app.diff_scroll.saturating_sub(1)
+                            }
+                            KeyCode::Char('r') => app.refresh_git(),
+                            _ => {}
+                        },
+                        Focus::Term => {
+                            if key.modifiers.contains(KeyModifiers::CONTROL)
+                                && key.code == KeyCode::Char('c')
+                            {
+                                let _ = write!(writer, "\x03");
+                            } else {
+                                match key.code {
+                                    KeyCode::Char(c) => {
+                                        let _ = write!(writer, "{c}");
+                                    }
+                                    KeyCode::Enter => {
+                                        let _ = write!(writer, "\r");
+                                    }
+                                    KeyCode::Tab => {
+                                        let _ = write!(writer, "\t");
+                                    }
+                                    KeyCode::Backspace => {
+                                        let _ = write!(writer, "\x7f");
+                                    }
+                                    KeyCode::Up => {
+                                        let _ = write!(writer, "\x1b[A");
+                                    }
+                                    KeyCode::Down => {
+                                        let _ = write!(writer, "\x1b[B");
+                                    }
+                                    KeyCode::Right => {
+                                        let _ = write!(writer, "\x1b[C");
+                                    }
+                                    KeyCode::Left => {
+                                        let _ = write!(writer, "\x1b[D");
+                                    }
+                                    KeyCode::Home => {
+                                        let _ = write!(writer, "\x1b[H");
+                                    }
+                                    KeyCode::End => {
+                                        let _ = write!(writer, "\x1b[F");
+                                    }
+                                    KeyCode::Delete => {
+                                        let _ = write!(writer, "\x1b[3~");
+                                    }
+                                    KeyCode::Esc => {
+                                        let _ = write!(writer, "\x1b");
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        Focus::History => {
+                            if key.code == KeyCode::Char('r') {
+                                app.refresh_git();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ensure_editor_cursor_visible, filtered_palette_items, is_relevant_git_event,
+        is_relevant_path, line_col_from_offset, next_char_boundary, offset_from_line_col,
+        parse_color, prev_char_boundary, App, Focus, PaletteAction, Settings, PALETTE_ITEMS,
+    };
+    use notify::event::{AccessKind, CreateKind, EventKind};
+    use notify::Event;
+    use ratatui::layout::Rect;
+    use ratatui::style::Color;
+    use std::path::{Path, PathBuf};
+
+    fn test_app() -> App {
+        App {
+            files: Vec::new(),
+            selected_file: 0,
+            diff_lines: Vec::new(),
+            history: Vec::new(),
+            focus: Focus::Files,
+            status_msg: String::new(),
+            commit_popup: false,
+            commit_msg: String::new(),
+            editing_file: None,
+            editor_buf: String::new(),
+            editor_cursor: 0,
+            editor_scroll: (0, 0),
+            diff_scroll: 0,
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            mouse_enabled: true,
+            should_quit: false,
+            settings: Settings::default(),
+            settings_path: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn filters_noisy_and_accepts_relevant_paths() {
+        assert!(is_relevant_path(Path::new("src/main.rs")));
+        assert!(is_relevant_path(Path::new(".git/index")));
+        assert!(is_relevant_path(Path::new(".git/HEAD")));
+        assert!(is_relevant_path(Path::new(".git/refs/heads/main")));
+
+        assert!(!is_relevant_path(Path::new(".git/index.lock")));
+        assert!(!is_relevant_path(Path::new(".git/objects/ab/cdef")));
+        assert!(!is_relevant_path(Path::new("target/debug/micro-ide")));
+        assert!(!is_relevant_path(Path::new("node_modules/pkg/index.js")));
+        assert!(!is_relevant_path(Path::new(".DS_Store")));
+    }
+
+    #[test]
+    fn palette_filtering_matches_case_insensitively() {
+        assert_eq!(filtered_palette_items("").len(), PALETTE_ITEMS.len());
+        let git_matches = filtered_palette_items("push");
+        assert_eq!(git_matches.len(), 1);
+        assert_eq!(git_matches[0].label, "Git: Push");
+        assert!(filtered_palette_items("nonexistent").is_empty());
+    }
+
+    #[test]
+    fn parses_named_and_hex_colors() {
+        assert_eq!(parse_color("yellow").unwrap(), Color::Yellow);
+        assert_eq!(parse_color("DarkGray").unwrap(), Color::DarkGray);
+        assert_eq!(parse_color("#ff8800").unwrap(), Color::Rgb(255, 136, 0));
+        assert_eq!(parse_color("42").unwrap(), Color::Indexed(42));
+        assert!(parse_color("notacolor").is_err());
+    }
+
+    #[test]
+    fn parses_settings_json_and_clamps_percentages() {
+        let json = r##"{
+            "accent_color": "#00d7ff",
+            "divider_color": "blue",
+            "top_height_percent": 95,
+            "sidebar_width_percent": 10
+        }"##;
+        let s = Settings::from_json_str(json).unwrap();
+        assert_eq!(s.accent_color, Color::Rgb(0, 215, 255));
+        assert_eq!(s.divider_color, Color::Blue);
+        assert_eq!(s.top_height_percent, 80);
+        assert_eq!(s.sidebar_width_percent, 20);
+        assert_eq!(s.palette_color, Color::Cyan);
+        assert_eq!(s.tab_size, 2);
+        assert!(s.insert_spaces);
+
+        let tab_json = r#"{ "tab_size": 4, "insert_spaces": false }"#;
+        let ts = Settings::from_json_str(tab_json).unwrap();
+        assert_eq!(ts.tab_size, 4);
+        assert!(!ts.insert_spaces);
+    }
+
+    #[test]
+    fn editor_cursor_line_col_and_utf8_boundaries() {
+        let buf = "hola\nmundo 🌍\n\tfin";
+        assert_eq!(line_col_from_offset(buf, 0, 4), (0, 0));
+        assert_eq!(line_col_from_offset(buf, 4, 4), (0, 4));
+        assert_eq!(line_col_from_offset(buf, 5, 4), (1, 0));
+        // "mundo " is 6 bytes, 🌍 is 4 bytes
+        assert_eq!(line_col_from_offset(buf, 11, 4), (1, 6));
+        assert_eq!(line_col_from_offset(buf, 15, 4), (1, 7));
+        // "\t" on line 2 expands to tab_size (4) visual columns
+        assert_eq!(line_col_from_offset(buf, 17, 4), (2, 4));
+
+        assert_eq!(offset_from_line_col(buf, 0, 2, 4), 2);
+        assert_eq!(offset_from_line_col(buf, 1, 99, 4), 15);
+        assert_eq!(offset_from_line_col(buf, 2, 2, 4), 16);
+        assert_eq!(offset_from_line_col(buf, 2, 4, 4), 17);
+        assert_eq!(offset_from_line_col(buf, 99, 99, 4), buf.len());
+
+        assert_eq!(prev_char_boundary(buf, 15), 11);
+        assert_eq!(next_char_boundary(buf, 11), 15);
+    }
+
+    #[test]
+    fn editor_scroll_keeps_cursor_in_viewport() {
+        let buf = "0\n1\n2\n3\n4\n5";
+        let viewport = Rect::new(0, 0, 10, 3);
+        let mut scroll = (0, 0);
+        let cursor_line5 = offset_from_line_col(buf, 5, 0, 4);
+        ensure_editor_cursor_visible(buf, cursor_line5, &mut scroll, viewport, 4);
+        assert_eq!(scroll, (3, 0));
+
+        let cursor_line1 = offset_from_line_col(buf, 1, 0, 4);
+        ensure_editor_cursor_visible(buf, cursor_line1, &mut scroll, viewport, 4);
+        assert_eq!(scroll, (1, 0));
+    }
+
+    #[test]
+    fn settings_default_json_parses_cleanly_and_rejects_invalid_inputs() {
+        let parsed = Settings::from_json_str(Settings::default_json()).unwrap();
+        let defaults = Settings::default();
+        assert_eq!(parsed.accent_color, defaults.accent_color);
+        assert_eq!(parsed.palette_color, defaults.palette_color);
+        assert_eq!(parsed.top_height_percent, defaults.top_height_percent);
+        assert_eq!(parsed.sidebar_width_percent, defaults.sidebar_width_percent);
+        assert_eq!(parsed.files_height_percent, defaults.files_height_percent);
+        assert_eq!(parsed.tab_size, defaults.tab_size);
+        assert_eq!(parsed.insert_spaces, defaults.insert_spaces);
+
+        let clamped = Settings::from_json_str(r#"{ "tab_size": 0 }"#).unwrap();
+        assert_eq!(clamped.tab_size, 1);
+        let clamped_max = Settings::from_json_str(r#"{ "tab_size": 99 }"#).unwrap();
+        assert_eq!(clamped_max.tab_size, 16);
+
+        assert!(Settings::from_json_str("[]").is_err());
+        assert!(Settings::from_json_str(r#"{ "insert_spaces": "yes" }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "tab_size": "two" }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ broken }"#).is_err());
+    }
+
+    #[test]
+    fn git_watcher_ignores_access_events() {
+        let access_event = Event {
+            kind: EventKind::Access(AccessKind::Any),
+            paths: vec![PathBuf::from("src/main.rs")],
+            attrs: Default::default(),
+        };
+        assert!(!is_relevant_git_event(&access_event));
+
+        let create_relevant = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![PathBuf::from("src/main.rs")],
+            attrs: Default::default(),
+        };
+        assert!(is_relevant_git_event(&create_relevant));
+
+        let create_noisy = Event {
+            kind: EventKind::Create(CreateKind::File),
+            paths: vec![PathBuf::from("target/debug/micro-ide")],
+            attrs: Default::default(),
+        };
+        assert!(!is_relevant_git_event(&create_noisy));
+    }
+
+    #[test]
+    fn app_focus_cycles_editor_normalizes_crlf_and_palette_actions_work() {
+        let mut app = test_app();
+        assert!(app.focus == Focus::Files);
+        app.focus_next();
+        assert!(app.focus == Focus::History);
+        app.focus_next();
+        assert!(app.focus == Focus::Diff);
+        app.focus_next();
+        assert!(app.focus == Focus::Term);
+        app.focus_next();
+        assert!(app.focus == Focus::Files);
+        app.focus_prev();
+        assert!(app.focus == Focus::Term);
+
+        app.editor_cursor = 5;
+        app.editor_scroll = (3, 4);
+        app.open_editor("a.txt".into(), "line1\r\nline2\r\n".into());
+        assert_eq!(app.editing_file.as_deref(), Some("a.txt"));
+        assert_eq!(app.editor_buf, "line1\nline2\n");
+        assert_eq!(app.editor_cursor, 0);
+        assert_eq!(app.editor_scroll, (0, 0));
+
+        app.execute_palette_action(PaletteAction::EditSelected);
+        assert_eq!(app.status_msg, "No modified file selected");
+        app.execute_palette_action(PaletteAction::CommitAll);
+        assert!(app.commit_popup);
+        app.execute_palette_action(PaletteAction::Quit);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn open_selected_file_refuses_directories() {
+        let mut app = test_app();
+        app.files = vec!["target/".into(), "src".into()];
+
+        app.selected_file = 0;
+        app.open_selected_file();
+        assert!(app.editing_file.is_none());
+        assert_eq!(app.status_msg, "Cannot edit directory: target/");
+
+        app.selected_file = 1;
+        app.open_selected_file();
+        assert!(app.editing_file.is_none());
+        assert_eq!(app.status_msg, "Cannot edit directory: src");
+    }
+
+    #[test]
+    fn select_file_updates_selection_and_resets_diff_scroll() {
+        let mut app = test_app();
+        app.files = vec!["src/main.rs".into(), "README.md".into()];
+        app.diff_scroll = 12;
+
+        app.select_file(1);
+        assert_eq!(app.selected_file, 1);
+        assert_eq!(app.diff_scroll, 0);
+
+        app.diff_scroll = 5;
+        app.select_file(1);
+        assert_eq!(app.diff_scroll, 5);
+
+        app.select_file(99);
+        assert_eq!(app.selected_file, 1);
+    }
+}
