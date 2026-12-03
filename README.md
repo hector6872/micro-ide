@@ -101,8 +101,8 @@ micro-ide
 | `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, or `Terminal`) and select a file in `Files` |
 | `Mouse Wheel` (in `Diff` / `Files`) | Scroll the Git Diff or move through the modified files list |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal) |
-| `Ctrl+J` or `F6` | Switch focus to the next panel (Files → History → Diff → Terminal) |
-| `Ctrl+K` or `F5` | Switch focus to the previous panel (Files ← History ← Diff ← Terminal) |
+| `Ctrl+K` or `F6` | Switch focus to the next panel (Files → History → Diff → Terminal) |
+| `Ctrl+J` or `F5` | Switch focus to the previous panel (Files ← History ← Diff ← Terminal) |
 | `Tab` (in Terminal) | Send `Tab` to the shell for command autocompletion |
 | `↑` / `↓` or `j` / `k` | Navigate the file list, scroll the Git Diff, or navigate Command Palette results (`↑` / `↓`) |
 | `Enter` | Open the floating quick editor (in Files), run the selected command (in Command Palette), or confirm commit |

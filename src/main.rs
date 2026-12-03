@@ -1608,11 +1608,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     continue;
                 }
                 if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J')) {
-                    app.focus_next();
+                    app.focus_prev();
                     continue;
                 }
                 if has_cmd_or_ctrl && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K')) {
-                    app.focus_prev();
+                    app.focus_next();
                     continue;
                 }
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
