@@ -1,5 +1,11 @@
 # micro-ide
 
+[![CI](https://github.com/hector6872/micro-ide/actions/workflows/ci.yml/badge.svg)](https://github.com/hector6872/micro-ide/actions/workflows/ci.yml)
+[![Security Audit](https://github.com/hector6872/micro-ide/actions/workflows/audit.yml/badge.svg)](https://github.com/hector6872/micro-ide/actions/workflows/audit.yml)
+[![Release](https://github.com/hector6872/micro-ide/actions/workflows/release.yml/badge.svg)](https://github.com/hector6872/micro-ide/actions/workflows/release.yml)
+[![Latest Release](https://img.shields.io/github/v/release/hector6872/micro-ide)](https://github.com/hector6872/micro-ide/releases/latest)
+[![License: MIT](https://img.shields.io/github/license/hector6872/micro-ide)](LICENSE.md)
+
 A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust (~15–25 MB RAM) to review Git changes, make quick edits, and use an integrated terminal in a single binary.
 
 ## Features
