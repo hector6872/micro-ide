@@ -17,6 +17,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust (~
 - **Command Palette**: press `Ctrl+P` or `Cmd+P` from any panel (including the integrated terminal) to filter and run Git, navigation, and app commands.
 - **Floating quick editor**: fast inline editing for the selected file (`Ctrl+S` saves and refreshes the diff).
 - **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing and normal `Tab` autocompletion.
+- **Agent panel**: collapsible side PTY panel (`F8`) on the right or left to launch AI CLI agents (`Claude`, `Antigravity`, `Codex`, or custom `agent_launchers`) with `1`–`9`, `Enter`, or mouse click, stop them with `× Stop` / `Agent: Stop`, and view launch/exit errors inline.
 - **Minimalist borderless UI**: clean single-line dividers between panels, theme-adaptive active panel headers, and a dedicated bottom status & shortcut bar.
 - **Configurable `settings.json`**: customize UI/diff colors and panel proportions, edit `settings.json` inline via the Command Palette (auto-reloaded on `Ctrl+S`), or reload external edits via `Settings: Reload` in the Command Palette.
 - **Quick Git actions**: Commit All (`F2`), Git Push (`F3`), Git Pull (`F4`), and manual Refresh (`r`).
@@ -104,20 +105,22 @@ micro-ide
 
 | Shortcut / Action | Description |
 | --- | --- |
-| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, or `Terminal`) and select a file in `Files` (updating `Git Diff`) |
+| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Terminal`, or `Agent`), select a file in `Files`, or launch/stop an agent in `Agent` |
 | `Mouse Wheel` (in `Diff` / `Files`) | Scroll the Git Diff or move through the modified files list (updating `Git Diff`) |
-| `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal) |
-| `Ctrl+K` or `F6` | Switch focus to the next panel (Files → History → Diff → Terminal) |
-| `Ctrl+J` or `F5` | Switch focus to the previous panel (Files ← History ← Diff ← Terminal) |
-| `Tab` (in Terminal) | Send `Tab` to the shell for command autocompletion |
-| `↑` / `↓` or `j` / `k` | Navigate the file list, scroll the Git Diff, or navigate Command Palette results (`↑` / `↓`) |
-| `Enter` | Open the floating quick editor (in Files), run the selected command (in Command Palette), or confirm commit |
+| `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
+| `Ctrl+K` or `F6` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Terminal` → `Agent` if open) |
+| `Ctrl+J` or `F5` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Terminal` ← `Agent` if open) |
+| `Tab` (in Terminal / Agent) | Send `Tab` to the active PTY |
+| `↑` / `↓` or `j` / `k` | Navigate lists cyclically (`Files`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
+| `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running |
+| `Enter` | Open the floating quick editor (in `Files`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+S` (in Editor) | Save changes, close the editor, and refresh the diff |
-| `Esc` | Cancel and close the Command Palette, floating editor, or commit popup |
+| `Esc` | Cancel and close the Command Palette, floating editor, or commit popup, or dismiss an Agent error |
 | `F2` | Open the `Commit All` message popup |
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
+| `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `r` (in Files / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
 
@@ -131,7 +134,7 @@ micro-ide
 - **macOS / Linux**: `~/.config/micro-ide/settings.json`
 - **Windows**: `%APPDATA%\micro-ide\settings.json`
 
-Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editing `settings.json` from an external editor, run `Settings: Reload` in the Command Palette (`Ctrl+P`) when you're ready to apply them.
+Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editing `settings.json` from an external editor, run `Settings: Reload` in the Command Palette (`Ctrl+P`) when you're ready to apply them. Any new default keys introduced in updates are automatically added to existing `settings.json` files without overwriting your settings.
 
 Default configuration:
 
@@ -141,6 +144,21 @@ Default configuration:
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
   "files_height_percent": 45,
+  "status_left_width_percent": 45,
+  "editor_width_percent": 75,
+  "editor_height_percent": 70,
+  "commit_width_percent": 50,
+  "commit_height_percent": 15,
+  "palette_width_percent": 55,
+  "palette_height_percent": 45,
+  "agent_panel_open": true,
+  "agent_panel_width_percent": 32,
+  "agent_panel_position": "right",
+  "agent_launchers": [
+    { "name": "Claude", "command": "claude" },
+    { "name": "Antigravity", "command": "agy" },
+    { "name": "Codex", "command": "codex" }
+  ],
   "tab_size": 2,
   "insert_spaces": true
 }
@@ -169,7 +187,8 @@ Default theme (`themes/default.json`):
   "diff_hunk_color": "cyan"
 }
 ```
-- **Layout percentages**: `top_height_percent`, `sidebar_width_percent`, and `files_height_percent` are clamped to `20`–`80`.
+- **Layout percentages**: `top_height_percent`, `sidebar_width_percent`, `files_height_percent`, `status_left_width_percent`, and `agent_panel_width_percent` are clamped to `20`–`80` (popups `editor_*`, `commit_*`, `palette_*` are clamped to `10`–`95`).
+- **Agent panel**: `agent_panel_open` (`true`/`false`), `agent_panel_position` (`"right"` or `"left"`, also switchable via `Agent: Toggle Position` in the Command Palette), and `agent_launchers` (array of `{ "name": "...", "command": "..." }` entries executed in your shell).
 - **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
 
 ---
