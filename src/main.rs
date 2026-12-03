@@ -5,7 +5,7 @@ use crossterm::{
     },
     execute,
 };
-use git2::{DiffFormat, IndexAddOption, Repository, StatusOptions};
+use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, StatusOptions};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ratatui::{
@@ -423,7 +423,7 @@ impl App {
         {
             Ok(s) => {
                 self.settings = s;
-                self.diff_lines = get_git_diff(&self.settings);
+                self.update_diff_for_selected(false);
                 self.status_msg = format!("Settings reloaded ({})", self.settings_path.display());
             }
             Err(e) => {
@@ -525,12 +525,30 @@ impl App {
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
-        self.diff_lines = get_git_diff(&self.settings);
         self.history = get_git_history();
+        self.update_diff_for_selected(reset_scroll);
+    }
+
+    fn select_file(&mut self, idx: usize) {
+        if self.files.is_empty() {
+            self.selected_file = 0;
+            return;
+        }
+        let clamped = idx.min(self.files.len() - 1);
+        if clamped != self.selected_file {
+            self.selected_file = clamped;
+            self.update_diff_for_selected(true);
+        }
+    }
+
+    fn update_diff_for_selected(&mut self, reset_scroll: bool) {
+        let selected = self.files.get(self.selected_file).map(String::as_str);
+        self.diff_lines = get_git_diff(&self.settings, selected);
         if reset_scroll {
             self.diff_scroll = 0;
         } else {
-            let max_scroll = u16::try_from(self.diff_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+            let max_scroll =
+                u16::try_from(self.diff_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
             self.diff_scroll = self.diff_scroll.min(max_scroll);
         }
     }
@@ -591,11 +609,16 @@ fn get_modified_files() -> Vec<String> {
         .collect()
 }
 
-fn get_git_diff(settings: &Settings) -> Vec<Line<'static>> {
+fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
     let Ok(repo) = Repository::open(".") else {
         return vec![Line::from("Not a Git repository")];
     };
-    let Ok(diff) = repo.diff_index_to_workdir(None, None) else {
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true).show_untracked_content(true);
+    if let Some(path) = selected_path {
+        opts.pathspec(path);
+    }
+    let Ok(diff) = repo.diff_index_to_workdir(None, Some(&mut opts)) else {
         return vec![Line::from("No changes")];
     };
     let mut lines = Vec::new();
@@ -614,7 +637,11 @@ fn get_git_diff(settings: &Settings) -> Vec<Line<'static>> {
         true
     });
     if lines.is_empty() {
-        lines.push(Line::from("Clean working tree"));
+        if let Some(path) = selected_path {
+            lines.push(Line::from(format!("No diff for {path}")));
+        } else {
+            lines.push(Line::from("Clean working tree"));
+        }
     }
     lines
 }
@@ -1316,7 +1343,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if mouse.row > files_area.y && mouse.row < files_area.bottom() {
                                         let idx = (mouse.row - files_area.y - 1) as usize;
                                         if idx < app.files.len() {
-                                            app.selected_file = idx;
+                                            app.select_file(idx);
                                         }
                                     }
                                 } else if history_area.contains(pos) {
@@ -1344,15 +1371,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if diff_area.contains(pos) {
                                     app.diff_scroll = app.diff_scroll.saturating_sub(3);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
-                                    app.selected_file = app.selected_file.saturating_sub(1);
+                                    app.select_file(app.selected_file.saturating_sub(1));
                                 }
                             }
                             MouseEventKind::ScrollDown => {
                                 if diff_area.contains(pos) {
                                     app.diff_scroll = app.diff_scroll.saturating_add(3);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
-                                    app.selected_file =
-                                        (app.selected_file + 1).min(app.files.len() - 1);
+                                    app.select_file(app.selected_file + 1);
                                 }
                             }
                             _ => {}
@@ -1650,13 +1676,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 match app.focus {
                     Focus::Files => match key.code {
                         KeyCode::Down | KeyCode::Char('j') => {
-                            if !app.files.is_empty() {
-                                app.selected_file =
-                                    (app.selected_file + 1).min(app.files.len() - 1);
-                            }
+                            app.select_file(app.selected_file + 1);
                         }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            app.selected_file = app.selected_file.saturating_sub(1);
+                            app.select_file(app.selected_file.saturating_sub(1));
                         }
                         KeyCode::Enter => app.open_selected_file(),
                         KeyCode::Char('r') => app.refresh_git(),
@@ -1957,5 +1980,23 @@ mod tests {
         app.open_selected_file();
         assert!(app.editing_file.is_none());
         assert_eq!(app.status_msg, "Cannot edit directory: src");
+    }
+
+    #[test]
+    fn select_file_updates_selection_and_resets_diff_scroll() {
+        let mut app = test_app();
+        app.files = vec!["src/main.rs".into(), "README.md".into()];
+        app.diff_scroll = 12;
+
+        app.select_file(1);
+        assert_eq!(app.selected_file, 1);
+        assert_eq!(app.diff_scroll, 0);
+
+        app.diff_scroll = 5;
+        app.select_file(1);
+        assert_eq!(app.diff_scroll, 5);
+
+        app.select_file(99);
+        assert_eq!(app.selected_file, 1);
     }
 }
