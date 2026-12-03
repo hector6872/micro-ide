@@ -198,8 +198,10 @@ struct AgentLauncher {
     command: String,
 }
 
-#[derive(Clone)]
-struct Settings {
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Theme {
+    bg_color: Color,
+    fg_color: Color,
     accent_color: Color,
     palette_color: Color,
     palette_select_bg: Color,
@@ -211,6 +213,71 @@ struct Settings {
     diff_add_color: Color,
     diff_del_color: Color,
     diff_hunk_color: Color,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            bg_color: Color::Reset,
+            fg_color: Color::Reset,
+            accent_color: Color::Yellow,
+            palette_color: Color::Cyan,
+            palette_select_bg: Color::DarkGray,
+            palette_select_fg: Color::White,
+            divider_color: Color::DarkGray,
+            status_color: Color::Gray,
+            muted_color: Color::DarkGray,
+            stop_color: Color::Red,
+            diff_add_color: Color::Green,
+            diff_del_color: Color::Red,
+            diff_hunk_color: Color::Cyan,
+        }
+    }
+}
+
+impl Theme {
+    fn from_json_str(raw: &str) -> Result<Self, String> {
+        let mut t = Self::default();
+        let trimmed = raw.trim();
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or_else(|| "Expected JSON object".to_string())?;
+
+        for entry in split_json_top_level(inner, ',')? {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = split_json_key_value(entry)?;
+            let key = unquote_json(k_raw.trim())?;
+            let val = v_raw.trim();
+
+            match key {
+                "bg_color" => t.bg_color = parse_color(unquote_json(val)?)?,
+                "fg_color" => t.fg_color = parse_color(unquote_json(val)?)?,
+                "accent_color" => t.accent_color = parse_color(unquote_json(val)?)?,
+                "palette_color" => t.palette_color = parse_color(unquote_json(val)?)?,
+                "palette_select_bg" => t.palette_select_bg = parse_color(unquote_json(val)?)?,
+                "palette_select_fg" => t.palette_select_fg = parse_color(unquote_json(val)?)?,
+                "divider_color" => t.divider_color = parse_color(unquote_json(val)?)?,
+                "status_color" => t.status_color = parse_color(unquote_json(val)?)?,
+                "muted_color" => t.muted_color = parse_color(unquote_json(val)?)?,
+                "stop_color" => t.stop_color = parse_color(unquote_json(val)?)?,
+                "diff_add_color" => t.diff_add_color = parse_color(unquote_json(val)?)?,
+                "diff_del_color" => t.diff_del_color = parse_color(unquote_json(val)?)?,
+                "diff_hunk_color" => t.diff_hunk_color = parse_color(unquote_json(val)?)?,
+                _ => {}
+            }
+        }
+        Ok(t)
+    }
+}
+
+#[derive(Clone)]
+struct Settings {
+    theme_path: Option<String>,
+    theme: Theme,
     top_height_percent: u16,
     sidebar_width_percent: u16,
     files_height_percent: u16,
@@ -232,17 +299,8 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            accent_color: Color::Yellow,
-            palette_color: Color::Cyan,
-            palette_select_bg: Color::DarkGray,
-            palette_select_fg: Color::White,
-            divider_color: Color::DarkGray,
-            status_color: Color::Gray,
-            muted_color: Color::DarkGray,
-            stop_color: Color::Red,
-            diff_add_color: Color::Green,
-            diff_del_color: Color::Red,
-            diff_hunk_color: Color::Cyan,
+            theme_path: None,
+            theme: Theme::default(),
             top_height_percent: 65,
             sidebar_width_percent: 32,
             files_height_percent: 45,
@@ -279,17 +337,7 @@ impl Default for Settings {
 impl Settings {
     fn default_json() -> &'static str {
         r#"{
-  "accent_color": "yellow",
-  "palette_color": "cyan",
-  "palette_select_bg": "darkgray",
-  "palette_select_fg": "white",
-  "divider_color": "darkgray",
-  "status_color": "gray",
-  "muted_color": "darkgray",
-  "stop_color": "red",
-  "diff_add_color": "green",
-  "diff_del_color": "red",
-  "diff_hunk_color": "cyan",
+  "theme": "",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
   "files_height_percent": 45,
@@ -332,17 +380,18 @@ impl Settings {
             let val = v_raw.trim();
 
             match key {
-                "accent_color" => s.accent_color = parse_color(unquote_json(val)?)?,
-                "palette_color" => s.palette_color = parse_color(unquote_json(val)?)?,
-                "palette_select_bg" => s.palette_select_bg = parse_color(unquote_json(val)?)?,
-                "palette_select_fg" => s.palette_select_fg = parse_color(unquote_json(val)?)?,
-                "divider_color" => s.divider_color = parse_color(unquote_json(val)?)?,
-                "status_color" => s.status_color = parse_color(unquote_json(val)?)?,
-                "muted_color" => s.muted_color = parse_color(unquote_json(val)?)?,
-                "stop_color" => s.stop_color = parse_color(unquote_json(val)?)?,
-                "diff_add_color" => s.diff_add_color = parse_color(unquote_json(val)?)?,
-                "diff_del_color" => s.diff_del_color = parse_color(unquote_json(val)?)?,
-                "diff_hunk_color" => s.diff_hunk_color = parse_color(unquote_json(val)?)?,
+                "theme" => {
+                    if val == "null" {
+                        s.theme_path = None;
+                    } else {
+                        let raw_path = unquote_json(val)?.trim().to_string();
+                        s.theme_path = if raw_path.is_empty() {
+                            None
+                        } else {
+                            Some(raw_path)
+                        };
+                    }
+                }
                 "top_height_percent" => {
                     s.top_height_percent = parse_percent(val, "top_height_percent")?;
                 }
@@ -424,6 +473,50 @@ impl Settings {
         }
         Ok(s)
     }
+
+    fn load_from_file(settings_path: &Path) -> Result<(Self, Option<String>), String> {
+        let raw = fs::read_to_string(settings_path).map_err(|e| e.to_string())?;
+        let mut s = Self::from_json_str(&raw)?;
+        let mut theme_warning = None;
+        if let Some(ref theme_spec) = s.theme_path {
+            let resolved = resolve_theme_path(settings_path, theme_spec);
+            match fs::read_to_string(&resolved)
+                .map_err(|e| e.to_string())
+                .and_then(|theme_raw| Theme::from_json_str(&theme_raw))
+            {
+                Ok(theme) => s.theme = theme,
+                Err(e) => {
+                    s.theme = Theme::default();
+                    theme_warning = Some(format!(
+                        "Theme error ({}): {e} (using defaults)",
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+        Ok((s, theme_warning))
+    }
+}
+
+fn resolve_theme_path(settings_path: &Path, spec: &str) -> PathBuf {
+    let expanded = if let Some(rest) = spec.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(rest)
+        } else {
+            PathBuf::from(spec)
+        }
+    } else {
+        PathBuf::from(spec)
+    };
+    if expanded.is_absolute() {
+        return expanded;
+    }
+    if let Some(parent) = settings_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            return parent.join(expanded);
+        }
+    }
+    expanded
 }
 
 /// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays).
@@ -686,11 +779,9 @@ impl App {
     fn new() -> Self {
         let settings_path = settings_file_path();
         ensure_settings_file(&settings_path);
-        let (settings, init_status) = match fs::read_to_string(&settings_path)
-            .map_err(|e| e.to_string())
-            .and_then(|raw| Settings::from_json_str(&raw))
-        {
-            Ok(s) => (
+        let (settings, init_status) = match Settings::load_from_file(&settings_path) {
+            Ok((s, Some(warn))) => (s, warn),
+            Ok((s, None)) => (
                 s,
                 format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse on/off"),
             ),
@@ -734,18 +825,18 @@ impl App {
     fn reload_settings(&mut self) {
         self.settings_path = settings_file_path();
         ensure_settings_file(&self.settings_path);
-        match fs::read_to_string(&self.settings_path)
-            .map_err(|e| e.to_string())
-            .and_then(|raw| Settings::from_json_str(&raw))
-        {
-            Ok(s) => {
+        match Settings::load_from_file(&self.settings_path) {
+            Ok((s, theme_warn)) => {
                 self.agent_panel_open = s.agent_panel_open;
                 if !self.agent_panel_open && self.focus == Focus::Agent {
                     self.focus = Focus::Files;
                 }
                 self.settings = s;
                 self.update_diff_for_selected(false);
-                self.status_msg = format!("Settings reloaded ({})", self.settings_path.display());
+                self.status_msg = match theme_warn {
+                    Some(warn) => warn,
+                    None => format!("Settings reloaded ({})", self.settings_path.display()),
+                };
             }
             Err(e) => {
                 self.status_msg = format!("Settings error: {e}");
@@ -1036,9 +1127,9 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
             .trim_end()
             .to_string();
         let color = match line.origin() {
-            '+' => settings.diff_add_color,
-            '-' => settings.diff_del_color,
-            '@' => settings.diff_hunk_color,
+            '+' => settings.theme.diff_add_color,
+            '-' => settings.theme.diff_del_color,
+            '@' => settings.theme.diff_hunk_color,
             _ => Color::Reset,
         };
         lines.push(Line::from(Span::styled(
@@ -1539,6 +1630,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         terminal.draw(|f| {
+            let base_style = Style::default()
+                .bg(app.settings.theme.bg_color)
+                .fg(app.settings.theme.fg_color);
+            if app.settings.theme.bg_color != Color::Reset
+                || app.settings.theme.fg_color != Color::Reset
+            {
+                f.render_widget(Block::default().style(base_style), f.area());
+            }
+
             let root_rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([
@@ -1589,7 +1689,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Single vertical divider between left sidebar and diff
             let left_block = Block::default()
                 .borders(Borders::RIGHT)
-                .border_style(Style::default().fg(app.settings.divider_color))
+                .border_style(Style::default().fg(app.settings.theme.divider_color))
                 .padding(Padding::horizontal(1));
             let left_inner = left_block.inner(cols[0]);
             f.render_widget(left_block, cols[0]);
@@ -1618,12 +1718,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "FILES",
                 None,
                 app.focus == Focus::Files,
-                app.settings.accent_color,
+                app.settings.theme.accent_color,
             );
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
                     "  (No changes)",
-                    Style::default().fg(app.settings.muted_color),
+                    Style::default().fg(app.settings.theme.muted_color),
                 ))]
             } else {
                 app.files
@@ -1651,7 +1751,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "HISTORY",
                 None,
                 app.focus == Focus::History,
-                app.settings.accent_color,
+                app.settings.theme.accent_color,
             );
             let history_items: Vec<ListItem> = app
                 .history
@@ -1659,7 +1759,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map(|h| {
                     ListItem::new(Span::styled(
                         h.as_str(),
-                        Style::default().fg(app.settings.status_color),
+                        Style::default().fg(app.settings.theme.status_color),
                     ))
                 })
                 .collect();
@@ -1673,7 +1773,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "GIT DIFF",
                 None,
                 app.focus == Focus::Diff,
-                app.settings.accent_color,
+                app.settings.theme.accent_color,
             );
             let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
             f.render_widget(diff_widget, diff_body);
@@ -1681,7 +1781,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 2. Integrated terminal (single top divider + header)
             let term_block = Block::default()
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(app.settings.divider_color))
+                .border_style(Style::default().fg(app.settings.theme.divider_color))
                 .padding(Padding::horizontal(1));
             let term_inner = term_block.inner(main_rows[1]);
             f.render_widget(term_block, main_rows[1]);
@@ -1693,7 +1793,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &term_title,
                 None,
                 app.focus == Focus::Term,
-                app.settings.accent_color,
+                app.settings.theme.accent_color,
             );
 
             main_pty.resize_if_needed(term_body.height, term_body.width);
@@ -1713,7 +1813,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let agent_block = Block::default()
                     .borders(side_border)
-                    .border_style(Style::default().fg(app.settings.divider_color))
+                    .border_style(Style::default().fg(app.settings.theme.divider_color))
                     .padding(Padding::horizontal(1));
                 let agent_inner = agent_block.inner(a_area);
                 f.render_widget(agent_block, a_area);
@@ -1747,13 +1847,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &active_title,
                         None,
                         app.focus == Focus::Agent,
-                        app.settings.accent_color,
+                        app.settings.theme.accent_color,
                     );
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             stop_label,
                             Style::default()
-                                .fg(app.settings.stop_color)
+                                .fg(app.settings.theme.stop_color)
                                 .add_modifier(Modifier::BOLD),
                         )),
                         header_cols[1],
@@ -1774,7 +1874,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &active_title,
                         None,
                         app.focus == Focus::Agent,
-                        app.settings.accent_color,
+                        app.settings.theme.accent_color,
                     );
                     agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
 
@@ -1782,7 +1882,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(
                             Paragraph::new(Span::styled(
                                 "  (No agent_launchers configured in settings.json)",
-                                Style::default().fg(app.settings.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color),
                             )),
                             agent_body,
                         );
@@ -1814,12 +1914,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ListItem::new(Line::from(vec![
                                         Span::styled(
                                             format!("[{}] ", i + 1),
-                                            Style::default().fg(app.settings.accent_color),
+                                            Style::default().fg(app.settings.theme.accent_color),
                                         ),
                                         Span::raw(launcher.name.as_str()),
                                         Span::styled(
                                             format!("  ({})", launcher.command),
-                                            Style::default().fg(app.settings.muted_color),
+                                            Style::default().fg(app.settings.theme.muted_color),
                                         ),
                                     ]))
                                 }
@@ -1854,7 +1954,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Span::raw(" "),
                 Span::styled(
                     app.status_msg.as_str(),
-                    Style::default().fg(app.settings.status_color),
+                    Style::default().fg(app.settings.theme.status_color),
                 ),
             ]));
             f.render_widget(status_left, status_cols[0]);
@@ -1862,7 +1962,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let shortcuts = Paragraph::new(Line::from(vec![
                 Span::styled(
                     format!("{MOD_KEY}+P"),
-                    Style::default().fg(app.settings.status_color),
+                    Style::default().fg(app.settings.theme.status_color),
                 ),
                 Span::styled(
                     " Palette  ·  ",
@@ -1870,16 +1970,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 Span::styled(
                     format!("{MOD_KEY}+J/K"),
-                    Style::default().fg(app.settings.status_color),
+                    Style::default().fg(app.settings.theme.status_color),
                 ),
                 Span::styled(" Panels  ·  ", Style::default().add_modifier(Modifier::DIM)),
-                Span::styled("F2", Style::default().fg(app.settings.status_color)),
+                Span::styled("F2", Style::default().fg(app.settings.theme.status_color)),
                 Span::styled(" Commit  ·  ", Style::default().add_modifier(Modifier::DIM)),
-                Span::styled("F3", Style::default().fg(app.settings.status_color)),
+                Span::styled("F3", Style::default().fg(app.settings.theme.status_color)),
                 Span::styled(" Push  ·  ", Style::default().add_modifier(Modifier::DIM)),
-                Span::styled("F8", Style::default().fg(app.settings.status_color)),
+                Span::styled("F8", Style::default().fg(app.settings.theme.status_color)),
                 Span::styled(" Agent  ·  ", Style::default().add_modifier(Modifier::DIM)),
-                Span::styled("Ctrl+Q", Style::default().fg(app.settings.status_color)),
+                Span::styled("Ctrl+Q", Style::default().fg(app.settings.theme.status_color)),
                 Span::styled(" Quit ", Style::default().add_modifier(Modifier::DIM)),
             ]))
             .alignment(Alignment::Right);
@@ -1897,6 +1997,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.area(),
                 );
                 f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
                 let tab_size = app.settings.tab_size;
                 let (cur_row, cur_col) =
                     line_col_from_offset(&app.editor_buf, app.editor_cursor, tab_size);
@@ -1915,7 +2020,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let block = popup_block(
                     &title,
                     Some("Ctrl+S: save & close | Esc: cancel"),
-                    app.settings.accent_color,
+                    app.settings.theme.accent_color,
                 )
                 .title_bottom(
                     Line::from(Span::styled(
@@ -1958,10 +2063,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.area(),
                 );
                 f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
                 let input = Paragraph::new(app.commit_msg.as_str()).block(popup_block(
                     "COMMIT MESSAGE",
                     Some("Enter: confirm | Esc: cancel"),
-                    app.settings.accent_color,
+                    app.settings.theme.accent_color,
                 ));
                 f.render_widget(input, area);
             }
@@ -1974,11 +2084,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.area(),
                 );
                 f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
 
                 let block = popup_block(
                     "COMMAND PALETTE",
                     Some("Enter: run | Esc: close"),
-                    app.settings.palette_color,
+                    app.settings.theme.palette_color,
                 );
                 let inner = block.inner(area);
                 f.render_widget(block, area);
@@ -1992,7 +2107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Span::styled(
                         "› ",
                         Style::default()
-                            .fg(app.settings.palette_color)
+                            .fg(app.settings.theme.palette_color)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(app.palette_query.as_str()),
@@ -2000,7 +2115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .block(
                     Block::default()
                         .borders(Borders::BOTTOM)
-                        .border_style(Style::default().fg(app.settings.divider_color)),
+                        .border_style(Style::default().fg(app.settings.theme.divider_color)),
                 );
                 f.render_widget(query_widget, chunks[0]);
 
@@ -2008,7 +2123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let items: Vec<ListItem> = if matches.is_empty() {
                     vec![ListItem::new(Span::styled(
                         "  (No matching commands)",
-                        Style::default().fg(app.settings.muted_color),
+                        Style::default().fg(app.settings.theme.muted_color),
                     ))]
                 } else {
                     matches
@@ -2018,7 +2133,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if !item.shortcut.is_empty() {
                                 spans.push(Span::styled(
                                     format!("[{}]", item.shortcut),
-                                    Style::default().fg(app.settings.muted_color),
+                                    Style::default().fg(app.settings.theme.muted_color),
                                 ));
                             }
                             ListItem::new(Line::from(spans))
@@ -2028,8 +2143,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let list = List::new(items)
                     .highlight_style(
                         Style::default()
-                            .bg(app.settings.palette_select_bg)
-                            .fg(app.settings.palette_select_fg)
+                            .bg(app.settings.theme.palette_select_bg)
+                            .fg(app.settings.theme.palette_select_fg)
                             .add_modifier(Modifier::BOLD),
                     )
                     .highlight_symbol("› ");
@@ -2516,7 +2631,7 @@ mod tests {
         ensure_editor_cursor_visible, filtered_palette_items, is_relevant_git_event,
         is_relevant_path, line_col_from_offset, next_char_boundary, offset_from_line_col,
         parse_color, prev_char_boundary, AgentLauncher, AgentPanelPosition, App, Focus,
-        PaletteAction, Settings, PALETTE_ITEMS,
+        PaletteAction, Settings, Theme, PALETTE_ITEMS,
     };
     use notify::event::{AccessKind, CreateKind, EventKind};
     use notify::Event;
@@ -2587,26 +2702,84 @@ mod tests {
     }
 
     #[test]
-    fn parses_settings_json_and_clamps_percentages() {
+    fn parses_theme_json_and_preserves_terminal_defaults() {
         let json = r##"{
             "accent_color": "#00d7ff",
-            "divider_color": "blue",
+            "divider_color": "blue"
+        }"##;
+        let t = Theme::from_json_str(json).unwrap();
+        assert_eq!(t.bg_color, Color::Reset);
+        assert_eq!(t.fg_color, Color::Reset);
+        assert_eq!(t.accent_color, Color::Rgb(0, 215, 255));
+        assert_eq!(t.divider_color, Color::Blue);
+        assert_eq!(t.palette_color, Color::Cyan);
+
+        let full_json = r##"{
+            "bg_color": "#1e1e2e",
+            "fg_color": "#cdd6f4"
+        }"##;
+        let ft = Theme::from_json_str(full_json).unwrap();
+        assert_eq!(ft.bg_color, Color::Rgb(30, 30, 46));
+        assert_eq!(ft.fg_color, Color::Rgb(205, 214, 244));
+    }
+
+    #[test]
+    fn parses_settings_json_and_clamps_percentages() {
+        let json = r#"{
+            "theme": "themes/dark.json",
             "top_height_percent": 95,
             "sidebar_width_percent": 10
-        }"##;
+        }"#;
         let s = Settings::from_json_str(json).unwrap();
-        assert_eq!(s.accent_color, Color::Rgb(0, 215, 255));
-        assert_eq!(s.divider_color, Color::Blue);
+        assert_eq!(s.theme_path.as_deref(), Some("themes/dark.json"));
+        assert_eq!(s.theme, Theme::default());
         assert_eq!(s.top_height_percent, 80);
         assert_eq!(s.sidebar_width_percent, 20);
-        assert_eq!(s.palette_color, Color::Cyan);
         assert_eq!(s.tab_size, 2);
         assert!(s.insert_spaces);
 
         let tab_json = r#"{ "tab_size": 4, "insert_spaces": false }"#;
         let ts = Settings::from_json_str(tab_json).unwrap();
+        assert_eq!(ts.theme_path, None);
         assert_eq!(ts.tab_size, 4);
         assert!(!ts.insert_spaces);
+    }
+
+    #[test]
+    fn loads_theme_file_and_falls_back_on_missing_or_invalid() {
+        let dir = std::env::temp_dir().join(format!("micro-ide-theme-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let settings_path = dir.join("settings.json");
+        let theme_path = dir.join("my-theme.json");
+        std::fs::write(
+            &theme_path,
+            r##"{ "bg_color": "#11111b", "accent_color": "#f38ba8" }"##,
+        )
+        .unwrap();
+        std::fs::write(&settings_path, r#"{ "theme": "my-theme.json" }"#).unwrap();
+
+        let (loaded, warn) = Settings::load_from_file(&settings_path).unwrap();
+        assert!(warn.is_none());
+        assert_eq!(loaded.theme.bg_color, Color::Rgb(17, 17, 27));
+        assert_eq!(loaded.theme.fg_color, Color::Reset);
+        assert_eq!(loaded.theme.accent_color, Color::Rgb(243, 139, 168));
+
+        // Missing theme falls back to defaults with warning
+        std::fs::write(&settings_path, r#"{ "theme": "missing.json" }"#).unwrap();
+        let (fallback, warn) = Settings::load_from_file(&settings_path).unwrap();
+        assert!(warn.is_some());
+        assert_eq!(fallback.theme, Theme::default());
+
+        // Invalid theme falls back to defaults with warning
+        std::fs::write(&theme_path, r#"{ "accent_color": "notacolor" }"#).unwrap();
+        std::fs::write(&settings_path, r#"{ "theme": "my-theme.json" }"#).unwrap();
+        let (fallback2, warn2) = Settings::load_from_file(&settings_path).unwrap();
+        assert!(warn2.is_some());
+        assert_eq!(fallback2.theme, Theme::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2649,12 +2822,8 @@ mod tests {
     fn settings_default_json_parses_cleanly_and_rejects_invalid_inputs() {
         let parsed = Settings::from_json_str(Settings::default_json()).unwrap();
         let defaults = Settings::default();
-        assert_eq!(parsed.accent_color, defaults.accent_color);
-        assert_eq!(parsed.palette_color, defaults.palette_color);
-        assert_eq!(parsed.palette_select_bg, defaults.palette_select_bg);
-        assert_eq!(parsed.palette_select_fg, defaults.palette_select_fg);
-        assert_eq!(parsed.muted_color, defaults.muted_color);
-        assert_eq!(parsed.stop_color, defaults.stop_color);
+        assert_eq!(parsed.theme_path, defaults.theme_path);
+        assert_eq!(parsed.theme, defaults.theme);
         assert_eq!(parsed.top_height_percent, defaults.top_height_percent);
         assert_eq!(parsed.sidebar_width_percent, defaults.sidebar_width_percent);
         assert_eq!(parsed.files_height_percent, defaults.files_height_percent);

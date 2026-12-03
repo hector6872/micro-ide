@@ -137,13 +137,7 @@ Default configuration:
 
 ```json
 {
-  "accent_color": "yellow",
-  "palette_color": "cyan",
-  "divider_color": "darkgray",
-  "status_color": "gray",
-  "diff_add_color": "green",
-  "diff_del_color": "red",
-  "diff_hunk_color": "cyan",
+  "theme": "",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
   "files_height_percent": 45,
@@ -152,7 +146,7 @@ Default configuration:
 }
 ```
 
-- **Colors**: supports standard terminal names (`yellow`, `cyan`, `darkgray`, `reset`, etc.), `#RRGGBB` hex values, or 256-color indices (`"0"`–`"255"`).
+- **Theme**: set `"theme"` to a JSON file path (absolute, `~/...`, or relative to `settings.json`). If omitted, empty, or invalid, built-in default colors are used. By default `bg_color` and `fg_color` are `reset` (inheriting the terminal's background and foreground), and any color defined in the theme JSON (`bg_color`, `fg_color`, `accent_color`, `palette_color`, `palette_select_bg`, `palette_select_fg`, `divider_color`, `status_color`, `muted_color`, `stop_color`, `diff_add_color`, `diff_del_color`, `diff_hunk_color`) overrides the default. Supports standard terminal names (`yellow`, `cyan`, `darkgray`, `reset`, etc.), `#RRGGBB` hex values, or 256-color indices (`"0"`–`"255"`).
 - **Layout percentages**: `top_height_percent`, `sidebar_width_percent`, and `files_height_percent` are clamped to `20`–`80`.
 - **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
 
