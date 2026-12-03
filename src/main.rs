@@ -12,7 +12,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph},
+    widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap},
 };
 use std::{
     fs,
@@ -757,12 +757,69 @@ fn settings_file_path() -> PathBuf {
     local
 }
 
+fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<String> {
+    let raw_trimmed = raw.trim();
+    let raw_inner = raw_trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    let mut existing_keys = Vec::new();
+    for entry in split_json_top_level(raw_inner, ',').ok()? {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (k_raw, _) = split_json_key_value(entry).ok()?;
+        let key = unquote_json(k_raw.trim()).ok()?;
+        existing_keys.push(key);
+    }
+
+    let def_inner = defaults_json.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut missing_entries = Vec::new();
+    for entry in split_json_top_level(def_inner, ',').ok()? {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let (k_raw, v_raw) = split_json_key_value(entry).ok()?;
+        let key = unquote_json(k_raw.trim()).ok()?;
+        if !existing_keys.contains(&key) {
+            missing_entries.push(format!("  \"{key}\": {}", v_raw.trim()));
+        }
+    }
+
+    if missing_entries.is_empty() {
+        return None;
+    }
+
+    let close_brace = raw.rfind('}')?;
+    let before = raw[..close_brace].trim_end();
+    let needs_comma = !before.ends_with('{') && !before.ends_with(',');
+    let mut out = String::with_capacity(
+        raw.len()
+            + missing_entries
+                .iter()
+                .map(|s| s.len() + 2)
+                .sum::<usize>(),
+    );
+    out.push_str(before);
+    if needs_comma {
+        out.push(',');
+    }
+    out.push('\n');
+    out.push_str(&missing_entries.join(",\n"));
+    out.push('\n');
+    out.push_str(&raw[close_brace..]);
+    Some(out)
+}
+
 fn ensure_settings_file(path: &Path) {
     if !path.exists() {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::write(path, Settings::default_json());
+    } else if let Ok(raw) = fs::read_to_string(path) {
+        if let Some(updated) = merge_missing_default_settings(&raw, Settings::default_json()) {
+            let _ = fs::write(path, updated);
+        }
     }
     if let Some(parent) = path.parent() {
         let themes_dir = parent.join("themes");
@@ -798,6 +855,7 @@ struct App {
     agent_active_launcher: Option<usize>,
     agent_pending_launch: Option<usize>,
     agent_pending_stop: bool,
+    agent_error: Option<String>,
     settings: Settings,
     settings_path: PathBuf,
 }
@@ -842,6 +900,7 @@ impl App {
             agent_active_launcher: None,
             agent_pending_launch: None,
             agent_pending_stop: false,
+            agent_error: None,
             settings,
             settings_path,
         };
@@ -952,6 +1011,7 @@ impl App {
             self.focus = Focus::Agent;
             self.agent_selected_launcher = index;
             self.agent_pending_launch = Some(index);
+            self.agent_error = None;
         }
     }
 
@@ -1450,6 +1510,7 @@ struct PtySession {
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     parser: Arc<Mutex<Parser>>,
+    reader_done: Arc<AtomicBool>,
     size: (u16, u16),
 }
 
@@ -1491,6 +1552,8 @@ impl PtySession {
         let writer = master.take_writer()?;
         let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 0)));
         let parser_clone = Arc::clone(&parser);
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let reader_done_clone = Arc::clone(&reader_done);
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -1500,6 +1563,7 @@ impl PtySession {
                 }
                 parser_clone.lock().unwrap().process(&buf[..n]);
             }
+            reader_done_clone.store(true, Ordering::Release);
         });
 
         Ok(Self {
@@ -1507,12 +1571,34 @@ impl PtySession {
             writer,
             child,
             parser,
+            reader_done,
             size: (rows, cols),
         })
     }
 
+    fn try_wait_exit(&mut self) -> Option<portable_pty::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+
     fn has_exited(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(Some(_)))
+        self.try_wait_exit().is_some()
+    }
+
+    /// Wait briefly for the PTY reader thread to flush trailing error output, then return non-empty lines.
+    fn collect_output_summary(&self) -> String {
+        let start = Instant::now();
+        while !self.reader_done.load(Ordering::Acquire) && start.elapsed() < Duration::from_millis(50) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let screen = self.parser.lock().unwrap();
+        let contents = screen.screen().contents();
+        let lines: Vec<&str> = contents
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        let keep = lines.len().saturating_sub(6);
+        lines[keep..].join("\n")
     }
 
     fn resize_if_needed(&mut self, rows: u16, cols: u16) {
@@ -1585,6 +1671,21 @@ fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent)
     }
 }
 
+fn wrapped_line_count(text: &str, width: u16) -> u16 {
+    let w = width.max(1) as usize;
+    text.lines()
+        .map(|line| {
+            let len = line.chars().count();
+            if len == 0 {
+                1
+            } else {
+                len.div_ceil(w) as u16
+            }
+        })
+        .sum::<u16>()
+        .max(1)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut app = App::new();
 
@@ -1612,10 +1713,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         if let Some(ref mut pty) = agent_pty {
-            if pty.has_exited() {
+            if let Some(status) = pty.try_wait_exit() {
+                let launcher_label = app
+                    .agent_active_launcher
+                    .and_then(|i| app.settings.agent_launchers.get(i))
+                    .map(|l| format!("{} ({})", l.name, l.command))
+                    .unwrap_or_else(|| "Agent command".to_string());
+                if status.success() {
+                    app.agent_error = None;
+                    app.status_msg = format!("{launcher_label} exited");
+                } else {
+                    let output = pty.collect_output_summary();
+                    let code = status.exit_code();
+                    let detail = if output.is_empty() {
+                        format!("{launcher_label} failed (exit code {code})")
+                    } else {
+                        format!("{launcher_label} failed (exit code {code}):\n{output}")
+                    };
+                    let first_line = output
+                        .lines()
+                        .find(|l| !l.trim().is_empty())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    app.status_msg = if first_line.is_empty() {
+                        format!("{launcher_label} failed (exit code {code})")
+                    } else {
+                        format!("Error: {first_line}")
+                    };
+                    app.agent_error = Some(detail);
+                }
                 agent_pty = None;
                 app.agent_active_launcher = None;
-                app.status_msg = "Agent command exited".into();
             }
         }
         if app.agent_pending_stop {
@@ -1623,6 +1751,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(mut pty) = agent_pty.take() {
                 pty.kill();
                 app.agent_active_launcher = None;
+                app.agent_error = None;
                 app.status_msg = "Agent command stopped".into();
             }
         }
@@ -1635,10 +1764,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Ok(pty) => {
                         agent_pty = Some(pty);
                         app.agent_active_launcher = Some(idx);
+                        app.agent_error = None;
                         app.status_msg = format!("Launched {} ({})", launcher.name, launcher.command);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
+                        app.agent_error = Some(format!(
+                            "Failed to launch {} ({}):\n{err}",
+                            launcher.name, launcher.command
+                        ));
                         app.status_msg = format!("Failed to launch {}: {err}", launcher.name);
                     }
                 }
@@ -1905,13 +2039,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
 
+                    let list_area = if let Some(ref err_msg) = app.agent_error {
+                        let inner_w = agent_body.width.saturating_sub(2).max(1);
+                        let err_h = (wrapped_line_count(err_msg, inner_w) + 2)
+                            .min(agent_body.height.saturating_sub(2).max(3))
+                            .min(agent_body.height);
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Length(err_h), Constraint::Fill(1)])
+                            .split(agent_body);
+                        let err_block = Block::default()
+                            .borders(Borders::ALL)
+                            .border_type(BorderType::Rounded)
+                            .border_style(Style::default().fg(app.settings.theme.stop_color))
+                            .title(Span::styled(
+                                " Error (Esc to dismiss) ",
+                                Style::default()
+                                    .fg(app.settings.theme.stop_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        let err_para = Paragraph::new(err_msg.as_str())
+                            .block(err_block)
+                            .style(Style::default().fg(app.settings.theme.stop_color))
+                            .wrap(Wrap { trim: false });
+                        f.render_widget(err_para, chunks[0]);
+                        chunks[1]
+                    } else {
+                        agent_body
+                    };
+
                     if app.settings.agent_launchers.is_empty() {
                         f.render_widget(
                             Paragraph::new(Span::styled(
                                 "  (No agent_launchers configured in settings.json)",
                                 Style::default().fg(app.settings.theme.muted_color),
                             )),
-                            agent_body,
+                            list_area,
                         );
                     } else {
                         let selected = app
@@ -1923,10 +2086,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .iter()
                             .enumerate()
                             .map(|(i, launcher)| {
-                                let row_y = agent_body.y.saturating_add(i as u16);
-                                if row_y < agent_body.bottom() {
+                                let row_y = list_area.y.saturating_add(i as u16);
+                                if row_y < list_area.bottom() {
                                     agent_quick_hits.push((
-                                        Rect::new(agent_body.x, row_y, agent_body.width, 1),
+                                        Rect::new(list_area.x, row_y, list_area.width, 1),
                                         Some(i),
                                     ));
                                 }
@@ -1961,7 +2124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .highlight_symbol("› ");
                         let mut state = ListState::default();
                         state.select(Some(selected));
-                        f.render_stateful_widget(list, agent_body, &mut state);
+                        f.render_stateful_widget(list, list_area, &mut state);
                     }
                 }
             } else {
@@ -2612,6 +2775,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::Agent => {
                             if let Some(ref mut pty) = agent_pty {
                                 pty.write_key(&key);
+                            } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
+                                app.agent_error = None;
                             } else if !app.settings.agent_launchers.is_empty() {
                                 let max_idx = app.settings.agent_launchers.len() - 1;
                                 match key.code {
@@ -2691,6 +2856,7 @@ mod tests {
             agent_active_launcher: None,
             agent_pending_launch: None,
             agent_pending_stop: false,
+            agent_error: None,
             settings: Settings::default(),
             settings_path: PathBuf::new(),
         }
@@ -3051,5 +3217,57 @@ mod tests {
         app.execute_palette_action(PaletteAction::ToggleAgentPanel);
         assert!(!app.agent_panel_open);
         assert!(app.focus == Focus::Files);
+    }
+
+    #[test]
+    fn wrapped_line_count_accounts_for_newlines_and_wrapping() {
+        assert_eq!(super::wrapped_line_count("short", 20), 1);
+        assert_eq!(super::wrapped_line_count("1234567890", 4), 3);
+        assert_eq!(super::wrapped_line_count("line1\n\nline3", 10), 3);
+    }
+
+    #[test]
+    fn nonexistent_agent_command_reports_failure_and_output() {
+        let mut pty = super::PtySession::spawn(
+            Some("micro_ide_nonexistent_cmd_99999"),
+            (24, 80),
+        )
+        .expect("shell should spawn");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let status = loop {
+            if let Some(st) = pty.try_wait_exit() {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for nonexistent command to exit"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+
+        assert!(!status.success());
+        assert_ne!(status.exit_code(), 0);
+        let output = pty.collect_output_summary();
+        assert!(
+            output.contains("micro_ide_nonexistent_cmd_99999"),
+            "expected command name in PTY error output, got: {output:?}"
+        );
+    }
+
+    #[test]
+    fn merge_missing_default_settings_adds_new_keys_and_preserves_existing() {
+        let old = r#"{
+  "theme": "themes/custom.json",
+  "tab_size": 4
+}
+"#;
+        let merged = super::merge_missing_default_settings(old, Settings::default_json())
+            .expect("missing keys should be added");
+        let parsed = Settings::from_json_str(&merged).expect("merged JSON should be valid");
+        assert_eq!(parsed.theme_path.as_deref(), Some("themes/custom.json"));
+        assert_eq!(parsed.tab_size, 4);
+        assert_eq!(parsed.agent_launchers, Settings::default().agent_launchers);
+        assert!(super::merge_missing_default_settings(&merged, Settings::default_json()).is_none());
     }
 }
