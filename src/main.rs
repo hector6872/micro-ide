@@ -1671,6 +1671,20 @@ fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent)
     }
 }
 
+fn cycle_index(current: usize, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let current = current.min(len - 1);
+    if forward {
+        (current + 1) % len
+    } else if current == 0 {
+        len - 1
+    } else {
+        current - 1
+    }
+}
+
 fn wrapped_line_count(text: &str, width: u16) -> u16 {
     let w = width.max(1) as usize;
     text.lines()
@@ -2647,13 +2661,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let matches = filtered_palette_items(&app.palette_query);
                         match key.code {
                             KeyCode::Down => {
-                                if !matches.is_empty() {
-                                    app.palette_selected =
-                                        (app.palette_selected + 1).min(matches.len() - 1);
-                                }
+                                app.palette_selected =
+                                    cycle_index(app.palette_selected, matches.len(), true);
                             }
                             KeyCode::Up => {
-                                app.palette_selected = app.palette_selected.saturating_sub(1);
+                                app.palette_selected =
+                                    cycle_index(app.palette_selected, matches.len(), false);
                             }
                             KeyCode::Enter => {
                                 if let Some(item) = matches
@@ -2750,10 +2763,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     match app.focus {
                         Focus::Files => match key.code {
                             KeyCode::Down | KeyCode::Char('j') => {
-                                app.select_file(app.selected_file + 1);
+                                app.select_file(cycle_index(
+                                    app.selected_file,
+                                    app.files.len(),
+                                    true,
+                                ));
                             }
                             KeyCode::Up | KeyCode::Char('k') => {
-                                app.select_file(app.selected_file.saturating_sub(1));
+                                app.select_file(cycle_index(
+                                    app.selected_file,
+                                    app.files.len(),
+                                    false,
+                                ));
                             }
                             KeyCode::Enter => app.open_selected_file(),
                             KeyCode::Char('r') => app.refresh_git(),
@@ -2778,18 +2799,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
                             } else if !app.settings.agent_launchers.is_empty() {
-                                let max_idx = app.settings.agent_launchers.len() - 1;
+                                let len = app.settings.agent_launchers.len();
                                 match key.code {
                                     KeyCode::Down | KeyCode::Char('j') => {
                                         app.agent_selected_launcher =
-                                            (app.agent_selected_launcher + 1).min(max_idx);
+                                            cycle_index(app.agent_selected_launcher, len, true);
                                     }
                                     KeyCode::Up | KeyCode::Char('k') => {
                                         app.agent_selected_launcher =
-                                            app.agent_selected_launcher.saturating_sub(1);
+                                            cycle_index(app.agent_selected_launcher, len, false);
                                     }
                                     KeyCode::Enter => {
-                                        let idx = app.agent_selected_launcher.min(max_idx);
+                                        let idx = app.agent_selected_launcher.min(len - 1);
                                         app.request_launch_agent(idx);
                                     }
                                     KeyCode::Char(c @ '1'..='9') => {
@@ -3269,5 +3290,17 @@ mod tests {
         assert_eq!(parsed.tab_size, 4);
         assert_eq!(parsed.agent_launchers, Settings::default().agent_launchers);
         assert!(super::merge_missing_default_settings(&merged, Settings::default_json()).is_none());
+    }
+
+    #[test]
+    fn cycle_index_wraps_around_in_both_directions() {
+        assert_eq!(super::cycle_index(0, 0, true), 0);
+        assert_eq!(super::cycle_index(0, 0, false), 0);
+        assert_eq!(super::cycle_index(0, 1, true), 0);
+        assert_eq!(super::cycle_index(0, 1, false), 0);
+        assert_eq!(super::cycle_index(0, 3, true), 1);
+        assert_eq!(super::cycle_index(2, 3, true), 0);
+        assert_eq!(super::cycle_index(0, 3, false), 2);
+        assert_eq!(super::cycle_index(2, 3, false), 1);
     }
 }
