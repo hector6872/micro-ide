@@ -265,6 +265,8 @@ enum PaletteAction {
     GitPush,
     GitPull,
     GitRefresh,
+    RevertSelectedFile,
+    RevertAllChanges,
     CopyCommitHash,
     OpenCommitInBrowser,
     EditSelected,
@@ -317,6 +319,16 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Refresh",
         shortcut: "r",
         action: PaletteAction::GitRefresh,
+    },
+    PaletteItem {
+        label: "Git: Revert Selected File",
+        shortcut: "r",
+        action: PaletteAction::RevertSelectedFile,
+    },
+    PaletteItem {
+        label: "Git: Revert All Changes",
+        shortcut: "Shift+R",
+        action: PaletteAction::RevertAllChanges,
     },
     PaletteItem {
         label: "Git: Copy Commit Hash",
@@ -1780,6 +1792,12 @@ enum EditorPrompt {
     ConfirmSave,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum RevertTarget {
+    File(String),
+    All,
+}
+
 struct App {
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
@@ -1798,6 +1816,7 @@ struct App {
     status_msg: String,
     commit_popup: bool,
     commit_msg: String,
+    confirm_revert: Option<RevertTarget>,
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
@@ -1859,6 +1878,7 @@ impl App {
             status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
+            confirm_revert: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -2073,6 +2093,8 @@ impl App {
             PaletteAction::GitPush => self.run_git_cmd(&["push"]),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::RevertSelectedFile => self.request_revert_selected(),
+            PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
             PaletteAction::EditSelected => self.open_selected_file(),
@@ -2139,6 +2161,38 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Failed to open folder: {err}");
+            }
+        }
+    }
+
+    fn request_revert_selected(&mut self) {
+        let Some(entry) = self.files.get(self.selected_file) else {
+            self.status_msg = "No modified file selected".into();
+            return;
+        };
+        self.confirm_revert = Some(RevertTarget::File(entry.path.clone()));
+    }
+
+    fn request_revert_all(&mut self) {
+        if self.files.is_empty() {
+            self.status_msg = "No changes to revert".into();
+            return;
+        }
+        self.confirm_revert = Some(RevertTarget::All);
+    }
+
+    fn execute_revert(&mut self, target: RevertTarget) {
+        let res = match &target {
+            RevertTarget::File(path) => revert_file(path).map(|()| format!("Reverted {path}")),
+            RevertTarget::All => revert_all().map(|()| "Reverted all changes".to_string()),
+        };
+        match res {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_git();
+            }
+            Err(err) => {
+                self.status_msg = format!("Revert error: {err}");
             }
         }
     }
@@ -2420,6 +2474,92 @@ fn get_modified_files() -> Vec<FileEntry> {
             })
         })
         .collect()
+}
+
+fn remove_worktree_entry(workdir: &Path, rel_path: &str) -> Result<(), String> {
+    let full_path = workdir.join(rel_path.trim_end_matches('/'));
+    if full_path.is_dir() {
+        std::fs::remove_dir_all(&full_path).map_err(|e| e.to_string())
+    } else if full_path.exists() {
+        std::fs::remove_file(&full_path).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn revert_file(path: &str) -> Result<(), String> {
+    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
+    revert_file_in_repo(&repo, path)
+}
+
+fn revert_file_in_repo(repo: &Repository, path: &str) -> Result<(), String> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "repository has no working directory".to_string())?;
+    let status = repo
+        .status_file(Path::new(path))
+        .map_err(|e| e.message().to_string())?;
+
+    let head_commit = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+    let in_head = head_commit
+        .as_ref()
+        .and_then(|c| c.tree().ok())
+        .map(|tree| tree.get_path(Path::new(path)).is_ok())
+        .unwrap_or(false);
+
+    if !in_head && (status.contains(Status::WT_NEW) || status.contains(Status::INDEX_NEW)) {
+        if status.contains(Status::INDEX_NEW) {
+            let mut idx = repo.index().map_err(|e| e.message().to_string())?;
+            let _ = idx.remove_path(Path::new(path));
+            idx.write().map_err(|e| e.message().to_string())?;
+        }
+        return remove_worktree_entry(workdir, path);
+    }
+
+    if let Some(ref commit) = head_commit {
+        let _ = repo.reset_default(Some(commit.as_object()), [path]);
+    }
+    let mut checkout_opts = git2::build::CheckoutBuilder::new();
+    checkout_opts.path(path).force();
+    repo.checkout_head(Some(&mut checkout_opts))
+        .map_err(|e| e.message().to_string())
+}
+
+fn revert_all() -> Result<(), String> {
+    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
+    revert_all_in_repo(&repo)
+}
+
+fn revert_all_in_repo(repo: &Repository) -> Result<(), String> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "repository has no working directory".to_string())?;
+
+    let mut untracked_paths = Vec::new();
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
+        for entry in statuses.iter() {
+            if entry.status().contains(Status::WT_NEW) {
+                if let Ok(path) = entry.path() {
+                    untracked_paths.push(path.to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(head_commit) = repo.head().and_then(|h| h.peel_to_commit()) {
+        repo.reset(head_commit.as_object(), git2::ResetType::Hard, None)
+            .map_err(|e| e.message().to_string())?;
+    } else if let Ok(mut idx) = repo.index() {
+        let _ = idx.clear();
+        idx.write().map_err(|e| e.message().to_string())?;
+    }
+
+    for path in untracked_paths {
+        remove_worktree_entry(workdir, &path)?;
+    }
+    Ok(())
 }
 
 fn compute_repo_diff_stats(repo: &Repository) -> DiffStats {
@@ -4266,7 +4406,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
 
-            if app.editing_file.is_some() || app.commit_popup || app.palette_open {
+            if app.editing_file.is_some()
+                || app.commit_popup
+                || app.confirm_revert.is_some()
+                || app.palette_open
+            {
                 dim_background(f);
             }
 
@@ -4447,6 +4591,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.settings.theme.muted_color,
                 ));
                 f.render_widget(input, area);
+            }
+
+            // Revert confirmation popup
+            if let Some(ref target) = app.confirm_revert {
+                let area = centered_rect(54, 18, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let prompt_text = match target {
+                    RevertTarget::File(path) => format!("Discard changes to \"{path}\"?"),
+                    RevertTarget::All => format!(
+                        "Discard ALL changes ({} {})?",
+                        app.files.len(),
+                        if app.files.len() == 1 { "file" } else { "files" }
+                    ),
+                };
+                let confirm_box = Paragraph::new(prompt_text)
+                    .wrap(Wrap { trim: false })
+                    .block(popup_block(
+                        "REVERT CHANGES",
+                        Some("y / Enter: confirm | n / Esc: cancel"),
+                        app.settings.theme.stop_color,
+                        app.settings.theme.muted_color,
+                    ));
+                f.render_widget(confirm_box, area);
             }
 
             // Command palette popup
@@ -4915,6 +5087,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    // 2b. If the revert confirmation popup is open
+                    if let Some(target) = app.confirm_revert.clone() {
+                        match key.code {
+                            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                app.confirm_revert = None;
+                                app.execute_revert(target);
+                            }
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                app.confirm_revert = None;
+                                app.status_msg = "Revert canceled".into();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     // 3. If the command palette is open
                     if app.palette_open {
                         let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
@@ -5034,7 +5222,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             {
                                 app.open_repo_folder();
                             }
-                            KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Char('r') => app.request_revert_selected(),
+                            KeyCode::Char('R') => app.request_revert_all(),
                             _ => {}
                         },
                         Focus::Diff => match key.code {
@@ -5125,7 +5314,8 @@ mod tests {
         get_git_history_from_repo, highlight_editor_line,
         is_relevant_git_event, is_relevant_path, line_col_from_offset, max_vertical_scroll,
         next_char_boundary, normalize_path, offset_from_line_col, parent_summary_line, parse_color,
-        prev_char_boundary, resolve_repo_root, spawn_open_folder, build_new_instance_spec, AgentLauncher, AgentPanelPosition, App,
+        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
+        spawn_open_folder, build_new_instance_spec, AgentLauncher, AgentPanelPosition, App,
         CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
         PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
         OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
@@ -5157,6 +5347,7 @@ mod tests {
             status_msg: String::new(),
             commit_popup: false,
             commit_msg: String::new(),
+            confirm_revert: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -6192,9 +6383,21 @@ mod tests {
         assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
 
         let hdr =
-            format_diff_line('H', None, None, "@@ -10,3 +12,3 @@ struct App {", &theme).unwrap();
+            format_diff_line('H', None, None, "@@ -10,3 +12,3 @@ #[derive(Clone, PartialEq, Eq, Debug)]
+enum RevertTarget {
+    File(String),
+    All,
+}
+
+struct App {", &theme).unwrap();
         assert_eq!(hdr.spans.len(), 1);
-        assert_eq!(hdr.spans[0].content.as_ref(), "───────── │ struct App {");
+        assert_eq!(hdr.spans[0].content.as_ref(), "───────── │ #[derive(Clone, PartialEq, Eq, Debug)]
+enum RevertTarget {
+    File(String),
+    All,
+}
+
+struct App {");
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
 
         let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", &theme).unwrap();
@@ -6521,6 +6724,59 @@ mod tests {
             commit_web_url_from_remote("git@bitbucket.org:team/repo.git", "abc1234").as_deref(),
             Some("https://bitbucket.org/team/repo/commits/abc1234")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_file_and_revert_all_discard_tracked_staged_and_untracked_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-revert-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+        std::fs::write(dir.join("a.txt"), "original a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "original b\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+
+        // Modify a.txt (staged), b.txt (unstaged), and create untracked c.txt.
+        std::fs::write(dir.join("a.txt"), "changed a\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+        }
+        std::fs::write(dir.join("b.txt"), "changed b\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "untracked c\n").unwrap();
+
+        // Revert single tracked+staged file a.txt
+        revert_file_in_repo(&repo, "a.txt").unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "original a\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "changed b\n");
+        assert!(dir.join("c.txt").exists());
+
+        // Revert single untracked file c.txt
+        revert_file_in_repo(&repo, "c.txt").unwrap();
+        assert!(!dir.join("c.txt").exists());
+
+        // Modify a.txt again + add another untracked file, then revert all
+        std::fs::write(dir.join("a.txt"), "changed a again\n").unwrap();
+        std::fs::write(dir.join("d.txt"), "untracked d\n").unwrap();
+        revert_all_in_repo(&repo).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "original a\n");
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "original b\n");
+        assert!(!dir.join("d.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

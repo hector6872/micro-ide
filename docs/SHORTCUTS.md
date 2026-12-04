@@ -27,7 +27,9 @@
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
-| `r` (in Files / History / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
+| `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
+| `R` (`Shift+R` in `Files`) | Revert (discard) all working tree changes (with confirmation) |
+| `r` (in `History` / `Diff`) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
 
 > **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F7`** to temporarily turn mouse capture OFF.
