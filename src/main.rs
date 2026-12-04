@@ -181,7 +181,6 @@ fn build_open_folder_spec(custom_command: Option<&str>, root: &Path) -> FolderOp
 
 fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
     let cwd = normalize_path(root);
-    let exe_str = exe.to_string_lossy().to_string();
     #[cfg(target_os = "macos")]
     {
         FolderOpenSpec {
@@ -191,7 +190,7 @@ fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
                 "Terminal".to_string(),
                 "--env".to_string(),
                 format!("MICRO_IDE_CWD={}", cwd.to_string_lossy()),
-                exe_str,
+                exe.to_string_lossy().to_string(),
             ],
             cwd,
         }
@@ -206,7 +205,7 @@ fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
                 String::new(),
                 "/D".to_string(),
                 cwd.to_string_lossy().to_string(),
-                exe_str,
+                exe.to_string_lossy().to_string(),
             ],
             cwd,
         }
@@ -707,13 +706,8 @@ impl KeyChord {
 
         let allow_implicit_shift = self.modifiers.is_empty()
             && matches!(self.code, KeyCode::Char(c) if c.is_ascii_uppercase());
-        if !allow_implicit_shift
-            && actual.contains(KeyModifiers::SHIFT) != self.modifiers.contains(KeyModifiers::SHIFT)
-        {
-            return false;
-        }
-
-        true
+        allow_implicit_shift
+            || actual.contains(KeyModifiers::SHIFT) == self.modifiers.contains(KeyModifiers::SHIFT)
     }
 }
 
