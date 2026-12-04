@@ -1187,7 +1187,7 @@ fn get_modified_files() -> Vec<String> {
     };
     statuses
         .iter()
-        .filter_map(|entry| entry.path().map(String::from))
+        .filter_map(|entry| entry.path().ok().map(String::from))
         .filter(|path| !path.ends_with('/') && !Path::new(path).is_dir())
         .collect()
 }
@@ -1244,7 +1244,7 @@ fn get_git_history() -> Vec<String> {
         .filter_map(|oid| {
             let commit = repo.find_commit(oid.ok()?).ok()?;
             let hash = &commit.id().to_string()[..7];
-            let msg = commit.summary().unwrap_or("");
+            let msg = commit.summary().ok().flatten().unwrap_or("");
             Some(format!("{hash} {msg}"))
         })
         .collect()
