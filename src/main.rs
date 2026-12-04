@@ -1036,6 +1036,67 @@ struct FileEntry {
     status: FileStatus,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct DiffStats {
+    insertions: usize,
+    deletions: usize,
+}
+
+fn files_summary_line(file_count: usize, stats: DiffStats, theme: &Theme) -> Line<'static> {
+    let noun = if file_count == 1 { "file" } else { "files" };
+    let count_color = if file_count == 0 {
+        theme.muted_color
+    } else {
+        theme.status_color
+    };
+    let add_color = if stats.insertions == 0 {
+        theme.muted_color
+    } else {
+        theme.diff_add_color
+    };
+    let del_color = if stats.deletions == 0 {
+        theme.muted_color
+    } else {
+        theme.diff_del_color
+    };
+    Line::from(vec![
+        Span::styled(
+            format!("  {file_count} {noun}"),
+            Style::default().fg(count_color),
+        ),
+        Span::styled(" · ", Style::default().fg(theme.muted_color)),
+        Span::styled(
+            format!("+{}", stats.insertions),
+            Style::default().fg(add_color),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("-{}", stats.deletions),
+            Style::default().fg(del_color),
+        ),
+    ])
+}
+
+fn files_panel_rows(area: Rect) -> (Rect, Option<Rect>, Rect) {
+    if area.height >= 3 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .split(area);
+        (rows[0], Some(rows[1]), rows[2])
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Fill(1)])
+            .split(area);
+        (rows[0], None, rows[1])
+    }
+}
+
 impl FileStatus {
     fn from_git2(status: Status) -> Self {
         if status.intersects(Status::WT_DELETED)
@@ -1076,6 +1137,7 @@ enum EditorPrompt {
 
 struct App {
     files: Vec<FileEntry>,
+    files_diff_stats: DiffStats,
     selected_file: usize,
     diff_lines: Vec<Line<'static>>,
     history: Vec<String>,
@@ -1126,6 +1188,7 @@ impl App {
 
         let mut app = Self {
             files: Vec::new(),
+            files_diff_stats: DiffStats::default(),
             selected_file: 0,
             diff_lines: Vec::new(),
             history: Vec::new(),
@@ -1448,6 +1511,11 @@ impl App {
 
     fn refresh_git_with_scroll(&mut self, reset_scroll: bool) {
         self.files = get_modified_files();
+        self.files_diff_stats = if self.files.is_empty() {
+            DiffStats::default()
+        } else {
+            get_git_diff_stats()
+        };
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
@@ -1551,6 +1619,34 @@ fn get_modified_files() -> Vec<FileEntry> {
             })
         })
         .collect()
+}
+
+fn compute_repo_diff_stats(repo: &Repository) -> DiffStats {
+    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true);
+    let Ok(mut diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
+    else {
+        return DiffStats::default();
+    };
+    let _ = diff.find_similar(None);
+    match diff.stats() {
+        Ok(stats) => DiffStats {
+            insertions: stats.insertions(),
+            deletions: stats.deletions(),
+        },
+        Err(_) => DiffStats::default(),
+    }
+}
+
+fn get_git_diff_stats() -> DiffStats {
+    let Ok(repo) = Repository::open(".") else {
+        return DiffStats::default();
+    };
+    compute_repo_diff_stats(&repo)
 }
 
 fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
@@ -2183,6 +2279,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableMouseCapture)?;
     let mut files_area = Rect::default();
+    let mut files_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut diff_area = Rect::default();
@@ -2356,12 +2453,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             term_area = main_rows[1];
 
             // Modified files panel
-            let files_rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Fill(1)])
-                .split(left_rows[0]);
-            let files_header_row = files_rows[0];
-            let files_body = files_rows[1];
+            let (files_header_row, files_summary_row, files_body) = files_panel_rows(left_rows[0]);
+            files_list_area = files_body;
 
             let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
             let open_w = open_label.chars().count() as u16;
@@ -2396,6 +2489,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.settings.theme.accent_color,
                 );
                 files_open_hit = Rect::default();
+            }
+            if let Some(summary_row) = files_summary_row {
+                f.render_widget(
+                    Paragraph::new(files_summary_line(
+                        app.files.len(),
+                        app.files_diff_stats,
+                        &app.settings.theme,
+                    )),
+                    summary_row,
+                );
             }
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
@@ -3008,8 +3111,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.open_repo_folder();
                                 } else if files_area.contains(pos) {
                                     app.focus = Focus::Files;
-                                    if mouse.row > files_area.y && mouse.row < files_area.bottom() {
-                                        let idx = (mouse.row - files_area.y - 1) as usize;
+                                    if files_list_area.contains(pos) {
+                                        let idx = (mouse.row - files_list_area.y) as usize;
                                         if idx < app.files.len() {
                                             app.select_file(idx);
                                         }
@@ -3524,15 +3627,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_open_folder_spec, editor_gutter_width, ensure_editor_cursor_visible,
-        expand_folder_command_template, files_open_button_label, filtered_palette_items,
-        find_next_match, highlight_editor_line, is_relevant_git_event, is_relevant_path,
-        line_col_from_offset, next_char_boundary, normalize_path, offset_from_line_col,
-        parse_color, prev_char_boundary, resolve_repo_root, spawn_open_folder, AgentLauncher,
-        AgentPanelPosition, App, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
-        PaletteAction, Settings, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        build_open_folder_spec, compute_repo_diff_stats, editor_gutter_width,
+        ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
+        files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
+        highlight_editor_line, is_relevant_git_event, is_relevant_path, line_col_from_offset,
+        next_char_boundary, normalize_path, offset_from_line_col, parse_color, prev_char_boundary,
+        resolve_repo_root, spawn_open_folder, AgentLauncher, AgentPanelPosition, App, DiffStats,
+        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, Settings, Theme,
+        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
-    use git2::Status;
+    use git2::{IndexAddOption, Repository, Signature, Status};
     use notify::event::{AccessKind, CreateKind, EventKind};
     use notify::Event;
     use ratatui::layout::Rect;
@@ -3542,6 +3646,7 @@ mod tests {
     fn test_app() -> App {
         App {
             files: Vec::new(),
+            files_diff_stats: DiffStats::default(),
             selected_file: 0,
             diff_lines: Vec::new(),
             history: Vec::new(),
@@ -4191,5 +4296,164 @@ mod tests {
             cwd: repo_root,
         };
         assert!(spawn_open_folder(&bad_spec).is_err());
+    }
+
+    #[test]
+    fn files_summary_line_formats_counts_and_styles() {
+        let theme = Theme::default();
+
+        let empty = files_summary_line(0, DiffStats::default(), &theme);
+        assert_eq!(empty.to_string(), "  0 files · +0 -0");
+        assert_eq!(empty.spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(empty.spans[2].style.fg, Some(theme.muted_color));
+        assert_eq!(empty.spans[4].style.fg, Some(theme.muted_color));
+
+        let single_add = files_summary_line(
+            1,
+            DiffStats {
+                insertions: 7,
+                deletions: 0,
+            },
+            &theme,
+        );
+        assert_eq!(single_add.to_string(), "  1 file · +7 -0");
+        assert_eq!(single_add.spans[0].style.fg, Some(theme.status_color));
+        assert_eq!(single_add.spans[2].style.fg, Some(theme.diff_add_color));
+        assert_eq!(single_add.spans[4].style.fg, Some(theme.muted_color));
+
+        let mixed = files_summary_line(
+            3,
+            DiffStats {
+                insertions: 120,
+                deletions: 45,
+            },
+            &theme,
+        );
+        assert_eq!(mixed.to_string(), "  3 files · +120 -45");
+        assert_eq!(mixed.spans[0].style.fg, Some(theme.status_color));
+        assert_eq!(mixed.spans[2].style.fg, Some(theme.diff_add_color));
+        assert_eq!(mixed.spans[4].style.fg, Some(theme.diff_del_color));
+    }
+
+    #[test]
+    fn files_panel_rows_reserves_summary_row_when_tall_enough() {
+        let (header, summary, body) = files_panel_rows(Rect::new(2, 4, 30, 8));
+        assert_eq!(header, Rect::new(2, 4, 30, 1));
+        assert_eq!(summary, Some(Rect::new(2, 5, 30, 1)));
+        assert_eq!(body, Rect::new(2, 6, 30, 6));
+
+        let (header_small, summary_small, body_small) = files_panel_rows(Rect::new(2, 4, 30, 2));
+        assert_eq!(header_small, Rect::new(2, 4, 30, 1));
+        assert_eq!(summary_small, None);
+        assert_eq!(body_small, Rect::new(2, 5, 30, 1));
+    }
+
+    #[test]
+    fn compute_repo_diff_stats_counts_staged_unstaged_deleted_and_untracked() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-diff-stats-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+
+        // Unborn HEAD: staged + untracked files both count as insertions
+        std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(dir.join("keep.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("del_wt.txt"), "d1\nd2\n").unwrap();
+        std::fs::write(dir.join("del_idx.txt"), "e1\ne2\ne3\n").unwrap();
+        std::fs::write(dir.join("staged_mod.txt"), "s1\ns2\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+        }
+        std::fs::write(dir.join("untracked_pre.txt"), "u1\nu2\n").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "x\ny\nz\n").unwrap();
+        // .gitignore (1) + keep (3) + del_wt (2) + del_idx (3) + staged_mod (2) + untracked_pre (2) = 13
+        assert_eq!(
+            compute_repo_diff_stats(&repo),
+            DiffStats {
+                insertions: 13,
+                deletions: 0,
+            }
+        );
+
+        // Commit base files (removing untracked_pre first so working tree becomes clean)
+        std::fs::remove_file(dir.join("untracked_pre.txt")).unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+                .unwrap();
+        }
+
+        // Clean working tree (ignored.txt still exists and must not be counted)
+        assert_eq!(
+            compute_repo_diff_stats(&repo),
+            DiffStats {
+                insertions: 0,
+                deletions: 0,
+            }
+        );
+
+        // 1. Unstaged modification: keep.txt ("a\nb\nc\n" -> "a\nB\nc\nd\n") => +2 -1
+        std::fs::write(dir.join("keep.txt"), "a\nB\nc\nd\n").unwrap();
+
+        // 2. Staged modification: staged_mod.txt ("s1\ns2\n" -> "S1\ns2\ns3\n") => +2 -1
+        std::fs::write(dir.join("staged_mod.txt"), "S1\ns2\ns3\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("staged_mod.txt")).unwrap();
+            idx.write().unwrap();
+        }
+
+        // 3. Unstaged deletion: del_wt.txt (2 lines) => +0 -2
+        std::fs::remove_file(dir.join("del_wt.txt")).unwrap();
+
+        // 4. Staged deletion: del_idx.txt (3 lines) => +0 -3
+        std::fs::remove_file(dir.join("del_idx.txt")).unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.remove_path(Path::new("del_idx.txt")).unwrap();
+            idx.write().unwrap();
+        }
+
+        // 5. Staged new file then edited further in workdir: staged_new.txt (3 lines total) => +3 -0
+        std::fs::write(dir.join("staged_new.txt"), "n1\nn2\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("staged_new.txt")).unwrap();
+            idx.write().unwrap();
+        }
+        std::fs::write(dir.join("staged_new.txt"), "n1\nn2\nn3\n").unwrap();
+
+        // Also edit staged_mod.txt again in workdir ("s1\ns2\n" -> "S1\ns2\ns3\ns4\n") => +3 -1 net vs HEAD
+        std::fs::write(dir.join("staged_mod.txt"), "S1\ns2\ns3\ns4\n").unwrap();
+
+        // 6. Untracked file inside a nested untracked directory (3 lines) => +3 -0
+        std::fs::create_dir_all(dir.join("nested/sub")).unwrap();
+        std::fs::write(dir.join("nested/sub/new.txt"), "x1\nx2\nx3\n").unwrap();
+
+        // 7. Binary untracked file => +0 -0
+        std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 255, 0, 42]).unwrap();
+
+        // Totals: insertions = 2 (keep) + 3 (staged_mod) + 3 (staged_new) + 3 (nested) = 11
+        //         deletions  = 1 (keep) + 1 (staged_mod) + 2 (del_wt) + 3 (del_idx) = 7
+        assert_eq!(
+            compute_repo_diff_stats(&repo),
+            DiffStats {
+                insertions: 11,
+                deletions: 7,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
