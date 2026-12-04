@@ -265,6 +265,7 @@ enum PaletteAction {
     GitPush,
     GitPull,
     GitRefresh,
+    CopyCommitHash,
     EditSelected,
     OpenFolder,
     FocusFiles,
@@ -315,6 +316,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Refresh",
         shortcut: "r",
         action: PaletteAction::GitRefresh,
+    },
+    PaletteItem {
+        label: "Git: Copy Commit Hash",
+        shortcut: "y / c",
+        action: PaletteAction::CopyCommitHash,
     },
     PaletteItem {
         label: "File: Edit Selected",
@@ -1776,6 +1782,11 @@ struct App {
     files_list_state: ListState,
     diff_lines: Vec<Line<'static>>,
     history: Vec<HistoryEntry>,
+    selected_history: usize,
+    history_list_state: ListState,
+    history_limit: usize,
+    history_has_more: bool,
+    history_branch_only: bool,
     focus: Focus,
     status_msg: String,
     commit_popup: bool,
@@ -1791,7 +1802,6 @@ struct App {
     editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
     diff_viewport_height: u16,
-    history_scroll: u16,
     history_viewport_height: u16,
     palette_open: bool,
     palette_query: String,
@@ -1832,6 +1842,11 @@ impl App {
             files_list_state: ratatui::widgets::ListState::default(),
             diff_lines: Vec::new(),
             history: Vec::new(),
+            selected_history: 0,
+            history_list_state: ratatui::widgets::ListState::default(),
+            history_limit: 25,
+            history_has_more: false,
+            history_branch_only: false,
             focus: Focus::Files,
             status_msg: init_status,
             commit_popup: false,
@@ -1847,7 +1862,6 @@ impl App {
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
             diff_viewport_height: 0,
-            history_scroll: 0,
             history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -2051,10 +2065,14 @@ impl App {
             PaletteAction::GitPush => self.run_git_cmd(&["push"]),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
-            PaletteAction::FocusHistory => self.focus = Focus::History,
+            PaletteAction::FocusHistory => {
+                self.focus = Focus::History;
+                self.update_history_status();
+            }
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
             PaletteAction::FocusTerm => self.focus = Focus::Term,
             PaletteAction::FocusAgent => {
@@ -2147,6 +2165,9 @@ impl App {
             Focus::Term => Focus::Diff,
             Focus::Agent => Focus::Term,
         };
+        if self.focus == Focus::History {
+            self.update_history_status();
+        }
     }
 
     fn focus_next(&mut self) {
@@ -2163,6 +2184,9 @@ impl App {
             }
             Focus::Agent => Focus::Files,
         };
+        if self.focus == Focus::History {
+            self.update_history_status();
+        }
     }
 
     fn refresh_git(&mut self) {
@@ -2184,8 +2208,71 @@ impl App {
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
-        self.history = get_git_history();
+        self.load_history();
+        if self.focus == Focus::History {
+            self.update_history_status();
+        }
         self.update_diff_for_selected(reset_scroll);
+    }
+
+    fn load_history(&mut self) {
+        let (entries, has_more) = get_git_history(self.history_limit, self.history_branch_only);
+        self.history = entries;
+        self.history_has_more = has_more;
+        if self.selected_history >= self.history.len() {
+            self.selected_history = self.history.len().saturating_sub(1);
+        }
+    }
+
+    fn toggle_history_branch_only(&mut self) {
+        self.history_branch_only = !self.history_branch_only;
+        self.selected_history = 0;
+        self.load_history();
+        if self.history.is_empty() && self.history_branch_only {
+            self.status_msg = "No commits unique to this branch (press b for all)".into();
+        } else {
+            self.update_history_status();
+        }
+    }
+
+    fn select_history(&mut self, idx: usize) {
+        if self.history.is_empty() {
+            self.selected_history = 0;
+            return;
+        }
+        if idx >= self.history.len() && self.history_has_more {
+            self.history_limit += HISTORY_PAGE_SIZE;
+            self.load_history();
+        }
+        let clamped = idx.min(self.history.len() - 1);
+        self.selected_history = clamped;
+        if clamped + 1 >= self.history.len() && self.history_has_more {
+            self.history_limit += HISTORY_PAGE_SIZE;
+            self.load_history();
+        }
+        self.update_history_status();
+    }
+
+    fn update_history_status(&mut self) {
+        if let Some(entry) = self.history.get(self.selected_history) {
+            self.status_msg = format_history_status(entry);
+        }
+    }
+
+    fn copy_selected_history_hash(&mut self) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let short = &entry.hash[..entry.hash.len().min(7)];
+        match copy_to_clipboard(&entry.hash) {
+            Ok(()) => {
+                self.status_msg = format!("Copied {short} · {}", format_history_status(entry));
+            }
+            Err(err) => {
+                self.status_msg = format!("Copy failed: {err}");
+            }
+        }
     }
 
     fn select_file(&mut self, idx: usize) {
@@ -2542,6 +2629,8 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
     lines
 }
 
+const HISTORY_PAGE_SIZE: usize = 25;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum CommitLocation {
     LocalOnly,
@@ -2551,31 +2640,110 @@ enum CommitLocation {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct HistoryEntry {
+    hash: String,
     summary: String,
+    branch: String,
+    date: String,
+    author: String,
     location: CommitLocation,
+    on_current_branch: bool,
 }
 
-fn get_git_history() -> Vec<HistoryEntry> {
+fn format_git_time(time: &git2::Time) -> String {
+    let local_secs = time.seconds() + (time.offset_minutes() as i64) * 60;
+    let days = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
+fn format_history_status(entry: &HistoryEntry) -> String {
+    format!("{} · {} · {}", entry.branch, entry.date, entry.author)
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[("cmd", &["/C", "clip"])];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+
+    let mut last_err = "no clipboard tool available".to_string();
+    for (cmd, args) in candidates {
+        match Command::new(cmd)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                match child.wait() {
+                    Ok(status) if status.success() => return Ok(()),
+                    Ok(status) => last_err = format!("{cmd} exited with {status}"),
+                    Err(err) => last_err = err.to_string(),
+                }
+            }
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+fn get_git_history(limit: usize, branch_only: bool) -> (Vec<HistoryEntry>, bool) {
     let Ok(repo) = Repository::open(".") else {
-        return vec![];
+        return (vec![], false);
     };
-    get_git_history_from_repo(&repo)
+    get_git_history_from_repo(&repo, limit, branch_only)
 }
 
-fn get_git_history_from_repo(repo: &Repository) -> Vec<HistoryEntry> {
+fn get_git_history_from_repo(
+    repo: &Repository,
+    limit: usize,
+    branch_only: bool,
+) -> (Vec<HistoryEntry>, bool) {
     let Ok(head) = repo.head() else {
-        return vec![];
+        return (vec![], false);
     };
     let Some(head_oid) = head.target() else {
-        return vec![];
+        return (vec![], false);
     };
 
+    let head_branch = head.shorthand().ok().unwrap_or("HEAD").to_string();
+    let parent_base_oid = resolve_parent_branch(repo).map(|(_, oid)| oid);
+    let mut upstream_name: Option<String> = None;
     let upstream_oid = if head.is_branch() {
         head.shorthand()
             .ok()
             .and_then(|name| repo.find_branch(name, git2::BranchType::Local).ok())
             .and_then(|branch| branch.upstream().ok())
-            .and_then(|upstream| upstream.get().target())
+            .and_then(|upstream| {
+                upstream_name = upstream.name().ok().flatten().map(|s| s.to_string());
+                upstream.get().target()
+            })
     } else {
         None
     };
@@ -2591,20 +2759,29 @@ fn get_git_history_from_repo(repo: &Repository) -> Vec<HistoryEntry> {
     };
 
     let Ok(mut revwalk) = repo.revwalk() else {
-        return vec![];
+        return (vec![], false);
     };
     let _ = revwalk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME);
     let _ = revwalk.push(head_oid);
     if let Some(u_oid) = upstream_oid {
         let _ = revwalk.push(u_oid);
     }
+    if branch_only {
+        if let Some(base_oid) = parent_base_oid {
+            let _ = revwalk.hide(base_oid);
+        }
+    }
 
-    revwalk
-        .take(25)
+    let take_count = limit.saturating_add(1);
+    let mut entries: Vec<HistoryEntry> = revwalk
+        .take(take_count)
         .filter_map(|oid| {
             let oid = oid.ok()?;
             let commit = repo.find_commit(oid).ok()?;
+            let hash = commit.id().to_string();
             let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
+            let author = commit.author().name().unwrap_or("unknown").to_string();
+            let date = format_git_time(&commit.time());
             let in_local =
                 oid == head_oid || repo.graph_descendant_of(head_oid, oid).unwrap_or(false);
             let in_remote = remote_tips
@@ -2616,9 +2793,34 @@ fn get_git_history_from_repo(repo: &Repository) -> Vec<HistoryEntry> {
                 (false, true) => CommitLocation::RemoteOnly,
                 (false, false) => CommitLocation::LocalOnly,
             };
-            Some(HistoryEntry { summary, location })
+            let on_current_branch = match parent_base_oid {
+                Some(base_oid) => {
+                    oid != base_oid && !repo.graph_descendant_of(base_oid, oid).unwrap_or(false)
+                }
+                None => true,
+            };
+            let branch = if location == CommitLocation::RemoteOnly {
+                upstream_name.clone().unwrap_or_else(|| head_branch.clone())
+            } else {
+                head_branch.clone()
+            };
+            Some(HistoryEntry {
+                hash,
+                summary,
+                branch,
+                date,
+                author,
+                location,
+                on_current_branch,
+            })
         })
-        .collect()
+        .collect();
+
+    let has_more = entries.len() > limit;
+    if has_more {
+        entries.truncate(limit);
+    }
+    (entries, has_more)
 }
 
 fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
@@ -2627,11 +2829,16 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
         CommitLocation::RemoteOnly => ("↓ ", theme.diff_hunk_color),
         CommitLocation::Both => ("✓ ", theme.diff_add_color),
     };
+    let summary_color = if entry.on_current_branch {
+        theme.fg_color
+    } else {
+        theme.status_color
+    };
     Line::from(vec![
         Span::styled(badge, Style::default().fg(badge_color)),
         Span::styled(
             entry.summary.as_str(),
-            Style::default().fg(theme.status_color),
+            Style::default().fg(summary_color),
         ),
     ])
 }
@@ -3254,6 +3461,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut files_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
+    let mut history_list_area = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
     let mut agent_area = Rect::default();
@@ -3540,18 +3748,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             // History panel
+            let history_right = if app.focus == Focus::History && !app.history.is_empty() {
+                let plus = if app.history_has_more { "+" } else { "" };
+                let mode = if app.history_branch_only { " branch" } else { "" };
+                Some(format!(
+                    "{}/{}{plus}{mode}",
+                    app.selected_history + 1,
+                    app.history.len()
+                ))
+            } else if app.history_branch_only {
+                Some("branch".to_string())
+            } else {
+                None
+            };
             let history_body = split_panel_with_header(
                 f,
                 left_rows[2],
                 "HISTORY",
-                None,
+                history_right.as_deref(),
                 app.focus == Focus::History,
                 &app.settings.theme,
             );
             app.history_viewport_height = history_body.height;
-            app.history_scroll = app
-                .history_scroll
-                .min(max_vertical_scroll(app.history.len(), history_body.height));
             let history_needs_scroll = should_show_scrollbar(app.history.len(), history_body);
             let history_render_area = if history_needs_scroll {
                 Rect {
@@ -3561,19 +3779,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 history_body
             };
-            let history_lines: Vec<Line> = app
+            history_list_area = history_render_area;
+            let history_items: Vec<ListItem> = app
                 .history
                 .iter()
-                .map(|h| format_history_line(h, &app.settings.theme))
+                .enumerate()
+                .map(|(i, h)| {
+                    let mut line = format_history_line(h, &app.settings.theme);
+                    if app.focus == Focus::History && i == app.selected_history {
+                        if let Some(summary_span) = line.spans.get_mut(1) {
+                            summary_span.style = Style::default()
+                                .fg(app.settings.theme.palette_select_fg)
+                                .add_modifier(Modifier::BOLD);
+                        }
+                    }
+                    ListItem::new(line)
+                })
                 .collect();
-            let history_widget =
-                Paragraph::new(history_lines).scroll((app.history_scroll, 0));
-            f.render_widget(history_widget, history_render_area);
+            let history_widget = if app.focus == Focus::History {
+                List::new(history_items)
+                    .highlight_style(
+                        Style::default()
+                            .bg(app.settings.theme.palette_select_bg)
+                            .fg(app.settings.theme.palette_select_fg)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("› ")
+            } else {
+                List::new(history_items)
+            };
+            if app.history.is_empty() {
+                app.history_list_state.select(None);
+                *app.history_list_state.offset_mut() = 0;
+            } else {
+                app.history_list_state.select(Some(app.selected_history));
+            }
+            f.render_stateful_widget(
+                history_widget,
+                history_render_area,
+                &mut app.history_list_state,
+            );
             render_vertical_scrollbar(
                 f,
                 history_body,
                 app.history.len(),
-                app.history_scroll as usize,
+                app.history_list_state.offset(),
                 app.focus == Focus::History,
                 &app.settings.theme,
             );
@@ -4174,6 +4424,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if history_area.contains(pos) {
                                     app.focus = Focus::History;
+                                    if history_list_area.contains(pos) {
+                                        let idx = app.history_list_state.offset()
+                                            + (mouse.row - history_list_area.y) as usize;
+                                        if idx < app.history.len() {
+                                            app.select_history(idx);
+                                        }
+                                    } else {
+                                        app.update_history_status();
+                                    }
                                 } else if diff_area.contains(pos) {
                                     app.focus = Focus::Diff;
                                 } else if term_area.contains(pos) {
@@ -4196,8 +4455,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::ScrollUp => {
                                 if diff_area.contains(pos) {
                                     app.diff_scroll = app.diff_scroll.saturating_sub(3);
-                                } else if history_area.contains(pos) {
-                                    app.history_scroll = app.history_scroll.saturating_sub(1);
+                                } else if history_area.contains(pos) && !app.history.is_empty() {
+                                    app.select_history(app.selected_history.saturating_sub(1));
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
                                     app.select_file(app.selected_file.saturating_sub(1));
                                 }
@@ -4205,12 +4464,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::ScrollDown => {
                                 if diff_area.contains(pos) {
                                     app.scroll_diff_down(3);
-                                } else if history_area.contains(pos) {
-                                    let max = max_vertical_scroll(
-                                        app.history.len(),
-                                        app.history_viewport_height,
-                                    );
-                                    app.history_scroll = (app.history_scroll + 1).min(max);
+                                } else if history_area.contains(pos) && !app.history.is_empty() {
+                                    app.select_history(app.selected_history + 1);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
                                     app.select_file(app.selected_file + 1);
                                 }
@@ -4647,15 +4902,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Char('b') => app.toggle_history_branch_only(),
+                            KeyCode::Char('y') | KeyCode::Char('c') => {
+                                app.copy_selected_history_hash();
+                            }
                             KeyCode::Up | KeyCode::Char('k') => {
-                                app.history_scroll = app.history_scroll.saturating_sub(1);
+                                app.select_history(app.selected_history.saturating_sub(1));
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
-                                let max = max_vertical_scroll(
-                                    app.history.len(),
-                                    app.history_viewport_height,
-                                );
-                                app.history_scroll = (app.history_scroll + 1).min(max);
+                                app.select_history(app.selected_history + 1);
+                            }
+                            KeyCode::PageUp => {
+                                let step = (app.history_viewport_height as usize).max(1);
+                                app.select_history(app.selected_history.saturating_sub(step));
+                            }
+                            KeyCode::PageDown => {
+                                let step = (app.history_viewport_height as usize).max(1);
+                                app.select_history(app.selected_history + step);
                             }
                             _ => {}
                         },
@@ -4677,14 +4940,15 @@ mod tests {
         build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, format_history_line, format_palette_item_line,
-        format_status_shortcuts_line, get_git_history_from_repo, highlight_editor_line,
+        find_next_match, format_diff_line, format_git_time, format_history_line,
+        format_history_status, format_palette_item_line, format_status_shortcuts_line,
+        get_git_history_from_repo, highlight_editor_line,
         is_relevant_git_event, is_relevant_path, line_col_from_offset, max_vertical_scroll,
         next_char_boundary, normalize_path, offset_from_line_col, parent_summary_line, parse_color,
         prev_char_boundary, render_vertical_scrollbar, resolve_repo_root, should_show_scrollbar,
         spawn_open_folder, build_new_instance_spec, AgentLauncher, AgentPanelPosition, App,
         CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
-        HistoryEntry, PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
+        PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
         OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -4704,6 +4968,11 @@ mod tests {
             files_list_state: ratatui::widgets::ListState::default(),
             diff_lines: Vec::new(),
             history: Vec::new(),
+            selected_history: 0,
+            history_list_state: ratatui::widgets::ListState::default(),
+            history_limit: 25,
+            history_has_more: false,
+            history_branch_only: false,
             focus: Focus::Files,
             status_msg: String::new(),
             commit_popup: false,
@@ -4719,7 +4988,6 @@ mod tests {
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
             diff_viewport_height: 0,
-            history_scroll: 0,
             history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -5970,7 +6238,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let repo = Repository::init(&dir).unwrap();
-        let sig = Signature::now("Test User", "test@example.com").unwrap();
+        let sig = Signature::new("Test User", "test@example.com", &git2::Time::new(0, 0)).unwrap();
 
         let make_commit = |message: &str, parents: &[&git2::Commit]| -> git2::Oid {
             let mut idx = repo.index().unwrap();
@@ -6000,48 +6268,89 @@ mod tests {
         let mut branch = repo.find_branch("main", git2::BranchType::Local).unwrap();
         branch.set_upstream(Some("origin/main")).unwrap();
 
-        let entries = get_git_history_from_repo(&repo);
+        let (paged_entries, has_more) = get_git_history_from_repo(&repo, 2, false);
+        assert_eq!(paged_entries.len(), 2);
+        assert!(has_more);
+
+        let (entries, has_more) = get_git_history_from_repo(&repo, 25, false);
+        assert!(!has_more);
         assert_eq!(entries.len(), 3);
-        assert!(entries.contains(&HistoryEntry {
-            summary: "local only commit".to_string(),
-            location: CommitLocation::LocalOnly,
-        }));
-        assert!(entries.contains(&HistoryEntry {
-            summary: "remote only commit".to_string(),
-            location: CommitLocation::RemoteOnly,
-        }));
-        assert!(entries.contains(&HistoryEntry {
-            summary: "base commit".to_string(),
-            location: CommitLocation::Both,
-        }));
+
+        let local_entry = entries
+            .iter()
+            .find(|e| e.summary == "local only commit")
+            .unwrap();
+        assert_eq!(local_entry.location, CommitLocation::LocalOnly);
+        assert!(local_entry.on_current_branch);
+        assert_eq!(local_entry.hash, local_oid.to_string());
+        assert_eq!(local_entry.branch, "main");
+        assert_eq!(local_entry.author, "Test User");
+        assert_eq!(local_entry.date, "1970-01-01 00:00");
+        assert_eq!(
+            format_history_status(local_entry),
+            "main · 1970-01-01 00:00 · Test User"
+        );
+
+        let remote_entry = entries
+            .iter()
+            .find(|e| e.summary == "remote only commit")
+            .unwrap();
+        assert_eq!(remote_entry.location, CommitLocation::RemoteOnly);
+        assert_eq!(remote_entry.hash, remote_oid.to_string());
+        assert_eq!(remote_entry.branch, "origin/main");
+
+        let both_entry = entries.iter().find(|e| e.summary == "base commit").unwrap();
+        assert_eq!(both_entry.location, CommitLocation::Both);
+        assert_eq!(both_entry.hash, base_oid.to_string());
+
+        // Feature branch differentiates branch commits from inherited main commits.
+        let feat_oid = make_commit("feature commit", &[&base_commit]);
+        repo.reference("refs/heads/feat/test", feat_oid, true, "init feat")
+            .unwrap();
+        repo.set_head("refs/heads/feat/test").unwrap();
+
+        let (all_feat_entries, _) = get_git_history_from_repo(&repo, 25, false);
+        assert_eq!(all_feat_entries.len(), 2);
+        assert!(all_feat_entries
+            .iter()
+            .find(|e| e.summary == "feature commit")
+            .unwrap()
+            .on_current_branch);
+        assert!(!all_feat_entries
+            .iter()
+            .find(|e| e.summary == "base commit")
+            .unwrap()
+            .on_current_branch);
+
+        let (only_feat_entries, _) = get_git_history_from_repo(&repo, 25, true);
+        assert_eq!(only_feat_entries.len(), 1);
+        assert_eq!(only_feat_entries[0].summary, "feature commit");
 
         let theme = Theme::default();
-        let local_entry = HistoryEntry {
-            summary: "local only commit".to_string(),
-            location: CommitLocation::LocalOnly,
-        };
-        let local_line = format_history_line(&local_entry, &theme);
+        let local_line = format_history_line(local_entry, &theme);
         assert_eq!(local_line.spans[0].content.as_ref(), "↑ ");
         assert_eq!(local_line.spans[0].style.fg, Some(theme.accent_color));
         assert_eq!(local_line.spans[1].content.as_ref(), "local only commit");
+        assert_eq!(local_line.spans[1].style.fg, Some(theme.fg_color));
 
-        let remote_entry = HistoryEntry {
-            summary: "remote only commit".to_string(),
-            location: CommitLocation::RemoteOnly,
-        };
-        let remote_line = format_history_line(&remote_entry, &theme);
+        let inherited_entry = all_feat_entries
+            .iter()
+            .find(|e| e.summary == "base commit")
+            .unwrap();
+        let inherited_line = format_history_line(inherited_entry, &theme);
+        assert_eq!(inherited_line.spans[1].style.fg, Some(theme.status_color));
+
+        let remote_line = format_history_line(remote_entry, &theme);
         assert_eq!(remote_line.spans[0].content.as_ref(), "↓ ");
         assert_eq!(remote_line.spans[0].style.fg, Some(theme.diff_hunk_color));
         assert_eq!(remote_line.spans[1].content.as_ref(), "remote only commit");
 
-        let both_entry = HistoryEntry {
-            summary: "base commit".to_string(),
-            location: CommitLocation::Both,
-        };
-        let both_line = format_history_line(&both_entry, &theme);
+        let both_line = format_history_line(both_entry, &theme);
         assert_eq!(both_line.spans[0].content.as_ref(), "✓ ");
         assert_eq!(both_line.spans[0].style.fg, Some(theme.diff_add_color));
         assert_eq!(both_line.spans[1].content.as_ref(), "base commit");
+
+        assert_eq!(format_git_time(&git2::Time::new(0, 60)), "1970-01-01 01:00");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

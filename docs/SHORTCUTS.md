@@ -4,13 +4,16 @@
 
 | Shortcut / Action | Description |
 | --- | --- |
-| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Terminal`, or `Agent`), select a file in `Files`, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, or launch/stop an agent in `Agent` |
-| `Mouse Wheel` (in `Diff` / `Files`) | Scroll the Git Diff or move through the modified files list (updating `Git Diff`) |
+| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, or launch/stop an agent in `Agent` |
+| `Mouse Wheel` (in `Diff` / `Files` / `History`) | Scroll the Git Diff or move through `Files` / `History` (automatically paginating `History` at the bottom) |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Ctrl+K` or `F6` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Terminal` → `Agent` if open) |
 | `Ctrl+J` or `F5` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Terminal` ← `Agent` if open) |
 | `Tab` (in Terminal / Agent) | Send `Tab` to the active PTY |
-| `↑` / `↓` or `j` / `k` | Navigate lists cyclically (`Files`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
+| `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
+| `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
+| `y` or `c` (in `History`) | Copy the selected commit's full hash to the clipboard |
+| `b` (in `History`) | Toggle between current branch commits only and all commits |
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running |
 | `Enter` | Open the floating quick editor (in `Files`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
@@ -23,7 +26,7 @@
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
-| `r` (in Files / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
+| `r` (in Files / History / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
 
 > **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F7`** to temporarily turn mouse capture OFF.
