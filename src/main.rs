@@ -1215,6 +1215,7 @@ struct App {
     editor_search_query: String,
     editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
+    diff_viewport_height: u16,
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
@@ -1267,6 +1268,7 @@ impl App {
             editor_search_query: String::new(),
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
+            diff_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -1606,10 +1608,14 @@ impl App {
         if reset_scroll {
             self.diff_scroll = 0;
         } else {
-            let max_scroll =
-                u16::try_from(self.diff_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+            let max_scroll = max_diff_scroll(self.diff_lines.len(), self.diff_viewport_height);
             self.diff_scroll = self.diff_scroll.min(max_scroll);
         }
+    }
+
+    fn scroll_diff_down(&mut self, lines: u16) {
+        let max_scroll = max_diff_scroll(self.diff_lines.len(), self.diff_viewport_height);
+        self.diff_scroll = self.diff_scroll.saturating_add(lines).min(max_scroll);
     }
 
     fn git_commit_all(&mut self) {
@@ -1825,6 +1831,11 @@ fn compute_parent_diff_stats(repo: &Repository) -> Option<ParentDiffStats> {
 fn get_parent_diff_stats() -> Option<ParentDiffStats> {
     let repo = Repository::open(".").ok()?;
     compute_parent_diff_stats(&repo)
+}
+
+fn max_diff_scroll(line_count: usize, viewport_height: u16) -> u16 {
+    let visible = usize::from(viewport_height.max(1));
+    u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
 
 fn format_diff_line(
@@ -2784,6 +2795,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.focus == Focus::Diff,
                 &app.settings.theme,
             );
+            app.diff_viewport_height = diff_body.height;
+            app.diff_scroll = app
+                .diff_scroll
+                .min(max_diff_scroll(app.diff_lines.len(), diff_body.height));
             let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
             f.render_widget(diff_widget, diff_body);
 
@@ -3391,7 +3406,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             MouseEventKind::ScrollDown => {
                                 if diff_area.contains(pos) {
-                                    app.diff_scroll = app.diff_scroll.saturating_add(3);
+                                    app.scroll_diff_down(3);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
                                     app.select_file(app.selected_file + 1);
                                 }
@@ -3811,9 +3826,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             _ => {}
                         },
                         Focus::Diff => match key.code {
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                app.diff_scroll = app.diff_scroll.saturating_add(1)
-                            }
+                            KeyCode::Down | KeyCode::Char('j') => app.scroll_diff_down(1),
                             KeyCode::Up | KeyCode::Char('k') => {
                                 app.diff_scroll = app.diff_scroll.saturating_sub(1)
                             }
@@ -3874,8 +3887,8 @@ mod tests {
         build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, highlight_editor_line, is_relevant_git_event, is_relevant_path,
-        line_col_from_offset, next_char_boundary, normalize_path, offset_from_line_col,
+        find_next_match, format_diff_line, highlight_editor_line, is_relevant_git_event,
+        is_relevant_path, line_col_from_offset, max_diff_scroll, next_char_boundary, normalize_path, offset_from_line_col,
         parent_summary_line, parse_color, prev_char_boundary, resolve_repo_root, spawn_open_folder,
         AgentLauncher, AgentPanelPosition, App, DiffStats, EditorPrompt, FileEntry, FileStatus,
         Focus, FolderOpenSpec, PaletteAction, ParentDiffStats, Settings, Theme,
@@ -3910,6 +3923,7 @@ mod tests {
             editor_search_query: String::new(),
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
+            diff_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -4884,5 +4898,23 @@ mod tests {
         assert_eq!(hdr.spans.len(), 1);
         assert_eq!(hdr.spans[0].content.as_ref(), "@@ -10,3 +12,3 @@");
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
+    }
+
+    #[test]
+    fn diff_scroll_clamps_to_last_visible_line() {
+        assert_eq!(max_diff_scroll(0, 10), 0);
+        assert_eq!(max_diff_scroll(8, 10), 0);
+        assert_eq!(max_diff_scroll(10, 10), 0);
+        assert_eq!(max_diff_scroll(25, 10), 15);
+
+        let mut app = test_app();
+        app.diff_lines = (0..20).map(|i| ratatui::text::Line::from(format!("line {i}"))).collect();
+        app.diff_viewport_height = 8;
+
+        app.scroll_diff_down(5);
+        assert_eq!(app.diff_scroll, 5);
+
+        app.scroll_diff_down(50);
+        assert_eq!(app.diff_scroll, 12);
     }
 }
