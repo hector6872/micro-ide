@@ -1,6 +1,6 @@
 # Keyboard Shortcuts & Mouse
 
-*(Global shortcuts below are the defaults and can be customized in [`settings.json`](SETTINGS.md#options) under `"shortcuts"` — changes appear dynamically in the bottom bar and Command Palette. Use `Ctrl` / `Mod` on all platforms, including macOS, since macOS terminal emulators intercept `Cmd+K` / `Cmd+P` at the window level.)*
+*(Global shortcuts below are the defaults and can be customized in [`keybindings.json`](../keybindings.json) via `"keybindings"` in [`settings.json`](SETTINGS.md) — changes appear dynamically in the bottom bar and Command Palette. Use `Ctrl` / `Mod` on all platforms, including macOS, since macOS terminal emulators intercept `Cmd+K` / `Cmd+P` at the window level.)*
 
 | Shortcut / Action | Description |
 | --- | --- |
@@ -27,3 +27,36 @@
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
 
 > **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F7`** to temporarily turn mouse capture OFF.
+
+---
+
+## Customizing Keybindings (`keybindings.json`)
+
+Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absolute, `~/...`, or relative to `settings.json`). On first run, `micro-ide` creates `keybindings.json` next to `settings.json` (and a reference copy is included in [`keybindings.json`](../keybindings.json)). If `"keybindings"` is omitted, `null`, empty, or fails to load, built-in defaults are used.
+
+```json
+{
+  "palette": "Mod+P",
+  "commit": "F2",
+  "push": "F3",
+  "pull": "F4",
+  "focus_prev": "Mod+J, F5",
+  "focus_next": "Mod+K, F6",
+  "toggle_mouse": "F7",
+  "toggle_agent": "F8",
+  "open_folder": "F9",
+  "quit": "Mod+Q"
+}
+```
+
+- **Portable `Mod` modifier**: `Mod` (or `CmdOrCtrl` / `Primary`) displays as `Ctrl` and matches `Ctrl` on all platforms, plus `Cmd`/`Super` if your terminal forwards it.
+- **Supported modifiers & keys**: `Mod`, `Ctrl`, `Alt` (`Opt`/`Meta`), `Shift`, `Super` (`Cmd`/`Win`), combined with letters, `F1`–`F24`, or named keys (`Enter`, `Esc`, `Tab`, `Space`, `Up`/`Down`/`Left`/`Right`, `PageUp`/`PageDown`, `Home`/`End`, `Backspace`, `Del`, `Ins`).
+- **Multiple aliases & unbinding**: separate aliases with commas (e.g. `"Mod+J, F5"`), or set `""` / `"none"` to unbind an action.
+- **Per-OS overrides**: add optional `"mac"`, `"linux"`, or `"windows"` objects inside `keybindings.json` to override specific actions per OS while sharing the same config across machines:
+  ```json
+  {
+    "commit": "F2",
+    "mac": { "commit": "Ctrl+G" },
+    "linux": { "open_folder": "F10" }
+  }
+  ```

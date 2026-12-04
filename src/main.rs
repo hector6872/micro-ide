@@ -824,6 +824,22 @@ impl Default for ShortcutsConfig {
 }
 
 impl ShortcutsConfig {
+    fn default_json() -> &'static str {
+        r#"{
+  "palette": "Mod+P",
+  "commit": "F2",
+  "push": "F3",
+  "pull": "F4",
+  "focus_prev": "Mod+J, F5",
+  "focus_next": "Mod+K, F6",
+  "toggle_mouse": "F7",
+  "toggle_agent": "F8",
+  "open_folder": "F9",
+  "quit": "Mod+Q"
+}
+"#
+    }
+
     fn current_platform_key() -> &'static str {
         #[cfg(target_os = "macos")]
         {
@@ -980,6 +996,7 @@ impl ShortcutsConfig {
 struct Settings {
     theme_path: Option<String>,
     theme: Theme,
+    keybindings_path: Option<String>,
     top_height_percent: u16,
     sidebar_width_percent: u16,
     files_height_percent: u16,
@@ -1005,6 +1022,7 @@ impl Default for Settings {
         Self {
             theme_path: None,
             theme: Theme::default(),
+            keybindings_path: None,
             top_height_percent: 65,
             sidebar_width_percent: 32,
             files_height_percent: 45,
@@ -1044,6 +1062,7 @@ impl Settings {
     fn default_json() -> &'static str {
         r#"{
   "theme": "themes/default.json",
+  "keybindings": "keybindings.json",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
   "files_height_percent": 45,
@@ -1064,19 +1083,7 @@ impl Settings {
   ],
   "open_folder_command": null,
   "tab_size": 2,
-  "insert_spaces": true,
-  "shortcuts": {
-    "palette": "Mod+P",
-    "commit": "F2",
-    "push": "F3",
-    "pull": "F4",
-    "focus_prev": "Mod+J, F5",
-    "focus_next": "Mod+K, F6",
-    "toggle_mouse": "F7",
-    "toggle_agent": "F8",
-    "open_folder": "F9",
-    "quit": "Mod+Q"
-  }
+  "insert_spaces": true
 }
 "#
     }
@@ -1100,16 +1107,10 @@ impl Settings {
 
             match key {
                 "theme" => {
-                    if val == "null" {
-                        s.theme_path = None;
-                    } else {
-                        let raw_path = unquote_json(val)?.trim().to_string();
-                        s.theme_path = if raw_path.is_empty() {
-                            None
-                        } else {
-                            Some(raw_path)
-                        };
-                    }
+                    s.theme_path = parse_optional_path(val)?;
+                }
+                "keybindings" => {
+                    s.keybindings_path = parse_optional_path(val)?;
                 }
                 "top_height_percent" => {
                     s.top_height_percent = parse_percent(val, "top_height_percent")?;
@@ -1197,9 +1198,6 @@ impl Settings {
                         _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
                     };
                 }
-                "shortcuts" => {
-                    s.shortcuts = ShortcutsConfig::from_json_val(val)?;
-                }
                 _ => {}
             }
         }
@@ -1209,9 +1207,9 @@ impl Settings {
     fn load_from_file(settings_path: &Path) -> Result<(Self, Option<String>), String> {
         let raw = fs::read_to_string(settings_path).map_err(|e| e.to_string())?;
         let mut s = Self::from_json_str(&raw)?;
-        let mut theme_warning = None;
+        let mut warnings = Vec::new();
         if let Some(ref theme_spec) = s.theme_path {
-            let resolved = resolve_theme_path(settings_path, theme_spec);
+            let resolved = resolve_config_path(settings_path, theme_spec);
             match fs::read_to_string(&resolved)
                 .map_err(|e| e.to_string())
                 .and_then(|theme_raw| Theme::from_json_str(&theme_raw))
@@ -1219,18 +1217,51 @@ impl Settings {
                 Ok(theme) => s.theme = theme,
                 Err(e) => {
                     s.theme = Theme::default();
-                    theme_warning = Some(format!(
+                    warnings.push(format!(
                         "Theme error ({}): {e} (using defaults)",
                         resolved.display()
                     ));
                 }
             }
         }
-        Ok((s, theme_warning))
+        if let Some(ref kb_spec) = s.keybindings_path {
+            let resolved = resolve_config_path(settings_path, kb_spec);
+            match fs::read_to_string(&resolved)
+                .map_err(|e| e.to_string())
+                .and_then(|kb_raw| ShortcutsConfig::from_json_val(&kb_raw))
+            {
+                Ok(shortcuts) => s.shortcuts = shortcuts,
+                Err(e) => {
+                    s.shortcuts = ShortcutsConfig::default();
+                    warnings.push(format!(
+                        "Keybindings error ({}): {e} (using defaults)",
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+        let warning = if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("; "))
+        };
+        Ok((s, warning))
     }
 }
 
-fn resolve_theme_path(settings_path: &Path, spec: &str) -> PathBuf {
+fn parse_optional_path(val: &str) -> Result<Option<String>, String> {
+    if val == "null" {
+        return Ok(None);
+    }
+    let raw_path = unquote_json(val)?.trim().to_string();
+    Ok(if raw_path.is_empty() {
+        None
+    } else {
+        Some(raw_path)
+    })
+}
+
+fn resolve_config_path(settings_path: &Path, spec: &str) -> PathBuf {
     let expanded = if let Some(rest) = spec.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
             PathBuf::from(home).join(rest)
@@ -1561,6 +1592,10 @@ fn ensure_settings_file(path: &Path) {
         if !default_theme_path.exists() {
             let _ = fs::create_dir_all(&themes_dir);
             let _ = fs::write(&default_theme_path, Theme::default_json());
+        }
+        let default_keybindings_path = parent.join("keybindings.json");
+        if !default_keybindings_path.exists() {
+            let _ = fs::write(&default_keybindings_path, ShortcutsConfig::default_json());
         }
     }
 }
@@ -5625,18 +5660,34 @@ mod tests {
     }
 
     #[test]
-    fn settings_json_and_ui_helpers_reflect_custom_shortcuts() {
-        let settings = Settings::from_json_str(
+    fn loads_keybindings_file_and_ui_helpers_reflect_custom_shortcuts() {
+        let parsed_default = ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
+        assert_eq!(parsed_default, ShortcutsConfig::default());
+
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-keybindings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let kb_path = dir.join("custom-keys.json");
+        std::fs::write(
+            &kb_path,
             r#"{
-                "shortcuts": {
-                    "palette": "Alt+Space",
-                    "commit": "Ctrl+G",
-                    "quit": "none"
-                }
+                "palette": "Alt+Space",
+                "commit": "Ctrl+G",
+                "quit": "none"
             }"#,
         )
         .unwrap();
+        std::fs::write(
+            &settings_path,
+            r#"{ "theme": null, "keybindings": "custom-keys.json" }"#,
+        )
+        .unwrap();
 
+        let (settings, warn) = Settings::load_from_file(&settings_path).unwrap();
+        assert!(warn.is_none());
+        assert_eq!(settings.keybindings_path.as_deref(), Some("custom-keys.json"));
         assert_eq!(
             settings
                 .shortcuts
@@ -5654,5 +5705,13 @@ mod tests {
             rendered,
             "Alt+Space Palette  ·  Ctrl+G Commit  ·  F3 Push  ·  F7 Mouse  ·  F8 Agent "
         );
+
+        // Missing or invalid keybindings file falls back to defaults with a warning.
+        std::fs::write(&kb_path, r#"{ "commit": "InvalidMod+X" }"#).unwrap();
+        let (fallback, warn) = Settings::load_from_file(&settings_path).unwrap();
+        assert!(warn.unwrap().contains("Keybindings error"));
+        assert_eq!(fallback.shortcuts, ShortcutsConfig::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

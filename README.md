@@ -106,6 +106,7 @@ micro-ide
 ## Configuration & Themes
 
 - [Configuration (`settings.json`)](docs/SETTINGS.md) — panel proportions, agent launchers, editor indentation, and reload behavior.
+- [Keyboard Shortcuts & `keybindings.json`](docs/SHORTCUTS.md) — default shortcuts and custom keybindings configuration.
 - [Theme Configuration](docs/THEME.md) — custom color schemes via `themes/default.json`.
 
 ---
