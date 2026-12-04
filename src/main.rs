@@ -1844,16 +1844,32 @@ fn format_diff_line(
     new_lineno: Option<u32>,
     text: &str,
     theme: &Theme,
-) -> Line<'static> {
+) -> Option<Line<'static>> {
+    match origin {
+        'F' => return None,
+        'H' | '@' => {
+            return Some(Line::from(Span::styled(
+                text.to_string(),
+                Style::default().fg(theme.diff_hunk_color),
+            )));
+        }
+        'B' => {
+            return Some(Line::from(Span::styled(
+                text.to_string(),
+                Style::default().fg(theme.muted_color),
+            )));
+        }
+        _ => {}
+    }
+
     let color = match origin {
         '+' => theme.diff_add_color,
         '-' => theme.diff_del_color,
-        '@' => theme.diff_hunk_color,
         _ => Color::Reset,
     };
     let content_span = Span::styled(format!("{origin}{text}"), Style::default().fg(color));
     if old_lineno.is_none() && new_lineno.is_none() {
-        return Line::from(content_span);
+        return Some(Line::from(content_span));
     }
     let old_col = old_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
     let new_col = new_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
@@ -1861,7 +1877,7 @@ fn format_diff_line(
         format!("{old_col} {new_col} │ "),
         Style::default().fg(theme.muted_color),
     );
-    Line::from(vec![gutter_span, content_span])
+    Some(Line::from(vec![gutter_span, content_span]))
 }
 
 fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
@@ -1881,13 +1897,15 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
         let text = String::from_utf8_lossy(line.content())
             .trim_end()
             .to_string();
-        lines.push(format_diff_line(
+        if let Some(formatted) = format_diff_line(
             line.origin(),
             line.old_lineno(),
             line.new_lineno(),
             &text,
             &settings.theme,
-        ));
+        ) {
+            lines.push(formatted);
+        }
         true
     });
     if lines.is_empty() {
@@ -4877,24 +4895,29 @@ mod tests {
     fn format_diff_line_renders_old_and_new_line_numbers() {
         let theme = Theme::default();
 
-        let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", &theme);
+        assert_eq!(
+            format_diff_line('F', None, None, "diff --git a/f b/f", &theme),
+            None
+        );
+
+        let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", &theme).unwrap();
         assert_eq!(ctx.spans.len(), 2);
         assert_eq!(ctx.spans[0].content.as_ref(), "  10   12 │ ");
         assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color));
         assert_eq!(ctx.spans[1].content.as_ref(), " unchanged");
         assert_eq!(ctx.spans[1].style.fg, Some(Color::Reset));
 
-        let add = format_diff_line('+', None, Some(13), "added", &theme);
+        let add = format_diff_line('+', None, Some(13), "added", &theme).unwrap();
         assert_eq!(add.spans[0].content.as_ref(), "       13 │ ");
         assert_eq!(add.spans[1].content.as_ref(), "+added");
         assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color));
 
-        let del = format_diff_line('-', Some(11), None, "removed", &theme);
+        let del = format_diff_line('-', Some(11), None, "removed", &theme).unwrap();
         assert_eq!(del.spans[0].content.as_ref(), "  11      │ ");
         assert_eq!(del.spans[1].content.as_ref(), "-removed");
         assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
 
-        let hdr = format_diff_line('@', None, None, "@ -10,3 +12,3 @@", &theme);
+        let hdr = format_diff_line('H', None, None, "@@ -10,3 +12,3 @@", &theme).unwrap();
         assert_eq!(hdr.spans.len(), 1);
         assert_eq!(hdr.spans[0].content.as_ref(), "@@ -10,3 +12,3 @@");
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
