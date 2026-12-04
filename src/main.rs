@@ -13,8 +13,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph,
-        Wrap,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
     },
 };
 use std::{
@@ -1850,10 +1849,7 @@ impl App {
         ensure_settings_file(&settings_path);
         let (settings, init_status) = match Settings::load_from_file(&settings_path) {
             Ok((s, Some(warn))) => (s, warn),
-            Ok((s, None)) => (
-                s,
-                "Ready".to_string(),
-            ),
+            Ok((s, None)) => (s, "Ready".to_string()),
             Err(e) => (
                 Settings::default(),
                 format!("Settings error (using defaults): {e}"),
@@ -2136,7 +2132,8 @@ impl App {
         let spec = build_new_instance_spec(&exe, &root);
         match spawn_open_folder(&spec) {
             Ok(()) => {
-                self.status_msg = format!("Launched new micro-ide instance in {}", spec.cwd.display());
+                self.status_msg =
+                    format!("Launched new micro-ide instance in {}", spec.cwd.display());
             }
             Err(err) => {
                 self.status_msg = format!("Failed to launch new instance: {err}");
@@ -2936,8 +2933,7 @@ fn get_repo_web_url() -> Result<String, String> {
 
 fn get_commit_web_url(hash: &str) -> Result<String, String> {
     let url = get_repo_remote_url()?;
-    commit_web_url_from_remote(&url, hash)
-        .ok_or_else(|| format!("unsupported remote URL: {url}"))
+    commit_web_url_from_remote(&url, hash).ok_or_else(|| format!("unsupported remote URL: {url}"))
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -3124,9 +3120,9 @@ fn get_git_history_from_repo(
             let date = format_git_time(&commit.time());
             let in_local =
                 oid == head_oid || repo.graph_descendant_of(head_oid, oid).unwrap_or(false);
-            let in_remote = remote_tips
-                .iter()
-                .any(|&r_oid| oid == r_oid || repo.graph_descendant_of(r_oid, oid).unwrap_or(false));
+            let in_remote = remote_tips.iter().any(|&r_oid| {
+                oid == r_oid || repo.graph_descendant_of(r_oid, oid).unwrap_or(false)
+            });
             let location = match (in_local, in_remote) {
                 (true, true) => CommitLocation::Both,
                 (true, false) => CommitLocation::LocalOnly,
@@ -3141,7 +3137,9 @@ fn get_git_history_from_repo(
             };
             let matching_branches: Vec<&str> = local_branches
                 .iter()
-                .filter(|(_, tip)| oid == *tip || repo.graph_descendant_of(*tip, oid).unwrap_or(false))
+                .filter(|(_, tip)| {
+                    oid == *tip || repo.graph_descendant_of(*tip, oid).unwrap_or(false)
+                })
                 .map(|(name, _)| name.as_str())
                 .collect();
             let branch = if !matching_branches.is_empty() {
@@ -3198,10 +3196,7 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     };
     Line::from(vec![
         Span::styled(badge, Style::default().fg(badge_color)),
-        Span::styled(
-            entry.summary.as_str(),
-            Style::default().fg(summary_color),
-        ),
+        Span::styled(entry.summary.as_str(), Style::default().fg(summary_color)),
     ])
 }
 
@@ -4167,11 +4162,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app.history_list_state.select(Some(app.selected_history));
             }
-            f.render_stateful_widget(
-                history_widget,
-                history_body,
-                &mut app.history_list_state,
-            );
+            f.render_stateful_widget(history_widget, history_body, &mut app.history_list_state);
 
             // Git Diff panel
             let diff_body = split_panel_with_header(
@@ -4366,7 +4357,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let list = if app.focus == Focus::Agent {
                             List::new(items)
                                 .highlight_style(
-                                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                                    Style::default()
+                                        .add_modifier(Modifier::REVERSED | Modifier::BOLD),
                                 )
                                 .highlight_symbol("› ")
                         } else {
@@ -4607,7 +4599,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     RevertTarget::All => format!(
                         "Discard ALL changes ({} {})?",
                         app.files.len(),
-                        if app.files.len() == 1 { "file" } else { "files" }
+                        if app.files.len() == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
                     ),
                 };
                 let confirm_box = Paragraph::new(prompt_text)
@@ -5305,19 +5301,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_open_folder_spec, commit_web_url_from_remote, compute_parent_diff_stats,
-        compute_repo_diff_stats,
-        editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
-        files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, format_git_time, format_history_line,
-        format_history_status, format_palette_item_line, format_status_shortcuts_line,
-        get_git_history_from_repo, highlight_editor_line,
-        is_relevant_git_event, is_relevant_path, line_col_from_offset, max_vertical_scroll,
-        next_char_boundary, normalize_path, offset_from_line_col, parent_summary_line, parse_color,
-        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
-        spawn_open_folder, build_new_instance_spec, AgentLauncher, AgentPanelPosition, App,
-        CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
-        PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
+        build_new_instance_spec, build_open_folder_spec, commit_web_url_from_remote,
+        compute_parent_diff_stats, compute_repo_diff_stats, editor_gutter_width,
+        ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
+        files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
+        format_diff_line, format_git_time, format_history_line, format_history_status,
+        format_palette_item_line, format_status_shortcuts_line, get_git_history_from_repo,
+        highlight_editor_line, is_relevant_git_event, is_relevant_path, line_col_from_offset,
+        max_vertical_scroll, next_char_boundary, normalize_path, offset_from_line_col,
+        parent_summary_line, parse_color, prev_char_boundary, resolve_repo_root,
+        revert_all_in_repo, revert_file_in_repo, spawn_open_folder, AgentLauncher,
+        AgentPanelPosition, App, CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus,
+        Focus, FolderOpenSpec, PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
         OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -6382,22 +6377,31 @@ mod tests {
         assert_eq!(del.spans[1].content.as_ref(), "-removed");
         assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
 
-        let hdr =
-            format_diff_line('H', None, None, "@@ -10,3 +12,3 @@ #[derive(Clone, PartialEq, Eq, Debug)]
+        let hdr = format_diff_line(
+            'H',
+            None,
+            None,
+            "@@ -10,3 +12,3 @@ #[derive(Clone, PartialEq, Eq, Debug)]
 enum RevertTarget {
     File(String),
     All,
 }
 
-struct App {", &theme).unwrap();
+struct App {",
+            &theme,
+        )
+        .unwrap();
         assert_eq!(hdr.spans.len(), 1);
-        assert_eq!(hdr.spans[0].content.as_ref(), "───────── │ #[derive(Clone, PartialEq, Eq, Debug)]
+        assert_eq!(
+            hdr.spans[0].content.as_ref(),
+            "───────── │ #[derive(Clone, PartialEq, Eq, Debug)]
 enum RevertTarget {
     File(String),
     All,
 }
 
-struct App {");
+struct App {"
+        );
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
 
         let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", &theme).unwrap();
@@ -6452,8 +6456,11 @@ struct App {");
         assert!(rendered.ends_with("[F3]"));
 
         let no_shortcut = format_palette_item_line("Settings: Reload", "", 30, Color::DarkGray);
-        let rendered_no_shortcut: String =
-            no_shortcut.spans.iter().map(|s| s.content.as_ref()).collect();
+        let rendered_no_shortcut: String = no_shortcut
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
         assert_eq!(rendered_no_shortcut, "Settings: Reload");
 
         let narrow = format_palette_item_line("Very Long Command", "Ctrl+Q", 10, Color::DarkGray);
@@ -6525,7 +6532,8 @@ struct App {");
 
     #[test]
     fn loads_keybindings_file_and_ui_helpers_reflect_custom_shortcuts() {
-        let parsed_default = ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
+        let parsed_default =
+            ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
         assert_eq!(parsed_default, ShortcutsConfig::default());
 
         let dir =
@@ -6551,7 +6559,10 @@ struct App {");
 
         let (settings, warn) = Settings::load_from_file(&settings_path).unwrap();
         assert!(warn.is_none());
-        assert_eq!(settings.keybindings_path.as_deref(), Some("custom-keys.json"));
+        assert_eq!(
+            settings.keybindings_path.as_deref(),
+            Some("custom-keys.json")
+        );
         assert_eq!(
             settings
                 .shortcuts
@@ -6762,8 +6773,14 @@ struct App {");
 
         // Revert single tracked+staged file a.txt
         revert_file_in_repo(&repo, "a.txt").unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "original a\n");
-        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "changed b\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "original a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "changed b\n"
+        );
         assert!(dir.join("c.txt").exists());
 
         // Revert single untracked file c.txt
@@ -6774,8 +6791,14 @@ struct App {");
         std::fs::write(dir.join("a.txt"), "changed a again\n").unwrap();
         std::fs::write(dir.join("d.txt"), "untracked d\n").unwrap();
         revert_all_in_repo(&repo).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "original a\n");
-        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "original b\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "original a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "original b\n"
+        );
         assert!(!dir.join("d.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
