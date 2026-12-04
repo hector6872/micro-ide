@@ -5,7 +5,7 @@ use crossterm::{
     },
     execute,
 };
-use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, StatusOptions};
+use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, Status, StatusOptions};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ratatui::{
@@ -827,8 +827,51 @@ fn ensure_settings_file(path: &Path) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileStatus {
+    New,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FileEntry {
+    path: String,
+    status: FileStatus,
+}
+
+impl FileStatus {
+    fn from_git2(status: Status) -> Self {
+        if status.intersects(Status::WT_DELETED)
+            || (status.intersects(Status::INDEX_DELETED) && !status.intersects(Status::WT_NEW))
+        {
+            Self::Deleted
+        } else if status.intersects(Status::INDEX_NEW | Status::WT_NEW) {
+            Self::New
+        } else {
+            Self::Modified
+        }
+    }
+
+    fn badge(self) -> &'static str {
+        match self {
+            Self::New => "A",
+            Self::Modified => "M",
+            Self::Deleted => "D",
+        }
+    }
+
+    fn color(self, theme: &Theme) -> Color {
+        match self {
+            Self::New => theme.diff_add_color,
+            Self::Modified => theme.accent_color,
+            Self::Deleted => theme.diff_del_color,
+        }
+    }
+}
+
 struct App {
-    files: Vec<String>,
+    files: Vec<FileEntry>,
     selected_file: usize,
     diff_lines: Vec<Line<'static>>,
     history: Vec<String>,
@@ -1040,7 +1083,7 @@ impl App {
     }
 
     fn open_selected_file(&mut self) {
-        let Some(path) = self.files.get(self.selected_file).cloned() else {
+        let Some(path) = self.files.get(self.selected_file).map(|f| f.path.clone()) else {
             self.status_msg = "No modified file selected".into();
             return;
         };
@@ -1118,7 +1161,10 @@ impl App {
     }
 
     fn update_diff_for_selected(&mut self, reset_scroll: bool) {
-        let selected = self.files.get(self.selected_file).map(String::as_str);
+        let selected = self
+            .files
+            .get(self.selected_file)
+            .map(|f| f.path.as_str());
         self.diff_lines = get_git_diff(&self.settings, selected);
         if reset_scroll {
             self.diff_scroll = 0;
@@ -1176,7 +1222,7 @@ impl App {
     }
 }
 
-fn get_modified_files() -> Vec<String> {
+fn get_modified_files() -> Vec<FileEntry> {
     let Ok(repo) = Repository::open(".") else {
         return vec![];
     };
@@ -1187,8 +1233,16 @@ fn get_modified_files() -> Vec<String> {
     };
     statuses
         .iter()
-        .filter_map(|entry| entry.path().ok().map(String::from))
-        .filter(|path| !path.ends_with('/') && !Path::new(path).is_dir())
+        .filter_map(|entry| {
+            let path = entry.path().ok()?;
+            if path.ends_with('/') || Path::new(path).is_dir() {
+                return None;
+            }
+            Some(FileEntry {
+                path: path.to_string(),
+                status: FileStatus::from_git2(entry.status()),
+            })
+        })
         .collect()
 }
 
@@ -1932,7 +1986,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app.files
                     .iter()
-                    .map(|p| ListItem::new(p.as_str()))
+                    .map(|entry| {
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                entry.status.badge(),
+                                Style::default()
+                                    .fg(entry.status.color(&app.settings.theme))
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(" "),
+                            Span::raw(entry.path.as_str()),
+                        ]))
+                    })
                     .collect()
             };
             let files_widget = List::new(file_items)
@@ -2871,9 +2936,10 @@ mod tests {
     use super::{
         ensure_editor_cursor_visible, filtered_palette_items, is_relevant_git_event,
         is_relevant_path, line_col_from_offset, next_char_boundary, offset_from_line_col,
-        parse_color, prev_char_boundary, AgentLauncher, AgentPanelPosition, App, Focus,
-        PaletteAction, Settings, Theme, PALETTE_ITEMS,
+        parse_color, prev_char_boundary, AgentLauncher, AgentPanelPosition, App, FileEntry,
+        FileStatus, Focus, PaletteAction, Settings, Theme, PALETTE_ITEMS,
     };
+    use git2::Status;
     use notify::event::{AccessKind, CreateKind, EventKind};
     use notify::Event;
     use ratatui::layout::Rect;
@@ -3165,7 +3231,16 @@ mod tests {
     #[test]
     fn open_selected_file_refuses_directories() {
         let mut app = test_app();
-        app.files = vec!["target/".into(), "src".into()];
+        app.files = vec![
+            FileEntry {
+                path: "target/".into(),
+                status: FileStatus::New,
+            },
+            FileEntry {
+                path: "src".into(),
+                status: FileStatus::Modified,
+            },
+        ];
 
         app.selected_file = 0;
         app.open_selected_file();
@@ -3181,7 +3256,16 @@ mod tests {
     #[test]
     fn select_file_updates_selection_and_resets_diff_scroll() {
         let mut app = test_app();
-        app.files = vec!["src/main.rs".into(), "README.md".into()];
+        app.files = vec![
+            FileEntry {
+                path: "src/main.rs".into(),
+                status: FileStatus::Modified,
+            },
+            FileEntry {
+                path: "README.md".into(),
+                status: FileStatus::Modified,
+            },
+        ];
         app.diff_scroll = 12;
 
         app.select_file(1);
@@ -3334,5 +3418,42 @@ mod tests {
         assert_eq!(super::cycle_index(2, 3, true), 0);
         assert_eq!(super::cycle_index(0, 3, false), 2);
         assert_eq!(super::cycle_index(2, 3, false), 1);
+    }
+
+    #[test]
+    fn file_status_maps_git2_flags_to_badges_and_colors() {
+        let theme = Theme::default();
+
+        assert_eq!(FileStatus::from_git2(Status::WT_NEW), FileStatus::New);
+        assert_eq!(FileStatus::from_git2(Status::INDEX_NEW), FileStatus::New);
+        assert_eq!(FileStatus::New.badge(), "A");
+        assert_eq!(FileStatus::New.color(&theme), theme.diff_add_color);
+
+        assert_eq!(
+            FileStatus::from_git2(Status::WT_MODIFIED),
+            FileStatus::Modified
+        );
+        assert_eq!(
+            FileStatus::from_git2(Status::INDEX_MODIFIED),
+            FileStatus::Modified
+        );
+        assert_eq!(FileStatus::Modified.badge(), "M");
+        assert_eq!(FileStatus::Modified.color(&theme), theme.accent_color);
+
+        assert_eq!(
+            FileStatus::from_git2(Status::WT_DELETED),
+            FileStatus::Deleted
+        );
+        assert_eq!(
+            FileStatus::from_git2(Status::INDEX_DELETED),
+            FileStatus::Deleted
+        );
+        assert_eq!(FileStatus::Deleted.badge(), "D");
+        assert_eq!(FileStatus::Deleted.color(&theme), theme.diff_del_color);
+
+        assert_eq!(
+            FileStatus::from_git2(Status::INDEX_DELETED | Status::WT_NEW),
+            FileStatus::New
+        );
     }
 }
