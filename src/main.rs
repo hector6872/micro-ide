@@ -266,6 +266,7 @@ enum PaletteAction {
     GitPull,
     GitRefresh,
     CopyCommitHash,
+    OpenCommitInBrowser,
     EditSelected,
     OpenFolder,
     FocusFiles,
@@ -321,6 +322,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Copy Commit Hash",
         shortcut: "c",
         action: PaletteAction::CopyCommitHash,
+    },
+    PaletteItem {
+        label: "Git: Open Commit in Browser",
+        shortcut: "o",
+        action: PaletteAction::OpenCommitInBrowser,
     },
     PaletteItem {
         label: "File: Edit Selected",
@@ -2068,6 +2074,7 @@ impl App {
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
+            PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
@@ -2275,6 +2282,26 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Copy failed: {err}");
+            }
+        }
+    }
+
+    fn open_selected_history_commit(&mut self) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        if entry.location == CommitLocation::LocalOnly {
+            self.status_msg = "Commit is local only (push first)".into();
+            return;
+        }
+        let short = &entry.hash[..entry.hash.len().min(7)];
+        match get_commit_web_url(&entry.hash).and_then(|url| open_url(&url).map(|()| url)) {
+            Ok(_) => {
+                self.status_msg = format!("Opened {short} in browser");
+            }
+            Err(err) => {
+                self.status_msg = format!("Open failed: {err}");
             }
         }
     }
@@ -2671,6 +2698,108 @@ fn format_git_time(time: &git2::Time) -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + if m <= 2 { 1 } else { 0 };
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
+fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed).trim_end_matches('/');
+
+    let base = if without_git.starts_with("https://") || without_git.starts_with("http://") {
+        without_git.to_string()
+    } else if let Some(rest) = without_git.strip_prefix("ssh://") {
+        let host_and_path = rest.split_once('@').map(|(_, rhs)| rhs).unwrap_or(rest);
+        let (host_port, path) = host_and_path.split_once('/')?;
+        let host = host_port.split_once(':').map(|(h, _)| h).unwrap_or(host_port);
+        format!("https://{host}/{path}")
+    } else if let Some((left, path)) = without_git.split_once(':') {
+        let host = left.split_once('@').map(|(_, h)| h).unwrap_or(left);
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        format!("https://{host}/{path}")
+    } else {
+        return None;
+    };
+
+    let host = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if host.contains("gitlab") {
+        Some(format!("{base}/-/commit/{hash}"))
+    } else if host.contains("bitbucket") {
+        Some(format!("{base}/commits/{hash}"))
+    } else {
+        Some(format!("{base}/commit/{hash}"))
+    }
+}
+
+fn get_commit_web_url(hash: &str) -> Result<String, String> {
+    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
+    let upstream_remote = repo
+        .head()
+        .ok()
+        .and_then(|h| h.name().ok().map(str::to_string))
+        .and_then(|refname| repo.branch_upstream_remote(&refname).ok())
+        .and_then(|buf| buf.as_str().ok().map(str::to_string));
+
+    let remote_name = upstream_remote
+        .or_else(|| {
+            repo.find_remote("origin")
+                .ok()
+                .map(|_| "origin".to_string())
+        })
+        .or_else(|| {
+            repo.remotes()
+                .ok()
+                .and_then(|r| r.get(0).ok().flatten().map(str::to_string))
+        })
+        .ok_or_else(|| "no git remote configured".to_string())?;
+
+    let remote = repo
+        .find_remote(&remote_name)
+        .map_err(|e| e.message().to_string())?;
+    let url = remote
+        .url()
+        .ok()
+        .ok_or_else(|| format!("remote '{remote_name}' has no URL"))?;
+    commit_web_url_from_remote(url, hash)
+        .ok_or_else(|| format!("unsupported remote URL: {url}"))
+}
+
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn format_history_status(entry: &HistoryEntry) -> String {
@@ -4877,6 +5006,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Char('c') => {
                                 app.copy_selected_history_hash();
                             }
+                            KeyCode::Char('o') => {
+                                app.open_selected_history_commit();
+                            }
                             KeyCode::Up | KeyCode::Char('k') => {
                                 app.select_history(app.selected_history.saturating_sub(1));
                             }
@@ -4908,7 +5040,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
+        build_open_folder_spec, commit_web_url_from_remote, compute_parent_diff_stats,
+        compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
         find_next_match, format_diff_line, format_git_time, format_history_line,
@@ -6294,6 +6427,23 @@ mod tests {
         assert_eq!(both_line.spans[1].content.as_ref(), "base commit");
 
         assert_eq!(format_git_time(&git2::Time::new(0, 60)), "1970-01-01 01:00");
+        assert_eq!(
+            commit_web_url_from_remote("git@github.com:user/repo.git", "abc1234").as_deref(),
+            Some("https://github.com/user/repo/commit/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("https://github.com/user/repo.git/", "abc1234").as_deref(),
+            Some("https://github.com/user/repo/commit/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("ssh://git@gitlab.com:2222/group/repo.git", "abc1234")
+                .as_deref(),
+            Some("https://gitlab.com/group/repo/-/commit/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("git@bitbucket.org:team/repo.git", "abc1234").as_deref(),
+            Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
