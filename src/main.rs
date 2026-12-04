@@ -5079,7 +5079,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.refresh_git(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
-                            KeyCode::Char('c') => {
+                            KeyCode::Char('c') | KeyCode::Enter => {
                                 app.copy_selected_history_hash();
                             }
                             KeyCode::Char('o') => {

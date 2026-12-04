@@ -12,11 +12,11 @@
 | `Tab` (in Terminal / Agent) | Send `Tab` to the active PTY |
 | `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
-| `c` (in `History`) | Copy the selected commit's full hash to the clipboard |
+| `c` or `Enter` (in `History`) | Copy the selected commit's full hash to the clipboard |
 | `o` (in `History`) | Open the selected commit in the web browser (when present on remote) |
 | `b` (in `History`) | Toggle between current branch commits only and all commits |
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running |
-| `Enter` | Open the floating quick editor (in `Files`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
+| `Enter` | Open the floating quick editor (in `Files`), copy the commit hash (in `History`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
