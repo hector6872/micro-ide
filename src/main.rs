@@ -179,6 +179,61 @@ fn build_open_folder_spec(custom_command: Option<&str>, root: &Path) -> FolderOp
     }
 }
 
+fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
+    let cwd = normalize_path(root);
+    let exe_str = exe.to_string_lossy().to_string();
+    #[cfg(target_os = "macos")]
+    {
+        FolderOpenSpec {
+            program: "open".to_string(),
+            args: vec![
+                "-na".to_string(),
+                "Terminal".to_string(),
+                "--env".to_string(),
+                format!("MICRO_IDE_CWD={}", cwd.to_string_lossy()),
+                exe_str,
+            ],
+            cwd,
+        }
+    }
+    #[cfg(windows)]
+    {
+        FolderOpenSpec {
+            program: "cmd.exe".to_string(),
+            args: vec![
+                "/C".to_string(),
+                "start".to_string(),
+                String::new(),
+                "/D".to_string(),
+                cwd.to_string_lossy().to_string(),
+                exe_str,
+            ],
+            cwd,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let quoted_exe = shell_quote_path(exe);
+        let quoted_cwd = shell_quote_path(&cwd);
+        let script = format!(
+            "if command -v x-terminal-emulator >/dev/null 2>&1; then exec x-terminal-emulator -e {quoted_exe}; \
+             elif command -v gnome-terminal >/dev/null 2>&1; then exec gnome-terminal -- {quoted_exe}; \
+             elif command -v konsole >/dev/null 2>&1; then exec konsole -e {quoted_exe}; \
+             elif command -v xfce4-terminal >/dev/null 2>&1; then exec xfce4-terminal -e {quoted_exe}; \
+             elif command -v alacritty >/dev/null 2>&1; then exec alacritty -e {quoted_exe}; \
+             elif command -v kitty >/dev/null 2>&1; then exec kitty {quoted_exe}; \
+             elif command -v wezterm >/dev/null 2>&1; then exec wezterm start --cwd {quoted_cwd} -- {quoted_exe}; \
+             elif command -v xterm >/dev/null 2>&1; then exec xterm -e {quoted_exe}; \
+             else exit 1; fi"
+        );
+        FolderOpenSpec {
+            program: default_shell(),
+            args: vec!["-lc".to_string(), script],
+            cwd,
+        }
+    }
+}
+
 fn spawn_open_folder(spec: &FolderOpenSpec) -> Result<(), String> {
     let mut child = Command::new(&spec.program)
         .args(&spec.args)
@@ -222,6 +277,7 @@ enum PaletteAction {
     ToggleMouse,
     EditSettings,
     ReloadSettings,
+    NewInstance,
     Quit,
 }
 
@@ -325,6 +381,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Settings: Reload",
         shortcut: "",
         action: PaletteAction::ReloadSettings,
+    },
+    PaletteItem {
+        label: "App: New Instance",
+        shortcut: "",
+        action: PaletteAction::NewInstance,
     },
     PaletteItem {
         label: "App: Quit",
@@ -1505,7 +1566,28 @@ impl App {
             PaletteAction::ToggleMouse => self.toggle_mouse(),
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
+            PaletteAction::NewInstance => self.launch_new_instance(),
             PaletteAction::Quit => self.should_quit = true,
+        }
+    }
+
+    fn launch_new_instance(&mut self) {
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                self.status_msg = format!("Failed to locate micro-ide binary: {err}");
+                return;
+            }
+        };
+        let root = resolve_repo_root();
+        let spec = build_new_instance_spec(&exe, &root);
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg = format!("Launched new micro-ide instance in {}", spec.cwd.display());
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to launch new instance: {err}");
+            }
         }
     }
 
@@ -2524,7 +2606,19 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
         .max(1)
 }
 
+fn apply_startup_dir() {
+    let arg_dir = std::env::args_os().nth(1).map(PathBuf::from);
+    let env_dir = std::env::var_os("MICRO_IDE_CWD").map(PathBuf::from);
+    std::env::remove_var("MICRO_IDE_CWD");
+    for candidate in [arg_dir, env_dir].into_iter().flatten() {
+        if candidate.is_dir() && std::env::set_current_dir(&candidate).is_ok() {
+            break;
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    apply_startup_dir();
     let mut app = App::new();
 
     // Start PTY with the system's default shell
@@ -3935,7 +4029,7 @@ mod tests {
         is_relevant_git_event,
         is_relevant_path, line_col_from_offset, max_vertical_scroll, next_char_boundary,
         normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
-        resolve_repo_root, spawn_open_folder, AgentLauncher, AgentPanelPosition, App, DiffStats,
+        resolve_repo_root, spawn_open_folder, build_new_instance_spec, AgentLauncher, AgentPanelPosition, App, DiffStats,
         EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
         Settings, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
@@ -4601,6 +4695,46 @@ mod tests {
             cwd: repo_root,
         };
         assert!(spawn_open_folder(&bad_spec).is_err());
+    }
+
+    #[test]
+    fn builds_new_instance_spec_for_current_platform() {
+        let exe = Path::new("/usr/local/bin/micro-ide");
+        let root = Path::new("/tmp/my repo/");
+        let spec = build_new_instance_spec(exe, root);
+        assert_eq!(spec.cwd, normalize_path(root));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(spec.program, "open");
+            assert_eq!(
+                spec.args,
+                vec![
+                    "-na",
+                    "Terminal",
+                    "--env",
+                    "MICRO_IDE_CWD=/tmp/my repo",
+                    "/usr/local/bin/micro-ide",
+                ]
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            assert_eq!(spec.program, "cmd.exe");
+            assert_eq!(spec.args[0], "/C");
+            assert_eq!(spec.args[1], "start");
+        }
+
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            assert_eq!(spec.args[0], "-lc");
+            assert!(spec.args[1].contains("/usr/local/bin/micro-ide"));
+        }
+
+        let matches = filtered_palette_items("new instance");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].label, "App: New Instance");
     }
 
     #[test]
