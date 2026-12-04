@@ -1074,9 +1074,38 @@ fn diff_stat_spans(stats: DiffStats, theme: &Theme) -> Vec<Span<'static>> {
     ]
 }
 
-fn parent_summary_line(parent: &ParentDiffStats, theme: &Theme) -> Line<'static> {
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    match max_chars {
+        0 => String::new(),
+        1 => "…".to_string(),
+        n => {
+            let mut out: String = s.chars().take(n - 1).collect();
+            out.push('…');
+            out
+        }
+    }
+}
+
+fn parent_summary_line(
+    parent: &ParentDiffStats,
+    max_width: u16,
+    theme: &Theme,
+) -> Line<'static> {
+    let count_suffix = format!(" ({})", parent.files_changed);
+    let stats_text_len = format!(
+        " · +{} -{}",
+        parent.stats.insertions, parent.stats.deletions
+    )
+    .chars()
+    .count();
+    let fixed_chars = "  vs ".chars().count() + count_suffix.chars().count() + stats_text_len;
+    let avail = (max_width as usize).saturating_sub(fixed_chars);
+    let branch = truncate_with_ellipsis(&parent.base_branch, avail);
     let mut spans = vec![Span::styled(
-        format!("  vs {} ({})", parent.base_branch, parent.files_changed),
+        format!("  vs {branch}{count_suffix}"),
         Style::default().fg(theme.status_color),
     )];
     spans.extend(diff_stat_spans(parent.stats, theme));
@@ -2647,7 +2676,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(parent_row) = files_parent_row {
                 if let Some(ref parent_stats) = app.parent_diff_stats {
                     f.render_widget(
-                        Paragraph::new(parent_summary_line(parent_stats, &app.settings.theme)),
+                        Paragraph::new(parent_summary_line(
+                            parent_stats,
+                            parent_row.width,
+                            &app.settings.theme,
+                        )),
                         parent_row,
                     );
                 }
@@ -4564,7 +4597,7 @@ mod tests {
             files_changed: 0,
             stats: DiffStats::default(),
         };
-        let line_empty = parent_summary_line(&empty_pr, &theme);
+        let line_empty = parent_summary_line(&empty_pr, 40, &theme);
         assert_eq!(line_empty.to_string(), "  vs main (0) · +0 -0");
         assert_eq!(line_empty.spans[0].style.fg, Some(theme.status_color));
         assert_eq!(line_empty.spans[2].style.fg, Some(theme.muted_color));
@@ -4578,11 +4611,23 @@ mod tests {
                 deletions: 445,
             },
         };
-        let line_active = parent_summary_line(&active_pr, &theme);
+        let line_active = parent_summary_line(&active_pr, 40, &theme);
         assert_eq!(line_active.to_string(), "  vs main (7) · +1299 -445");
         assert_eq!(line_active.spans[0].style.fg, Some(theme.status_color));
         assert_eq!(line_active.spans[2].style.fg, Some(theme.diff_add_color));
         assert_eq!(line_active.spans[4].style.fg, Some(theme.diff_del_color));
+
+        let long_branch_pr = ParentDiffStats {
+            base_branch: "feature/very-long-parent-branch-name".into(),
+            files_changed: 7,
+            stats: DiffStats {
+                insertions: 120,
+                deletions: 45,
+            },
+        };
+        let line_truncated = parent_summary_line(&long_branch_pr, 32, &theme);
+        assert_eq!(line_truncated.to_string(), "  vs feature/ver… (7) · +120 -45");
+        assert_eq!(line_truncated.to_string().chars().count(), 32);
     }
 
     #[test]
