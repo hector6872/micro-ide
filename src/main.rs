@@ -3785,28 +3785,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .enumerate()
                 .map(|(i, h)| {
-                    let mut line = format_history_line(h, &app.settings.theme);
                     if app.focus == Focus::History && i == app.selected_history {
-                        if let Some(summary_span) = line.spans.get_mut(1) {
-                            summary_span.style = Style::default()
-                                .fg(app.settings.theme.palette_select_fg)
-                                .add_modifier(Modifier::BOLD);
-                        }
+                        let badge = match h.location {
+                            CommitLocation::LocalOnly => "↑ ",
+                            CommitLocation::RemoteOnly => "↓ ",
+                            CommitLocation::Both => "✓ ",
+                        };
+                        ListItem::new(format!("{badge}{}", h.summary))
+                    } else {
+                        ListItem::new(format_history_line(h, &app.settings.theme))
                     }
-                    ListItem::new(line)
                 })
                 .collect();
             let history_widget = if app.focus == Focus::History {
                 List::new(history_items)
                     .highlight_style(
-                        Style::default()
-                            .bg(app.settings.theme.palette_select_bg)
-                            .fg(app.settings.theme.palette_select_fg)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
                     )
                     .highlight_symbol("› ")
             } else {
-                List::new(history_items)
+                List::new(history_items).highlight_symbol("  ")
             };
             if app.history.is_empty() {
                 app.history_list_state.select(None);
@@ -4042,7 +4040,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 )
                                 .highlight_symbol("› ")
                         } else {
-                            List::new(items)
+                            List::new(items).highlight_symbol("  ")
                         };
                         let mut state = ListState::default();
                         state.select(Some(selected));
