@@ -20,7 +20,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -50,6 +50,150 @@ fn shell_display_name(shell_path: &str) -> String {
         .to_string()
 }
 
+fn default_file_manager_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Finder"
+    }
+    #[cfg(windows)]
+    {
+        "Explorer"
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        "File Manager"
+    }
+}
+
+fn files_open_button_label(custom_command: Option<&str>) -> &'static str {
+    if custom_command.is_some() {
+        return "↗ Open";
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "↗ Finder"
+    }
+    #[cfg(windows)]
+    {
+        "↗ Explorer"
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        "↗ Open"
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FolderOpenSpec {
+    program: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+fn resolve_repo_root() -> PathBuf {
+    if let Ok(repo) = Repository::discover(".") {
+        if let Some(workdir) = repo.workdir() {
+            return normalize_path(workdir);
+        }
+    }
+    std::env::current_dir()
+        .map(|p| normalize_path(&p))
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn expand_folder_command_template(template: &str, root: &Path) -> String {
+    if !template.contains("{path}") {
+        return template.to_string();
+    }
+    let raw_path = root.to_string_lossy();
+    let quoted_path = shell_quote_path(root);
+    let mut out = String::with_capacity(template.len() + quoted_path.len());
+    let mut rest = template;
+    while let Some(idx) = rest.find("{path}") {
+        let before = &rest[..idx];
+        let after = &rest[idx + "{path}".len()..];
+        out.push_str(before);
+        let already_quoted = (before.ends_with('"') && after.starts_with('"'))
+            || (before.ends_with('\'') && after.starts_with('\''));
+        if already_quoted {
+            out.push_str(&raw_path);
+        } else {
+            out.push_str(&quoted_path);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn build_open_folder_spec(custom_command: Option<&str>, root: &Path) -> FolderOpenSpec {
+    let cwd = normalize_path(root);
+    if let Some(cmd_template) = custom_command.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_folder_command_template(cmd_template, &cwd);
+        #[cfg(windows)]
+        {
+            FolderOpenSpec {
+                program: "cmd.exe".to_string(),
+                args: vec!["/C".to_string(), expanded],
+                cwd,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            FolderOpenSpec {
+                program: default_shell(),
+                args: vec!["-lc".to_string(), expanded],
+                cwd,
+            }
+        }
+    } else {
+        let target = cwd.to_string_lossy().to_string();
+        #[cfg(target_os = "macos")]
+        let program = "open".to_string();
+        #[cfg(windows)]
+        let program = "explorer".to_string();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let program = "xdg-open".to_string();
+
+        FolderOpenSpec {
+            program,
+            args: vec![target],
+            cwd,
+        }
+    }
+}
+
+fn spawn_open_folder(spec: &FolderOpenSpec) -> Result<(), String> {
+    let mut child = Command::new(&spec.program)
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Focus {
     Files,
@@ -66,6 +210,7 @@ enum PaletteAction {
     GitPull,
     GitRefresh,
     EditSelected,
+    OpenFolder,
     FocusFiles,
     FocusHistory,
     FocusDiff,
@@ -88,6 +233,12 @@ struct PaletteItem {
 
 const MOD_KEY: &str = "Ctrl";
 const PANEL_SHORTCUT: &str = "Ctrl+J/K, F5/F6";
+#[cfg(target_os = "macos")]
+const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in Finder";
+#[cfg(windows)]
+const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in Explorer";
+#[cfg(not(any(target_os = "macos", windows)))]
+const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in File Manager";
 
 const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
@@ -114,6 +265,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "File: Edit Selected",
         shortcut: "Enter",
         action: PaletteAction::EditSelected,
+    },
+    PaletteItem {
+        label: OPEN_FOLDER_PALETTE_LABEL,
+        shortcut: "o, F9",
+        action: PaletteAction::OpenFolder,
     },
     PaletteItem {
         label: "View: Focus Files",
@@ -313,6 +469,7 @@ struct Settings {
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
     agent_launchers: Vec<AgentLauncher>,
+    open_folder_command: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
 }
@@ -349,6 +506,7 @@ impl Default for Settings {
                     command: "codex".to_string(),
                 },
             ],
+            open_folder_command: None,
             tab_size: 2,
             insert_spaces: true,
         }
@@ -377,6 +535,7 @@ impl Settings {
     { "name": "Antigravity", "command": "agy" },
     { "name": "Codex", "command": "codex" }
   ],
+  "open_folder_command": null,
   "tab_size": 2,
   "insert_spaces": true
 }
@@ -473,6 +632,18 @@ impl Settings {
                 }
                 "agent_launchers" => {
                     s.agent_launchers = parse_agent_launchers(val)?;
+                }
+                "open_folder_command" => {
+                    if val == "null" {
+                        s.open_folder_command = None;
+                    } else {
+                        let raw_cmd = parse_json_string(val)?.trim().to_string();
+                        s.open_folder_command = if raw_cmd.is_empty() {
+                            None
+                        } else {
+                            Some(raw_cmd)
+                        };
+                    }
                 }
                 "tab_size" => {
                     let n: usize = val
@@ -688,6 +859,31 @@ fn unquote_json(s: &str) -> Result<&str, String> {
     s.strip_prefix('"')
         .and_then(|v| v.strip_suffix('"'))
         .ok_or_else(|| format!("Expected quoted string: {s}"))
+}
+
+fn parse_json_string(val: &str) -> Result<String, String> {
+    let inner = unquote_json(val)?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    return Err(format!("Unsupported escape sequence \\{other} in {val}"))
+                }
+                None => return Err(format!("Unterminated escape sequence in {val}")),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_percent(val: &str, name: &str) -> Result<u16, String> {
@@ -1150,6 +1346,7 @@ impl App {
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
             PaletteAction::EditSelected => self.open_selected_file(),
+            PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
             PaletteAction::FocusHistory => self.focus = Focus::History,
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
@@ -1168,6 +1365,27 @@ impl App {
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::Quit => self.should_quit = true,
+        }
+    }
+
+    fn open_repo_folder(&mut self) {
+        let root = resolve_repo_root();
+        let custom = self.settings.open_folder_command.as_deref();
+        let spec = build_open_folder_spec(custom, &root);
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg = match custom {
+                    Some(cmd) => format!("Opened {} ({cmd})", spec.cwd.display()),
+                    None => format!(
+                        "Opened {} in {}",
+                        spec.cwd.display(),
+                        default_file_manager_name()
+                    ),
+                };
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to open folder: {err}");
+            }
         }
     }
 
@@ -1965,6 +2183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableMouseCapture)?;
     let mut files_area = Rect::default();
+    let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
@@ -2137,14 +2356,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             term_area = main_rows[1];
 
             // Modified files panel
-            let files_body = split_panel_with_header(
-                f,
-                left_rows[0],
-                "FILES",
-                None,
-                app.focus == Focus::Files,
-                app.settings.theme.accent_color,
-            );
+            let files_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                .split(left_rows[0]);
+            let files_header_row = files_rows[0];
+            let files_body = files_rows[1];
+
+            let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
+            let open_w = open_label.chars().count() as u16;
+            if files_header_row.width >= open_w + 10 {
+                let header_cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Fill(1), Constraint::Length(open_w)])
+                    .split(files_header_row);
+                split_panel_with_header(
+                    f,
+                    header_cols[0],
+                    "FILES",
+                    None,
+                    app.focus == Focus::Files,
+                    app.settings.theme.accent_color,
+                );
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        open_label,
+                        Style::default().fg(app.settings.theme.accent_color),
+                    )),
+                    header_cols[1],
+                );
+                files_open_hit = header_cols[1];
+            } else {
+                split_panel_with_header(
+                    f,
+                    files_header_row,
+                    "FILES",
+                    None,
+                    app.focus == Focus::Files,
+                    app.settings.theme.accent_color,
+                );
+                files_open_hit = Rect::default();
+            }
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
                     "  (No changes)",
@@ -2288,9 +2540,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             stop_label,
-                            Style::default()
-                                .fg(app.settings.theme.stop_color)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(app.settings.theme.stop_color),
                         )),
                         header_cols[1],
                     );
@@ -2753,6 +3003,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if agent_area.contains(pos) {
                                     app.focus = Focus::Agent;
+                                } else if files_open_hit.contains(pos) {
+                                    app.focus = Focus::Files;
+                                    app.open_repo_folder();
                                 } else if files_area.contains(pos) {
                                     app.focus = Focus::Files;
                                     if mouse.row > files_area.y && mouse.row < files_area.bottom() {
@@ -3175,6 +3428,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.toggle_agent_panel();
                             continue;
                         }
+                        KeyCode::F(9) => {
+                            app.open_repo_folder();
+                            continue;
+                        }
                         _ => {}
                     }
 
@@ -3196,6 +3453,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ));
                             }
                             KeyCode::Enter => app.open_selected_file(),
+                            KeyCode::Char('o')
+                                if !key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                            {
+                                app.open_repo_folder();
+                            }
                             KeyCode::Char('r') => app.refresh_git(),
                             _ => {}
                         },
@@ -3260,11 +3524,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        editor_gutter_width, ensure_editor_cursor_visible, filtered_palette_items, find_next_match,
-        highlight_editor_line, is_relevant_git_event, is_relevant_path, line_col_from_offset,
-        next_char_boundary, offset_from_line_col, parse_color, prev_char_boundary, AgentLauncher,
-        AgentPanelPosition, App, EditorPrompt, FileEntry, FileStatus, Focus, PaletteAction,
-        Settings, Theme, PALETTE_ITEMS,
+        build_open_folder_spec, editor_gutter_width, ensure_editor_cursor_visible,
+        expand_folder_command_template, files_open_button_label, filtered_palette_items,
+        find_next_match, highlight_editor_line, is_relevant_git_event, is_relevant_path,
+        line_col_from_offset, next_char_boundary, normalize_path, offset_from_line_col,
+        parse_color, prev_char_boundary, resolve_repo_root, spawn_open_folder, AgentLauncher,
+        AgentPanelPosition, App, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
+        PaletteAction, Settings, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use git2::Status;
     use notify::event::{AccessKind, CreateKind, EventKind};
@@ -3491,6 +3757,8 @@ mod tests {
         );
         assert_eq!(parsed.agent_panel_position, defaults.agent_panel_position);
         assert_eq!(parsed.agent_launchers, defaults.agent_launchers);
+        assert_eq!(parsed.open_folder_command, defaults.open_folder_command);
+        assert_eq!(parsed.open_folder_command, None);
         assert_eq!(parsed.tab_size, defaults.tab_size);
         assert_eq!(parsed.insert_spaces, defaults.insert_spaces);
 
@@ -3842,5 +4110,86 @@ mod tests {
         assert_eq!(line.spans.len(), 2);
         assert_eq!(line.spans[0].content.as_ref(), "    ");
         assert_eq!(line.spans[1].content.as_ref(), "alpha");
+    }
+
+    #[test]
+    fn parses_open_folder_command_settings() {
+        let null_cfg = Settings::from_json_str(r#"{ "open_folder_command": null }"#).unwrap();
+        assert_eq!(null_cfg.open_folder_command, None);
+
+        let empty_cfg = Settings::from_json_str(r#"{ "open_folder_command": "   " }"#).unwrap();
+        assert_eq!(empty_cfg.open_folder_command, None);
+
+        let vscode_cfg = Settings::from_json_str(r#"{ "open_folder_command": "code ." }"#).unwrap();
+        assert_eq!(vscode_cfg.open_folder_command.as_deref(), Some("code ."));
+
+        let escaped_cfg = Settings::from_json_str(
+            r#"{ "open_folder_command": "open -a \"Visual Studio Code\" ." }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            escaped_cfg.open_folder_command.as_deref(),
+            Some("open -a \"Visual Studio Code\" .")
+        );
+
+        assert!(Settings::from_json_str(r#"{ "open_folder_command": 42 }"#).is_err());
+    }
+
+    #[test]
+    fn builds_default_and_custom_open_folder_specs() {
+        let root = Path::new("/tmp/my repo/");
+        let default_spec = build_open_folder_spec(None, root);
+        assert_eq!(default_spec.cwd, normalize_path(root));
+        #[cfg(target_os = "macos")]
+        assert_eq!(default_spec.program, "open");
+        #[cfg(windows)]
+        assert_eq!(default_spec.program, "explorer");
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_eq!(default_spec.program, "xdg-open");
+        assert_eq!(
+            default_spec.args,
+            vec![normalize_path(root).to_string_lossy().to_string()]
+        );
+
+        let custom_spec = build_open_folder_spec(Some("code ."), root);
+        assert_eq!(custom_spec.cwd, normalize_path(root));
+        #[cfg(windows)]
+        assert_eq!(custom_spec.args, vec!["/C", "code ."]);
+        #[cfg(not(windows))]
+        assert_eq!(custom_spec.args, vec!["-lc", "code ."]);
+
+        let expanded_unquoted =
+            expand_folder_command_template("code {path}", Path::new("/tmp/my repo"));
+        #[cfg(windows)]
+        assert_eq!(expanded_unquoted, "code \"/tmp/my repo\"");
+        #[cfg(not(windows))]
+        assert_eq!(expanded_unquoted, "code '/tmp/my repo'");
+
+        let expanded_quoted =
+            expand_folder_command_template("code \"{path}\"", Path::new("/tmp/my repo"));
+        assert_eq!(expanded_quoted, "code \"/tmp/my repo\"");
+
+        assert_eq!(files_open_button_label(Some("code .")), "↗ Open");
+        #[cfg(target_os = "macos")]
+        assert_eq!(files_open_button_label(None), "↗ Finder");
+        #[cfg(windows)]
+        assert_eq!(files_open_button_label(None), "↗ Explorer");
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_eq!(files_open_button_label(None), "↗ Open");
+
+        let palette_matches = filtered_palette_items("open folder");
+        assert_eq!(palette_matches.len(), 1);
+        assert_eq!(palette_matches[0].label, OPEN_FOLDER_PALETTE_LABEL);
+        assert_eq!(palette_matches[0].shortcut, "o, F9");
+
+        let repo_root = resolve_repo_root();
+        assert!(repo_root.is_dir());
+
+        let bad_spec = FolderOpenSpec {
+            program: "micro_ide_nonexistent_opener_99999".to_string(),
+            args: vec![],
+            cwd: repo_root,
+        };
+        assert!(spawn_open_folder(&bad_spec).is_err());
     }
 }

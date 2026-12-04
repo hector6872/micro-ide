@@ -4,7 +4,7 @@
 
 | Shortcut / Action | Description |
 | --- | --- |
-| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Terminal`, or `Agent`), select a file in `Files`, or launch/stop an agent in `Agent` |
+| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Terminal`, or `Agent`), select a file in `Files`, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, or launch/stop an agent in `Agent` |
 | `Mouse Wheel` (in `Diff` / `Files`) | Scroll the Git Diff or move through the modified files list (updating `Git Diff`) |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Ctrl+K` or `F6` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Terminal` → `Agent` if open) |
@@ -22,6 +22,7 @@
 | `F4` | Run `git pull` |
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
+| `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | `r` (in Files / Diff) | Manually refresh status, diff, and history (resets diff scroll) |
 | `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
 
