@@ -319,7 +319,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Git: Copy Commit Hash",
-        shortcut: "y / c",
+        shortcut: "c",
         action: PaletteAction::CopyCommitHash,
     },
     PaletteItem {
@@ -1787,6 +1787,7 @@ struct App {
     history_limit: usize,
     history_has_more: bool,
     history_branch_only: bool,
+    history_branch_commit_count: usize,
     focus: Focus,
     status_msg: String,
     commit_popup: bool,
@@ -1847,6 +1848,7 @@ impl App {
             history_limit: 25,
             history_has_more: false,
             history_branch_only: false,
+            history_branch_commit_count: 0,
             focus: Focus::Files,
             status_msg: init_status,
             commit_popup: false,
@@ -2216,9 +2218,11 @@ impl App {
     }
 
     fn load_history(&mut self) {
-        let (entries, has_more) = get_git_history(self.history_limit, self.history_branch_only);
+        let (entries, has_more, branch_commit_count) =
+            get_git_history(self.history_limit, self.history_branch_only);
         self.history = entries;
         self.history_has_more = has_more;
+        self.history_branch_commit_count = branch_commit_count;
         if self.selected_history >= self.history.len() {
             self.selected_history = self.history.len().saturating_sub(1);
         }
@@ -2713,9 +2717,9 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Err(last_err)
 }
 
-fn get_git_history(limit: usize, branch_only: bool) -> (Vec<HistoryEntry>, bool) {
+fn get_git_history(limit: usize, branch_only: bool) -> (Vec<HistoryEntry>, bool, usize) {
     let Ok(repo) = Repository::open(".") else {
-        return (vec![], false);
+        return (vec![], false, 0);
     };
     get_git_history_from_repo(&repo, limit, branch_only)
 }
@@ -2724,12 +2728,12 @@ fn get_git_history_from_repo(
     repo: &Repository,
     limit: usize,
     branch_only: bool,
-) -> (Vec<HistoryEntry>, bool) {
+) -> (Vec<HistoryEntry>, bool, usize) {
     let Ok(head) = repo.head() else {
-        return (vec![], false);
+        return (vec![], false, 0);
     };
     let Some(head_oid) = head.target() else {
-        return (vec![], false);
+        return (vec![], false, 0);
     };
 
     let head_branch = head.shorthand().ok().unwrap_or("HEAD").to_string();
@@ -2748,6 +2752,20 @@ fn get_git_history_from_repo(
         None
     };
 
+    let mut local_branches: Vec<(String, git2::Oid)> = Vec::new();
+    if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
+        for (branch, _) in branches.flatten() {
+            if let (Ok(Some(name)), Some(oid)) = (branch.name(), branch.get().target()) {
+                local_branches.push((name.to_string(), oid));
+            }
+        }
+    }
+    local_branches.sort_by(|a, b| {
+        let a_is_head = a.0 == head_branch;
+        let b_is_head = b.0 == head_branch;
+        b_is_head.cmp(&a_is_head).then_with(|| a.0.cmp(&b.0))
+    });
+
     let remote_tips: Vec<git2::Oid> = if let Some(u_oid) = upstream_oid {
         vec![u_oid]
     } else if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
@@ -2758,8 +2776,20 @@ fn get_git_history_from_repo(
         vec![]
     };
 
+    let branch_commit_count = repo
+        .revwalk()
+        .ok()
+        .map(|mut rw| {
+            let _ = rw.push(head_oid);
+            if let Some(base_oid) = parent_base_oid {
+                let _ = rw.hide(base_oid);
+            }
+            rw.filter_map(Result::ok).count()
+        })
+        .unwrap_or(0);
+
     let Ok(mut revwalk) = repo.revwalk() else {
-        return (vec![], false);
+        return (vec![], false, branch_commit_count);
     };
     let _ = revwalk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME);
     let _ = revwalk.push(head_oid);
@@ -2799,7 +2829,22 @@ fn get_git_history_from_repo(
                 }
                 None => true,
             };
-            let branch = if location == CommitLocation::RemoteOnly {
+            let matching_branches: Vec<&str> = local_branches
+                .iter()
+                .filter(|(_, tip)| oid == *tip || repo.graph_descendant_of(*tip, oid).unwrap_or(false))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let branch = if !matching_branches.is_empty() {
+                if matching_branches.len() <= 3 {
+                    matching_branches.join(", ")
+                } else {
+                    format!(
+                        "{} +{}",
+                        matching_branches[..3].join(", "),
+                        matching_branches.len() - 3
+                    )
+                }
+            } else if location == CommitLocation::RemoteOnly {
                 upstream_name.clone().unwrap_or_else(|| head_branch.clone())
             } else {
                 head_branch.clone()
@@ -2820,7 +2865,7 @@ fn get_git_history_from_repo(
     if has_more {
         entries.truncate(limit);
     }
-    (entries, has_more)
+    (entries, has_more, branch_commit_count)
 }
 
 fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
@@ -3699,20 +3744,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             f.render_stateful_widget(files_widget, files_body, &mut app.files_list_state);
 
             // History panel
-            let history_right = if app.focus == Focus::History && !app.history.is_empty() {
-                let plus = if app.history_has_more { "+" } else { "" };
-                let mode = if app.history_branch_only { " branch" } else { "" };
-                Some(format!(
-                    "{}/{}{plus}{mode}",
-                    app.selected_history + 1,
-                    app.history.len()
-                ))
-            } else if app.history_branch_only {
+            let history_right = if app.history_branch_only {
                 Some("branch".to_string())
             } else {
                 None
             };
-            let history_body = split_panel_with_header(
+            let history_body_full = split_panel_with_header(
                 f,
                 left_rows[2],
                 "HISTORY",
@@ -3720,6 +3757,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.focus == Focus::History,
                 &app.settings.theme,
             );
+            let (history_summary_row, history_body) = if history_body_full.height >= 2 {
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .split(history_body_full);
+                (Some(rows[0]), rows[1])
+            } else {
+                (None, history_body_full)
+            };
+            if let Some(summary_row) = history_summary_row {
+                let noun = if app.history_branch_commit_count == 1 {
+                    "commit"
+                } else {
+                    "commits"
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!("  {} {noun}", app.history_branch_commit_count),
+                        Style::default().fg(app.settings.theme.status_color),
+                    ))),
+                    summary_row,
+                );
+            }
             app.history_viewport_height = history_body.height;
             history_list_area = history_body;
             let history_items: Vec<ListItem> = app
@@ -4803,7 +4863,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.refresh_git(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
-                            KeyCode::Char('y') | KeyCode::Char('c') => {
+                            KeyCode::Char('c') => {
                                 app.copy_selected_history_hash();
                             }
                             KeyCode::Up | KeyCode::Char('k') => {
@@ -4872,6 +4932,7 @@ mod tests {
             history_limit: 25,
             history_has_more: false,
             history_branch_only: false,
+            history_branch_commit_count: 0,
             focus: Focus::Files,
             status_msg: String::new(),
             commit_popup: false,
@@ -6133,13 +6194,15 @@ mod tests {
         let mut branch = repo.find_branch("main", git2::BranchType::Local).unwrap();
         branch.set_upstream(Some("origin/main")).unwrap();
 
-        let (paged_entries, has_more) = get_git_history_from_repo(&repo, 2, false);
+        let (paged_entries, has_more, branch_count) = get_git_history_from_repo(&repo, 2, false);
         assert_eq!(paged_entries.len(), 2);
         assert!(has_more);
+        assert_eq!(branch_count, 2);
 
-        let (entries, has_more) = get_git_history_from_repo(&repo, 25, false);
+        let (entries, has_more, branch_count) = get_git_history_from_repo(&repo, 25, false);
         assert!(!has_more);
         assert_eq!(entries.len(), 3);
+        assert_eq!(branch_count, 2);
 
         let local_entry = entries
             .iter()
@@ -6174,20 +6237,24 @@ mod tests {
             .unwrap();
         repo.set_head("refs/heads/feat/test").unwrap();
 
-        let (all_feat_entries, _) = get_git_history_from_repo(&repo, 25, false);
+        let (all_feat_entries, _, feat_branch_count) = get_git_history_from_repo(&repo, 25, false);
         assert_eq!(all_feat_entries.len(), 2);
-        assert!(all_feat_entries
+        assert_eq!(feat_branch_count, 1);
+        let feat_commit = all_feat_entries
             .iter()
             .find(|e| e.summary == "feature commit")
-            .unwrap()
-            .on_current_branch);
-        assert!(!all_feat_entries
+            .unwrap();
+        assert!(feat_commit.on_current_branch);
+        assert_eq!(feat_commit.branch, "feat/test");
+
+        let shared_base = all_feat_entries
             .iter()
             .find(|e| e.summary == "base commit")
-            .unwrap()
-            .on_current_branch);
+            .unwrap();
+        assert!(!shared_base.on_current_branch);
+        assert_eq!(shared_base.branch, "feat/test, main");
 
-        let (only_feat_entries, _) = get_git_history_from_repo(&repo, 25, true);
+        let (only_feat_entries, _, _) = get_git_history_from_repo(&repo, 25, true);
         assert_eq!(only_feat_entries.len(), 1);
         assert_eq!(only_feat_entries[0].summary, "feature commit");
 
