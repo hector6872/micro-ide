@@ -1042,13 +1042,14 @@ struct DiffStats {
     deletions: usize,
 }
 
-fn files_summary_line(file_count: usize, stats: DiffStats, theme: &Theme) -> Line<'static> {
-    let noun = if file_count == 1 { "file" } else { "files" };
-    let count_color = if file_count == 0 {
-        theme.muted_color
-    } else {
-        theme.status_color
-    };
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ParentDiffStats {
+    base_branch: String,
+    files_changed: usize,
+    stats: DiffStats,
+}
+
+fn diff_stat_spans(stats: DiffStats, theme: &Theme) -> Vec<Span<'static>> {
     let add_color = if stats.insertions == 0 {
         theme.muted_color
     } else {
@@ -1059,11 +1060,7 @@ fn files_summary_line(file_count: usize, stats: DiffStats, theme: &Theme) -> Lin
     } else {
         theme.diff_del_color
     };
-    Line::from(vec![
-        Span::styled(
-            format!("  {file_count} {noun}"),
-            Style::default().fg(count_color),
-        ),
+    vec![
         Span::styled(" · ", Style::default().fg(theme.muted_color)),
         Span::styled(
             format!("+{}", stats.insertions),
@@ -1074,11 +1071,54 @@ fn files_summary_line(file_count: usize, stats: DiffStats, theme: &Theme) -> Lin
             format!("-{}", stats.deletions),
             Style::default().fg(del_color),
         ),
-    ])
+    ]
 }
 
-fn files_panel_rows(area: Rect) -> (Rect, Option<Rect>, Rect) {
-    if area.height >= 3 {
+fn parent_summary_line(parent: &ParentDiffStats, theme: &Theme) -> Line<'static> {
+    let label_color = if parent.files_changed == 0 {
+        theme.muted_color
+    } else {
+        theme.status_color
+    };
+    let mut spans = vec![Span::styled(
+        format!("  vs {} ({})", parent.base_branch, parent.files_changed),
+        Style::default().fg(label_color),
+    )];
+    spans.extend(diff_stat_spans(parent.stats, theme));
+    Line::from(spans)
+}
+
+fn files_summary_line(file_count: usize, stats: DiffStats, theme: &Theme) -> Line<'static> {
+    let noun = if file_count == 1 { "file" } else { "files" };
+    let count_color = if file_count == 0 {
+        theme.muted_color
+    } else {
+        theme.status_color
+    };
+    let mut spans = vec![Span::styled(
+        format!("  {file_count} {noun}"),
+        Style::default().fg(count_color),
+    )];
+    spans.extend(diff_stat_spans(stats, theme));
+    Line::from(spans)
+}
+
+fn files_panel_rows(
+    area: Rect,
+    show_parent_summary: bool,
+) -> (Rect, Option<Rect>, Option<Rect>, Rect) {
+    if show_parent_summary && area.height >= 4 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .split(area);
+        (rows[0], Some(rows[1]), Some(rows[2]), rows[3])
+    } else if area.height >= 3 {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
@@ -1087,13 +1127,13 @@ fn files_panel_rows(area: Rect) -> (Rect, Option<Rect>, Rect) {
                 Constraint::Fill(1),
             ])
             .split(area);
-        (rows[0], Some(rows[1]), rows[2])
+        (rows[0], None, Some(rows[1]), rows[2])
     } else {
         let rows = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Length(1), Constraint::Fill(1)])
             .split(area);
-        (rows[0], None, rows[1])
+        (rows[0], None, None, rows[1])
     }
 }
 
@@ -1138,6 +1178,7 @@ enum EditorPrompt {
 struct App {
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
+    parent_diff_stats: Option<ParentDiffStats>,
     selected_file: usize,
     diff_lines: Vec<Line<'static>>,
     history: Vec<String>,
@@ -1189,6 +1230,7 @@ impl App {
         let mut app = Self {
             files: Vec::new(),
             files_diff_stats: DiffStats::default(),
+            parent_diff_stats: None,
             selected_file: 0,
             diff_lines: Vec::new(),
             history: Vec::new(),
@@ -1516,6 +1558,7 @@ impl App {
         } else {
             get_git_diff_stats()
         };
+        self.parent_diff_stats = get_parent_diff_stats();
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
@@ -1647,6 +1690,122 @@ fn get_git_diff_stats() -> DiffStats {
         return DiffStats::default();
     };
     compute_repo_diff_stats(&repo)
+}
+
+fn resolve_default_base_branch(repo: &Repository) -> Option<(String, git2::Oid)> {
+    if let Ok(origin_head) = repo.find_reference("refs/remotes/origin/HEAD") {
+        if let Ok(Some(target_ref)) = origin_head.symbolic_target() {
+            if let Some(short) = target_ref.strip_prefix("refs/remotes/origin/") {
+                if let Ok(local_ref) = repo.find_reference(&format!("refs/heads/{short}")) {
+                    if let Some(oid) = local_ref.target() {
+                        return Some((short.to_string(), oid));
+                    }
+                }
+            }
+            if let Ok(remote_ref) = repo.find_reference(target_ref) {
+                if let Some(oid) = remote_ref.target() {
+                    let display = target_ref
+                        .strip_prefix("refs/remotes/")
+                        .unwrap_or(target_ref);
+                    return Some((display.to_string(), oid));
+                }
+            }
+        }
+    }
+
+    for candidate in ["main", "master", "develop", "dev", "trunk"] {
+        if let Ok(local_ref) = repo.find_reference(&format!("refs/heads/{candidate}")) {
+            if let Some(oid) = local_ref.target() {
+                return Some((candidate.to_string(), oid));
+            }
+        }
+        if let Ok(remote_ref) = repo.find_reference(&format!("refs/remotes/origin/{candidate}")) {
+            if let Some(oid) = remote_ref.target() {
+                return Some((format!("origin/{candidate}"), oid));
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_parent_branch(repo: &Repository) -> Option<(String, git2::Oid)> {
+    let head = repo.head().ok()?;
+    let head_oid = head.peel_to_commit().ok()?.id();
+    let current_branch = if head.is_branch() {
+        head.shorthand().ok().map(str::to_string)
+    } else {
+        None
+    };
+
+    let (default_name, default_oid) = resolve_default_base_branch(repo)?;
+    if current_branch.as_deref() == Some(default_name.as_str()) {
+        return None;
+    }
+
+    let default_merge_base = repo.merge_base(head_oid, default_oid).ok()?;
+    let mut best_name = default_name.clone();
+    let mut best_base = default_merge_base;
+
+    if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
+        for branch_res in branches {
+            let Ok((branch, _)) = branch_res else {
+                continue;
+            };
+            let Ok(Some(name)) = branch.name() else {
+                continue;
+            };
+            if current_branch.as_deref() == Some(name) || name == default_name {
+                continue;
+            }
+            let Some(cand_oid) = branch.get().target() else {
+                continue;
+            };
+            if cand_oid == head_oid {
+                continue;
+            }
+            let Ok(mb) = repo.merge_base(head_oid, cand_oid) else {
+                continue;
+            };
+            if mb == cand_oid
+                && mb != best_base
+                && repo.graph_descendant_of(mb, best_base).unwrap_or(false)
+            {
+                best_name = name.to_string();
+                best_base = mb;
+            }
+        }
+    }
+
+    Some((best_name, best_base))
+}
+
+fn compute_parent_diff_stats(repo: &Repository) -> Option<ParentDiffStats> {
+    let (base_branch, merge_base_oid) = resolve_parent_branch(repo)?;
+    let base_tree = repo.find_commit(merge_base_oid).ok()?.tree().ok()?;
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true);
+    let mut diff = repo
+        .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts))
+        .ok()?;
+    let _ = diff.find_similar(None);
+    let stats = diff.stats().ok()?;
+    Some(ParentDiffStats {
+        base_branch,
+        files_changed: stats.files_changed(),
+        stats: DiffStats {
+            insertions: stats.insertions(),
+            deletions: stats.deletions(),
+        },
+    })
+}
+
+fn get_parent_diff_stats() -> Option<ParentDiffStats> {
+    let repo = Repository::open(".").ok()?;
+    compute_parent_diff_stats(&repo)
 }
 
 fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
@@ -2453,7 +2612,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             term_area = main_rows[1];
 
             // Modified files panel
-            let (files_header_row, files_summary_row, files_body) = files_panel_rows(left_rows[0]);
+            let (files_header_row, files_parent_row, files_local_row, files_body) =
+                files_panel_rows(left_rows[0], app.parent_diff_stats.is_some());
             files_list_area = files_body;
 
             let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
@@ -2490,14 +2650,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 files_open_hit = Rect::default();
             }
-            if let Some(summary_row) = files_summary_row {
+            if let Some(parent_row) = files_parent_row {
+                if let Some(ref parent_stats) = app.parent_diff_stats {
+                    f.render_widget(
+                        Paragraph::new(parent_summary_line(parent_stats, &app.settings.theme)),
+                        parent_row,
+                    );
+                }
+            }
+            if let Some(local_row) = files_local_row {
                 f.render_widget(
                     Paragraph::new(files_summary_line(
                         app.files.len(),
                         app.files_diff_stats,
                         &app.settings.theme,
                     )),
-                    summary_row,
+                    local_row,
                 );
             }
             let file_items: Vec<ListItem> = if app.files.is_empty() {
@@ -3627,13 +3795,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_open_folder_spec, compute_repo_diff_stats, editor_gutter_width,
-        ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
-        files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
-        highlight_editor_line, is_relevant_git_event, is_relevant_path, line_col_from_offset,
-        next_char_boundary, normalize_path, offset_from_line_col, parse_color, prev_char_boundary,
-        resolve_repo_root, spawn_open_folder, AgentLauncher, AgentPanelPosition, App, DiffStats,
-        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, Settings, Theme,
+        build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
+        editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
+        files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
+        find_next_match, highlight_editor_line, is_relevant_git_event, is_relevant_path,
+        line_col_from_offset, next_char_boundary, normalize_path, offset_from_line_col,
+        parent_summary_line, parse_color, prev_char_boundary, resolve_repo_root, spawn_open_folder,
+        AgentLauncher, AgentPanelPosition, App, DiffStats, EditorPrompt, FileEntry, FileStatus,
+        Focus, FolderOpenSpec, PaletteAction, ParentDiffStats, Settings, Theme,
         OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use git2::{IndexAddOption, Repository, Signature, Status};
@@ -3647,6 +3816,7 @@ mod tests {
         App {
             files: Vec::new(),
             files_diff_stats: DiffStats::default(),
+            parent_diff_stats: None,
             selected_file: 0,
             diff_lines: Vec::new(),
             history: Vec::new(),
@@ -4337,15 +4507,62 @@ mod tests {
 
     #[test]
     fn files_panel_rows_reserves_summary_row_when_tall_enough() {
-        let (header, summary, body) = files_panel_rows(Rect::new(2, 4, 30, 8));
+        let (header, parent, local, body) = files_panel_rows(Rect::new(2, 4, 30, 8), false);
         assert_eq!(header, Rect::new(2, 4, 30, 1));
-        assert_eq!(summary, Some(Rect::new(2, 5, 30, 1)));
+        assert_eq!(parent, None);
+        assert_eq!(local, Some(Rect::new(2, 5, 30, 1)));
         assert_eq!(body, Rect::new(2, 6, 30, 6));
 
-        let (header_small, summary_small, body_small) = files_panel_rows(Rect::new(2, 4, 30, 2));
+        let (header_pr, parent_pr, local_pr, body_pr) =
+            files_panel_rows(Rect::new(2, 4, 30, 8), true);
+        assert_eq!(header_pr, Rect::new(2, 4, 30, 1));
+        assert_eq!(parent_pr, Some(Rect::new(2, 5, 30, 1)));
+        assert_eq!(local_pr, Some(Rect::new(2, 6, 30, 1)));
+        assert_eq!(body_pr, Rect::new(2, 7, 30, 5));
+
+        let (header_tight, parent_tight, local_tight, body_tight) =
+            files_panel_rows(Rect::new(2, 4, 30, 3), true);
+        assert_eq!(header_tight, Rect::new(2, 4, 30, 1));
+        assert_eq!(parent_tight, None);
+        assert_eq!(local_tight, Some(Rect::new(2, 5, 30, 1)));
+        assert_eq!(body_tight, Rect::new(2, 6, 30, 1));
+
+        let (header_small, parent_small, local_small, body_small) =
+            files_panel_rows(Rect::new(2, 4, 30, 2), true);
         assert_eq!(header_small, Rect::new(2, 4, 30, 1));
-        assert_eq!(summary_small, None);
+        assert_eq!(parent_small, None);
+        assert_eq!(local_small, None);
         assert_eq!(body_small, Rect::new(2, 5, 30, 1));
+    }
+
+    #[test]
+    fn parent_summary_line_formats_branch_and_stats() {
+        let theme = Theme::default();
+
+        let empty_pr = ParentDiffStats {
+            base_branch: "main".into(),
+            files_changed: 0,
+            stats: DiffStats::default(),
+        };
+        let line_empty = parent_summary_line(&empty_pr, &theme);
+        assert_eq!(line_empty.to_string(), "  vs main (0) · +0 -0");
+        assert_eq!(line_empty.spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(line_empty.spans[2].style.fg, Some(theme.muted_color));
+        assert_eq!(line_empty.spans[4].style.fg, Some(theme.muted_color));
+
+        let active_pr = ParentDiffStats {
+            base_branch: "main".into(),
+            files_changed: 7,
+            stats: DiffStats {
+                insertions: 1299,
+                deletions: 445,
+            },
+        };
+        let line_active = parent_summary_line(&active_pr, &theme);
+        assert_eq!(line_active.to_string(), "  vs main (7) · +1299 -445");
+        assert_eq!(line_active.spans[0].style.fg, Some(theme.status_color));
+        assert_eq!(line_active.spans[2].style.fg, Some(theme.diff_add_color));
+        assert_eq!(line_active.spans[4].style.fg, Some(theme.diff_del_color));
     }
 
     #[test]
@@ -4452,6 +4669,103 @@ mod tests {
                 insertions: 11,
                 deletions: 7,
             }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_parent_diff_stats_uses_merge_base_to_workdir_and_detects_stacked_branches() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-parent-diff-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+
+        let commit_all = |repo: &Repository, msg: &str| {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+            let parents: Vec<&git2::Commit> = parent.iter().collect();
+            repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &parents)
+                .unwrap()
+        };
+
+        // Initial commit on default branch, ensure branch is named "main"
+        std::fs::write(dir.join("base.txt"), "1\n2\n3\n").unwrap();
+        let main_c0 = commit_all(&repo, "init");
+        let head_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        if head_branch != "main" {
+            repo.find_branch(&head_branch, git2::BranchType::Local)
+                .unwrap()
+                .rename("main", true)
+                .unwrap();
+        }
+
+        // On main itself: no parent comparison
+        assert_eq!(compute_parent_diff_stats(&repo), None);
+
+        // Create feature branch "feat-1" from main
+        let main_commit = repo.find_commit(main_c0).unwrap();
+        repo.branch("feat-1", &main_commit, false).unwrap();
+        repo.set_head("refs/heads/feat-1").unwrap();
+
+        // Commit on feat-1: modify base.txt (+1 -1) and add f1.txt (+2 -0)
+        std::fs::write(dir.join("base.txt"), "1\n2b\n3\n").unwrap();
+        std::fs::write(dir.join("f1.txt"), "a\nb\n").unwrap();
+        let feat1_c1 = commit_all(&repo, "feat-1 commit");
+
+        // Advance main with an unrelated commit (must NOT affect feat-1's merge-base diff!)
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        std::fs::write(dir.join("other_on_main.txt"), "m1\nm2\nm3\nm4\n").unwrap();
+        commit_all(&repo, "unrelated main commit");
+
+        // Switch back to feat-1 and add uncommitted local workdir changes (+2 -0 in untracked)
+        repo.set_head("refs/heads/feat-1").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        std::fs::write(dir.join("wip.txt"), "w1\nw2\n").unwrap();
+
+        // Expected vs main: base.txt (+1 -1), f1.txt (+2 -0), wip.txt (+2 -0) => 3 files, +5 -1
+        assert_eq!(
+            compute_parent_diff_stats(&repo),
+            Some(ParentDiffStats {
+                base_branch: "main".into(),
+                files_changed: 3,
+                stats: DiffStats {
+                    insertions: 5,
+                    deletions: 1,
+                },
+            })
+        );
+
+        // Create stacked branch "feat-2" from feat-1 (after committing wip.txt on feat-1 first)
+        commit_all(&repo, "feat-1 wip");
+        let feat1_tip = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("feat-2", &feat1_tip, false).unwrap();
+        repo.set_head("refs/heads/feat-2").unwrap();
+        std::fs::write(dir.join("f2.txt"), "z1\nz2\nz3\n").unwrap();
+        commit_all(&repo, "feat-2 commit");
+        let _ = feat1_c1;
+
+        assert_eq!(
+            compute_parent_diff_stats(&repo),
+            Some(ParentDiffStats {
+                base_branch: "feat-1".into(),
+                files_changed: 1,
+                stats: DiffStats {
+                    insertions: 3,
+                    deletions: 0,
+                },
+            })
         );
 
         let _ = std::fs::remove_dir_all(&dir);
