@@ -14,13 +14,13 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 - **Commit history (`git log`)**: displays the latest 25 commits in the repository.
 - **Live Git Diff**: displays the diff for the selected file in `FILES` (including untracked file contents) with scrolling and syntax coloring.
 - **Automatic Git refresh**: watches the repository with `notify` (debounced) to automatically update modified files, diff, and history while preserving your diff scroll position.
-- **Command Palette**: press `Ctrl+P` or `Cmd+P` from any panel (including the integrated terminal) to filter and run Git, navigation, and app commands.
-- **Floating quick editor**: fast inline editing for the selected file (`Ctrl+S` saves and refreshes the diff).
-- **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing and normal `Tab` autocompletion.
-- **Agent panel**: collapsible side PTY panel (`F8`) on the right or left to launch AI CLI agents (`Claude`, `Antigravity`, `Codex`, or custom `agent_launchers`) with `1`–`9`, `Enter`, or mouse click, stop them with `× Stop` / `Agent: Stop`, and view launch/exit errors inline.
+- **Command Palette**: filter and run Git, navigation, and app commands from any panel (including the integrated terminal).
+- **Floating quick editor**: fast inline editing for the selected file with automatic diff refresh on save.
+- **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing and full shell autocompletion.
+- **Agent panel**: collapsible side PTY panel on the right or left to launch AI CLI agents (`Claude`, `Antigravity`, `Codex`, or custom `agent_launchers`), stop them anytime, and view launch/exit errors inline.
 - **Minimalist borderless UI**: clean single-line dividers between panels, theme-adaptive active panel headers, and a dedicated bottom status & shortcut bar.
-- **Configurable `settings.json`**: customize UI/diff colors and panel proportions, edit `settings.json` inline via the Command Palette (auto-reloaded on `Ctrl+S`), or reload external edits via `Settings: Reload` in the Command Palette.
-- **Quick Git actions**: Commit All (`F2`), Git Push (`F3`), Git Pull (`F4`), and manual Refresh (`r`).
+- **Configurable `settings.json`**: customize UI/diff colors and panel proportions, edit `settings.json` inline via the Command Palette (auto-reloaded on save), or reload external edits via `Settings: Reload`.
+- **Quick Git actions**: Commit All, Git Push, Git Pull, and manual Refresh (see [Keyboard Shortcuts & Mouse](docs/SHORTCUTS.md) for all keybindings).
 
 ---
 
