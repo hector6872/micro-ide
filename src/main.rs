@@ -1838,6 +1838,20 @@ fn max_diff_scroll(line_count: usize, viewport_height: u16) -> u16 {
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
 
+fn simplify_hunk_header(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("@@") {
+        if let Some(end) = rest.find("@@") {
+            let ctx = rest[end + 2..].trim();
+            return if ctx.is_empty() {
+                "─────────".to_string()
+            } else {
+                format!("───────── │ {ctx}")
+            };
+        }
+    }
+    text.to_string()
+}
+
 fn format_diff_line(
     origin: char,
     old_lineno: Option<u32>,
@@ -1849,7 +1863,7 @@ fn format_diff_line(
         'F' => return None,
         'H' | '@' => {
             return Some(Line::from(Span::styled(
-                text.to_string(),
+                simplify_hunk_header(text),
                 Style::default().fg(theme.diff_hunk_color),
             )));
         }
@@ -4917,10 +4931,13 @@ mod tests {
         assert_eq!(del.spans[1].content.as_ref(), "-removed");
         assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
 
-        let hdr = format_diff_line('H', None, None, "@@ -10,3 +12,3 @@", &theme).unwrap();
+        let hdr = format_diff_line('H', None, None, "@@ -10,3 +12,3 @@ struct App {", &theme).unwrap();
         assert_eq!(hdr.spans.len(), 1);
-        assert_eq!(hdr.spans[0].content.as_ref(), "@@ -10,3 +12,3 @@");
+        assert_eq!(hdr.spans[0].content.as_ref(), "───────── │ struct App {");
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
+
+        let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", &theme).unwrap();
+        assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
     }
 
     #[test]
