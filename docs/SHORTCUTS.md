@@ -20,7 +20,7 @@
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
-| `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, commit popup, or search/go-to-line prompt, or dismiss an Agent error |
+| `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent error |
 | `F2` | Open the `Commit All` message popup |
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |

@@ -10,8 +10,8 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 
 ## Features
 
-- **Modified files (`git status`)**: navigable list to open any changed file in the floating quick editor.
-- **Commit history (`git log`)**: navigable and paginated commit list with local/remote indicators (`↑` local only, `↓` remote only, `✓` synced), bottom info bar details (branch, date, author), and commit hash copy.
+- **Modified files (`git status`)**: navigable list to open any changed file in the floating quick editor or revert changes (single file or all).
+- **Commit history (`git log`)**: navigable and paginated commit list with local/remote indicators (`↑` local only, `↓` remote only, `✓` synced) on the current branch, branch-only filter, bottom info bar details (branch, date, author), commit hash copy, and opening the repo or commits in the browser.
 - **Live Git Diff**: displays the diff for the selected file in `FILES` (including untracked file contents) with scrolling and syntax coloring.
 - **Automatic Git refresh**: watches the repository with `notify` (debounced) to automatically update modified files, diff, and history while preserving your diff scroll position.
 - **Command Palette**: filter and run Git, navigation, and app commands from any panel (including the integrated terminal).
@@ -20,7 +20,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 - **Agent panel**: collapsible side PTY panel on the right or left to launch AI CLI agents (`Claude`, `Antigravity`, `Codex`, or custom `agent_launchers`), stop them anytime, and view launch/exit errors inline.
 - **Minimalist borderless UI**: clean single-line dividers between panels, theme-adaptive active panel headers, and a dedicated bottom status & shortcut bar.
 - **Configurable `settings.json`**: customize UI/diff colors and panel proportions, edit `settings.json` inline via the Command Palette (auto-reloaded on save), or reload external edits via `Settings: Reload`.
-- **Quick Git actions**: Commit All, Git Push, Git Pull, and manual Refresh (see [Keyboard Shortcuts & Mouse](docs/SHORTCUTS.md) for all keybindings).
+- **Quick Git actions**: Commit All, Git Push, Git Pull, Revert File / Revert All, and manual Refresh (see [Keyboard Shortcuts & Mouse](docs/SHORTCUTS.md) for all keybindings).
 
 ---
 
