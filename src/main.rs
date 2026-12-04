@@ -4035,13 +4035,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             })
                             .collect();
-                        let list = List::new(items)
-                            .highlight_style(if app.focus == Focus::Agent {
-                                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                            } else {
-                                Style::default().add_modifier(Modifier::BOLD)
-                            })
-                            .highlight_symbol("› ");
+                        let list = if app.focus == Focus::Agent {
+                            List::new(items)
+                                .highlight_style(
+                                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                                )
+                                .highlight_symbol("› ")
+                        } else {
+                            List::new(items)
+                        };
                         let mut state = ListState::default();
                         state.select(Some(selected));
                         f.render_stateful_widget(list, list_area, &mut state);
