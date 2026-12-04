@@ -5,7 +5,7 @@ use crossterm::{
     },
     execute,
 };
-use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, StatusOptions};
+use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, Status, StatusOptions};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use ratatui::{
@@ -20,7 +20,7 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -50,6 +50,150 @@ fn shell_display_name(shell_path: &str) -> String {
         .to_string()
 }
 
+fn default_file_manager_name() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Finder"
+    }
+    #[cfg(windows)]
+    {
+        "Explorer"
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        "File Manager"
+    }
+}
+
+fn files_open_button_label(custom_command: Option<&str>) -> &'static str {
+    if custom_command.is_some() {
+        return "↗ Open";
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "↗ Finder"
+    }
+    #[cfg(windows)]
+    {
+        "↗ Explorer"
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        "↗ Open"
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FolderOpenSpec {
+    program: String,
+    args: Vec<String>,
+    cwd: PathBuf,
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+fn resolve_repo_root() -> PathBuf {
+    if let Ok(repo) = Repository::discover(".") {
+        if let Some(workdir) = repo.workdir() {
+            return normalize_path(workdir);
+        }
+    }
+    std::env::current_dir()
+        .map(|p| normalize_path(&p))
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn shell_quote_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+}
+
+fn expand_folder_command_template(template: &str, root: &Path) -> String {
+    if !template.contains("{path}") {
+        return template.to_string();
+    }
+    let raw_path = root.to_string_lossy();
+    let quoted_path = shell_quote_path(root);
+    let mut out = String::with_capacity(template.len() + quoted_path.len());
+    let mut rest = template;
+    while let Some(idx) = rest.find("{path}") {
+        let before = &rest[..idx];
+        let after = &rest[idx + "{path}".len()..];
+        out.push_str(before);
+        let already_quoted = (before.ends_with('"') && after.starts_with('"'))
+            || (before.ends_with('\'') && after.starts_with('\''));
+        if already_quoted {
+            out.push_str(&raw_path);
+        } else {
+            out.push_str(&quoted_path);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn build_open_folder_spec(custom_command: Option<&str>, root: &Path) -> FolderOpenSpec {
+    let cwd = normalize_path(root);
+    if let Some(cmd_template) = custom_command.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = expand_folder_command_template(cmd_template, &cwd);
+        #[cfg(windows)]
+        {
+            FolderOpenSpec {
+                program: "cmd.exe".to_string(),
+                args: vec!["/C".to_string(), expanded],
+                cwd,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            FolderOpenSpec {
+                program: default_shell(),
+                args: vec!["-lc".to_string(), expanded],
+                cwd,
+            }
+        }
+    } else {
+        let target = cwd.to_string_lossy().to_string();
+        #[cfg(target_os = "macos")]
+        let program = "open".to_string();
+        #[cfg(windows)]
+        let program = "explorer".to_string();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let program = "xdg-open".to_string();
+
+        FolderOpenSpec {
+            program,
+            args: vec![target],
+            cwd,
+        }
+    }
+}
+
+fn spawn_open_folder(spec: &FolderOpenSpec) -> Result<(), String> {
+    let mut child = Command::new(&spec.program)
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Focus {
     Files,
@@ -66,6 +210,7 @@ enum PaletteAction {
     GitPull,
     GitRefresh,
     EditSelected,
+    OpenFolder,
     FocusFiles,
     FocusHistory,
     FocusDiff,
@@ -88,6 +233,12 @@ struct PaletteItem {
 
 const MOD_KEY: &str = "Ctrl";
 const PANEL_SHORTCUT: &str = "Ctrl+J/K, F5/F6";
+#[cfg(target_os = "macos")]
+const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in Finder";
+#[cfg(windows)]
+const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in Explorer";
+#[cfg(not(any(target_os = "macos", windows)))]
+const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in File Manager";
 
 const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
@@ -114,6 +265,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "File: Edit Selected",
         shortcut: "Enter",
         action: PaletteAction::EditSelected,
+    },
+    PaletteItem {
+        label: OPEN_FOLDER_PALETTE_LABEL,
+        shortcut: "o, F9",
+        action: PaletteAction::OpenFolder,
     },
     PaletteItem {
         label: "View: Focus Files",
@@ -227,7 +383,7 @@ impl Default for Theme {
             palette_select_bg: Color::DarkGray,
             palette_select_fg: Color::White,
             divider_color: Color::DarkGray,
-            status_color: Color::Gray,
+            status_color: Color::DarkGray,
             muted_color: Color::DarkGray,
             stop_color: Color::Red,
             diff_add_color: Color::Green,
@@ -247,7 +403,7 @@ impl Theme {
   "palette_select_bg": "darkgray",
   "palette_select_fg": "white",
   "divider_color": "darkgray",
-  "status_color": "gray",
+  "status_color": "darkgray",
   "muted_color": "darkgray",
   "stop_color": "red",
   "diff_add_color": "green",
@@ -313,6 +469,7 @@ struct Settings {
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
     agent_launchers: Vec<AgentLauncher>,
+    open_folder_command: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
 }
@@ -349,6 +506,7 @@ impl Default for Settings {
                     command: "codex".to_string(),
                 },
             ],
+            open_folder_command: None,
             tab_size: 2,
             insert_spaces: true,
         }
@@ -377,6 +535,7 @@ impl Settings {
     { "name": "Antigravity", "command": "agy" },
     { "name": "Codex", "command": "codex" }
   ],
+  "open_folder_command": null,
   "tab_size": 2,
   "insert_spaces": true
 }
@@ -473,6 +632,18 @@ impl Settings {
                 }
                 "agent_launchers" => {
                     s.agent_launchers = parse_agent_launchers(val)?;
+                }
+                "open_folder_command" => {
+                    if val == "null" {
+                        s.open_folder_command = None;
+                    } else {
+                        let raw_cmd = parse_json_string(val)?.trim().to_string();
+                        s.open_folder_command = if raw_cmd.is_empty() {
+                            None
+                        } else {
+                            Some(raw_cmd)
+                        };
+                    }
                 }
                 "tab_size" => {
                     let n: usize = val
@@ -690,6 +861,31 @@ fn unquote_json(s: &str) -> Result<&str, String> {
         .ok_or_else(|| format!("Expected quoted string: {s}"))
 }
 
+fn parse_json_string(val: &str) -> Result<String, String> {
+    let inner = unquote_json(val)?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('/') => out.push('/'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    return Err(format!("Unsupported escape sequence \\{other} in {val}"))
+                }
+                None => return Err(format!("Unterminated escape sequence in {val}")),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
 fn parse_percent(val: &str, name: &str) -> Result<u16, String> {
     parse_percent_range(val, name, 20, 80)
 }
@@ -827,8 +1023,177 @@ fn ensure_settings_file(path: &Path) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileStatus {
+    New,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct FileEntry {
+    path: String,
+    status: FileStatus,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+struct DiffStats {
+    insertions: usize,
+    deletions: usize,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ParentDiffStats {
+    base_branch: String,
+    files_changed: usize,
+    stats: DiffStats,
+}
+
+fn diff_stat_spans(stats: DiffStats, theme: &Theme) -> Vec<Span<'static>> {
+    let add_color = if stats.insertions == 0 {
+        theme.muted_color
+    } else {
+        theme.diff_add_color
+    };
+    let del_color = if stats.deletions == 0 {
+        theme.muted_color
+    } else {
+        theme.diff_del_color
+    };
+    vec![
+        Span::styled(" · ", Style::default().fg(theme.muted_color)),
+        Span::styled(
+            format!("+{}", stats.insertions),
+            Style::default().fg(add_color),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("-{}", stats.deletions),
+            Style::default().fg(del_color),
+        ),
+    ]
+}
+
+fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    match max_chars {
+        0 => String::new(),
+        1 => "…".to_string(),
+        n => {
+            let mut out: String = s.chars().take(n - 1).collect();
+            out.push('…');
+            out
+        }
+    }
+}
+
+fn parent_summary_line(parent: &ParentDiffStats, max_width: u16, theme: &Theme) -> Line<'static> {
+    let count_suffix = format!(" ({})", parent.files_changed);
+    let stats_text_len = format!(
+        " · +{} -{}",
+        parent.stats.insertions, parent.stats.deletions
+    )
+    .chars()
+    .count();
+    let fixed_chars = "  vs ".chars().count() + count_suffix.chars().count() + stats_text_len;
+    let avail = (max_width as usize).saturating_sub(fixed_chars);
+    let branch = truncate_with_ellipsis(&parent.base_branch, avail);
+    let mut spans = vec![Span::styled(
+        format!("  vs {branch}{count_suffix}"),
+        Style::default().fg(theme.status_color),
+    )];
+    spans.extend(diff_stat_spans(parent.stats, theme));
+    Line::from(spans)
+}
+
+fn files_summary_line(file_count: usize, stats: DiffStats, theme: &Theme) -> Line<'static> {
+    let noun = if file_count == 1 { "file" } else { "files" };
+    let mut spans = vec![Span::styled(
+        format!("  {file_count} {noun}"),
+        Style::default().fg(theme.status_color),
+    )];
+    spans.extend(diff_stat_spans(stats, theme));
+    Line::from(spans)
+}
+
+fn files_panel_rows(
+    area: Rect,
+    show_parent_summary: bool,
+) -> (Rect, Option<Rect>, Option<Rect>, Rect) {
+    if show_parent_summary && area.height >= 4 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .split(area);
+        (rows[0], Some(rows[1]), Some(rows[2]), rows[3])
+    } else if area.height >= 3 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Fill(1),
+            ])
+            .split(area);
+        (rows[0], None, Some(rows[1]), rows[2])
+    } else {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Fill(1)])
+            .split(area);
+        (rows[0], None, None, rows[1])
+    }
+}
+
+impl FileStatus {
+    fn from_git2(status: Status) -> Self {
+        if status.intersects(Status::WT_DELETED)
+            || (status.intersects(Status::INDEX_DELETED) && !status.intersects(Status::WT_NEW))
+        {
+            Self::Deleted
+        } else if status.intersects(Status::INDEX_NEW | Status::WT_NEW) {
+            Self::New
+        } else {
+            Self::Modified
+        }
+    }
+
+    fn badge(self) -> &'static str {
+        match self {
+            Self::New => "A",
+            Self::Modified => "M",
+            Self::Deleted => "D",
+        }
+    }
+
+    fn color(self, theme: &Theme) -> Color {
+        match self {
+            Self::New => theme.diff_add_color,
+            Self::Modified => theme.accent_color,
+            Self::Deleted => theme.diff_del_color,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditorPrompt {
+    None,
+    GotoLine,
+    Search,
+    ConfirmSave,
+}
+
 struct App {
-    files: Vec<String>,
+    files: Vec<FileEntry>,
+    files_diff_stats: DiffStats,
+    parent_diff_stats: Option<ParentDiffStats>,
     selected_file: usize,
     diff_lines: Vec<Line<'static>>,
     history: Vec<String>,
@@ -838,9 +1203,15 @@ struct App {
     commit_msg: String,
     editing_file: Option<String>,
     editor_buf: String,
+    editor_orig_buf: String,
     editor_cursor: usize,
     editor_scroll: (u16, u16),
+    editor_prompt: EditorPrompt,
+    editor_prompt_input: String,
+    editor_search_query: String,
+    editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
+    diff_viewport_height: u16,
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
@@ -874,6 +1245,8 @@ impl App {
 
         let mut app = Self {
             files: Vec::new(),
+            files_diff_stats: DiffStats::default(),
+            parent_diff_stats: None,
             selected_file: 0,
             diff_lines: Vec::new(),
             history: Vec::new(),
@@ -883,9 +1256,15 @@ impl App {
             commit_msg: String::new(),
             editing_file: None,
             editor_buf: String::new(),
+            editor_orig_buf: String::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
+            editor_prompt: EditorPrompt::None,
+            editor_prompt_input: String::new(),
+            editor_search_query: String::new(),
+            editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
+            diff_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -928,9 +1307,80 @@ impl App {
 
     fn open_editor(&mut self, path: String, content: String) {
         self.editor_buf = content.replace("\r\n", "\n");
+        self.editor_orig_buf = self.editor_buf.clone();
         self.editor_cursor = 0;
         self.editor_scroll = (0, 0);
+        self.editor_prompt = EditorPrompt::None;
+        self.editor_prompt_input.clear();
+        self.editor_cursor_blink = std::time::Instant::now();
         self.editing_file = Some(path);
+    }
+
+    fn save_and_close_editor(&mut self, path: &str) {
+        if let Err(err) = fs::write(path, &self.editor_buf) {
+            self.status_msg = format!("Failed to save {path}: {err}");
+        } else {
+            self.editing_file = None;
+            self.editor_prompt = EditorPrompt::None;
+            self.editor_prompt_input.clear();
+            if Path::new(path) == self.settings_path {
+                self.reload_settings();
+            } else {
+                self.refresh_git();
+                self.status_msg = format!("{path} saved");
+            }
+        }
+    }
+
+    fn editor_goto_line(&mut self, line_num_1based: usize, viewport: Rect) {
+        let total_lines = self.editor_buf.split('\n').count();
+        let target_row = line_num_1based.clamp(1, total_lines) - 1;
+        self.editor_cursor =
+            offset_from_line_col(&self.editor_buf, target_row, 0, self.settings.tab_size);
+        ensure_editor_cursor_visible(
+            &self.editor_buf,
+            self.editor_cursor,
+            &mut self.editor_scroll,
+            viewport,
+            self.settings.tab_size,
+        );
+    }
+
+    fn editor_find_next(&mut self, from_next_char: bool, viewport: Rect) -> bool {
+        if self.editor_search_query.is_empty() {
+            return false;
+        }
+        let start = if from_next_char {
+            if self.editor_cursor >= self.editor_buf.len() {
+                0
+            } else {
+                next_char_boundary(&self.editor_buf, self.editor_cursor)
+            }
+        } else {
+            self.editor_cursor
+        };
+        if let Some(pos) = find_next_match(&self.editor_buf, &self.editor_search_query, start) {
+            self.editor_cursor = pos;
+            ensure_editor_cursor_visible(
+                &self.editor_buf,
+                self.editor_cursor,
+                &mut self.editor_scroll,
+                viewport,
+                self.settings.tab_size,
+            );
+            let (row, col) =
+                line_col_from_offset(&self.editor_buf, self.editor_cursor, self.settings.tab_size);
+            self.status_msg = format!(
+                "Match \"{}\" at Ln {}, Col {}",
+                self.editor_search_query,
+                row + 1,
+                col + 1
+            );
+            true
+        } else {
+            self.status_msg = format!("Not found: {}", self.editor_search_query);
+            false
+        }
     }
 
     fn open_settings_editor(&mut self) {
@@ -1018,6 +1468,7 @@ impl App {
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
             PaletteAction::EditSelected => self.open_selected_file(),
+            PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
             PaletteAction::FocusHistory => self.focus = Focus::History,
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
@@ -1039,8 +1490,29 @@ impl App {
         }
     }
 
+    fn open_repo_folder(&mut self) {
+        let root = resolve_repo_root();
+        let custom = self.settings.open_folder_command.as_deref();
+        let spec = build_open_folder_spec(custom, &root);
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg = match custom {
+                    Some(cmd) => format!("Opened {} ({cmd})", spec.cwd.display()),
+                    None => format!(
+                        "Opened {} in {}",
+                        spec.cwd.display(),
+                        default_file_manager_name()
+                    ),
+                };
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to open folder: {err}");
+            }
+        }
+    }
+
     fn open_selected_file(&mut self) {
-        let Some(path) = self.files.get(self.selected_file).cloned() else {
+        let Some(path) = self.files.get(self.selected_file).map(|f| f.path.clone()) else {
             self.status_msg = "No modified file selected".into();
             return;
         };
@@ -1098,6 +1570,12 @@ impl App {
 
     fn refresh_git_with_scroll(&mut self, reset_scroll: bool) {
         self.files = get_modified_files();
+        self.files_diff_stats = if self.files.is_empty() {
+            DiffStats::default()
+        } else {
+            get_git_diff_stats()
+        };
+        self.parent_diff_stats = get_parent_diff_stats();
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
@@ -1118,15 +1596,19 @@ impl App {
     }
 
     fn update_diff_for_selected(&mut self, reset_scroll: bool) {
-        let selected = self.files.get(self.selected_file).map(String::as_str);
+        let selected = self.files.get(self.selected_file).map(|f| f.path.as_str());
         self.diff_lines = get_git_diff(&self.settings, selected);
         if reset_scroll {
             self.diff_scroll = 0;
         } else {
-            let max_scroll =
-                u16::try_from(self.diff_lines.len().saturating_sub(1)).unwrap_or(u16::MAX);
+            let max_scroll = max_diff_scroll(self.diff_lines.len(), self.diff_viewport_height);
             self.diff_scroll = self.diff_scroll.min(max_scroll);
         }
+    }
+
+    fn scroll_diff_down(&mut self, lines: u16) {
+        let max_scroll = max_diff_scroll(self.diff_lines.len(), self.diff_viewport_height);
+        self.diff_scroll = self.diff_scroll.saturating_add(lines).min(max_scroll);
     }
 
     fn git_commit_all(&mut self) {
@@ -1176,7 +1658,7 @@ impl App {
     }
 }
 
-fn get_modified_files() -> Vec<String> {
+fn get_modified_files() -> Vec<FileEntry> {
     let Ok(repo) = Repository::open(".") else {
         return vec![];
     };
@@ -1187,9 +1669,222 @@ fn get_modified_files() -> Vec<String> {
     };
     statuses
         .iter()
-        .filter_map(|entry| entry.path().map(String::from))
-        .filter(|path| !path.ends_with('/') && !Path::new(path).is_dir())
+        .filter_map(|entry| {
+            let path = entry.path().ok()?;
+            if path.ends_with('/') || Path::new(path).is_dir() {
+                return None;
+            }
+            Some(FileEntry {
+                path: path.to_string(),
+                status: FileStatus::from_git2(entry.status()),
+            })
+        })
         .collect()
+}
+
+fn compute_repo_diff_stats(repo: &Repository) -> DiffStats {
+    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true);
+    let Ok(mut diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
+    else {
+        return DiffStats::default();
+    };
+    let _ = diff.find_similar(None);
+    match diff.stats() {
+        Ok(stats) => DiffStats {
+            insertions: stats.insertions(),
+            deletions: stats.deletions(),
+        },
+        Err(_) => DiffStats::default(),
+    }
+}
+
+fn get_git_diff_stats() -> DiffStats {
+    let Ok(repo) = Repository::open(".") else {
+        return DiffStats::default();
+    };
+    compute_repo_diff_stats(&repo)
+}
+
+fn resolve_default_base_branch(repo: &Repository) -> Option<(String, git2::Oid)> {
+    if let Ok(origin_head) = repo.find_reference("refs/remotes/origin/HEAD") {
+        if let Ok(Some(target_ref)) = origin_head.symbolic_target() {
+            if let Some(short) = target_ref.strip_prefix("refs/remotes/origin/") {
+                if let Ok(local_ref) = repo.find_reference(&format!("refs/heads/{short}")) {
+                    if let Some(oid) = local_ref.target() {
+                        return Some((short.to_string(), oid));
+                    }
+                }
+            }
+            if let Ok(remote_ref) = repo.find_reference(target_ref) {
+                if let Some(oid) = remote_ref.target() {
+                    let display = target_ref
+                        .strip_prefix("refs/remotes/")
+                        .unwrap_or(target_ref);
+                    return Some((display.to_string(), oid));
+                }
+            }
+        }
+    }
+
+    for candidate in ["main", "master", "develop", "dev", "trunk"] {
+        if let Ok(local_ref) = repo.find_reference(&format!("refs/heads/{candidate}")) {
+            if let Some(oid) = local_ref.target() {
+                return Some((candidate.to_string(), oid));
+            }
+        }
+        if let Ok(remote_ref) = repo.find_reference(&format!("refs/remotes/origin/{candidate}")) {
+            if let Some(oid) = remote_ref.target() {
+                return Some((format!("origin/{candidate}"), oid));
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_parent_branch(repo: &Repository) -> Option<(String, git2::Oid)> {
+    let head = repo.head().ok()?;
+    let head_oid = head.peel_to_commit().ok()?.id();
+    let current_branch = if head.is_branch() {
+        head.shorthand().ok().map(str::to_string)
+    } else {
+        None
+    };
+
+    let (default_name, default_oid) = resolve_default_base_branch(repo)?;
+    if current_branch.as_deref() == Some(default_name.as_str()) {
+        return None;
+    }
+
+    let default_merge_base = repo.merge_base(head_oid, default_oid).ok()?;
+    let mut best_name = default_name.clone();
+    let mut best_base = default_merge_base;
+
+    if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
+        for branch_res in branches {
+            let Ok((branch, _)) = branch_res else {
+                continue;
+            };
+            let Ok(Some(name)) = branch.name() else {
+                continue;
+            };
+            if current_branch.as_deref() == Some(name) || name == default_name {
+                continue;
+            }
+            let Some(cand_oid) = branch.get().target() else {
+                continue;
+            };
+            if cand_oid == head_oid {
+                continue;
+            }
+            let Ok(mb) = repo.merge_base(head_oid, cand_oid) else {
+                continue;
+            };
+            if mb == cand_oid
+                && mb != best_base
+                && repo.graph_descendant_of(mb, best_base).unwrap_or(false)
+            {
+                best_name = name.to_string();
+                best_base = mb;
+            }
+        }
+    }
+
+    Some((best_name, best_base))
+}
+
+fn compute_parent_diff_stats(repo: &Repository) -> Option<ParentDiffStats> {
+    let (base_branch, merge_base_oid) = resolve_parent_branch(repo)?;
+    let base_tree = repo.find_commit(merge_base_oid).ok()?.tree().ok()?;
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true);
+    let mut diff = repo
+        .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts))
+        .ok()?;
+    let _ = diff.find_similar(None);
+    let stats = diff.stats().ok()?;
+    Some(ParentDiffStats {
+        base_branch,
+        files_changed: stats.files_changed(),
+        stats: DiffStats {
+            insertions: stats.insertions(),
+            deletions: stats.deletions(),
+        },
+    })
+}
+
+fn get_parent_diff_stats() -> Option<ParentDiffStats> {
+    let repo = Repository::open(".").ok()?;
+    compute_parent_diff_stats(&repo)
+}
+
+fn max_diff_scroll(line_count: usize, viewport_height: u16) -> u16 {
+    let visible = usize::from(viewport_height.max(1));
+    u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
+}
+
+fn simplify_hunk_header(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix("@@") {
+        if let Some(end) = rest.find("@@") {
+            let ctx = rest[end + 2..].trim();
+            return if ctx.is_empty() {
+                "─────────".to_string()
+            } else {
+                format!("───────── │ {ctx}")
+            };
+        }
+    }
+    text.to_string()
+}
+
+fn format_diff_line(
+    origin: char,
+    old_lineno: Option<u32>,
+    new_lineno: Option<u32>,
+    text: &str,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    match origin {
+        'F' => return None,
+        'H' | '@' => {
+            return Some(Line::from(Span::styled(
+                simplify_hunk_header(text),
+                Style::default().fg(theme.diff_hunk_color),
+            )));
+        }
+        'B' => {
+            return Some(Line::from(Span::styled(
+                text.to_string(),
+                Style::default().fg(theme.muted_color),
+            )));
+        }
+        _ => {}
+    }
+
+    let color = match origin {
+        '+' => theme.diff_add_color,
+        '-' => theme.diff_del_color,
+        _ => Color::Reset,
+    };
+    let content_span = Span::styled(format!("{origin}{text}"), Style::default().fg(color));
+    if old_lineno.is_none() && new_lineno.is_none() {
+        return Some(Line::from(content_span));
+    }
+    let old_col = old_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
+    let new_col = new_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
+    let gutter_span = Span::styled(
+        format!("{old_col} {new_col} │ "),
+        Style::default().fg(theme.muted_color),
+    );
+    Some(Line::from(vec![gutter_span, content_span]))
 }
 
 fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
@@ -1209,16 +1904,15 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
         let text = String::from_utf8_lossy(line.content())
             .trim_end()
             .to_string();
-        let color = match line.origin() {
-            '+' => settings.theme.diff_add_color,
-            '-' => settings.theme.diff_del_color,
-            '@' => settings.theme.diff_hunk_color,
-            _ => Color::Reset,
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{}{}", line.origin(), text),
-            Style::default().fg(color),
-        )));
+        if let Some(formatted) = format_diff_line(
+            line.origin(),
+            line.old_lineno(),
+            line.new_lineno(),
+            &text,
+            &settings.theme,
+        ) {
+            lines.push(formatted);
+        }
         true
     });
     if lines.is_empty() {
@@ -1244,7 +1938,7 @@ fn get_git_history() -> Vec<String> {
         .filter_map(|oid| {
             let commit = repo.find_commit(oid.ok()?).ok()?;
             let hash = &commit.id().to_string()[..7];
-            let msg = commit.summary().unwrap_or("");
+            let msg = commit.summary().ok().flatten().unwrap_or("");
             Some(format!("{hash} {msg}"))
         })
         .collect()
@@ -1256,7 +1950,7 @@ fn split_panel_with_header(
     title: &str,
     hint: Option<&str>,
     active: bool,
-    accent: Color,
+    theme: &Theme,
 ) -> Rect {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1267,26 +1961,28 @@ fn split_panel_with_header(
         vec![
             Span::styled(
                 "▶ ",
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.accent_color)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {title} "),
                 Style::default()
-                    .fg(accent)
+                    .fg(theme.accent_color)
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             ),
         ]
     } else {
         vec![
             Span::raw("  "),
-            Span::styled(title, Style::default().add_modifier(Modifier::DIM)),
+            Span::styled(title, Style::default().fg(theme.muted_color)),
         ]
     };
 
     if let Some(h) = hint {
         spans.push(Span::styled(
             format!("  {h}"),
-            Style::default().add_modifier(Modifier::DIM),
+            Style::default().fg(theme.muted_color),
         ));
     }
 
@@ -1307,7 +2003,12 @@ fn dim_background(f: &mut ratatui::Frame) {
     }
 }
 
-fn popup_block<'a>(title: &'a str, hint: Option<&'a str>, accent: Color) -> Block<'a> {
+fn popup_block<'a>(
+    title: &'a str,
+    hint: Option<&'a str>,
+    accent: Color,
+    muted: Color,
+) -> Block<'a> {
     let mut spans = vec![
         Span::styled(
             "▶ ",
@@ -1321,10 +2022,7 @@ fn popup_block<'a>(title: &'a str, hint: Option<&'a str>, accent: Color) -> Bloc
         ),
     ];
     if let Some(h) = hint {
-        spans.push(Span::styled(
-            format!("  {h}"),
-            Style::default().add_modifier(Modifier::DIM),
-        ));
+        spans.push(Span::styled(format!("  {h}"), Style::default().fg(muted)));
     }
     Block::default()
         .title(Line::from(spans))
@@ -1416,6 +2114,79 @@ fn next_char_boundary(buf: &str, offset: usize) -> usize {
         pos += 1;
     }
     pos
+}
+
+fn editor_gutter_width(total_lines: usize) -> u16 {
+    let digits = total_lines.max(1).to_string().len();
+    (digits + 2) as u16
+}
+
+fn find_next_match(buf: &str, query: &str, start: usize) -> Option<usize> {
+    if query.is_empty() || buf.len() < query.len() {
+        return None;
+    }
+    let b = buf.as_bytes();
+    let q = query.as_bytes();
+    let max_start = buf.len() - q.len();
+    let mut clamped = start.min(buf.len());
+    while clamped > 0 && !buf.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    for idx in (clamped..=max_start).chain(0..clamped.min(max_start + 1)) {
+        if buf.is_char_boundary(idx) && b[idx..idx + q.len()].eq_ignore_ascii_case(q) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme) -> Line<'static> {
+    let tab_spaces = " ".repeat(tab_size);
+    if query.is_empty() || line.len() < query.len() {
+        return Line::from(line.replace('\t', &tab_spaces));
+    }
+    let b = line.as_bytes();
+    let q = query.as_bytes();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    while pos + q.len() <= line.len() {
+        if line.is_char_boundary(pos) && b[pos..pos + q.len()].eq_ignore_ascii_case(q) {
+            let matched = &line[pos..pos + q.len()];
+            spans.push(Span::styled(
+                matched.replace('\t', &tab_spaces),
+                Style::default()
+                    .bg(theme.accent_color)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            pos += q.len();
+        } else {
+            let next = next_char_boundary(line, pos);
+            if let Some(Span { content, style }) = spans.last_mut() {
+                if *style == Style::default() {
+                    let ch = &line[pos..next];
+                    if ch == "\t" {
+                        content.to_mut().push_str(&tab_spaces);
+                    } else {
+                        content.to_mut().push_str(ch);
+                    }
+                    pos = next;
+                    continue;
+                }
+            }
+            let ch = &line[pos..next];
+            spans.push(Span::raw(if ch == "\t" {
+                tab_spaces.clone()
+            } else {
+                ch.to_string()
+            }));
+            pos = next;
+        }
+    }
+    if pos < line.len() {
+        spans.push(Span::raw(line[pos..].replace('\t', &tab_spaces)));
+    }
+    Line::from(spans)
 }
 
 fn ensure_editor_cursor_visible(
@@ -1744,6 +2515,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableMouseCapture)?;
     let mut files_area = Rect::default();
+    let mut files_list_area = Rect::default();
+    let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
@@ -1916,14 +2689,66 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             term_area = main_rows[1];
 
             // Modified files panel
-            let files_body = split_panel_with_header(
-                f,
-                left_rows[0],
-                "FILES",
-                None,
-                app.focus == Focus::Files,
-                app.settings.theme.accent_color,
-            );
+            let (files_header_row, files_parent_row, files_local_row, files_body) =
+                files_panel_rows(left_rows[0], app.parent_diff_stats.is_some());
+            files_list_area = files_body;
+
+            let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
+            let open_w = open_label.chars().count() as u16;
+            if files_header_row.width >= open_w + 10 {
+                let header_cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Fill(1), Constraint::Length(open_w)])
+                    .split(files_header_row);
+                split_panel_with_header(
+                    f,
+                    header_cols[0],
+                    "FILES",
+                    None,
+                    app.focus == Focus::Files,
+                    &app.settings.theme,
+                );
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        open_label,
+                        Style::default().fg(app.settings.theme.accent_color),
+                    )),
+                    header_cols[1],
+                );
+                files_open_hit = header_cols[1];
+            } else {
+                split_panel_with_header(
+                    f,
+                    files_header_row,
+                    "FILES",
+                    None,
+                    app.focus == Focus::Files,
+                    &app.settings.theme,
+                );
+                files_open_hit = Rect::default();
+            }
+            if let Some(parent_row) = files_parent_row {
+                if let Some(ref parent_stats) = app.parent_diff_stats {
+                    f.render_widget(
+                        Paragraph::new(parent_summary_line(
+                            parent_stats,
+                            parent_row.width,
+                            &app.settings.theme,
+                        )),
+                        parent_row,
+                    );
+                }
+            }
+            if let Some(local_row) = files_local_row {
+                f.render_widget(
+                    Paragraph::new(files_summary_line(
+                        app.files.len(),
+                        app.files_diff_stats,
+                        &app.settings.theme,
+                    )),
+                    local_row,
+                );
+            }
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
                     "  (No changes)",
@@ -1932,7 +2757,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app.files
                     .iter()
-                    .map(|p| ListItem::new(p.as_str()))
+                    .map(|entry| {
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                entry.status.badge(),
+                                Style::default()
+                                    .fg(entry.status.color(&app.settings.theme))
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(" "),
+                            Span::raw(entry.path.as_str()),
+                        ]))
+                    })
                     .collect()
             };
             let files_widget = List::new(file_items)
@@ -1955,7 +2791,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "HISTORY",
                 None,
                 app.focus == Focus::History,
-                app.settings.theme.accent_color,
+                &app.settings.theme,
             );
             let history_items: Vec<ListItem> = app
                 .history
@@ -1977,8 +2813,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "GIT DIFF",
                 None,
                 app.focus == Focus::Diff,
-                app.settings.theme.accent_color,
+                &app.settings.theme,
             );
+            app.diff_viewport_height = diff_body.height;
+            app.diff_scroll = app
+                .diff_scroll
+                .min(max_diff_scroll(app.diff_lines.len(), diff_body.height));
             let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
             f.render_widget(diff_widget, diff_body);
 
@@ -1997,7 +2837,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &term_title,
                 None,
                 app.focus == Focus::Term,
-                app.settings.theme.accent_color,
+                &app.settings.theme,
             );
 
             main_pty.resize_if_needed(term_body.height, term_body.width);
@@ -2051,14 +2891,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &active_title,
                         None,
                         app.focus == Focus::Agent,
-                        app.settings.theme.accent_color,
+                        &app.settings.theme,
                     );
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             stop_label,
-                            Style::default()
-                                .fg(app.settings.theme.stop_color)
-                                .add_modifier(Modifier::BOLD),
+                            Style::default().fg(app.settings.theme.stop_color),
                         )),
                         header_cols[1],
                     );
@@ -2078,7 +2916,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &active_title,
                         None,
                         app.focus == Focus::Agent,
-                        app.settings.theme.accent_color,
+                        &app.settings.theme,
                     );
                     agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
 
@@ -2199,24 +3037,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 Span::styled(
                     " Palette  ·  ",
-                    Style::default().add_modifier(Modifier::DIM),
+                    Style::default().fg(app.settings.theme.muted_color),
                 ),
                 Span::styled(
                     format!("{MOD_KEY}+J/K"),
                     Style::default().fg(app.settings.theme.status_color),
                 ),
-                Span::styled(" Panels  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Panels  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
                 Span::styled("F2", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(" Commit  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Commit  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
                 Span::styled("F3", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(" Push  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Push  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
                 Span::styled("F8", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(" Agent  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Agent  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
                 Span::styled(
                     "Ctrl+Q",
                     Style::default().fg(app.settings.theme.status_color),
                 ),
-                Span::styled(" Quit ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Quit ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
             ]))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
@@ -2247,7 +3100,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     format!("Tab: {tab_size}")
                 };
-                let title = format!("EDITING · {path}");
+                let is_dirty = app.editor_buf != app.editor_orig_buf;
+                let title = if is_dirty {
+                    format!("EDITING · {path} *")
+                } else {
+                    format!("EDITING · {path}")
+                };
                 let bottom_info = format!(
                     " Ln {}/{total_lines}, Col {}  ·  {indent_label} ",
                     cur_row + 1,
@@ -2255,29 +3113,110 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let block = popup_block(
                     &title,
-                    Some("Ctrl+S: save & close | Esc: cancel"),
+                    None,
                     app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " Ctrl+F: find | F3: next | Ctrl+G: line ",
+                        Style::default().fg(app.settings.theme.muted_color),
+                    ))
+                    .alignment(Alignment::Left),
                 )
                 .title_bottom(
                     Line::from(Span::styled(
                         bottom_info,
-                        Style::default().add_modifier(Modifier::DIM),
+                        Style::default().fg(app.settings.theme.muted_color),
                     ))
                     .alignment(Alignment::Right),
                 );
-                editor_inner_area = block.inner(area);
-                let display_buf = app.editor_buf.replace('\t', &" ".repeat(tab_size));
-                let editor = Paragraph::new(display_buf)
-                    .scroll(app.editor_scroll)
-                    .block(block);
-                f.render_widget(editor, area);
+                let inner = block.inner(area);
+                f.render_widget(block, area);
 
-                if editor_inner_area.width > 0 && editor_inner_area.height > 0 {
+                let (body_area, prompt_area) =
+                    if app.editor_prompt != EditorPrompt::None && inner.height > 1 {
+                        let rows = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Min(1), Constraint::Length(1)])
+                            .split(inner);
+                        (rows[0], Some(rows[1]))
+                    } else {
+                        (inner, None)
+                    };
+
+                let digits = total_lines.max(1).to_string().len();
+                let gutter_w = editor_gutter_width(total_lines).min(body_area.width);
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(gutter_w), Constraint::Min(0)])
+                    .split(body_area);
+                let gutter_area = cols[0];
+                editor_inner_area = cols[1];
+
+                let gutter_lines: Vec<Line> = (0..total_lines)
+                    .map(|idx| {
+                        let style = if idx == cur_row {
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(app.settings.theme.muted_color)
+                        };
+                        Line::from(Span::styled(
+                            format!(" {:>width$} ", idx + 1, width = digits),
+                            style,
+                        ))
+                    })
+                    .collect();
+                let gutter = Paragraph::new(gutter_lines).scroll((app.editor_scroll.0, 0));
+                f.render_widget(gutter, gutter_area);
+
+                let editor_lines: Vec<Line> = app
+                    .editor_buf
+                    .split('\n')
+                    .map(|line| {
+                        highlight_editor_line(
+                            line,
+                            &app.editor_search_query,
+                            tab_size,
+                            &app.settings.theme,
+                        )
+                    })
+                    .collect();
+                let editor = Paragraph::new(editor_lines).scroll(app.editor_scroll);
+                f.render_widget(editor, editor_inner_area);
+
+                let cursor_visible = app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530;
+                if let Some(p_area) = prompt_area {
+                    let prefix = match app.editor_prompt {
+                        EditorPrompt::GotoLine => "Go to line: ",
+                        EditorPrompt::Search => "Find: ",
+                        EditorPrompt::ConfirmSave => "Save changes? (y/n): ",
+                        EditorPrompt::None => "",
+                    };
+                    let prompt_line = Line::from(vec![
+                        Span::styled(
+                            prefix,
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(app.editor_prompt_input.as_str()),
+                    ]);
+                    f.render_widget(Paragraph::new(prompt_line), p_area);
+                    let px = p_area.x
+                        + (prefix.chars().count() + app.editor_prompt_input.chars().count()) as u16;
+                    if cursor_visible && px < p_area.right() {
+                        f.set_cursor_position(Position::new(px, p_area.y));
+                    }
+                } else if editor_inner_area.width > 0 && editor_inner_area.height > 0 {
                     let scroll_y = app.editor_scroll.0 as usize;
                     let scroll_x = app.editor_scroll.1 as usize;
                     let vh = editor_inner_area.height as usize;
                     let vw = editor_inner_area.width as usize;
-                    if cur_row >= scroll_y
+                    if cursor_visible
+                        && cur_row >= scroll_y
                         && cur_row < scroll_y + vh
                         && cur_col >= scroll_x
                         && cur_col < scroll_x + vw
@@ -2308,6 +3247,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "COMMIT MESSAGE",
                     Some("Enter: confirm | Esc: cancel"),
                     app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
                 ));
                 f.render_widget(input, area);
             }
@@ -2326,7 +3266,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.render_widget(Block::default().style(base_style), area);
                 }
 
-                let block = popup_block("COMMAND PALETTE", None, app.settings.theme.palette_color);
+                let block = popup_block(
+                    "COMMAND PALETTE",
+                    None,
+                    app.settings.theme.palette_color,
+                    app.settings.theme.muted_color,
+                );
                 let inner = block.inner(area);
                 f.render_widget(block, area);
 
@@ -2406,6 +3351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         clicked_col,
                                         app.settings.tab_size,
                                     );
+                                    app.editor_cursor_blink = std::time::Instant::now();
                                     ensure_editor_cursor_visible(
                                         &app.editor_buf,
                                         app.editor_cursor,
@@ -2440,10 +3386,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if agent_area.contains(pos) {
                                     app.focus = Focus::Agent;
+                                } else if files_open_hit.contains(pos) {
+                                    app.focus = Focus::Files;
+                                    app.open_repo_folder();
                                 } else if files_area.contains(pos) {
                                     app.focus = Focus::Files;
-                                    if mouse.row > files_area.y && mouse.row < files_area.bottom() {
-                                        let idx = (mouse.row - files_area.y - 1) as usize;
+                                    if files_list_area.contains(pos) {
+                                        let idx = (mouse.row - files_list_area.y) as usize;
                                         if idx < app.files.len() {
                                             app.select_file(idx);
                                         }
@@ -2478,7 +3427,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             MouseEventKind::ScrollDown => {
                                 if diff_area.contains(pos) {
-                                    app.diff_scroll = app.diff_scroll.saturating_add(3);
+                                    app.scroll_diff_down(3);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
                                     app.select_file(app.selected_file + 1);
                                 }
@@ -2493,27 +3442,101 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // 1. If the floating editor is open
                     if let Some(path) = app.editing_file.clone() {
-                        if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && key.code == KeyCode::Char('s')
-                        {
-                            if let Err(err) = fs::write(&path, &app.editor_buf) {
-                                app.status_msg = format!("Failed to save {path}: {err}");
-                            } else {
-                                app.editing_file = None;
-                                if Path::new(&path) == app.settings_path {
-                                    app.reload_settings();
-                                } else {
-                                    app.refresh_git();
-                                    app.status_msg = format!("{path} saved");
+                        app.editor_cursor_blink = std::time::Instant::now();
+                        if app.editor_prompt == EditorPrompt::ConfirmSave {
+                            match key.code {
+                                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                    app.save_and_close_editor(&path);
                                 }
+                                KeyCode::Char('n') | KeyCode::Char('N') => {
+                                    app.editing_file = None;
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
+                                    app.status_msg = "Edit canceled".into();
+                                }
+                                KeyCode::Esc => {
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
+                                }
+                                _ => {}
+                            }
+                        } else if app.editor_prompt != EditorPrompt::None {
+                            match key.code {
+                                KeyCode::Esc => {
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
+                                }
+                                KeyCode::Enter => {
+                                    let input = app.editor_prompt_input.trim().to_string();
+                                    match app.editor_prompt {
+                                        EditorPrompt::GotoLine => {
+                                            if let Ok(line_num) = input.parse::<usize>() {
+                                                app.editor_goto_line(line_num, editor_inner_area);
+                                            } else if !input.is_empty() {
+                                                app.status_msg =
+                                                    format!("Invalid line number: {input}");
+                                            }
+                                        }
+                                        EditorPrompt::Search => {
+                                            app.editor_search_query =
+                                                app.editor_prompt_input.clone();
+                                            if !app.editor_search_query.is_empty() {
+                                                app.editor_find_next(false, editor_inner_area);
+                                            }
+                                        }
+                                        EditorPrompt::None | EditorPrompt::ConfirmSave => {}
+                                    }
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
+                                }
+                                KeyCode::Backspace => {
+                                    app.editor_prompt_input.pop();
+                                }
+                                KeyCode::Char(c)
+                                    if !key
+                                        .modifiers
+                                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                                        && (app.editor_prompt != EditorPrompt::GotoLine
+                                            || c.is_ascii_digit()) =>
+                                {
+                                    app.editor_prompt_input.push(c);
+                                }
+                                _ => {}
+                            }
+                        } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('g')
+                        {
+                            app.editor_prompt = EditorPrompt::GotoLine;
+                            app.editor_prompt_input.clear();
+                        } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('f')
+                        {
+                            app.editor_prompt = EditorPrompt::Search;
+                            app.editor_prompt_input.clear();
+                        } else if key.code == KeyCode::F(3)
+                            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                                && key.code == KeyCode::Char('n'))
+                        {
+                            if app.editor_search_query.is_empty() {
+                                app.editor_prompt = EditorPrompt::Search;
+                                app.editor_prompt_input.clear();
+                            } else {
+                                app.editor_find_next(true, editor_inner_area);
                             }
                         } else {
                             let tab_size = app.settings.tab_size;
                             let mut moved_or_edited = true;
                             match key.code {
                                 KeyCode::Esc => {
-                                    app.editing_file = None;
-                                    app.status_msg = "Edit canceled".into();
+                                    if app.editor_buf != app.editor_orig_buf {
+                                        app.editor_prompt = EditorPrompt::ConfirmSave;
+                                        app.editor_prompt_input.clear();
+                                    } else {
+                                        app.editing_file = None;
+                                        app.editor_prompt = EditorPrompt::None;
+                                        app.editor_prompt_input.clear();
+                                        app.status_msg = "Editor closed".into();
+                                    }
                                     moved_or_edited = false;
                                 }
                                 KeyCode::Left => {
@@ -2602,7 +3625,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         tab_size,
                                     );
                                 }
-                                KeyCode::Char(c) => {
+                                KeyCode::Char(c)
+                                    if !key
+                                        .modifiers
+                                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                {
                                     app.editor_buf.insert(app.editor_cursor, c);
                                     app.editor_cursor += c.len_utf8();
                                 }
@@ -2784,6 +3811,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.toggle_agent_panel();
                             continue;
                         }
+                        KeyCode::F(9) => {
+                            app.open_repo_folder();
+                            continue;
+                        }
                         _ => {}
                     }
 
@@ -2805,13 +3836,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ));
                             }
                             KeyCode::Enter => app.open_selected_file(),
+                            KeyCode::Char('o')
+                                if !key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                            {
+                                app.open_repo_folder();
+                            }
                             KeyCode::Char('r') => app.refresh_git(),
                             _ => {}
                         },
                         Focus::Diff => match key.code {
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                app.diff_scroll = app.diff_scroll.saturating_add(1)
-                            }
+                            KeyCode::Down | KeyCode::Char('j') => app.scroll_diff_down(1),
                             KeyCode::Up | KeyCode::Char('k') => {
                                 app.diff_scroll = app.diff_scroll.saturating_sub(1)
                             }
@@ -2869,11 +3905,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_editor_cursor_visible, filtered_palette_items, is_relevant_git_event,
-        is_relevant_path, line_col_from_offset, next_char_boundary, offset_from_line_col,
-        parse_color, prev_char_boundary, AgentLauncher, AgentPanelPosition, App, Focus,
-        PaletteAction, Settings, Theme, PALETTE_ITEMS,
+        build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
+        editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
+        files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
+        find_next_match, format_diff_line, highlight_editor_line, is_relevant_git_event,
+        is_relevant_path, line_col_from_offset, max_diff_scroll, next_char_boundary,
+        normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
+        resolve_repo_root, spawn_open_folder, AgentLauncher, AgentPanelPosition, App, DiffStats,
+        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
+        Settings, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
+    use git2::{IndexAddOption, Repository, Signature, Status};
     use notify::event::{AccessKind, CreateKind, EventKind};
     use notify::Event;
     use ratatui::layout::Rect;
@@ -2883,6 +3925,8 @@ mod tests {
     fn test_app() -> App {
         App {
             files: Vec::new(),
+            files_diff_stats: DiffStats::default(),
+            parent_diff_stats: None,
             selected_file: 0,
             diff_lines: Vec::new(),
             history: Vec::new(),
@@ -2892,9 +3936,15 @@ mod tests {
             commit_msg: String::new(),
             editing_file: None,
             editor_buf: String::new(),
+            editor_orig_buf: String::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
+            editor_prompt: EditorPrompt::None,
+            editor_prompt_input: String::new(),
+            editor_search_query: String::new(),
+            editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
+            diff_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -3093,6 +4143,8 @@ mod tests {
         );
         assert_eq!(parsed.agent_panel_position, defaults.agent_panel_position);
         assert_eq!(parsed.agent_launchers, defaults.agent_launchers);
+        assert_eq!(parsed.open_folder_command, defaults.open_folder_command);
+        assert_eq!(parsed.open_folder_command, None);
         assert_eq!(parsed.tab_size, defaults.tab_size);
         assert_eq!(parsed.insert_spaces, defaults.insert_spaces);
 
@@ -3165,7 +4217,16 @@ mod tests {
     #[test]
     fn open_selected_file_refuses_directories() {
         let mut app = test_app();
-        app.files = vec!["target/".into(), "src".into()];
+        app.files = vec![
+            FileEntry {
+                path: "target/".into(),
+                status: FileStatus::New,
+            },
+            FileEntry {
+                path: "src".into(),
+                status: FileStatus::Modified,
+            },
+        ];
 
         app.selected_file = 0;
         app.open_selected_file();
@@ -3181,7 +4242,16 @@ mod tests {
     #[test]
     fn select_file_updates_selection_and_resets_diff_scroll() {
         let mut app = test_app();
-        app.files = vec!["src/main.rs".into(), "README.md".into()];
+        app.files = vec![
+            FileEntry {
+                path: "src/main.rs".into(),
+                status: FileStatus::Modified,
+            },
+            FileEntry {
+                path: "README.md".into(),
+                status: FileStatus::Modified,
+            },
+        ];
         app.diff_scroll = 12;
 
         app.select_file(1);
@@ -3334,5 +4404,552 @@ mod tests {
         assert_eq!(super::cycle_index(2, 3, true), 0);
         assert_eq!(super::cycle_index(0, 3, false), 2);
         assert_eq!(super::cycle_index(2, 3, false), 1);
+    }
+
+    #[test]
+    fn file_status_maps_git2_flags_to_badges_and_colors() {
+        let theme = Theme::default();
+
+        assert_eq!(FileStatus::from_git2(Status::WT_NEW), FileStatus::New);
+        assert_eq!(FileStatus::from_git2(Status::INDEX_NEW), FileStatus::New);
+        assert_eq!(FileStatus::New.badge(), "A");
+        assert_eq!(FileStatus::New.color(&theme), theme.diff_add_color);
+
+        assert_eq!(
+            FileStatus::from_git2(Status::WT_MODIFIED),
+            FileStatus::Modified
+        );
+        assert_eq!(
+            FileStatus::from_git2(Status::INDEX_MODIFIED),
+            FileStatus::Modified
+        );
+        assert_eq!(FileStatus::Modified.badge(), "M");
+        assert_eq!(FileStatus::Modified.color(&theme), theme.accent_color);
+
+        assert_eq!(
+            FileStatus::from_git2(Status::WT_DELETED),
+            FileStatus::Deleted
+        );
+        assert_eq!(
+            FileStatus::from_git2(Status::INDEX_DELETED),
+            FileStatus::Deleted
+        );
+        assert_eq!(FileStatus::Deleted.badge(), "D");
+        assert_eq!(FileStatus::Deleted.color(&theme), theme.diff_del_color);
+
+        assert_eq!(
+            FileStatus::from_git2(Status::INDEX_DELETED | Status::WT_NEW),
+            FileStatus::New
+        );
+    }
+
+    #[test]
+    fn editor_gutter_width_scales_with_line_count() {
+        assert_eq!(editor_gutter_width(1), 3);
+        assert_eq!(editor_gutter_width(9), 3);
+        assert_eq!(editor_gutter_width(10), 4);
+        assert_eq!(editor_gutter_width(999), 5);
+    }
+
+    #[test]
+    fn editor_goto_line_and_search_next_work_with_wrap_around() {
+        let mut app = test_app();
+        app.open_editor(
+            "test.rs".into(),
+            "alpha\nbeta Alpha\ngamma\nALPHA delta".into(),
+        );
+        let viewport = Rect::new(0, 0, 40, 2);
+
+        app.editor_goto_line(3, viewport);
+        assert_eq!(
+            line_col_from_offset(&app.editor_buf, app.editor_cursor, 4),
+            (2, 0)
+        );
+        app.editor_goto_line(99, viewport);
+        assert_eq!(
+            line_col_from_offset(&app.editor_buf, app.editor_cursor, 4),
+            (3, 0)
+        );
+
+        app.editor_cursor = 0;
+        app.editor_search_query = "alpha".into();
+        assert!(app.editor_find_next(false, viewport));
+        assert_eq!(app.editor_cursor, 0);
+
+        assert!(app.editor_find_next(true, viewport));
+        assert_eq!(
+            line_col_from_offset(&app.editor_buf, app.editor_cursor, 4),
+            (1, 5)
+        );
+
+        assert!(app.editor_find_next(true, viewport));
+        assert_eq!(
+            line_col_from_offset(&app.editor_buf, app.editor_cursor, 4),
+            (3, 0)
+        );
+
+        assert!(app.editor_find_next(true, viewport));
+        assert_eq!(app.editor_cursor, 0);
+
+        assert_eq!(find_next_match("hello", "missing", 0), None);
+        let line = highlight_editor_line("\talpha", "alpha", 4, &Theme::default());
+        assert_eq!(line.spans.len(), 2);
+        assert_eq!(line.spans[0].content.as_ref(), "    ");
+        assert_eq!(line.spans[1].content.as_ref(), "alpha");
+    }
+
+    #[test]
+    fn parses_open_folder_command_settings() {
+        let null_cfg = Settings::from_json_str(r#"{ "open_folder_command": null }"#).unwrap();
+        assert_eq!(null_cfg.open_folder_command, None);
+
+        let empty_cfg = Settings::from_json_str(r#"{ "open_folder_command": "   " }"#).unwrap();
+        assert_eq!(empty_cfg.open_folder_command, None);
+
+        let vscode_cfg = Settings::from_json_str(r#"{ "open_folder_command": "code ." }"#).unwrap();
+        assert_eq!(vscode_cfg.open_folder_command.as_deref(), Some("code ."));
+
+        let escaped_cfg = Settings::from_json_str(
+            r#"{ "open_folder_command": "open -a \"Visual Studio Code\" ." }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            escaped_cfg.open_folder_command.as_deref(),
+            Some("open -a \"Visual Studio Code\" .")
+        );
+
+        assert!(Settings::from_json_str(r#"{ "open_folder_command": 42 }"#).is_err());
+    }
+
+    #[test]
+    fn builds_default_and_custom_open_folder_specs() {
+        let root = Path::new("/tmp/my repo/");
+        let default_spec = build_open_folder_spec(None, root);
+        assert_eq!(default_spec.cwd, normalize_path(root));
+        #[cfg(target_os = "macos")]
+        assert_eq!(default_spec.program, "open");
+        #[cfg(windows)]
+        assert_eq!(default_spec.program, "explorer");
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_eq!(default_spec.program, "xdg-open");
+        assert_eq!(
+            default_spec.args,
+            vec![normalize_path(root).to_string_lossy().to_string()]
+        );
+
+        let custom_spec = build_open_folder_spec(Some("code ."), root);
+        assert_eq!(custom_spec.cwd, normalize_path(root));
+        #[cfg(windows)]
+        assert_eq!(custom_spec.args, vec!["/C", "code ."]);
+        #[cfg(not(windows))]
+        assert_eq!(custom_spec.args, vec!["-lc", "code ."]);
+
+        let expanded_unquoted =
+            expand_folder_command_template("code {path}", Path::new("/tmp/my repo"));
+        #[cfg(windows)]
+        assert_eq!(expanded_unquoted, "code \"/tmp/my repo\"");
+        #[cfg(not(windows))]
+        assert_eq!(expanded_unquoted, "code '/tmp/my repo'");
+
+        let expanded_quoted =
+            expand_folder_command_template("code \"{path}\"", Path::new("/tmp/my repo"));
+        assert_eq!(expanded_quoted, "code \"/tmp/my repo\"");
+
+        assert_eq!(files_open_button_label(Some("code .")), "↗ Open");
+        #[cfg(target_os = "macos")]
+        assert_eq!(files_open_button_label(None), "↗ Finder");
+        #[cfg(windows)]
+        assert_eq!(files_open_button_label(None), "↗ Explorer");
+        #[cfg(not(any(target_os = "macos", windows)))]
+        assert_eq!(files_open_button_label(None), "↗ Open");
+
+        let palette_matches = filtered_palette_items("open folder");
+        assert_eq!(palette_matches.len(), 1);
+        assert_eq!(palette_matches[0].label, OPEN_FOLDER_PALETTE_LABEL);
+        assert_eq!(palette_matches[0].shortcut, "o, F9");
+
+        let repo_root = resolve_repo_root();
+        assert!(repo_root.is_dir());
+
+        let bad_spec = FolderOpenSpec {
+            program: "micro_ide_nonexistent_opener_99999".to_string(),
+            args: vec![],
+            cwd: repo_root,
+        };
+        assert!(spawn_open_folder(&bad_spec).is_err());
+    }
+
+    #[test]
+    fn files_summary_line_formats_counts_and_styles() {
+        let theme = Theme::default();
+
+        let empty = files_summary_line(0, DiffStats::default(), &theme);
+        assert_eq!(empty.to_string(), "  0 files · +0 -0");
+        assert_eq!(empty.spans[0].style.fg, Some(theme.status_color));
+        assert_eq!(empty.spans[2].style.fg, Some(theme.muted_color));
+        assert_eq!(empty.spans[4].style.fg, Some(theme.muted_color));
+
+        let single_add = files_summary_line(
+            1,
+            DiffStats {
+                insertions: 7,
+                deletions: 0,
+            },
+            &theme,
+        );
+        assert_eq!(single_add.to_string(), "  1 file · +7 -0");
+        assert_eq!(single_add.spans[0].style.fg, Some(theme.status_color));
+        assert_eq!(single_add.spans[2].style.fg, Some(theme.diff_add_color));
+        assert_eq!(single_add.spans[4].style.fg, Some(theme.muted_color));
+
+        let mixed = files_summary_line(
+            3,
+            DiffStats {
+                insertions: 120,
+                deletions: 45,
+            },
+            &theme,
+        );
+        assert_eq!(mixed.to_string(), "  3 files · +120 -45");
+        assert_eq!(mixed.spans[0].style.fg, Some(theme.status_color));
+        assert_eq!(mixed.spans[2].style.fg, Some(theme.diff_add_color));
+        assert_eq!(mixed.spans[4].style.fg, Some(theme.diff_del_color));
+    }
+
+    #[test]
+    fn files_panel_rows_reserves_summary_row_when_tall_enough() {
+        let (header, parent, local, body) = files_panel_rows(Rect::new(2, 4, 30, 8), false);
+        assert_eq!(header, Rect::new(2, 4, 30, 1));
+        assert_eq!(parent, None);
+        assert_eq!(local, Some(Rect::new(2, 5, 30, 1)));
+        assert_eq!(body, Rect::new(2, 6, 30, 6));
+
+        let (header_pr, parent_pr, local_pr, body_pr) =
+            files_panel_rows(Rect::new(2, 4, 30, 8), true);
+        assert_eq!(header_pr, Rect::new(2, 4, 30, 1));
+        assert_eq!(parent_pr, Some(Rect::new(2, 5, 30, 1)));
+        assert_eq!(local_pr, Some(Rect::new(2, 6, 30, 1)));
+        assert_eq!(body_pr, Rect::new(2, 7, 30, 5));
+
+        let (header_tight, parent_tight, local_tight, body_tight) =
+            files_panel_rows(Rect::new(2, 4, 30, 3), true);
+        assert_eq!(header_tight, Rect::new(2, 4, 30, 1));
+        assert_eq!(parent_tight, None);
+        assert_eq!(local_tight, Some(Rect::new(2, 5, 30, 1)));
+        assert_eq!(body_tight, Rect::new(2, 6, 30, 1));
+
+        let (header_small, parent_small, local_small, body_small) =
+            files_panel_rows(Rect::new(2, 4, 30, 2), true);
+        assert_eq!(header_small, Rect::new(2, 4, 30, 1));
+        assert_eq!(parent_small, None);
+        assert_eq!(local_small, None);
+        assert_eq!(body_small, Rect::new(2, 5, 30, 1));
+    }
+
+    #[test]
+    fn parent_summary_line_formats_branch_and_stats() {
+        let theme = Theme::default();
+
+        let empty_pr = ParentDiffStats {
+            base_branch: "main".into(),
+            files_changed: 0,
+            stats: DiffStats::default(),
+        };
+        let line_empty = parent_summary_line(&empty_pr, 40, &theme);
+        assert_eq!(line_empty.to_string(), "  vs main (0) · +0 -0");
+        assert_eq!(line_empty.spans[0].style.fg, Some(theme.status_color));
+        assert_eq!(line_empty.spans[2].style.fg, Some(theme.muted_color));
+        assert_eq!(line_empty.spans[4].style.fg, Some(theme.muted_color));
+
+        let active_pr = ParentDiffStats {
+            base_branch: "main".into(),
+            files_changed: 7,
+            stats: DiffStats {
+                insertions: 1299,
+                deletions: 445,
+            },
+        };
+        let line_active = parent_summary_line(&active_pr, 40, &theme);
+        assert_eq!(line_active.to_string(), "  vs main (7) · +1299 -445");
+        assert_eq!(line_active.spans[0].style.fg, Some(theme.status_color));
+        assert_eq!(line_active.spans[2].style.fg, Some(theme.diff_add_color));
+        assert_eq!(line_active.spans[4].style.fg, Some(theme.diff_del_color));
+
+        let long_branch_pr = ParentDiffStats {
+            base_branch: "feature/very-long-parent-branch-name".into(),
+            files_changed: 7,
+            stats: DiffStats {
+                insertions: 120,
+                deletions: 45,
+            },
+        };
+        let line_truncated = parent_summary_line(&long_branch_pr, 32, &theme);
+        assert_eq!(
+            line_truncated.to_string(),
+            "  vs feature/ver… (7) · +120 -45"
+        );
+        assert_eq!(line_truncated.to_string().chars().count(), 32);
+    }
+
+    #[test]
+    fn compute_repo_diff_stats_counts_staged_unstaged_deleted_and_untracked() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-diff-stats-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+
+        // Unborn HEAD: staged + untracked files both count as insertions
+        std::fs::write(dir.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(dir.join("keep.txt"), "a\nb\nc\n").unwrap();
+        std::fs::write(dir.join("del_wt.txt"), "d1\nd2\n").unwrap();
+        std::fs::write(dir.join("del_idx.txt"), "e1\ne2\ne3\n").unwrap();
+        std::fs::write(dir.join("staged_mod.txt"), "s1\ns2\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+        }
+        std::fs::write(dir.join("untracked_pre.txt"), "u1\nu2\n").unwrap();
+        std::fs::write(dir.join("ignored.txt"), "x\ny\nz\n").unwrap();
+        // .gitignore (1) + keep (3) + del_wt (2) + del_idx (3) + staged_mod (2) + untracked_pre (2) = 13
+        assert_eq!(
+            compute_repo_diff_stats(&repo),
+            DiffStats {
+                insertions: 13,
+                deletions: 0,
+            }
+        );
+
+        // Commit base files (removing untracked_pre first so working tree becomes clean)
+        std::fs::remove_file(dir.join("untracked_pre.txt")).unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+                .unwrap();
+        }
+
+        // Clean working tree (ignored.txt still exists and must not be counted)
+        assert_eq!(
+            compute_repo_diff_stats(&repo),
+            DiffStats {
+                insertions: 0,
+                deletions: 0,
+            }
+        );
+
+        // 1. Unstaged modification: keep.txt ("a\nb\nc\n" -> "a\nB\nc\nd\n") => +2 -1
+        std::fs::write(dir.join("keep.txt"), "a\nB\nc\nd\n").unwrap();
+
+        // 2. Staged modification: staged_mod.txt ("s1\ns2\n" -> "S1\ns2\ns3\n") => +2 -1
+        std::fs::write(dir.join("staged_mod.txt"), "S1\ns2\ns3\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("staged_mod.txt")).unwrap();
+            idx.write().unwrap();
+        }
+
+        // 3. Unstaged deletion: del_wt.txt (2 lines) => +0 -2
+        std::fs::remove_file(dir.join("del_wt.txt")).unwrap();
+
+        // 4. Staged deletion: del_idx.txt (3 lines) => +0 -3
+        std::fs::remove_file(dir.join("del_idx.txt")).unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.remove_path(Path::new("del_idx.txt")).unwrap();
+            idx.write().unwrap();
+        }
+
+        // 5. Staged new file then edited further in workdir: staged_new.txt (3 lines total) => +3 -0
+        std::fs::write(dir.join("staged_new.txt"), "n1\nn2\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("staged_new.txt")).unwrap();
+            idx.write().unwrap();
+        }
+        std::fs::write(dir.join("staged_new.txt"), "n1\nn2\nn3\n").unwrap();
+
+        // Also edit staged_mod.txt again in workdir ("s1\ns2\n" -> "S1\ns2\ns3\ns4\n") => +3 -1 net vs HEAD
+        std::fs::write(dir.join("staged_mod.txt"), "S1\ns2\ns3\ns4\n").unwrap();
+
+        // 6. Untracked file inside a nested untracked directory (3 lines) => +3 -0
+        std::fs::create_dir_all(dir.join("nested/sub")).unwrap();
+        std::fs::write(dir.join("nested/sub/new.txt"), "x1\nx2\nx3\n").unwrap();
+
+        // 7. Binary untracked file => +0 -0
+        std::fs::write(dir.join("blob.bin"), [0u8, 1, 2, 255, 0, 42]).unwrap();
+
+        // Totals: insertions = 2 (keep) + 3 (staged_mod) + 3 (staged_new) + 3 (nested) = 11
+        //         deletions  = 1 (keep) + 1 (staged_mod) + 2 (del_wt) + 3 (del_idx) = 7
+        assert_eq!(
+            compute_repo_diff_stats(&repo),
+            DiffStats {
+                insertions: 11,
+                deletions: 7,
+            }
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_parent_diff_stats_uses_merge_base_to_workdir_and_detects_stacked_branches() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-parent-diff-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+
+        let commit_all = |repo: &Repository, msg: &str| {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+            let parents: Vec<&git2::Commit> = parent.iter().collect();
+            repo.commit(Some("HEAD"), &sig, &sig, msg, &tree, &parents)
+                .unwrap()
+        };
+
+        // Initial commit on default branch, ensure branch is named "main"
+        std::fs::write(dir.join("base.txt"), "1\n2\n3\n").unwrap();
+        let main_c0 = commit_all(&repo, "init");
+        let head_branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        if head_branch != "main" {
+            repo.find_branch(&head_branch, git2::BranchType::Local)
+                .unwrap()
+                .rename("main", true)
+                .unwrap();
+        }
+
+        // On main itself: no parent comparison
+        assert_eq!(compute_parent_diff_stats(&repo), None);
+
+        // Create feature branch "feat-1" from main
+        let main_commit = repo.find_commit(main_c0).unwrap();
+        repo.branch("feat-1", &main_commit, false).unwrap();
+        repo.set_head("refs/heads/feat-1").unwrap();
+
+        // Commit on feat-1: modify base.txt (+1 -1) and add f1.txt (+2 -0)
+        std::fs::write(dir.join("base.txt"), "1\n2b\n3\n").unwrap();
+        std::fs::write(dir.join("f1.txt"), "a\nb\n").unwrap();
+        let feat1_c1 = commit_all(&repo, "feat-1 commit");
+
+        // Advance main with an unrelated commit (must NOT affect feat-1's merge-base diff!)
+        repo.set_head("refs/heads/main").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        std::fs::write(dir.join("other_on_main.txt"), "m1\nm2\nm3\nm4\n").unwrap();
+        commit_all(&repo, "unrelated main commit");
+
+        // Switch back to feat-1 and add uncommitted local workdir changes (+2 -0 in untracked)
+        repo.set_head("refs/heads/feat-1").unwrap();
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .unwrap();
+        std::fs::write(dir.join("wip.txt"), "w1\nw2\n").unwrap();
+
+        // Expected vs main: base.txt (+1 -1), f1.txt (+2 -0), wip.txt (+2 -0) => 3 files, +5 -1
+        assert_eq!(
+            compute_parent_diff_stats(&repo),
+            Some(ParentDiffStats {
+                base_branch: "main".into(),
+                files_changed: 3,
+                stats: DiffStats {
+                    insertions: 5,
+                    deletions: 1,
+                },
+            })
+        );
+
+        // Create stacked branch "feat-2" from feat-1 (after committing wip.txt on feat-1 first)
+        commit_all(&repo, "feat-1 wip");
+        let feat1_tip = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.branch("feat-2", &feat1_tip, false).unwrap();
+        repo.set_head("refs/heads/feat-2").unwrap();
+        std::fs::write(dir.join("f2.txt"), "z1\nz2\nz3\n").unwrap();
+        commit_all(&repo, "feat-2 commit");
+        let _ = feat1_c1;
+
+        assert_eq!(
+            compute_parent_diff_stats(&repo),
+            Some(ParentDiffStats {
+                base_branch: "feat-1".into(),
+                files_changed: 1,
+                stats: DiffStats {
+                    insertions: 3,
+                    deletions: 0,
+                },
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_diff_line_renders_old_and_new_line_numbers() {
+        let theme = Theme::default();
+
+        assert_eq!(
+            format_diff_line('F', None, None, "diff --git a/f b/f", &theme),
+            None
+        );
+
+        let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", &theme).unwrap();
+        assert_eq!(ctx.spans.len(), 2);
+        assert_eq!(ctx.spans[0].content.as_ref(), "  10   12 │ ");
+        assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(ctx.spans[1].content.as_ref(), " unchanged");
+        assert_eq!(ctx.spans[1].style.fg, Some(Color::Reset));
+
+        let add = format_diff_line('+', None, Some(13), "added", &theme).unwrap();
+        assert_eq!(add.spans[0].content.as_ref(), "       13 │ ");
+        assert_eq!(add.spans[1].content.as_ref(), "+added");
+        assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color));
+
+        let del = format_diff_line('-', Some(11), None, "removed", &theme).unwrap();
+        assert_eq!(del.spans[0].content.as_ref(), "  11      │ ");
+        assert_eq!(del.spans[1].content.as_ref(), "-removed");
+        assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
+
+        let hdr =
+            format_diff_line('H', None, None, "@@ -10,3 +12,3 @@ struct App {", &theme).unwrap();
+        assert_eq!(hdr.spans.len(), 1);
+        assert_eq!(hdr.spans[0].content.as_ref(), "───────── │ struct App {");
+        assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
+
+        let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", &theme).unwrap();
+        assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
+    }
+
+    #[test]
+    fn diff_scroll_clamps_to_last_visible_line() {
+        assert_eq!(max_diff_scroll(0, 10), 0);
+        assert_eq!(max_diff_scroll(8, 10), 0);
+        assert_eq!(max_diff_scroll(10, 10), 0);
+        assert_eq!(max_diff_scroll(25, 10), 15);
+
+        let mut app = test_app();
+        app.diff_lines = (0..20)
+            .map(|i| ratatui::text::Line::from(format!("line {i}")))
+            .collect();
+        app.diff_viewport_height = 8;
+
+        app.scroll_diff_down(5);
+        assert_eq!(app.diff_scroll, 5);
+
+        app.scroll_diff_down(50);
+        assert_eq!(app.diff_scroll, 12);
     }
 }
