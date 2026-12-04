@@ -13,7 +13,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph,
+        Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
     },
 };
 use std::{
@@ -1772,6 +1773,7 @@ struct App {
     files_diff_stats: DiffStats,
     parent_diff_stats: Option<ParentDiffStats>,
     selected_file: usize,
+    files_list_state: ListState,
     diff_lines: Vec<Line<'static>>,
     history: Vec<String>,
     focus: Focus,
@@ -1789,6 +1791,8 @@ struct App {
     editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
     diff_viewport_height: u16,
+    history_scroll: u16,
+    history_viewport_height: u16,
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
@@ -1825,6 +1829,7 @@ impl App {
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
             selected_file: 0,
+            files_list_state: ratatui::widgets::ListState::default(),
             diff_lines: Vec::new(),
             history: Vec::new(),
             focus: Focus::Files,
@@ -1842,6 +1847,8 @@ impl App {
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
             diff_viewport_height: 0,
+            history_scroll: 0,
+            history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -2521,9 +2528,15 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
     });
     if lines.is_empty() {
         if let Some(path) = selected_path {
-            lines.push(Line::from(format!("No diff for {path}")));
+            lines.push(Line::from(Span::styled(
+                format!("No diff for {path}"),
+                Style::default().fg(settings.theme.muted_color),
+            )));
         } else {
-            lines.push(Line::from("Clean working tree"));
+            lines.push(Line::from(Span::styled(
+                "Clean working tree",
+                Style::default().fg(settings.theme.muted_color),
+            )));
         }
     }
     lines
@@ -2546,6 +2559,38 @@ fn get_git_history() -> Vec<String> {
             Some(format!("{hash} {msg}"))
         })
         .collect()
+}
+
+fn should_show_scrollbar(content_len: usize, area: Rect) -> bool {
+    content_len > area.height as usize && area.height > 0 && area.width > 1
+}
+
+fn render_vertical_scrollbar(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    content_len: usize,
+    offset: usize,
+    focused: bool,
+    theme: &Theme,
+) {
+    if !should_show_scrollbar(content_len, area) {
+        return;
+    }
+    let max_offset = content_len.saturating_sub(area.height as usize);
+    let thumb_color = if focused {
+        theme.accent_color
+    } else {
+        theme.muted_color
+    };
+    let mut sb_state = ScrollbarState::new(max_offset + 1)
+        .position(offset.min(max_offset))
+        .viewport_content_length(area.height as usize);
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_style(Style::default().fg(theme.divider_color))
+        .thumb_style(Style::default().fg(thumb_color));
+    f.render_stateful_widget(scrollbar, area, &mut sb_state);
 }
 
 fn split_panel_with_header(
@@ -3307,7 +3352,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Modified files panel
             let (files_header_row, files_parent_row, files_local_row, files_body) =
                 files_panel_rows(left_rows[0], app.parent_diff_stats.is_some());
-            files_list_area = files_body;
 
             let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
             let open_w = open_label.chars().count() as u16;
@@ -3394,11 +3438,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Style::default().add_modifier(Modifier::BOLD)
                 })
                 .highlight_symbol("› ");
-            let mut list_state = ListState::default();
-            if !app.files.is_empty() {
-                list_state.select(Some(app.selected_file));
+            let files_needs_scroll = should_show_scrollbar(app.files.len(), files_body);
+            let files_render_area = if files_needs_scroll {
+                Rect {
+                    width: files_body.width - 1,
+                    ..files_body
+                }
+            } else {
+                files_body
+            };
+            files_list_area = files_render_area;
+            if app.files.is_empty() {
+                app.files_list_state.select(None);
+                *app.files_list_state.offset_mut() = 0;
+            } else {
+                app.files_list_state.select(Some(app.selected_file));
             }
-            f.render_stateful_widget(files_widget, files_body, &mut list_state);
+            f.render_stateful_widget(files_widget, files_render_area, &mut app.files_list_state);
+            render_vertical_scrollbar(
+                f,
+                files_body,
+                app.files.len(),
+                app.files_list_state.offset(),
+                app.focus == Focus::Files,
+                &app.settings.theme,
+            );
 
             // History panel
             let history_body = split_panel_with_header(
@@ -3409,18 +3473,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.focus == Focus::History,
                 &app.settings.theme,
             );
-            let history_items: Vec<ListItem> = app
+            app.history_viewport_height = history_body.height;
+            app.history_scroll = app
+                .history_scroll
+                .min(max_vertical_scroll(app.history.len(), history_body.height));
+            let history_needs_scroll = should_show_scrollbar(app.history.len(), history_body);
+            let history_render_area = if history_needs_scroll {
+                Rect {
+                    width: history_body.width - 1,
+                    ..history_body
+                }
+            } else {
+                history_body
+            };
+            let history_lines: Vec<Line> = app
                 .history
                 .iter()
                 .map(|h| {
-                    ListItem::new(Span::styled(
+                    Line::from(Span::styled(
                         h.as_str(),
                         Style::default().fg(app.settings.theme.status_color),
                     ))
                 })
                 .collect();
-            let history_widget = List::new(history_items);
-            f.render_widget(history_widget, history_body);
+            let history_widget =
+                Paragraph::new(history_lines).scroll((app.history_scroll, 0));
+            f.render_widget(history_widget, history_render_area);
+            render_vertical_scrollbar(
+                f,
+                history_body,
+                app.history.len(),
+                app.history_scroll as usize,
+                app.focus == Focus::History,
+                &app.settings.theme,
+            );
 
             // Git Diff panel
             let diff_body = split_panel_with_header(
@@ -3435,8 +3521,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.diff_scroll = app
                 .diff_scroll
                 .min(max_vertical_scroll(app.diff_lines.len(), diff_body.height));
+            let diff_needs_scroll = should_show_scrollbar(app.diff_lines.len(), diff_body);
+            let diff_render_area = if diff_needs_scroll {
+                Rect {
+                    width: diff_body.width - 1,
+                    ..diff_body
+                }
+            } else {
+                diff_body
+            };
             let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
-            f.render_widget(diff_widget, diff_body);
+            f.render_widget(diff_widget, diff_render_area);
+            render_vertical_scrollbar(
+                f,
+                diff_body,
+                app.diff_lines.len(),
+                app.diff_scroll as usize,
+                app.focus == Focus::Diff,
+                &app.settings.theme,
+            );
 
             // 2. Integrated terminal (single top divider + header)
             let term_block = Block::default()
@@ -3731,7 +3834,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .constraints([Constraint::Length(gutter_w), Constraint::Min(0)])
                     .split(body_area);
                 let gutter_area = cols[0];
-                editor_inner_area = cols[1];
+                let editor_scroll_area = cols[1];
+                let editor_needs_scroll = should_show_scrollbar(total_lines, editor_scroll_area);
+                editor_inner_area = if editor_needs_scroll {
+                    Rect {
+                        width: editor_scroll_area.width - 1,
+                        ..editor_scroll_area
+                    }
+                } else {
+                    editor_scroll_area
+                };
 
                 app.editor_scroll.0 = app
                     .editor_scroll
@@ -3770,6 +3882,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .collect();
                 let editor = Paragraph::new(editor_lines).scroll(app.editor_scroll);
                 f.render_widget(editor, editor_inner_area);
+                render_vertical_scrollbar(
+                    f,
+                    editor_scroll_area,
+                    total_lines,
+                    app.editor_scroll.0 as usize,
+                    true,
+                    &app.settings.theme,
+                );
 
                 let cursor_visible = app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530;
                 if let Some(p_area) = prompt_area {
@@ -3976,7 +4096,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if files_area.contains(pos) {
                                     app.focus = Focus::Files;
                                     if files_list_area.contains(pos) {
-                                        let idx = (mouse.row - files_list_area.y) as usize;
+                                        let idx = app.files_list_state.offset()
+                                            + (mouse.row - files_list_area.y) as usize;
                                         if idx < app.files.len() {
                                             app.select_file(idx);
                                         }
@@ -4005,6 +4126,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::ScrollUp => {
                                 if diff_area.contains(pos) {
                                     app.diff_scroll = app.diff_scroll.saturating_sub(3);
+                                } else if history_area.contains(pos) {
+                                    app.history_scroll = app.history_scroll.saturating_sub(1);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
                                     app.select_file(app.selected_file.saturating_sub(1));
                                 }
@@ -4012,6 +4135,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::ScrollDown => {
                                 if diff_area.contains(pos) {
                                     app.scroll_diff_down(3);
+                                } else if history_area.contains(pos) {
+                                    let max = max_vertical_scroll(
+                                        app.history.len(),
+                                        app.history_viewport_height,
+                                    );
+                                    app.history_scroll = (app.history_scroll + 1).min(max);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
                                     app.select_file(app.selected_file + 1);
                                 }
@@ -4446,11 +4575,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                        Focus::History => {
-                            if key.code == KeyCode::Char('r') {
-                                app.refresh_git();
+                        Focus::History => match key.code {
+                            KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                app.history_scroll = app.history_scroll.saturating_sub(1);
                             }
-                        }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                let max = max_vertical_scroll(
+                                    app.history.len(),
+                                    app.history_viewport_height,
+                                );
+                                app.history_scroll = (app.history_scroll + 1).min(max);
+                            }
+                            _ => {}
+                        },
                     }
                 }
                 _ => {}
@@ -4473,7 +4611,8 @@ mod tests {
         highlight_editor_line, is_relevant_git_event,
         is_relevant_path, line_col_from_offset, max_vertical_scroll, next_char_boundary,
         normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
-        resolve_repo_root, spawn_open_folder, build_new_instance_spec, AgentLauncher, AgentPanelPosition, App, DiffStats,
+        render_vertical_scrollbar, resolve_repo_root, should_show_scrollbar, spawn_open_folder,
+        build_new_instance_spec, AgentLauncher, AgentPanelPosition, App, DiffStats,
         EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
         Settings, ShortcutsConfig, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
@@ -4491,6 +4630,7 @@ mod tests {
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
             selected_file: 0,
+            files_list_state: ratatui::widgets::ListState::default(),
             diff_lines: Vec::new(),
             history: Vec::new(),
             focus: Focus::Files,
@@ -4508,6 +4648,8 @@ mod tests {
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
             diff_viewport_height: 0,
+            history_scroll: 0,
+            history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -5184,6 +5326,40 @@ mod tests {
         let matches = filtered_palette_items("new instance");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].label, "App: New Instance");
+    }
+
+    #[test]
+    fn vertical_scrollbar_renders_only_when_content_overflows() {
+        assert!(!should_show_scrollbar(0, Rect::new(0, 0, 10, 5)));
+        assert!(!should_show_scrollbar(5, Rect::new(0, 0, 10, 5)));
+        assert!(should_show_scrollbar(6, Rect::new(0, 0, 10, 5)));
+        assert!(!should_show_scrollbar(10, Rect::new(0, 0, 1, 5)));
+        assert!(!should_show_scrollbar(10, Rect::new(0, 0, 10, 0)));
+
+        let theme = Theme::default();
+        let backend = ratatui::backend::TestBackend::new(10, 5);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+
+        // Fits in viewport: rightmost column stays blank
+        terminal
+            .draw(|f| {
+                render_vertical_scrollbar(f, Rect::new(0, 0, 10, 5), 5, 0, true, &theme);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        for y in 0..5 {
+            assert_eq!(buf[(9, y)].symbol(), " ");
+        }
+
+        // Overflows viewport: rightmost column renders scrollbar track/thumb
+        terminal
+            .draw(|f| {
+                render_vertical_scrollbar(f, Rect::new(0, 0, 10, 5), 10, 0, true, &theme);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let col9: Vec<&str> = (0..5).map(|y| buf[(9, y)].symbol()).collect();
+        assert!(col9.iter().any(|s| *s != " "));
     }
 
     #[test]
