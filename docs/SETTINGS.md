@@ -11,6 +11,7 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
 ```json
 {
   "theme": "themes/default.json",
+  "keybindings": "keybindings.json",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
   "files_height_percent": 45,
@@ -42,3 +43,4 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
 - **Agent panel**: `agent_panel_open` (`true`/`false`), `agent_panel_position` (`"right"` or `"left"`, also switchable via `Agent: Toggle Position` in the Command Palette), and `agent_launchers` (array of `{ "name": "...", "command": "..." }` entries executed in your shell).
 - **Open folder command**: `open_folder_command` (`null` by default) opens the repository root using the OS file manager (`open` on macOS, `explorer` on Windows, `xdg-open` on Linux). Set it to any custom shell command (e.g. `"code ."`, `"cursor ."`, or `"open -a \"Visual Studio Code\" {path}"`) to open the repository root in another app; it runs with the repository root as the working directory and optionally expands `{path}`.
 - **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
+- **Keybindings**: set `"keybindings"` to a keybindings JSON file path (default `"keybindings.json"`, resolved relative to `settings.json`, `~/...`, or absolute) — see [Keyboard Shortcuts & `keybindings.json`](SHORTCUTS.md) for all actions, `Mod`, and per-OS overrides.

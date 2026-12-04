@@ -1,7 +1,7 @@
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseButton, MouseEventKind,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
 };
@@ -179,6 +179,60 @@ fn build_open_folder_spec(custom_command: Option<&str>, root: &Path) -> FolderOp
     }
 }
 
+fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
+    let cwd = normalize_path(root);
+    #[cfg(target_os = "macos")]
+    {
+        FolderOpenSpec {
+            program: "open".to_string(),
+            args: vec![
+                "-na".to_string(),
+                "Terminal".to_string(),
+                "--env".to_string(),
+                format!("MICRO_IDE_CWD={}", cwd.to_string_lossy()),
+                exe.to_string_lossy().to_string(),
+            ],
+            cwd,
+        }
+    }
+    #[cfg(windows)]
+    {
+        FolderOpenSpec {
+            program: "cmd.exe".to_string(),
+            args: vec![
+                "/C".to_string(),
+                "start".to_string(),
+                String::new(),
+                "/D".to_string(),
+                cwd.to_string_lossy().to_string(),
+                exe.to_string_lossy().to_string(),
+            ],
+            cwd,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let quoted_exe = shell_quote_path(exe);
+        let quoted_cwd = shell_quote_path(&cwd);
+        let script = format!(
+            "if command -v x-terminal-emulator >/dev/null 2>&1; then exec x-terminal-emulator -e {quoted_exe}; \
+             elif command -v gnome-terminal >/dev/null 2>&1; then exec gnome-terminal -- {quoted_exe}; \
+             elif command -v konsole >/dev/null 2>&1; then exec konsole -e {quoted_exe}; \
+             elif command -v xfce4-terminal >/dev/null 2>&1; then exec xfce4-terminal -e {quoted_exe}; \
+             elif command -v alacritty >/dev/null 2>&1; then exec alacritty -e {quoted_exe}; \
+             elif command -v kitty >/dev/null 2>&1; then exec kitty {quoted_exe}; \
+             elif command -v wezterm >/dev/null 2>&1; then exec wezterm start --cwd {quoted_cwd} -- {quoted_exe}; \
+             elif command -v xterm >/dev/null 2>&1; then exec xterm -e {quoted_exe}; \
+             else exit 1; fi"
+        );
+        FolderOpenSpec {
+            program: default_shell(),
+            args: vec!["-lc".to_string(), script],
+            cwd,
+        }
+    }
+}
+
 fn spawn_open_folder(spec: &FolderOpenSpec) -> Result<(), String> {
     let mut child = Command::new(&spec.program)
         .args(&spec.args)
@@ -209,6 +263,10 @@ enum PaletteAction {
     GitPush,
     GitPull,
     GitRefresh,
+    RevertSelectedFile,
+    RevertAllChanges,
+    CopyCommitHash,
+    OpenCommitInBrowser,
     EditSelected,
     OpenFolder,
     FocusFiles,
@@ -222,6 +280,7 @@ enum PaletteAction {
     ToggleMouse,
     EditSettings,
     ReloadSettings,
+    NewInstance,
     Quit,
 }
 
@@ -231,8 +290,6 @@ struct PaletteItem {
     action: PaletteAction,
 }
 
-const MOD_KEY: &str = "Ctrl";
-const PANEL_SHORTCUT: &str = "Ctrl+J/K, F5/F6";
 #[cfg(target_os = "macos")]
 const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in Finder";
 #[cfg(windows)]
@@ -243,17 +300,17 @@ const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in File Manager";
 const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
         label: "Git: Commit All",
-        shortcut: "F2",
+        shortcut: "",
         action: PaletteAction::CommitAll,
     },
     PaletteItem {
         label: "Git: Push",
-        shortcut: "F3",
+        shortcut: "",
         action: PaletteAction::GitPush,
     },
     PaletteItem {
         label: "Git: Pull",
-        shortcut: "F4",
+        shortcut: "",
         action: PaletteAction::GitPull,
     },
     PaletteItem {
@@ -262,43 +319,63 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::GitRefresh,
     },
     PaletteItem {
+        label: "Git: Revert Selected File",
+        shortcut: "r",
+        action: PaletteAction::RevertSelectedFile,
+    },
+    PaletteItem {
+        label: "Git: Revert All Changes",
+        shortcut: "Shift+R",
+        action: PaletteAction::RevertAllChanges,
+    },
+    PaletteItem {
+        label: "Git: Copy Commit Hash",
+        shortcut: "c",
+        action: PaletteAction::CopyCommitHash,
+    },
+    PaletteItem {
+        label: "Git: Open Commit in Browser",
+        shortcut: "o",
+        action: PaletteAction::OpenCommitInBrowser,
+    },
+    PaletteItem {
         label: "File: Edit Selected",
         shortcut: "Enter",
         action: PaletteAction::EditSelected,
     },
     PaletteItem {
         label: OPEN_FOLDER_PALETTE_LABEL,
-        shortcut: "o, F9",
+        shortcut: "",
         action: PaletteAction::OpenFolder,
     },
     PaletteItem {
         label: "View: Focus Files",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusFiles,
     },
     PaletteItem {
         label: "View: Focus History",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusHistory,
     },
     PaletteItem {
         label: "View: Focus Diff",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusDiff,
     },
     PaletteItem {
         label: "View: Focus Terminal",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusTerm,
     },
     PaletteItem {
         label: "View: Focus Agent Panel",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusAgent,
     },
     PaletteItem {
         label: "Agent: Toggle Side Panel",
-        shortcut: "F8",
+        shortcut: "",
         action: PaletteAction::ToggleAgentPanel,
     },
     PaletteItem {
@@ -313,7 +390,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "View: Toggle Mouse Capture",
-        shortcut: "F7",
+        shortcut: "",
         action: PaletteAction::ToggleMouse,
     },
     PaletteItem {
@@ -327,8 +404,13 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::ReloadSettings,
     },
     PaletteItem {
+        label: "App: New Instance",
+        shortcut: "",
+        action: PaletteAction::NewInstance,
+    },
+    PaletteItem {
         label: "App: Quit",
-        shortcut: "Ctrl+Q",
+        shortcut: "",
         action: PaletteAction::Quit,
     },
 ];
@@ -342,6 +424,49 @@ fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
         .iter()
         .filter(|item| item.label.to_lowercase().contains(&q))
         .collect()
+}
+
+fn format_palette_item_line(
+    label: &str,
+    shortcut: &str,
+    width: usize,
+    muted_color: Color,
+) -> Line<'static> {
+    if shortcut.is_empty() {
+        return Line::from(Span::raw(label.to_string()));
+    }
+    let shortcut_text = format!("[{shortcut}]");
+    let label_len = label.chars().count();
+    let shortcut_len = shortcut_text.chars().count();
+    let gap = width.saturating_sub(label_len + shortcut_len).max(1);
+    Line::from(vec![
+        Span::raw(format!("{label}{}", " ".repeat(gap))),
+        Span::styled(shortcut_text, Style::default().fg(muted_color)),
+    ])
+}
+
+fn format_status_shortcuts_line(shortcuts: &ShortcutsConfig, theme: &Theme) -> Line<'static> {
+    let items = shortcuts.status_bar_items();
+    let mut spans = Vec::with_capacity(items.len() * 3);
+    for (idx, (key, label)) in items.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(
+                "  ·  ",
+                Style::default().fg(theme.muted_color),
+            ));
+        }
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::default().fg(theme.status_color),
+        ));
+        let suffix = if idx + 1 == items.len() {
+            format!(" {label} ")
+        } else {
+            format!(" {label}")
+        };
+        spans.push(Span::styled(suffix, Style::default().fg(theme.muted_color)));
+    }
+    Line::from(spans)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -451,10 +576,445 @@ impl Theme {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct KeyChord {
+    modifiers: KeyModifiers,
+    allow_super_as_mod: bool,
+    code: KeyCode,
+    display: String,
+}
+
+impl KeyChord {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Empty shortcut chord".to_string());
+        }
+
+        // Handle trailing '+' like "Ctrl++" as well as standard "Ctrl+P".
+        let mut parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+        let key_part = if trimmed.ends_with("++") {
+            parts.pop();
+            parts.pop();
+            "+"
+        } else {
+            parts.pop().unwrap_or("")
+        };
+
+        if key_part.is_empty() {
+            return Err(format!("Missing key in shortcut '{raw}'"));
+        }
+
+        let mut modifiers = KeyModifiers::NONE;
+        let mut allow_super_as_mod = false;
+
+        for m in parts {
+            if m.is_empty() {
+                return Err(format!("Empty modifier in shortcut '{raw}'"));
+            }
+            match m.to_ascii_lowercase().as_str() {
+                "mod" | "cmdorctrl" | "primary" => {
+                    modifiers |= KeyModifiers::CONTROL;
+                    allow_super_as_mod = true;
+                }
+                "ctrl" | "control" => {
+                    modifiers |= KeyModifiers::CONTROL;
+                }
+                "alt" | "opt" | "option" | "meta" => {
+                    modifiers |= KeyModifiers::ALT;
+                }
+                "shift" => {
+                    modifiers |= KeyModifiers::SHIFT;
+                }
+                "super" | "cmd" | "command" | "win" => {
+                    modifiers |= KeyModifiers::SUPER;
+                }
+                _ => return Err(format!("Unknown modifier '{m}' in shortcut '{raw}'")),
+            }
+        }
+
+        let (code, key_label) = parse_shortcut_key(key_part, !modifiers.is_empty(), raw)?;
+
+        let mut labels = Vec::new();
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            labels.push("Ctrl");
+        }
+        if modifiers.contains(KeyModifiers::ALT) {
+            labels.push("Alt");
+        }
+        if modifiers.contains(KeyModifiers::SHIFT) {
+            labels.push("Shift");
+        }
+        if modifiers.contains(KeyModifiers::SUPER) {
+            #[cfg(target_os = "macos")]
+            labels.push("Cmd");
+            #[cfg(not(target_os = "macos"))]
+            labels.push("Super");
+        }
+        labels.push(&key_label);
+
+        Ok(Self {
+            modifiers,
+            allow_super_as_mod,
+            code,
+            display: labels.join("+"),
+        })
+    }
+
+    fn matches(&self, key: &KeyEvent) -> bool {
+        let code_matches = match (self.code, key.code) {
+            (KeyCode::Char(expected), KeyCode::Char(actual)) => {
+                if self
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+                    || self.modifiers.contains(KeyModifiers::SHIFT)
+                    || self.allow_super_as_mod
+                {
+                    expected.eq_ignore_ascii_case(&actual)
+                } else {
+                    expected == actual
+                }
+            }
+            _ => self.code == key.code,
+        };
+        if !code_matches {
+            return false;
+        }
+
+        let actual = key.modifiers;
+        let ctrl_ok = if self.allow_super_as_mod {
+            actual.contains(KeyModifiers::CONTROL) || actual.contains(KeyModifiers::SUPER)
+        } else {
+            actual.contains(KeyModifiers::CONTROL) == self.modifiers.contains(KeyModifiers::CONTROL)
+        };
+        if !ctrl_ok {
+            return false;
+        }
+
+        let super_ok = if self.allow_super_as_mod && !self.modifiers.contains(KeyModifiers::SUPER) {
+            true
+        } else {
+            actual.contains(KeyModifiers::SUPER) == self.modifiers.contains(KeyModifiers::SUPER)
+        };
+        if !super_ok {
+            return false;
+        }
+
+        if actual.contains(KeyModifiers::ALT) != self.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+
+        let allow_implicit_shift = self.modifiers.is_empty()
+            && matches!(self.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+        allow_implicit_shift
+            || actual.contains(KeyModifiers::SHIFT) == self.modifiers.contains(KeyModifiers::SHIFT)
+    }
+}
+
+fn parse_shortcut_key(
+    key_part: &str,
+    has_modifiers: bool,
+    raw: &str,
+) -> Result<(KeyCode, String), String> {
+    let lower = key_part.to_ascii_lowercase();
+    if let Some(num_str) = lower.strip_prefix('f') {
+        if let Ok(n) = num_str.parse::<u8>() {
+            if (1..=24).contains(&n) {
+                return Ok((KeyCode::F(n), format!("F{n}")));
+            }
+        }
+    }
+    match lower.as_str() {
+        "enter" | "return" => return Ok((KeyCode::Enter, "Enter".to_string())),
+        "esc" | "escape" => return Ok((KeyCode::Esc, "Esc".to_string())),
+        "tab" => return Ok((KeyCode::Tab, "Tab".to_string())),
+        "space" => return Ok((KeyCode::Char(' '), "Space".to_string())),
+        "backspace" => return Ok((KeyCode::Backspace, "Backspace".to_string())),
+        "delete" | "del" => return Ok((KeyCode::Delete, "Del".to_string())),
+        "insert" | "ins" => return Ok((KeyCode::Insert, "Ins".to_string())),
+        "home" => return Ok((KeyCode::Home, "Home".to_string())),
+        "end" => return Ok((KeyCode::End, "End".to_string())),
+        "pageup" | "pgup" => return Ok((KeyCode::PageUp, "PageUp".to_string())),
+        "pagedown" | "pgdn" => return Ok((KeyCode::PageDown, "PageDown".to_string())),
+        "up" => return Ok((KeyCode::Up, "Up".to_string())),
+        "down" => return Ok((KeyCode::Down, "Down".to_string())),
+        "left" => return Ok((KeyCode::Left, "Left".to_string())),
+        "right" => return Ok((KeyCode::Right, "Right".to_string())),
+        "plus" => return Ok((KeyCode::Char('+'), "+".to_string())),
+        _ => {}
+    }
+
+    let mut chars = key_part.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if has_modifiers {
+            return Ok((
+                KeyCode::Char(ch.to_ascii_lowercase()),
+                ch.to_ascii_uppercase().to_string(),
+            ));
+        }
+        return Ok((KeyCode::Char(ch), ch.to_string()));
+    }
+
+    Err(format!("Unknown key '{key_part}' in shortcut '{raw}'"))
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ShortcutBinding {
+    chords: Vec<KeyChord>,
+    display: String,
+}
+
+impl ShortcutBinding {
+    fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("unbound")
+        {
+            return Ok(Self {
+                chords: Vec::new(),
+                display: String::new(),
+            });
+        }
+        let mut chords = Vec::new();
+        for part in trimmed.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            chords.push(KeyChord::parse(part)?);
+        }
+        if chords.is_empty() {
+            return Ok(Self {
+                chords,
+                display: String::new(),
+            });
+        }
+        let display = chords
+            .iter()
+            .map(|c| c.display.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(Self { chords, display })
+    }
+
+    fn matches(&self, key: &KeyEvent) -> bool {
+        self.chords.iter().any(|c| c.matches(key))
+    }
+
+    fn primary_display(&self) -> &str {
+        self.chords
+            .first()
+            .map(|c| c.display.as_str())
+            .unwrap_or("")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ShortcutsConfig {
+    palette: ShortcutBinding,
+    commit: ShortcutBinding,
+    push: ShortcutBinding,
+    pull: ShortcutBinding,
+    focus_prev: ShortcutBinding,
+    focus_next: ShortcutBinding,
+    toggle_mouse: ShortcutBinding,
+    toggle_agent: ShortcutBinding,
+    open_folder: ShortcutBinding,
+    quit: ShortcutBinding,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            palette: ShortcutBinding::parse("Mod+P").expect("valid default"),
+            commit: ShortcutBinding::parse("F2").expect("valid default"),
+            push: ShortcutBinding::parse("F3").expect("valid default"),
+            pull: ShortcutBinding::parse("F4").expect("valid default"),
+            focus_prev: ShortcutBinding::parse("Mod+J, F5").expect("valid default"),
+            focus_next: ShortcutBinding::parse("Mod+K, F6").expect("valid default"),
+            toggle_mouse: ShortcutBinding::parse("F7").expect("valid default"),
+            toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
+            open_folder: ShortcutBinding::parse("F9").expect("valid default"),
+            quit: ShortcutBinding::parse("Mod+Q").expect("valid default"),
+        }
+    }
+}
+
+impl ShortcutsConfig {
+    fn default_json() -> &'static str {
+        r#"{
+  "palette": "Mod+P",
+  "commit": "F2",
+  "push": "F3",
+  "pull": "F4",
+  "focus_prev": "Mod+J, F5",
+  "focus_next": "Mod+K, F6",
+  "toggle_mouse": "F7",
+  "toggle_agent": "F8",
+  "open_folder": "F9",
+  "quit": "Mod+Q"
+}
+"#
+    }
+
+    fn current_platform_key() -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "mac"
+        }
+        #[cfg(windows)]
+        {
+            "windows"
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            "linux"
+        }
+    }
+
+    fn apply_field(&mut self, key: &str, val: &str) -> Result<(), String> {
+        let spec = parse_json_string(val)?;
+        let binding = ShortcutBinding::parse(&spec)?;
+        match key {
+            "palette" => self.palette = binding,
+            "commit" => self.commit = binding,
+            "push" => self.push = binding,
+            "pull" => self.pull = binding,
+            "focus_prev" => self.focus_prev = binding,
+            "focus_next" => self.focus_next = binding,
+            "toggle_mouse" => self.toggle_mouse = binding,
+            "toggle_agent" => self.toggle_agent = binding,
+            "open_folder" => self.open_folder = binding,
+            "quit" => self.quit = binding,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn from_json_val(val: &str) -> Result<Self, String> {
+        Self::from_json_val_for_platform(val, Self::current_platform_key())
+    }
+
+    fn from_json_val_for_platform(val: &str, platform: &str) -> Result<Self, String> {
+        let trimmed = val.trim();
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or_else(|| "Expected JSON object for shortcuts".to_string())?;
+
+        let mut cfg = Self::default();
+        let mut platform_overrides: Option<&str> = None;
+
+        for entry in split_json_top_level(inner, ',')? {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = split_json_key_value(entry)?;
+            let key = unquote_json(k_raw.trim())?;
+            let v = v_raw.trim();
+
+            match key {
+                "mac" | "linux" | "windows" => {
+                    // Validate all platform override blocks even when not active on this OS.
+                    let obj_inner = v
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .ok_or_else(|| format!("Expected JSON object for shortcuts.{key}"))?;
+                    let mut scratch = Self::default();
+                    for sub in split_json_top_level(obj_inner, ',')? {
+                        let sub = sub.trim();
+                        if sub.is_empty() {
+                            continue;
+                        }
+                        let (sk_raw, sv_raw) = split_json_key_value(sub)?;
+                        let sk = unquote_json(sk_raw.trim())?;
+                        scratch.apply_field(sk, sv_raw.trim())?;
+                    }
+                    if key == platform {
+                        platform_overrides = Some(obj_inner);
+                    }
+                }
+                _ => cfg.apply_field(key, v)?,
+            }
+        }
+
+        if let Some(obj_inner) = platform_overrides {
+            for sub in split_json_top_level(obj_inner, ',')? {
+                let sub = sub.trim();
+                if sub.is_empty() {
+                    continue;
+                }
+                let (sk_raw, sv_raw) = split_json_key_value(sub)?;
+                let sk = unquote_json(sk_raw.trim())?;
+                cfg.apply_field(sk, sv_raw.trim())?;
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    fn palette_shortcut(&self, action: PaletteAction, fallback: &str) -> String {
+        match action {
+            PaletteAction::CommitAll => self.commit.display.clone(),
+            PaletteAction::GitPush => self.push.display.clone(),
+            PaletteAction::GitPull => self.pull.display.clone(),
+            PaletteAction::OpenFolder => {
+                if self.open_folder.display.is_empty() {
+                    "o".to_string()
+                } else {
+                    format!("o, {}", self.open_folder.display)
+                }
+            }
+            PaletteAction::FocusFiles
+            | PaletteAction::FocusHistory
+            | PaletteAction::FocusDiff
+            | PaletteAction::FocusTerm
+            | PaletteAction::FocusAgent => {
+                let parts: Vec<&str> = [
+                    self.focus_prev.display.as_str(),
+                    self.focus_next.display.as_str(),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+                parts.join(", ")
+            }
+            PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
+            PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
+            PaletteAction::Quit => self.quit.display.clone(),
+            _ => fallback.to_string(),
+        }
+    }
+
+    fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
+        [
+            (&self.palette, "Palette"),
+            (&self.commit, "Commit"),
+            (&self.push, "Push"),
+            (&self.toggle_mouse, "Mouse"),
+            (&self.toggle_agent, "Agent"),
+            (&self.quit, "Quit"),
+        ]
+        .into_iter()
+        .filter_map(|(binding, label)| {
+            let key = binding.primary_display();
+            if key.is_empty() {
+                None
+            } else {
+                Some((key, label))
+            }
+        })
+        .collect()
+    }
+}
+
 #[derive(Clone)]
 struct Settings {
     theme_path: Option<String>,
     theme: Theme,
+    keybindings_path: Option<String>,
     top_height_percent: u16,
     sidebar_width_percent: u16,
     files_height_percent: u16,
@@ -472,6 +1032,7 @@ struct Settings {
     open_folder_command: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
+    shortcuts: ShortcutsConfig,
 }
 
 impl Default for Settings {
@@ -479,6 +1040,7 @@ impl Default for Settings {
         Self {
             theme_path: None,
             theme: Theme::default(),
+            keybindings_path: None,
             top_height_percent: 65,
             sidebar_width_percent: 32,
             files_height_percent: 45,
@@ -509,6 +1071,7 @@ impl Default for Settings {
             open_folder_command: None,
             tab_size: 2,
             insert_spaces: true,
+            shortcuts: ShortcutsConfig::default(),
         }
     }
 }
@@ -517,6 +1080,7 @@ impl Settings {
     fn default_json() -> &'static str {
         r#"{
   "theme": "themes/default.json",
+  "keybindings": "keybindings.json",
   "top_height_percent": 65,
   "sidebar_width_percent": 32,
   "files_height_percent": 45,
@@ -561,16 +1125,10 @@ impl Settings {
 
             match key {
                 "theme" => {
-                    if val == "null" {
-                        s.theme_path = None;
-                    } else {
-                        let raw_path = unquote_json(val)?.trim().to_string();
-                        s.theme_path = if raw_path.is_empty() {
-                            None
-                        } else {
-                            Some(raw_path)
-                        };
-                    }
+                    s.theme_path = parse_optional_path(val)?;
+                }
+                "keybindings" => {
+                    s.keybindings_path = parse_optional_path(val)?;
                 }
                 "top_height_percent" => {
                     s.top_height_percent = parse_percent(val, "top_height_percent")?;
@@ -667,9 +1225,9 @@ impl Settings {
     fn load_from_file(settings_path: &Path) -> Result<(Self, Option<String>), String> {
         let raw = fs::read_to_string(settings_path).map_err(|e| e.to_string())?;
         let mut s = Self::from_json_str(&raw)?;
-        let mut theme_warning = None;
+        let mut warnings = Vec::new();
         if let Some(ref theme_spec) = s.theme_path {
-            let resolved = resolve_theme_path(settings_path, theme_spec);
+            let resolved = resolve_config_path(settings_path, theme_spec);
             match fs::read_to_string(&resolved)
                 .map_err(|e| e.to_string())
                 .and_then(|theme_raw| Theme::from_json_str(&theme_raw))
@@ -677,18 +1235,51 @@ impl Settings {
                 Ok(theme) => s.theme = theme,
                 Err(e) => {
                     s.theme = Theme::default();
-                    theme_warning = Some(format!(
+                    warnings.push(format!(
                         "Theme error ({}): {e} (using defaults)",
                         resolved.display()
                     ));
                 }
             }
         }
-        Ok((s, theme_warning))
+        if let Some(ref kb_spec) = s.keybindings_path {
+            let resolved = resolve_config_path(settings_path, kb_spec);
+            match fs::read_to_string(&resolved)
+                .map_err(|e| e.to_string())
+                .and_then(|kb_raw| ShortcutsConfig::from_json_val(&kb_raw))
+            {
+                Ok(shortcuts) => s.shortcuts = shortcuts,
+                Err(e) => {
+                    s.shortcuts = ShortcutsConfig::default();
+                    warnings.push(format!(
+                        "Keybindings error ({}): {e} (using defaults)",
+                        resolved.display()
+                    ));
+                }
+            }
+        }
+        let warning = if warnings.is_empty() {
+            None
+        } else {
+            Some(warnings.join("; "))
+        };
+        Ok((s, warning))
     }
 }
 
-fn resolve_theme_path(settings_path: &Path, spec: &str) -> PathBuf {
+fn parse_optional_path(val: &str) -> Result<Option<String>, String> {
+    if val == "null" {
+        return Ok(None);
+    }
+    let raw_path = unquote_json(val)?.trim().to_string();
+    Ok(if raw_path.is_empty() {
+        None
+    } else {
+        Some(raw_path)
+    })
+}
+
+fn resolve_config_path(settings_path: &Path, spec: &str) -> PathBuf {
     let expanded = if let Some(rest) = spec.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
             PathBuf::from(home).join(rest)
@@ -1020,6 +1611,10 @@ fn ensure_settings_file(path: &Path) {
             let _ = fs::create_dir_all(&themes_dir);
             let _ = fs::write(&default_theme_path, Theme::default_json());
         }
+        let default_keybindings_path = parent.join("keybindings.json");
+        if !default_keybindings_path.exists() {
+            let _ = fs::write(&default_keybindings_path, ShortcutsConfig::default_json());
+        }
     }
 }
 
@@ -1190,17 +1785,31 @@ enum EditorPrompt {
     ConfirmSave,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum RevertTarget {
+    File(String),
+    All,
+}
+
 struct App {
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
     parent_diff_stats: Option<ParentDiffStats>,
     selected_file: usize,
+    files_list_state: ListState,
     diff_lines: Vec<Line<'static>>,
-    history: Vec<String>,
+    history: Vec<HistoryEntry>,
+    selected_history: usize,
+    history_list_state: ListState,
+    history_limit: usize,
+    history_has_more: bool,
+    history_branch_only: bool,
+    history_branch_commit_count: usize,
     focus: Focus,
     status_msg: String,
     commit_popup: bool,
     commit_msg: String,
+    confirm_revert: Option<RevertTarget>,
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
@@ -1212,6 +1821,7 @@ struct App {
     editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
     diff_viewport_height: u16,
+    history_viewport_height: u16,
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
@@ -1233,10 +1843,7 @@ impl App {
         ensure_settings_file(&settings_path);
         let (settings, init_status) = match Settings::load_from_file(&settings_path) {
             Ok((s, Some(warn))) => (s, warn),
-            Ok((s, None)) => (
-                s,
-                format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse on/off"),
-            ),
+            Ok((s, None)) => (s, "Ready".to_string()),
             Err(e) => (
                 Settings::default(),
                 format!("Settings error (using defaults): {e}"),
@@ -1248,12 +1855,20 @@ impl App {
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
             selected_file: 0,
+            files_list_state: ratatui::widgets::ListState::default(),
             diff_lines: Vec::new(),
             history: Vec::new(),
+            selected_history: 0,
+            history_list_state: ratatui::widgets::ListState::default(),
+            history_limit: 25,
+            history_has_more: false,
+            history_branch_only: false,
+            history_branch_commit_count: 0,
             focus: Focus::Files,
             status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
+            confirm_revert: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -1265,6 +1880,7 @@ impl App {
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
             diff_viewport_height: 0,
+            history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -1467,10 +2083,17 @@ impl App {
             PaletteAction::GitPush => self.run_git_cmd(&["push"]),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::RevertSelectedFile => self.request_revert_selected(),
+            PaletteAction::RevertAllChanges => self.request_revert_all(),
+            PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
+            PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
-            PaletteAction::FocusHistory => self.focus = Focus::History,
+            PaletteAction::FocusHistory => {
+                self.focus = Focus::History;
+                self.update_history_status();
+            }
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
             PaletteAction::FocusTerm => self.focus = Focus::Term,
             PaletteAction::FocusAgent => {
@@ -1486,7 +2109,29 @@ impl App {
             PaletteAction::ToggleMouse => self.toggle_mouse(),
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
+            PaletteAction::NewInstance => self.launch_new_instance(),
             PaletteAction::Quit => self.should_quit = true,
+        }
+    }
+
+    fn launch_new_instance(&mut self) {
+        let exe = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(err) => {
+                self.status_msg = format!("Failed to locate micro-ide binary: {err}");
+                return;
+            }
+        };
+        let root = resolve_repo_root();
+        let spec = build_new_instance_spec(&exe, &root);
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg =
+                    format!("Launched new micro-ide instance in {}", spec.cwd.display());
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to launch new instance: {err}");
+            }
         }
     }
 
@@ -1507,6 +2152,38 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Failed to open folder: {err}");
+            }
+        }
+    }
+
+    fn request_revert_selected(&mut self) {
+        let Some(entry) = self.files.get(self.selected_file) else {
+            self.status_msg = "No modified file selected".into();
+            return;
+        };
+        self.confirm_revert = Some(RevertTarget::File(entry.path.clone()));
+    }
+
+    fn request_revert_all(&mut self) {
+        if self.files.is_empty() {
+            self.status_msg = "No changes to revert".into();
+            return;
+        }
+        self.confirm_revert = Some(RevertTarget::All);
+    }
+
+    fn execute_revert(&mut self, target: RevertTarget) {
+        let res = match &target {
+            RevertTarget::File(path) => revert_file(path).map(|()| format!("Reverted {path}")),
+            RevertTarget::All => revert_all().map(|()| "Reverted all changes".to_string()),
+        };
+        match res {
+            Ok(msg) => {
+                self.status_msg = msg;
+                self.refresh_git();
+            }
+            Err(err) => {
+                self.status_msg = format!("Revert error: {err}");
             }
         }
     }
@@ -1542,6 +2219,9 @@ impl App {
             Focus::Term => Focus::Diff,
             Focus::Agent => Focus::Term,
         };
+        if self.focus == Focus::History {
+            self.update_history_status();
+        }
     }
 
     fn focus_next(&mut self) {
@@ -1558,6 +2238,9 @@ impl App {
             }
             Focus::Agent => Focus::Files,
         };
+        if self.focus == Focus::History {
+            self.update_history_status();
+        }
     }
 
     fn refresh_git(&mut self) {
@@ -1579,8 +2262,104 @@ impl App {
         if self.selected_file >= self.files.len() {
             self.selected_file = self.files.len().saturating_sub(1);
         }
-        self.history = get_git_history();
+        self.load_history();
+        if self.focus == Focus::History {
+            self.update_history_status();
+        }
         self.update_diff_for_selected(reset_scroll);
+    }
+
+    fn load_history(&mut self) {
+        let (entries, has_more, branch_commit_count) =
+            get_git_history(self.history_limit, self.history_branch_only);
+        self.history = entries;
+        self.history_has_more = has_more;
+        self.history_branch_commit_count = branch_commit_count;
+        if self.selected_history >= self.history.len() {
+            self.selected_history = self.history.len().saturating_sub(1);
+        }
+    }
+
+    fn toggle_history_branch_only(&mut self) {
+        self.history_branch_only = !self.history_branch_only;
+        self.selected_history = 0;
+        self.load_history();
+        if self.history.is_empty() && self.history_branch_only {
+            self.status_msg = "No commits unique to this branch (press b for all)".into();
+        } else {
+            self.update_history_status();
+        }
+    }
+
+    fn select_history(&mut self, idx: usize) {
+        if self.history.is_empty() {
+            self.selected_history = 0;
+            return;
+        }
+        if idx >= self.history.len() && self.history_has_more {
+            self.history_limit += HISTORY_PAGE_SIZE;
+            self.load_history();
+        }
+        let clamped = idx.min(self.history.len() - 1);
+        self.selected_history = clamped;
+        if clamped + 1 >= self.history.len() && self.history_has_more {
+            self.history_limit += HISTORY_PAGE_SIZE;
+            self.load_history();
+        }
+        self.update_history_status();
+    }
+
+    fn update_history_status(&mut self) {
+        if let Some(entry) = self.history.get(self.selected_history) {
+            self.status_msg = format_history_status(entry);
+        }
+    }
+
+    fn copy_selected_history_hash(&mut self) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let short = &entry.hash[..entry.hash.len().min(7)];
+        match copy_to_clipboard(&entry.hash) {
+            Ok(()) => {
+                self.status_msg = format!("Copied {short} · {}", format_history_status(entry));
+            }
+            Err(err) => {
+                self.status_msg = format!("Copy failed: {err}");
+            }
+        }
+    }
+
+    fn open_repo_in_browser(&mut self) {
+        match get_repo_web_url().and_then(|url| open_url(&url).map(|()| url)) {
+            Ok(_) => {
+                self.status_msg = "Opened repository in browser".into();
+            }
+            Err(err) => {
+                self.status_msg = format!("Open failed: {err}");
+            }
+        }
+    }
+
+    fn open_selected_history_commit(&mut self) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        if entry.location == CommitLocation::LocalOnly {
+            self.status_msg = "Commit is local only (push first)".into();
+            return;
+        }
+        let short = &entry.hash[..entry.hash.len().min(7)];
+        match get_commit_web_url(&entry.hash).and_then(|url| open_url(&url).map(|()| url)) {
+            Ok(_) => {
+                self.status_msg = format!("Opened {short} in browser");
+            }
+            Err(err) => {
+                self.status_msg = format!("Open failed: {err}");
+            }
+        }
     }
 
     fn select_file(&mut self, idx: usize) {
@@ -1601,14 +2380,20 @@ impl App {
         if reset_scroll {
             self.diff_scroll = 0;
         } else {
-            let max_scroll = max_diff_scroll(self.diff_lines.len(), self.diff_viewport_height);
+            let max_scroll = max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
             self.diff_scroll = self.diff_scroll.min(max_scroll);
         }
     }
 
     fn scroll_diff_down(&mut self, lines: u16) {
-        let max_scroll = max_diff_scroll(self.diff_lines.len(), self.diff_viewport_height);
+        let max_scroll = max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
         self.diff_scroll = self.diff_scroll.saturating_add(lines).min(max_scroll);
+    }
+
+    fn scroll_editor_down(&mut self, lines: u16, viewport_height: u16) {
+        let line_count = self.editor_buf.split('\n').count();
+        let max_scroll = max_vertical_scroll(line_count, viewport_height);
+        self.editor_scroll.0 = self.editor_scroll.0.saturating_add(lines).min(max_scroll);
     }
 
     fn git_commit_all(&mut self) {
@@ -1680,6 +2465,92 @@ fn get_modified_files() -> Vec<FileEntry> {
             })
         })
         .collect()
+}
+
+fn remove_worktree_entry(workdir: &Path, rel_path: &str) -> Result<(), String> {
+    let full_path = workdir.join(rel_path.trim_end_matches('/'));
+    if full_path.is_dir() {
+        std::fs::remove_dir_all(&full_path).map_err(|e| e.to_string())
+    } else if full_path.exists() {
+        std::fs::remove_file(&full_path).map_err(|e| e.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+fn revert_file(path: &str) -> Result<(), String> {
+    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
+    revert_file_in_repo(&repo, path)
+}
+
+fn revert_file_in_repo(repo: &Repository, path: &str) -> Result<(), String> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "repository has no working directory".to_string())?;
+    let status = repo
+        .status_file(Path::new(path))
+        .map_err(|e| e.message().to_string())?;
+
+    let head_commit = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
+    let in_head = head_commit
+        .as_ref()
+        .and_then(|c| c.tree().ok())
+        .map(|tree| tree.get_path(Path::new(path)).is_ok())
+        .unwrap_or(false);
+
+    if !in_head && (status.contains(Status::WT_NEW) || status.contains(Status::INDEX_NEW)) {
+        if status.contains(Status::INDEX_NEW) {
+            let mut idx = repo.index().map_err(|e| e.message().to_string())?;
+            let _ = idx.remove_path(Path::new(path));
+            idx.write().map_err(|e| e.message().to_string())?;
+        }
+        return remove_worktree_entry(workdir, path);
+    }
+
+    if let Some(ref commit) = head_commit {
+        let _ = repo.reset_default(Some(commit.as_object()), [path]);
+    }
+    let mut checkout_opts = git2::build::CheckoutBuilder::new();
+    checkout_opts.path(path).force();
+    repo.checkout_head(Some(&mut checkout_opts))
+        .map_err(|e| e.message().to_string())
+}
+
+fn revert_all() -> Result<(), String> {
+    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
+    revert_all_in_repo(&repo)
+}
+
+fn revert_all_in_repo(repo: &Repository) -> Result<(), String> {
+    let workdir = repo
+        .workdir()
+        .ok_or_else(|| "repository has no working directory".to_string())?;
+
+    let mut untracked_paths = Vec::new();
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
+        for entry in statuses.iter() {
+            if entry.status().contains(Status::WT_NEW) {
+                if let Ok(path) = entry.path() {
+                    untracked_paths.push(path.to_string());
+                }
+            }
+        }
+    }
+
+    if let Ok(head_commit) = repo.head().and_then(|h| h.peel_to_commit()) {
+        repo.reset(head_commit.as_object(), git2::ResetType::Hard, None)
+            .map_err(|e| e.message().to_string())?;
+    } else if let Ok(mut idx) = repo.index() {
+        let _ = idx.clear();
+        idx.write().map_err(|e| e.message().to_string())?;
+    }
+
+    for path in untracked_paths {
+        remove_worktree_entry(workdir, &path)?;
+    }
+    Ok(())
 }
 
 fn compute_repo_diff_stats(repo: &Repository) -> DiffStats {
@@ -1826,7 +2697,7 @@ fn get_parent_diff_stats() -> Option<ParentDiffStats> {
     compute_parent_diff_stats(&repo)
 }
 
-fn max_diff_scroll(line_count: usize, viewport_height: u16) -> u16 {
+fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
     let visible = usize::from(viewport_height.max(1));
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
@@ -1917,31 +2788,410 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
     });
     if lines.is_empty() {
         if let Some(path) = selected_path {
-            lines.push(Line::from(format!("No diff for {path}")));
+            lines.push(Line::from(Span::styled(
+                format!("No diff for {path}"),
+                Style::default().fg(settings.theme.muted_color),
+            )));
         } else {
-            lines.push(Line::from("Clean working tree"));
+            lines.push(Line::from(Span::styled(
+                "Clean working tree",
+                Style::default().fg(settings.theme.muted_color),
+            )));
         }
     }
     lines
 }
 
-fn get_git_history() -> Vec<String> {
-    let Ok(repo) = Repository::open(".") else {
-        return vec![];
-    };
-    let Ok(mut revwalk) = repo.revwalk() else {
-        return vec![];
-    };
-    let _ = revwalk.push_head();
-    revwalk
-        .take(25)
-        .filter_map(|oid| {
-            let commit = repo.find_commit(oid.ok()?).ok()?;
-            let hash = &commit.id().to_string()[..7];
-            let msg = commit.summary().ok().flatten().unwrap_or("");
-            Some(format!("{hash} {msg}"))
+const HISTORY_PAGE_SIZE: usize = 25;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CommitLocation {
+    LocalOnly,
+    RemoteOnly,
+    Both,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HistoryEntry {
+    hash: String,
+    summary: String,
+    branch: String,
+    date: String,
+    author: String,
+    location: CommitLocation,
+    on_current_branch: bool,
+}
+
+fn format_git_time(time: &git2::Time) -> String {
+    let local_secs = time.seconds() + (time.offset_minutes() as i64) * 60;
+    let days = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
+}
+
+fn repo_web_url_from_remote(remote_url: &str) -> Option<String> {
+    let trimmed = remote_url.trim().trim_end_matches('/');
+    let without_git = trimmed
+        .strip_suffix(".git")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+
+    if without_git.starts_with("https://") || without_git.starts_with("http://") {
+        Some(without_git.to_string())
+    } else if let Some(rest) = without_git.strip_prefix("ssh://") {
+        let host_and_path = rest.split_once('@').map(|(_, rhs)| rhs).unwrap_or(rest);
+        let (host_port, path) = host_and_path.split_once('/')?;
+        let host = host_port
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port);
+        Some(format!("https://{host}/{path}"))
+    } else if let Some((left, path)) = without_git.split_once(':') {
+        let host = left.split_once('@').map(|(_, h)| h).unwrap_or(left);
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        Some(format!("https://{host}/{path}"))
+    } else {
+        None
+    }
+}
+
+fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
+    let base = repo_web_url_from_remote(remote_url)?;
+    let host = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .and_then(|s| s.split('/').next())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if host.contains("gitlab") {
+        Some(format!("{base}/-/commit/{hash}"))
+    } else if host.contains("bitbucket") {
+        Some(format!("{base}/commits/{hash}"))
+    } else {
+        Some(format!("{base}/commit/{hash}"))
+    }
+}
+
+fn get_repo_remote_url() -> Result<String, String> {
+    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
+    let upstream_remote = repo
+        .head()
+        .ok()
+        .and_then(|h| h.name().ok().map(str::to_string))
+        .and_then(|refname| repo.branch_upstream_remote(&refname).ok())
+        .and_then(|buf| buf.as_str().ok().map(str::to_string));
+
+    let remote_name = upstream_remote
+        .or_else(|| {
+            repo.find_remote("origin")
+                .ok()
+                .map(|_| "origin".to_string())
         })
-        .collect()
+        .or_else(|| {
+            repo.remotes()
+                .ok()
+                .and_then(|r| r.get(0).ok().flatten().map(str::to_string))
+        })
+        .ok_or_else(|| "no git remote configured".to_string())?;
+
+    let remote = repo
+        .find_remote(&remote_name)
+        .map_err(|e| e.message().to_string())?;
+    let url = remote
+        .url()
+        .ok()
+        .ok_or_else(|| format!("remote '{remote_name}' has no URL"))?;
+    Ok(url.to_string())
+}
+
+fn get_repo_web_url() -> Result<String, String> {
+    let url = get_repo_remote_url()?;
+    repo_web_url_from_remote(&url).ok_or_else(|| format!("unsupported remote URL: {url}"))
+}
+
+fn get_commit_web_url(hash: &str) -> Result<String, String> {
+    let url = get_repo_remote_url()?;
+    commit_web_url_from_remote(&url, hash).ok_or_else(|| format!("unsupported remote URL: {url}"))
+}
+
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "", url]);
+        c
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(url);
+        c
+    };
+
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+fn format_history_status(entry: &HistoryEntry) -> String {
+    format!("{} · {} · {}", entry.branch, entry.date, entry.author)
+}
+
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[("cmd", &["/C", "clip"])];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+
+    let mut last_err = "no clipboard tool available".to_string();
+    for (cmd, args) in candidates {
+        match Command::new(cmd)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                match child.wait() {
+                    Ok(status) if status.success() => return Ok(()),
+                    Ok(status) => last_err = format!("{cmd} exited with {status}"),
+                    Err(err) => last_err = err.to_string(),
+                }
+            }
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+fn get_git_history(limit: usize, branch_only: bool) -> (Vec<HistoryEntry>, bool, usize) {
+    let Ok(repo) = Repository::open(".") else {
+        return (vec![], false, 0);
+    };
+    get_git_history_from_repo(&repo, limit, branch_only)
+}
+
+fn get_git_history_from_repo(
+    repo: &Repository,
+    limit: usize,
+    branch_only: bool,
+) -> (Vec<HistoryEntry>, bool, usize) {
+    let Ok(head) = repo.head() else {
+        return (vec![], false, 0);
+    };
+    let Some(head_oid) = head.target() else {
+        return (vec![], false, 0);
+    };
+
+    let head_branch = head.shorthand().ok().unwrap_or("HEAD").to_string();
+    let parent_base_oid = resolve_parent_branch(repo).map(|(_, oid)| oid);
+    let mut upstream_name: Option<String> = None;
+    let upstream_oid = if head.is_branch() {
+        head.shorthand()
+            .ok()
+            .and_then(|name| repo.find_branch(name, git2::BranchType::Local).ok())
+            .and_then(|branch| branch.upstream().ok())
+            .and_then(|upstream| {
+                upstream_name = upstream.name().ok().flatten().map(|s| s.to_string());
+                upstream.get().target()
+            })
+    } else {
+        None
+    };
+
+    let mut local_branches: Vec<(String, git2::Oid)> = Vec::new();
+    if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
+        for (branch, _) in branches.flatten() {
+            if let (Ok(Some(name)), Some(oid)) = (branch.name(), branch.get().target()) {
+                local_branches.push((name.to_string(), oid));
+            }
+        }
+    }
+    let default_base_name = resolve_default_base_branch(repo).map(|(name, _)| name);
+    local_branches.sort_by(|(name_a, tip_a), (name_b, tip_b)| {
+        if tip_a != tip_b {
+            if repo.graph_descendant_of(*tip_b, *tip_a).unwrap_or(false) {
+                return std::cmp::Ordering::Less;
+            }
+            if repo.graph_descendant_of(*tip_a, *tip_b).unwrap_or(false) {
+                return std::cmp::Ordering::Greater;
+            }
+        }
+        let a_is_default = default_base_name.as_deref() == Some(name_a.as_str());
+        let b_is_default = default_base_name.as_deref() == Some(name_b.as_str());
+        b_is_default
+            .cmp(&a_is_default)
+            .then_with(|| name_a.cmp(name_b))
+    });
+
+    let remote_tips: Vec<git2::Oid> = if let Some(u_oid) = upstream_oid {
+        vec![u_oid]
+    } else if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
+        branches
+            .filter_map(|b| b.ok().and_then(|(branch, _)| branch.get().target()))
+            .collect()
+    } else {
+        vec![]
+    };
+
+    let branch_commit_count = repo
+        .revwalk()
+        .ok()
+        .map(|mut rw| {
+            let _ = rw.push(head_oid);
+            if let Some(base_oid) = parent_base_oid {
+                let _ = rw.hide(base_oid);
+            }
+            rw.filter_map(Result::ok).count()
+        })
+        .unwrap_or(0);
+
+    let Ok(mut revwalk) = repo.revwalk() else {
+        return (vec![], false, branch_commit_count);
+    };
+    let _ = revwalk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME);
+    let _ = revwalk.push(head_oid);
+    if let Some(u_oid) = upstream_oid {
+        let _ = revwalk.push(u_oid);
+    }
+    if branch_only {
+        if let Some(base_oid) = parent_base_oid {
+            let _ = revwalk.hide(base_oid);
+        }
+    }
+
+    let take_count = limit.saturating_add(1);
+    let mut entries: Vec<HistoryEntry> = revwalk
+        .take(take_count)
+        .filter_map(|oid| {
+            let oid = oid.ok()?;
+            let commit = repo.find_commit(oid).ok()?;
+            let hash = commit.id().to_string();
+            let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
+            let author = commit.author().name().unwrap_or("unknown").to_string();
+            let date = format_git_time(&commit.time());
+            let in_local =
+                oid == head_oid || repo.graph_descendant_of(head_oid, oid).unwrap_or(false);
+            let in_remote = remote_tips.iter().any(|&r_oid| {
+                oid == r_oid || repo.graph_descendant_of(r_oid, oid).unwrap_or(false)
+            });
+            let location = match (in_local, in_remote) {
+                (true, true) => CommitLocation::Both,
+                (true, false) => CommitLocation::LocalOnly,
+                (false, true) => CommitLocation::RemoteOnly,
+                (false, false) => CommitLocation::LocalOnly,
+            };
+            let on_current_branch = match parent_base_oid {
+                Some(base_oid) => {
+                    oid != base_oid && !repo.graph_descendant_of(base_oid, oid).unwrap_or(false)
+                }
+                None => true,
+            };
+            let matching_branches: Vec<&str> = local_branches
+                .iter()
+                .filter(|(_, tip)| {
+                    oid == *tip || repo.graph_descendant_of(*tip, oid).unwrap_or(false)
+                })
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let branch = if !matching_branches.is_empty() {
+                if matching_branches.len() <= 3 {
+                    matching_branches.join(", ")
+                } else {
+                    format!(
+                        "{} +{}",
+                        matching_branches[..3].join(", "),
+                        matching_branches.len() - 3
+                    )
+                }
+            } else if location == CommitLocation::RemoteOnly {
+                upstream_name.clone().unwrap_or_else(|| head_branch.clone())
+            } else {
+                head_branch.clone()
+            };
+            Some(HistoryEntry {
+                hash,
+                summary,
+                branch,
+                date,
+                author,
+                location,
+                on_current_branch,
+            })
+        })
+        .collect();
+
+    let has_more = entries.len() > limit;
+    if has_more {
+        entries.truncate(limit);
+    }
+    (entries, has_more, branch_commit_count)
+}
+
+fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Color) {
+    if !entry.on_current_branch {
+        return ("  ", theme.status_color);
+    }
+    match entry.location {
+        CommitLocation::LocalOnly => ("↑ ", theme.accent_color),
+        CommitLocation::RemoteOnly => ("↓ ", theme.diff_hunk_color),
+        CommitLocation::Both => ("✓ ", theme.diff_add_color),
+    }
+}
+
+fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
+    let (badge, badge_color) = history_entry_badge(entry, theme);
+    let summary_color = if entry.on_current_branch {
+        theme.fg_color
+    } else {
+        theme.status_color
+    };
+    Line::from(vec![
+        Span::styled(badge, Style::default().fg(badge_color)),
+        Span::styled(entry.summary.as_str(), Style::default().fg(summary_color)),
+    ])
 }
 
 fn split_panel_with_header(
@@ -2499,7 +3749,19 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
         .max(1)
 }
 
+fn apply_startup_dir() {
+    let arg_dir = std::env::args_os().nth(1).map(PathBuf::from);
+    let env_dir = std::env::var_os("MICRO_IDE_CWD").map(PathBuf::from);
+    std::env::remove_var("MICRO_IDE_CWD");
+    for candidate in [arg_dir, env_dir].into_iter().flatten() {
+        if candidate.is_dir() && std::env::set_current_dir(&candidate).is_ok() {
+            break;
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    apply_startup_dir();
     let mut app = App::new();
 
     // Start PTY with the system's default shell
@@ -2518,6 +3780,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut files_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
+    let mut history_list_area = Rect::default();
+    let mut history_open_hit = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
     let mut agent_area = Rect::default();
@@ -2691,7 +3955,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Modified files panel
             let (files_header_row, files_parent_row, files_local_row, files_body) =
                 files_panel_rows(left_rows[0], app.parent_diff_stats.is_some());
-            files_list_area = files_body;
 
             let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
             let open_w = open_label.chars().count() as u16;
@@ -2778,33 +4041,122 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Style::default().add_modifier(Modifier::BOLD)
                 })
                 .highlight_symbol("› ");
-            let mut list_state = ListState::default();
-            if !app.files.is_empty() {
-                list_state.select(Some(app.selected_file));
+            files_list_area = files_body;
+            if app.files.is_empty() {
+                app.files_list_state.select(None);
+                *app.files_list_state.offset_mut() = 0;
+            } else {
+                app.files_list_state.select(Some(app.selected_file));
             }
-            f.render_stateful_widget(files_widget, files_body, &mut list_state);
+            f.render_stateful_widget(files_widget, files_body, &mut app.files_list_state);
 
             // History panel
-            let history_body = split_panel_with_header(
-                f,
-                left_rows[2],
-                "HISTORY",
-                None,
-                app.focus == Focus::History,
-                &app.settings.theme,
-            );
+            let history_title = if app.history_branch_only {
+                "HISTORY (branch)"
+            } else {
+                "HISTORY"
+            };
+            let (history_header_row, history_body_full) = if left_rows[2].height >= 2 {
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .split(left_rows[2]);
+                (Some(rows[0]), rows[1])
+            } else {
+                (None, left_rows[2])
+            };
+            let history_open_label = "↗ Open";
+            let history_open_w = history_open_label.chars().count() as u16;
+            if let Some(header_row) = history_header_row {
+                if header_row.width >= history_open_w + 10 {
+                    let header_cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Fill(1), Constraint::Length(history_open_w)])
+                        .split(header_row);
+                    split_panel_with_header(
+                        f,
+                        header_cols[0],
+                        history_title,
+                        None,
+                        app.focus == Focus::History,
+                        &app.settings.theme,
+                    );
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            history_open_label,
+                            Style::default().fg(app.settings.theme.accent_color),
+                        )),
+                        header_cols[1],
+                    );
+                    history_open_hit = header_cols[1];
+                } else {
+                    split_panel_with_header(
+                        f,
+                        header_row,
+                        history_title,
+                        None,
+                        app.focus == Focus::History,
+                        &app.settings.theme,
+                    );
+                    history_open_hit = Rect::default();
+                }
+            } else {
+                history_open_hit = Rect::default();
+            }
+            let (history_summary_row, history_body) = if history_body_full.height >= 2 {
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .split(history_body_full);
+                (Some(rows[0]), rows[1])
+            } else {
+                (None, history_body_full)
+            };
+            if let Some(summary_row) = history_summary_row {
+                let noun = if app.history_branch_commit_count == 1 {
+                    "commit"
+                } else {
+                    "commits"
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!("  {} {noun}", app.history_branch_commit_count),
+                        Style::default().fg(app.settings.theme.status_color),
+                    ))),
+                    summary_row,
+                );
+            }
+            app.history_viewport_height = history_body.height;
+            history_list_area = history_body;
             let history_items: Vec<ListItem> = app
                 .history
                 .iter()
-                .map(|h| {
-                    ListItem::new(Span::styled(
-                        h.as_str(),
-                        Style::default().fg(app.settings.theme.status_color),
-                    ))
+                .enumerate()
+                .map(|(i, h)| {
+                    if app.focus == Focus::History && i == app.selected_history {
+                        let (badge, _) = history_entry_badge(h, &app.settings.theme);
+                        ListItem::new(format!("{badge}{}", h.summary))
+                    } else {
+                        ListItem::new(format_history_line(h, &app.settings.theme))
+                    }
                 })
                 .collect();
-            let history_widget = List::new(history_items);
-            f.render_widget(history_widget, history_body);
+            let history_widget = if app.focus == Focus::History {
+                List::new(history_items)
+                    .highlight_style(
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    )
+                    .highlight_symbol("› ")
+            } else {
+                List::new(history_items).highlight_symbol("  ")
+            };
+            if app.history.is_empty() {
+                app.history_list_state.select(None);
+                *app.history_list_state.offset_mut() = 0;
+            } else {
+                app.history_list_state.select(Some(app.selected_history));
+            }
+            f.render_stateful_widget(history_widget, history_body, &mut app.history_list_state);
 
             // Git Diff panel
             let diff_body = split_panel_with_header(
@@ -2818,7 +4170,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.diff_viewport_height = diff_body.height;
             app.diff_scroll = app
                 .diff_scroll
-                .min(max_diff_scroll(app.diff_lines.len(), diff_body.height));
+                .min(max_vertical_scroll(app.diff_lines.len(), diff_body.height));
             let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
             f.render_widget(diff_widget, diff_body);
 
@@ -2996,13 +4348,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             })
                             .collect();
-                        let list = List::new(items)
-                            .highlight_style(if app.focus == Focus::Agent {
-                                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
-                            } else {
-                                Style::default().add_modifier(Modifier::BOLD)
-                            })
-                            .highlight_symbol("› ");
+                        let list = if app.focus == Focus::Agent {
+                            List::new(items)
+                                .highlight_style(
+                                    Style::default()
+                                        .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                                )
+                                .highlight_symbol("› ")
+                        } else {
+                            List::new(items).highlight_symbol("  ")
+                        };
                         let mut state = ListState::default();
                         state.select(Some(selected));
                         f.render_stateful_widget(list, list_area, &mut state);
@@ -3030,51 +4385,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]));
             f.render_widget(status_left, status_cols[0]);
 
-            let shortcuts = Paragraph::new(Line::from(vec![
-                Span::styled(
-                    format!("{MOD_KEY}+P"),
-                    Style::default().fg(app.settings.theme.status_color),
-                ),
-                Span::styled(
-                    " Palette  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled(
-                    format!("{MOD_KEY}+J/K"),
-                    Style::default().fg(app.settings.theme.status_color),
-                ),
-                Span::styled(
-                    " Panels  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled("F2", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(
-                    " Commit  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled("F3", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(
-                    " Push  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled("F8", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(
-                    " Agent  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled(
-                    "Ctrl+Q",
-                    Style::default().fg(app.settings.theme.status_color),
-                ),
-                Span::styled(
-                    " Quit ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-            ]))
+            let shortcuts = Paragraph::new(format_status_shortcuts_line(
+                &app.settings.shortcuts,
+                &app.settings.theme,
+            ))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
 
-            if app.editing_file.is_some() || app.commit_popup || app.palette_open {
+            if app.editing_file.is_some()
+                || app.commit_popup
+                || app.confirm_revert.is_some()
+                || app.palette_open
+            {
                 dim_background(f);
             }
 
@@ -3153,6 +4475,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .split(body_area);
                 let gutter_area = cols[0];
                 editor_inner_area = cols[1];
+
+                app.editor_scroll.0 = app
+                    .editor_scroll
+                    .0
+                    .min(max_vertical_scroll(total_lines, editor_inner_area.height));
 
                 let gutter_lines: Vec<Line> = (0..total_lines)
                     .map(|idx| {
@@ -3252,6 +4579,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(input, area);
             }
 
+            // Revert confirmation popup
+            if let Some(ref target) = app.confirm_revert {
+                let area = centered_rect(54, 18, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let prompt_text = match target {
+                    RevertTarget::File(path) => format!("Discard changes to \"{path}\"?"),
+                    RevertTarget::All => format!(
+                        "Discard ALL changes ({} {})?",
+                        app.files.len(),
+                        if app.files.len() == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
+                    ),
+                };
+                let confirm_box = Paragraph::new(prompt_text)
+                    .wrap(Wrap { trim: false })
+                    .block(popup_block(
+                        "REVERT CHANGES",
+                        Some("y / Enter: confirm | n / Esc: cancel"),
+                        app.settings.theme.stop_color,
+                        app.settings.theme.muted_color,
+                    ));
+                f.render_widget(confirm_box, area);
+            }
+
             // Command palette popup
             if app.palette_open {
                 let area = centered_rect(
@@ -3296,6 +4655,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 f.render_widget(query_widget, chunks[0]);
 
+                let item_width = usize::from(chunks[1].width.saturating_sub(2));
                 let matches = filtered_palette_items(&app.palette_query);
                 let items: Vec<ListItem> = if matches.is_empty() {
                     vec![ListItem::new(Span::styled(
@@ -3306,14 +4666,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matches
                         .iter()
                         .map(|item| {
-                            let mut spans = vec![Span::raw(format!("{} ", item.label))];
-                            if !item.shortcut.is_empty() {
-                                spans.push(Span::styled(
-                                    format!("[{}]", item.shortcut),
-                                    Style::default().fg(app.settings.theme.muted_color),
-                                ));
-                            }
-                            ListItem::new(Line::from(spans))
+                            let shortcut = app
+                                .settings
+                                .shortcuts
+                                .palette_shortcut(item.action, item.shortcut);
+                            ListItem::new(format_palette_item_line(
+                                item.label,
+                                &shortcut,
+                                item_width,
+                                app.settings.theme.muted_color,
+                            ))
                         })
                         .collect()
                 };
@@ -3365,10 +4727,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
                             }
                             MouseEventKind::ScrollDown => {
-                                let max_scroll =
-                                    app.editor_buf.split('\n').count().saturating_sub(1) as u16;
-                                app.editor_scroll.0 =
-                                    app.editor_scroll.0.saturating_add(3).min(max_scroll);
+                                app.scroll_editor_down(3, editor_inner_area.height);
                             }
                             _ => {}
                         }
@@ -3392,13 +4751,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if files_area.contains(pos) {
                                     app.focus = Focus::Files;
                                     if files_list_area.contains(pos) {
-                                        let idx = (mouse.row - files_list_area.y) as usize;
+                                        let idx = app.files_list_state.offset()
+                                            + (mouse.row - files_list_area.y) as usize;
                                         if idx < app.files.len() {
                                             app.select_file(idx);
                                         }
                                     }
+                                } else if history_open_hit.contains(pos) {
+                                    app.focus = Focus::History;
+                                    app.open_repo_in_browser();
                                 } else if history_area.contains(pos) {
                                     app.focus = Focus::History;
+                                    if history_list_area.contains(pos) {
+                                        let idx = app.history_list_state.offset()
+                                            + (mouse.row - history_list_area.y) as usize;
+                                        if idx < app.history.len() {
+                                            app.select_history(idx);
+                                        }
+                                    } else {
+                                        app.update_history_status();
+                                    }
                                 } else if diff_area.contains(pos) {
                                     app.focus = Focus::Diff;
                                 } else if term_area.contains(pos) {
@@ -3421,6 +4793,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::ScrollUp => {
                                 if diff_area.contains(pos) {
                                     app.diff_scroll = app.diff_scroll.saturating_sub(3);
+                                } else if history_area.contains(pos) && !app.history.is_empty() {
+                                    app.select_history(app.selected_history.saturating_sub(1));
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
                                     app.select_file(app.selected_file.saturating_sub(1));
                                 }
@@ -3428,6 +4802,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::ScrollDown => {
                                 if diff_area.contains(pos) {
                                     app.scroll_diff_down(3);
+                                } else if history_area.contains(pos) && !app.history.is_empty() {
+                                    app.select_history(app.selected_history + 1);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
                                     app.select_file(app.selected_file + 1);
                                 }
@@ -3701,11 +5077,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    // 2b. If the revert confirmation popup is open
+                    if let Some(target) = app.confirm_revert.clone() {
+                        match key.code {
+                            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                app.confirm_revert = None;
+                                app.execute_revert(target);
+                            }
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                app.confirm_revert = None;
+                                app.status_msg = "Revert canceled".into();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     // 3. If the command palette is open
                     if app.palette_open {
-                        let is_palette_toggle = (key.modifiers.contains(KeyModifiers::CONTROL)
-                            || key.modifiers.contains(KeyModifiers::SUPER))
-                            && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'));
+                        let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
                         if is_palette_toggle || key.code == KeyCode::Esc {
                             app.palette_open = false;
                             app.palette_query.clear();
@@ -3755,67 +5145,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     // 4. Global shortcuts
-                    let has_cmd_or_ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
-                        || key.modifiers.contains(KeyModifiers::SUPER);
-                    if has_cmd_or_ctrl
-                        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
-                    {
+                    if app.settings.shortcuts.palette.matches(&key) {
                         app.palette_open = true;
                         app.palette_query.clear();
                         app.palette_selected = 0;
                         continue;
                     }
-                    if has_cmd_or_ctrl
-                        && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J'))
-                    {
+                    if app.settings.shortcuts.focus_prev.matches(&key) {
                         app.focus_prev();
                         continue;
                     }
-                    if has_cmd_or_ctrl
-                        && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
-                    {
+                    if app.settings.shortcuts.focus_next.matches(&key) {
                         app.focus_next();
                         continue;
                     }
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.code == KeyCode::Char('q')
-                    {
+                    if app.settings.shortcuts.quit.matches(&key) {
                         break;
                     }
-                    match key.code {
-                        KeyCode::F(2) => {
-                            app.commit_popup = true;
-                            continue;
-                        }
-                        KeyCode::F(3) => {
-                            app.run_git_cmd(&["push"]);
-                            continue;
-                        }
-                        KeyCode::F(4) => {
-                            app.run_git_cmd(&["pull"]);
-                            continue;
-                        }
-                        KeyCode::F(5) => {
-                            app.focus_prev();
-                            continue;
-                        }
-                        KeyCode::F(6) => {
-                            app.focus_next();
-                            continue;
-                        }
-                        KeyCode::F(7) => {
-                            app.toggle_mouse();
-                            continue;
-                        }
-                        KeyCode::F(8) => {
-                            app.toggle_agent_panel();
-                            continue;
-                        }
-                        KeyCode::F(9) => {
-                            app.open_repo_folder();
-                            continue;
-                        }
-                        _ => {}
+                    if app.settings.shortcuts.commit.matches(&key) {
+                        app.commit_popup = true;
+                        continue;
+                    }
+                    if app.settings.shortcuts.push.matches(&key) {
+                        app.run_git_cmd(&["push"]);
+                        continue;
+                    }
+                    if app.settings.shortcuts.pull.matches(&key) {
+                        app.run_git_cmd(&["pull"]);
+                        continue;
+                    }
+                    if app.settings.shortcuts.toggle_mouse.matches(&key) {
+                        app.toggle_mouse();
+                        continue;
+                    }
+                    if app.settings.shortcuts.toggle_agent.matches(&key) {
+                        app.toggle_agent_panel();
+                        continue;
+                    }
+                    if app.settings.shortcuts.open_folder.matches(&key) {
+                        app.open_repo_folder();
+                        continue;
                     }
 
                     // 4. Controls for the active panel
@@ -3843,7 +5212,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             {
                                 app.open_repo_folder();
                             }
-                            KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Char('r') => app.request_revert_selected(),
+                            KeyCode::Char('R') => app.request_revert_all(),
                             _ => {}
                         },
                         Focus::Diff => match key.code {
@@ -3885,11 +5255,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                        Focus::History => {
-                            if key.code == KeyCode::Char('r') {
-                                app.refresh_git();
+                        Focus::History => match key.code {
+                            KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Char('b') => app.toggle_history_branch_only(),
+                            KeyCode::Char('c') | KeyCode::Enter => {
+                                app.copy_selected_history_hash();
                             }
-                        }
+                            KeyCode::Char('o') => {
+                                app.open_selected_history_commit();
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                app.select_history(app.selected_history.saturating_sub(1));
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                app.select_history(app.selected_history + 1);
+                            }
+                            KeyCode::PageUp => {
+                                let step = (app.history_viewport_height as usize).max(1);
+                                app.select_history(app.selected_history.saturating_sub(step));
+                            }
+                            KeyCode::PageDown => {
+                                let step = (app.history_viewport_height as usize).max(1);
+                                app.select_history(app.selected_history + step);
+                            }
+                            _ => {}
+                        },
                     }
                 }
                 _ => {}
@@ -3905,16 +5295,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
-        editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
-        files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, highlight_editor_line, is_relevant_git_event,
-        is_relevant_path, line_col_from_offset, max_diff_scroll, next_char_boundary,
-        normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
-        resolve_repo_root, spawn_open_folder, AgentLauncher, AgentPanelPosition, App, DiffStats,
-        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
-        Settings, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        build_new_instance_spec, build_open_folder_spec, commit_web_url_from_remote,
+        compute_parent_diff_stats, compute_repo_diff_stats, editor_gutter_width,
+        ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
+        files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
+        format_diff_line, format_git_time, format_history_line, format_history_status,
+        format_palette_item_line, format_status_shortcuts_line, get_git_history_from_repo,
+        highlight_editor_line, is_relevant_git_event, is_relevant_path, line_col_from_offset,
+        max_vertical_scroll, next_char_boundary, normalize_path, offset_from_line_col,
+        parent_summary_line, parse_color, prev_char_boundary, resolve_repo_root,
+        revert_all_in_repo, revert_file_in_repo, spawn_open_folder, AgentLauncher,
+        AgentPanelPosition, App, CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus,
+        Focus, FolderOpenSpec, PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
+        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
     use notify::event::{AccessKind, CreateKind, EventKind};
     use notify::Event;
@@ -3928,12 +5323,20 @@ mod tests {
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
             selected_file: 0,
+            files_list_state: ratatui::widgets::ListState::default(),
             diff_lines: Vec::new(),
             history: Vec::new(),
+            selected_history: 0,
+            history_list_state: ratatui::widgets::ListState::default(),
+            history_limit: 25,
+            history_has_more: false,
+            history_branch_only: false,
+            history_branch_commit_count: 0,
             focus: Focus::Files,
             status_msg: String::new(),
             commit_popup: false,
             commit_msg: String::new(),
+            confirm_revert: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -3945,6 +5348,7 @@ mod tests {
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
             diff_viewport_height: 0,
+            history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -4566,7 +5970,11 @@ mod tests {
         let palette_matches = filtered_palette_items("open folder");
         assert_eq!(palette_matches.len(), 1);
         assert_eq!(palette_matches[0].label, OPEN_FOLDER_PALETTE_LABEL);
-        assert_eq!(palette_matches[0].shortcut, "o, F9");
+        assert_eq!(
+            ShortcutsConfig::default()
+                .palette_shortcut(palette_matches[0].action, palette_matches[0].shortcut),
+            "o, F9"
+        );
 
         let repo_root = resolve_repo_root();
         assert!(repo_root.is_dir());
@@ -4577,6 +5985,46 @@ mod tests {
             cwd: repo_root,
         };
         assert!(spawn_open_folder(&bad_spec).is_err());
+    }
+
+    #[test]
+    fn builds_new_instance_spec_for_current_platform() {
+        let exe = Path::new("/usr/local/bin/micro-ide");
+        let root = Path::new("/tmp/my repo/");
+        let spec = build_new_instance_spec(exe, root);
+        assert_eq!(spec.cwd, normalize_path(root));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(spec.program, "open");
+            assert_eq!(
+                spec.args,
+                vec![
+                    "-na",
+                    "Terminal",
+                    "--env",
+                    "MICRO_IDE_CWD=/tmp/my repo",
+                    "/usr/local/bin/micro-ide",
+                ]
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            assert_eq!(spec.program, "cmd.exe");
+            assert_eq!(spec.args[0], "/C");
+            assert_eq!(spec.args[1], "start");
+        }
+
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            assert_eq!(spec.args[0], "-lc");
+            assert!(spec.args[1].contains("/usr/local/bin/micro-ide"));
+        }
+
+        let matches = filtered_palette_items("new instance");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].label, "App: New Instance");
     }
 
     #[test]
@@ -4923,10 +6371,31 @@ mod tests {
         assert_eq!(del.spans[1].content.as_ref(), "-removed");
         assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
 
-        let hdr =
-            format_diff_line('H', None, None, "@@ -10,3 +12,3 @@ struct App {", &theme).unwrap();
+        let hdr = format_diff_line(
+            'H',
+            None,
+            None,
+            "@@ -10,3 +12,3 @@ #[derive(Clone, PartialEq, Eq, Debug)]
+enum RevertTarget {
+    File(String),
+    All,
+}
+
+struct App {",
+            &theme,
+        )
+        .unwrap();
         assert_eq!(hdr.spans.len(), 1);
-        assert_eq!(hdr.spans[0].content.as_ref(), "───────── │ struct App {");
+        assert_eq!(
+            hdr.spans[0].content.as_ref(),
+            "───────── │ #[derive(Clone, PartialEq, Eq, Debug)]
+enum RevertTarget {
+    File(String),
+    All,
+}
+
+struct App {"
+        );
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
 
         let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", &theme).unwrap();
@@ -4935,10 +6404,10 @@ mod tests {
 
     #[test]
     fn diff_scroll_clamps_to_last_visible_line() {
-        assert_eq!(max_diff_scroll(0, 10), 0);
-        assert_eq!(max_diff_scroll(8, 10), 0);
-        assert_eq!(max_diff_scroll(10, 10), 0);
-        assert_eq!(max_diff_scroll(25, 10), 15);
+        assert_eq!(max_vertical_scroll(0, 10), 0);
+        assert_eq!(max_vertical_scroll(8, 10), 0);
+        assert_eq!(max_vertical_scroll(10, 10), 0);
+        assert_eq!(max_vertical_scroll(25, 10), 15);
 
         let mut app = test_app();
         app.diff_lines = (0..20)
@@ -4951,5 +6420,381 @@ mod tests {
 
         app.scroll_diff_down(50);
         assert_eq!(app.diff_scroll, 12);
+    }
+
+    #[test]
+    fn editor_scroll_clamps_to_last_visible_line() {
+        let mut app = test_app();
+        app.editor_buf = (0..20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        app.scroll_editor_down(5, 8);
+        assert_eq!(app.editor_scroll.0, 5);
+
+        app.scroll_editor_down(50, 8);
+        assert_eq!(app.editor_scroll.0, 12);
+
+        app.editor_scroll.0 = 0;
+        app.scroll_editor_down(5, 25);
+        assert_eq!(app.editor_scroll.0, 0);
+    }
+
+    #[test]
+    fn palette_item_line_right_aligns_shortcuts() {
+        let line = format_palette_item_line("Git: Push", "F3", 30, Color::DarkGray);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered.chars().count(), 30);
+        assert!(rendered.starts_with("Git: Push"));
+        assert!(rendered.ends_with("[F3]"));
+
+        let no_shortcut = format_palette_item_line("Settings: Reload", "", 30, Color::DarkGray);
+        let rendered_no_shortcut: String = no_shortcut
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(rendered_no_shortcut, "Settings: Reload");
+
+        let narrow = format_palette_item_line("Very Long Command", "Ctrl+Q", 10, Color::DarkGray);
+        let rendered_narrow: String = narrow.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered_narrow, "Very Long Command [Ctrl+Q]");
+    }
+
+    #[test]
+    fn parses_and_matches_configurable_shortcuts_with_mod_and_platform_overrides() {
+        let cfg = ShortcutsConfig::from_json_val_for_platform(
+            r#"{
+                "palette": "Mod+P",
+                "commit": "Alt+C, F10",
+                "quit": "",
+                "mac": { "commit": "Ctrl+M" },
+                "linux": { "push": "F11" }
+            }"#,
+            "mac",
+        )
+        .unwrap();
+
+        assert_eq!(cfg.palette.display, "Ctrl+P");
+        assert_eq!(cfg.commit.display, "Ctrl+M");
+        assert_eq!(cfg.push.display, "F3");
+        assert_eq!(cfg.quit.display, "");
+
+        // Mod+P matches both Ctrl+P and Super+P.
+        assert!(cfg
+            .palette
+            .matches(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
+        assert!(cfg
+            .palette
+            .matches(&KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SUPER)));
+        assert!(!cfg
+            .palette
+            .matches(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)));
+
+        // Unbound shortcut never matches.
+        assert!(!cfg
+            .quit
+            .matches(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)));
+
+        // Linux platform override applies on linux and not mac.
+        let linux_cfg = ShortcutsConfig::from_json_val_for_platform(
+            r#"{
+                "commit": "Alt+C, F10",
+                "mac": { "commit": "Ctrl+M" },
+                "linux": { "push": "F11" }
+            }"#,
+            "linux",
+        )
+        .unwrap();
+        assert_eq!(linux_cfg.commit.display, "Alt+C, F10");
+        assert_eq!(linux_cfg.push.display, "F11");
+        assert!(linux_cfg
+            .commit
+            .matches(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT)));
+        assert!(linux_cfg
+            .commit
+            .matches(&KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE)));
+
+        // Invalid shortcut in any platform block fails validation.
+        assert!(ShortcutsConfig::from_json_val_for_platform(
+            r#"{ "windows": { "commit": "BogusMod+X" } }"#,
+            "mac",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn loads_keybindings_file_and_ui_helpers_reflect_custom_shortcuts() {
+        let parsed_default =
+            ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
+        assert_eq!(parsed_default, ShortcutsConfig::default());
+
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-keybindings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let kb_path = dir.join("custom-keys.json");
+        std::fs::write(
+            &kb_path,
+            r#"{
+                "palette": "Alt+Space",
+                "commit": "Ctrl+G",
+                "quit": "none"
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &settings_path,
+            r#"{ "theme": null, "keybindings": "custom-keys.json" }"#,
+        )
+        .unwrap();
+
+        let (settings, warn) = Settings::load_from_file(&settings_path).unwrap();
+        assert!(warn.is_none());
+        assert_eq!(
+            settings.keybindings_path.as_deref(),
+            Some("custom-keys.json")
+        );
+        assert_eq!(
+            settings
+                .shortcuts
+                .palette_shortcut(PaletteAction::CommitAll, ""),
+            "Ctrl+G"
+        );
+        assert_eq!(
+            settings.shortcuts.palette_shortcut(PaletteAction::Quit, ""),
+            ""
+        );
+
+        let bar = format_status_shortcuts_line(&settings.shortcuts, &settings.theme);
+        let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(
+            rendered,
+            "Alt+Space Palette  ·  Ctrl+G Commit  ·  F3 Push  ·  F7 Mouse  ·  F8 Agent "
+        );
+
+        // Missing or invalid keybindings file falls back to defaults with a warning.
+        std::fs::write(&kb_path, r#"{ "commit": "InvalidMod+X" }"#).unwrap();
+        let (fallback, warn) = Settings::load_from_file(&settings_path).unwrap();
+        assert!(warn.unwrap().contains("Keybindings error"));
+        assert_eq!(fallback.shortcuts, ShortcutsConfig::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_history_omits_hash_and_marks_local_remote_commits() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-history-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::new("Test User", "test@example.com", &git2::Time::new(0, 0)).unwrap();
+
+        let make_commit = |message: &str, parents: &[&git2::Commit]| -> git2::Oid {
+            let mut idx = repo.index().unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            repo.commit(None, &sig, &sig, message, &tree, parents)
+                .unwrap()
+        };
+
+        let base_oid = make_commit("base commit", &[]);
+        let base_commit = repo.find_commit(base_oid).unwrap();
+        let local_oid = make_commit("local only commit", &[&base_commit]);
+        let remote_oid = make_commit("remote only commit", &[&base_commit]);
+
+        repo.reference("refs/heads/main", local_oid, true, "init main")
+            .unwrap();
+        repo.reference(
+            "refs/remotes/origin/main",
+            remote_oid,
+            true,
+            "init origin/main",
+        )
+        .unwrap();
+        repo.remote("origin", "https://example.com/repo.git")
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut branch = repo.find_branch("main", git2::BranchType::Local).unwrap();
+        branch.set_upstream(Some("origin/main")).unwrap();
+
+        let (paged_entries, has_more, branch_count) = get_git_history_from_repo(&repo, 2, false);
+        assert_eq!(paged_entries.len(), 2);
+        assert!(has_more);
+        assert_eq!(branch_count, 2);
+
+        let (entries, has_more, branch_count) = get_git_history_from_repo(&repo, 25, false);
+        assert!(!has_more);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(branch_count, 2);
+
+        let local_entry = entries
+            .iter()
+            .find(|e| e.summary == "local only commit")
+            .unwrap();
+        assert_eq!(local_entry.location, CommitLocation::LocalOnly);
+        assert!(local_entry.on_current_branch);
+        assert_eq!(local_entry.hash, local_oid.to_string());
+        assert_eq!(local_entry.branch, "main");
+        assert_eq!(local_entry.author, "Test User");
+        assert_eq!(local_entry.date, "1970-01-01 00:00");
+        assert_eq!(
+            format_history_status(local_entry),
+            "main · 1970-01-01 00:00 · Test User"
+        );
+
+        let remote_entry = entries
+            .iter()
+            .find(|e| e.summary == "remote only commit")
+            .unwrap();
+        assert_eq!(remote_entry.location, CommitLocation::RemoteOnly);
+        assert_eq!(remote_entry.hash, remote_oid.to_string());
+        assert_eq!(remote_entry.branch, "origin/main");
+
+        let both_entry = entries.iter().find(|e| e.summary == "base commit").unwrap();
+        assert_eq!(both_entry.location, CommitLocation::Both);
+        assert_eq!(both_entry.hash, base_oid.to_string());
+
+        // Feature branch differentiates branch commits from inherited main commits.
+        let feat_oid = make_commit("feature commit", &[&base_commit]);
+        repo.reference("refs/heads/feat/test", feat_oid, true, "init feat")
+            .unwrap();
+        repo.set_head("refs/heads/feat/test").unwrap();
+
+        let (all_feat_entries, _, feat_branch_count) = get_git_history_from_repo(&repo, 25, false);
+        assert_eq!(all_feat_entries.len(), 2);
+        assert_eq!(feat_branch_count, 1);
+        let feat_commit = all_feat_entries
+            .iter()
+            .find(|e| e.summary == "feature commit")
+            .unwrap();
+        assert!(feat_commit.on_current_branch);
+        assert_eq!(feat_commit.branch, "feat/test");
+
+        let shared_base = all_feat_entries
+            .iter()
+            .find(|e| e.summary == "base commit")
+            .unwrap();
+        assert!(!shared_base.on_current_branch);
+        assert_eq!(shared_base.branch, "main, feat/test");
+
+        let (only_feat_entries, _, _) = get_git_history_from_repo(&repo, 25, true);
+        assert_eq!(only_feat_entries.len(), 1);
+        assert_eq!(only_feat_entries[0].summary, "feature commit");
+
+        let theme = Theme::default();
+        let local_line = format_history_line(local_entry, &theme);
+        assert_eq!(local_line.spans[0].content.as_ref(), "↑ ");
+        assert_eq!(local_line.spans[0].style.fg, Some(theme.accent_color));
+        assert_eq!(local_line.spans[1].content.as_ref(), "local only commit");
+        assert_eq!(local_line.spans[1].style.fg, Some(theme.fg_color));
+
+        let inherited_entry = all_feat_entries
+            .iter()
+            .find(|e| e.summary == "base commit")
+            .unwrap();
+        let inherited_line = format_history_line(inherited_entry, &theme);
+        assert_eq!(inherited_line.spans[0].content.as_ref(), "  ");
+        assert_eq!(inherited_line.spans[1].style.fg, Some(theme.status_color));
+
+        let remote_line = format_history_line(remote_entry, &theme);
+        assert_eq!(remote_line.spans[0].content.as_ref(), "↓ ");
+        assert_eq!(remote_line.spans[0].style.fg, Some(theme.diff_hunk_color));
+        assert_eq!(remote_line.spans[1].content.as_ref(), "remote only commit");
+
+        let both_line = format_history_line(both_entry, &theme);
+        assert_eq!(both_line.spans[0].content.as_ref(), "✓ ");
+        assert_eq!(both_line.spans[0].style.fg, Some(theme.diff_add_color));
+        assert_eq!(both_line.spans[1].content.as_ref(), "base commit");
+
+        assert_eq!(format_git_time(&git2::Time::new(0, 60)), "1970-01-01 01:00");
+        assert_eq!(
+            commit_web_url_from_remote("git@github.com:user/repo.git", "abc1234").as_deref(),
+            Some("https://github.com/user/repo/commit/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("https://github.com/user/repo.git/", "abc1234").as_deref(),
+            Some("https://github.com/user/repo/commit/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("ssh://git@gitlab.com:2222/group/repo.git", "abc1234")
+                .as_deref(),
+            Some("https://gitlab.com/group/repo/-/commit/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("git@bitbucket.org:team/repo.git", "abc1234").as_deref(),
+            Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_file_and_revert_all_discard_tracked_staged_and_untracked_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-revert-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+        std::fs::write(dir.join("a.txt"), "original a\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "original b\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+
+        // Modify a.txt (staged), b.txt (unstaged), and create untracked c.txt.
+        std::fs::write(dir.join("a.txt"), "changed a\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+        }
+        std::fs::write(dir.join("b.txt"), "changed b\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "untracked c\n").unwrap();
+
+        // Revert single tracked+staged file a.txt
+        revert_file_in_repo(&repo, "a.txt").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "original a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "changed b\n"
+        );
+        assert!(dir.join("c.txt").exists());
+
+        // Revert single untracked file c.txt
+        revert_file_in_repo(&repo, "c.txt").unwrap();
+        assert!(!dir.join("c.txt").exists());
+
+        // Modify a.txt again + add another untracked file, then revert all
+        std::fs::write(dir.join("a.txt"), "changed a again\n").unwrap();
+        std::fs::write(dir.join("d.txt"), "untracked d\n").unwrap();
+        revert_all_in_repo(&repo).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "original a\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("b.txt")).unwrap(),
+            "original b\n"
+        );
+        assert!(!dir.join("d.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

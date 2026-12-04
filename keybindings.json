@@ -1,0 +1,12 @@
+{
+  "palette": "Mod+P",
+  "commit": "F2",
+  "push": "F3",
+  "pull": "F4",
+  "focus_prev": "Mod+J, F5",
+  "focus_next": "Mod+K, F6",
+  "toggle_mouse": "F7",
+  "toggle_agent": "F8",
+  "open_folder": "F9",
+  "quit": "Mod+Q"
+}

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reset micro-ide settings.json and themes/default.json so they regenerate with
-# the latest built-in defaults on next launch (or Settings: Reload).
+# Reset micro-ide settings.json, keybindings.json, and themes/default.json so they
+# regenerate with the latest built-in defaults on next launch (or Settings: Reload).
 
 removed=0
 
@@ -10,6 +10,7 @@ reset_dir() {
   local dir="$1"
   local files=(
     "$dir/settings.json"
+    "$dir/keybindings.json"
     "$dir/themes/default.json"
   )
   for file in "${files[@]}"; do
