@@ -2286,6 +2286,17 @@ impl App {
         }
     }
 
+    fn open_repo_in_browser(&mut self) {
+        match get_repo_web_url().and_then(|url| open_url(&url).map(|()| url)) {
+            Ok(_) => {
+                self.status_msg = "Opened repository in browser".into();
+            }
+            Err(err) => {
+                self.status_msg = format!("Open failed: {err}");
+            }
+        }
+    }
+
     fn open_selected_history_commit(&mut self) {
         let Some(entry) = self.history.get(self.selected_history) else {
             self.status_msg = "No commit selected".into();
@@ -2700,27 +2711,36 @@ fn format_git_time(time: &git2::Time) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
 }
 
-fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
+fn repo_web_url_from_remote(remote_url: &str) -> Option<String> {
     let trimmed = remote_url.trim().trim_end_matches('/');
-    let without_git = trimmed.strip_suffix(".git").unwrap_or(trimmed).trim_end_matches('/');
+    let without_git = trimmed
+        .strip_suffix(".git")
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
 
-    let base = if without_git.starts_with("https://") || without_git.starts_with("http://") {
-        without_git.to_string()
+    if without_git.starts_with("https://") || without_git.starts_with("http://") {
+        Some(without_git.to_string())
     } else if let Some(rest) = without_git.strip_prefix("ssh://") {
         let host_and_path = rest.split_once('@').map(|(_, rhs)| rhs).unwrap_or(rest);
         let (host_port, path) = host_and_path.split_once('/')?;
-        let host = host_port.split_once(':').map(|(h, _)| h).unwrap_or(host_port);
-        format!("https://{host}/{path}")
+        let host = host_port
+            .split_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(host_port);
+        Some(format!("https://{host}/{path}"))
     } else if let Some((left, path)) = without_git.split_once(':') {
         let host = left.split_once('@').map(|(_, h)| h).unwrap_or(left);
         if host.is_empty() || path.is_empty() {
             return None;
         }
-        format!("https://{host}/{path}")
+        Some(format!("https://{host}/{path}"))
     } else {
-        return None;
-    };
+        None
+    }
+}
 
+fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
+    let base = repo_web_url_from_remote(remote_url)?;
     let host = base
         .strip_prefix("https://")
         .or_else(|| base.strip_prefix("http://"))
@@ -2737,7 +2757,7 @@ fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
     }
 }
 
-fn get_commit_web_url(hash: &str) -> Result<String, String> {
+fn get_repo_remote_url() -> Result<String, String> {
     let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
     let upstream_remote = repo
         .head()
@@ -2766,7 +2786,17 @@ fn get_commit_web_url(hash: &str) -> Result<String, String> {
         .url()
         .ok()
         .ok_or_else(|| format!("remote '{remote_name}' has no URL"))?;
-    commit_web_url_from_remote(url, hash)
+    Ok(url.to_string())
+}
+
+fn get_repo_web_url() -> Result<String, String> {
+    let url = get_repo_remote_url()?;
+    repo_web_url_from_remote(&url).ok_or_else(|| format!("unsupported remote URL: {url}"))
+}
+
+fn get_commit_web_url(hash: &str) -> Result<String, String> {
+    let url = get_repo_remote_url()?;
+    commit_web_url_from_remote(&url, hash)
         .ok_or_else(|| format!("unsupported remote URL: {url}"))
 }
 
@@ -3008,12 +3038,19 @@ fn get_git_history_from_repo(
     (entries, has_more, branch_commit_count)
 }
 
-fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
-    let (badge, badge_color) = match entry.location {
+fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Color) {
+    if !entry.on_current_branch {
+        return ("  ", theme.status_color);
+    }
+    match entry.location {
         CommitLocation::LocalOnly => ("↑ ", theme.accent_color),
         CommitLocation::RemoteOnly => ("↓ ", theme.diff_hunk_color),
         CommitLocation::Both => ("✓ ", theme.diff_add_color),
-    };
+    }
+}
+
+fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
+    let (badge, badge_color) = history_entry_badge(entry, theme);
     let summary_color = if entry.on_current_branch {
         theme.fg_color
     } else {
@@ -3615,6 +3652,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut history_list_area = Rect::default();
+    let mut history_open_hit = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
     let mut agent_area = Rect::default();
@@ -3884,19 +3922,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             f.render_stateful_widget(files_widget, files_body, &mut app.files_list_state);
 
             // History panel
-            let history_right = if app.history_branch_only {
-                Some("branch".to_string())
+            let history_title = if app.history_branch_only {
+                "HISTORY (branch)"
             } else {
-                None
+                "HISTORY"
             };
-            let history_body_full = split_panel_with_header(
-                f,
-                left_rows[2],
-                "HISTORY",
-                history_right.as_deref(),
-                app.focus == Focus::History,
-                &app.settings.theme,
-            );
+            let (history_header_row, history_body_full) = if left_rows[2].height >= 2 {
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .split(left_rows[2]);
+                (Some(rows[0]), rows[1])
+            } else {
+                (None, left_rows[2])
+            };
+            let history_open_label = "↗ Open";
+            let history_open_w = history_open_label.chars().count() as u16;
+            if let Some(header_row) = history_header_row {
+                if header_row.width >= history_open_w + 10 {
+                    let header_cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Fill(1), Constraint::Length(history_open_w)])
+                        .split(header_row);
+                    split_panel_with_header(
+                        f,
+                        header_cols[0],
+                        history_title,
+                        None,
+                        app.focus == Focus::History,
+                        &app.settings.theme,
+                    );
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            history_open_label,
+                            Style::default().fg(app.settings.theme.accent_color),
+                        )),
+                        header_cols[1],
+                    );
+                    history_open_hit = header_cols[1];
+                } else {
+                    split_panel_with_header(
+                        f,
+                        header_row,
+                        history_title,
+                        None,
+                        app.focus == Focus::History,
+                        &app.settings.theme,
+                    );
+                    history_open_hit = Rect::default();
+                }
+            } else {
+                history_open_hit = Rect::default();
+            }
             let (history_summary_row, history_body) = if history_body_full.height >= 2 {
                 let rows = Layout::default()
                     .direction(Direction::Vertical)
@@ -3928,11 +4005,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .enumerate()
                 .map(|(i, h)| {
                     if app.focus == Focus::History && i == app.selected_history {
-                        let badge = match h.location {
-                            CommitLocation::LocalOnly => "↑ ",
-                            CommitLocation::RemoteOnly => "↓ ",
-                            CommitLocation::Both => "✓ ",
-                        };
+                        let (badge, _) = history_entry_badge(h, &app.settings.theme);
                         ListItem::new(format!("{badge}{}", h.summary))
                     } else {
                         ListItem::new(format_history_line(h, &app.settings.theme))
@@ -4522,6 +4595,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             app.select_file(idx);
                                         }
                                     }
+                                } else if history_open_hit.contains(pos) {
+                                    app.focus = Focus::History;
+                                    app.open_repo_in_browser();
                                 } else if history_area.contains(pos) {
                                     app.focus = Focus::History;
                                     if history_list_area.contains(pos) {
@@ -6414,6 +6490,7 @@ mod tests {
             .find(|e| e.summary == "base commit")
             .unwrap();
         let inherited_line = format_history_line(inherited_entry, &theme);
+        assert_eq!(inherited_line.spans[0].content.as_ref(), "  ");
         assert_eq!(inherited_line.spans[1].style.fg, Some(theme.status_color));
 
         let remote_line = format_history_line(remote_entry, &theme);

@@ -4,7 +4,7 @@
 
 | Shortcut / Action | Description |
 | --- | --- |
-| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, or launch/stop an agent in `Agent` |
+| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, or launch/stop an agent in `Agent` |
 | `Mouse Wheel` (in `Diff` / `Files` / `History`) | Scroll the Git Diff or move through `Files` / `History` (automatically paginating `History` at the bottom) |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Ctrl+K` or `F6` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Terminal` → `Agent` if open) |
