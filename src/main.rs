@@ -870,6 +870,13 @@ impl FileStatus {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditorPrompt {
+    None,
+    GotoLine,
+    Search,
+}
+
 struct App {
     files: Vec<FileEntry>,
     selected_file: usize,
@@ -883,6 +890,9 @@ struct App {
     editor_buf: String,
     editor_cursor: usize,
     editor_scroll: (u16, u16),
+    editor_prompt: EditorPrompt,
+    editor_prompt_input: String,
+    editor_search_query: String,
     diff_scroll: u16,
     palette_open: bool,
     palette_query: String,
@@ -928,6 +938,9 @@ impl App {
             editor_buf: String::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
+            editor_prompt: EditorPrompt::None,
+            editor_prompt_input: String::new(),
+            editor_search_query: String::new(),
             diff_scroll: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -973,7 +986,60 @@ impl App {
         self.editor_buf = content.replace("\r\n", "\n");
         self.editor_cursor = 0;
         self.editor_scroll = (0, 0);
+        self.editor_prompt = EditorPrompt::None;
+        self.editor_prompt_input.clear();
         self.editing_file = Some(path);
+    }
+
+    fn editor_goto_line(&mut self, line_num_1based: usize, viewport: Rect) {
+        let total_lines = self.editor_buf.split('\n').count();
+        let target_row = line_num_1based.clamp(1, total_lines) - 1;
+        self.editor_cursor =
+            offset_from_line_col(&self.editor_buf, target_row, 0, self.settings.tab_size);
+        ensure_editor_cursor_visible(
+            &self.editor_buf,
+            self.editor_cursor,
+            &mut self.editor_scroll,
+            viewport,
+            self.settings.tab_size,
+        );
+    }
+
+    fn editor_find_next(&mut self, from_next_char: bool, viewport: Rect) -> bool {
+        if self.editor_search_query.is_empty() {
+            return false;
+        }
+        let start = if from_next_char {
+            if self.editor_cursor >= self.editor_buf.len() {
+                0
+            } else {
+                next_char_boundary(&self.editor_buf, self.editor_cursor)
+            }
+        } else {
+            self.editor_cursor
+        };
+        if let Some(pos) = find_next_match(&self.editor_buf, &self.editor_search_query, start) {
+            self.editor_cursor = pos;
+            ensure_editor_cursor_visible(
+                &self.editor_buf,
+                self.editor_cursor,
+                &mut self.editor_scroll,
+                viewport,
+                self.settings.tab_size,
+            );
+            let (row, col) =
+                line_col_from_offset(&self.editor_buf, self.editor_cursor, self.settings.tab_size);
+            self.status_msg = format!(
+                "Match \"{}\" at Ln {}, Col {}",
+                self.editor_search_query,
+                row + 1,
+                col + 1
+            );
+            true
+        } else {
+            self.status_msg = format!("Not found: {}", self.editor_search_query);
+            false
+        }
     }
 
     fn open_settings_editor(&mut self) {
@@ -1470,6 +1536,84 @@ fn next_char_boundary(buf: &str, offset: usize) -> usize {
         pos += 1;
     }
     pos
+}
+
+fn editor_gutter_width(total_lines: usize) -> u16 {
+    let digits = total_lines.max(1).to_string().len();
+    (digits + 2) as u16
+}
+
+fn find_next_match(buf: &str, query: &str, start: usize) -> Option<usize> {
+    if query.is_empty() || buf.len() < query.len() {
+        return None;
+    }
+    let b = buf.as_bytes();
+    let q = query.as_bytes();
+    let max_start = buf.len() - q.len();
+    let mut clamped = start.min(buf.len());
+    while clamped > 0 && !buf.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    for idx in (clamped..=max_start).chain(0..clamped.min(max_start + 1)) {
+        if buf.is_char_boundary(idx) && b[idx..idx + q.len()].eq_ignore_ascii_case(q) {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn highlight_editor_line(
+    line: &str,
+    query: &str,
+    tab_size: usize,
+    theme: &Theme,
+) -> Line<'static> {
+    let tab_spaces = " ".repeat(tab_size);
+    if query.is_empty() || line.len() < query.len() {
+        return Line::from(line.replace('\t', &tab_spaces));
+    }
+    let b = line.as_bytes();
+    let q = query.as_bytes();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    while pos + q.len() <= line.len() {
+        if line.is_char_boundary(pos) && b[pos..pos + q.len()].eq_ignore_ascii_case(q) {
+            let matched = &line[pos..pos + q.len()];
+            spans.push(Span::styled(
+                matched.replace('\t', &tab_spaces),
+                Style::default()
+                    .bg(theme.accent_color)
+                    .fg(Color::Black)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            pos += q.len();
+        } else {
+            let next = next_char_boundary(line, pos);
+            if let Some(Span { content, style }) = spans.last_mut() {
+                if *style == Style::default() {
+                    let ch = &line[pos..next];
+                    if ch == "\t" {
+                        content.to_mut().push_str(&tab_spaces);
+                    } else {
+                        content.to_mut().push_str(ch);
+                    }
+                    pos = next;
+                    continue;
+                }
+            }
+            let ch = &line[pos..next];
+            spans.push(Span::raw(if ch == "\t" {
+                tab_spaces.clone()
+            } else {
+                ch.to_string()
+            }));
+            pos = next;
+        }
+    }
+    if pos < line.len() {
+        spans.push(Span::raw(line[pos..].replace('\t', &tab_spaces)));
+    }
+    Line::from(spans)
 }
 
 fn ensure_editor_cursor_visible(
@@ -2320,7 +2464,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 let block = popup_block(
                     &title,
-                    Some("Ctrl+S: save & close | Esc: cancel"),
+                    Some("Ctrl+S: save | Ctrl+F: find | F3: next | Ctrl+G: line | Esc: close"),
                     app.settings.theme.accent_color,
                 )
                 .title_bottom(
@@ -2330,14 +2474,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ))
                     .alignment(Alignment::Right),
                 );
-                editor_inner_area = block.inner(area);
-                let display_buf = app.editor_buf.replace('\t', &" ".repeat(tab_size));
-                let editor = Paragraph::new(display_buf)
-                    .scroll(app.editor_scroll)
-                    .block(block);
-                f.render_widget(editor, area);
+                let inner = block.inner(area);
+                f.render_widget(block, area);
 
-                if editor_inner_area.width > 0 && editor_inner_area.height > 0 {
+                let (body_area, prompt_area) =
+                    if app.editor_prompt != EditorPrompt::None && inner.height > 1 {
+                        let rows = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Min(1), Constraint::Length(1)])
+                            .split(inner);
+                        (rows[0], Some(rows[1]))
+                    } else {
+                        (inner, None)
+                    };
+
+                let digits = total_lines.max(1).to_string().len();
+                let gutter_w = editor_gutter_width(total_lines).min(body_area.width);
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(gutter_w), Constraint::Min(0)])
+                    .split(body_area);
+                let gutter_area = cols[0];
+                editor_inner_area = cols[1];
+
+                let gutter_lines: Vec<Line> = (0..total_lines)
+                    .map(|idx| {
+                        let style = if idx == cur_row {
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(app.settings.theme.muted_color)
+                        };
+                        Line::from(Span::styled(
+                            format!(" {:>width$} ", idx + 1, width = digits),
+                            style,
+                        ))
+                    })
+                    .collect();
+                let gutter = Paragraph::new(gutter_lines).scroll((app.editor_scroll.0, 0));
+                f.render_widget(gutter, gutter_area);
+
+                let editor_lines: Vec<Line> = app
+                    .editor_buf
+                    .split('\n')
+                    .map(|line| {
+                        highlight_editor_line(
+                            line,
+                            &app.editor_search_query,
+                            tab_size,
+                            &app.settings.theme,
+                        )
+                    })
+                    .collect();
+                let editor = Paragraph::new(editor_lines).scroll(app.editor_scroll);
+                f.render_widget(editor, editor_inner_area);
+
+                if let Some(p_area) = prompt_area {
+                    let prefix = match app.editor_prompt {
+                        EditorPrompt::GotoLine => "Go to line: ",
+                        EditorPrompt::Search => "Find: ",
+                        EditorPrompt::None => "",
+                    };
+                    let prompt_line = Line::from(vec![
+                        Span::styled(
+                            prefix,
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(app.editor_prompt_input.as_str()),
+                    ]);
+                    f.render_widget(Paragraph::new(prompt_line), p_area);
+                    let px = p_area.x + (prefix.chars().count() + app.editor_prompt_input.chars().count()) as u16;
+                    if px < p_area.right() {
+                        f.set_cursor_position(Position::new(px, p_area.y));
+                    }
+                } else if editor_inner_area.width > 0 && editor_inner_area.height > 0 {
                     let scroll_y = app.editor_scroll.0 as usize;
                     let scroll_x = app.editor_scroll.1 as usize;
                     let vh = editor_inner_area.height as usize;
@@ -2565,6 +2778,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.status_msg = format!("Failed to save {path}: {err}");
                             } else {
                                 app.editing_file = None;
+                                app.editor_prompt = EditorPrompt::None;
+                                app.editor_prompt_input.clear();
                                 if Path::new(&path) == app.settings_path {
                                     app.reload_settings();
                                 } else {
@@ -2572,12 +2787,77 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.status_msg = format!("{path} saved");
                                 }
                             }
+                        } else if app.editor_prompt != EditorPrompt::None {
+                            match key.code {
+                                KeyCode::Esc => {
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
+                                }
+                                KeyCode::Enter => {
+                                    let input = app.editor_prompt_input.trim().to_string();
+                                    match app.editor_prompt {
+                                        EditorPrompt::GotoLine => {
+                                            if let Ok(line_num) = input.parse::<usize>() {
+                                                app.editor_goto_line(line_num, editor_inner_area);
+                                            } else if !input.is_empty() {
+                                                app.status_msg =
+                                                    format!("Invalid line number: {input}");
+                                            }
+                                        }
+                                        EditorPrompt::Search => {
+                                            app.editor_search_query =
+                                                app.editor_prompt_input.clone();
+                                            if !app.editor_search_query.is_empty() {
+                                                app.editor_find_next(false, editor_inner_area);
+                                            }
+                                        }
+                                        EditorPrompt::None => {}
+                                    }
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
+                                }
+                                KeyCode::Backspace => {
+                                    app.editor_prompt_input.pop();
+                                }
+                                KeyCode::Char(c)
+                                    if !key
+                                        .modifiers
+                                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                                        && (app.editor_prompt != EditorPrompt::GotoLine
+                                            || c.is_ascii_digit()) =>
+                                {
+                                    app.editor_prompt_input.push(c);
+                                }
+                                _ => {}
+                            }
+                        } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('g')
+                        {
+                            app.editor_prompt = EditorPrompt::GotoLine;
+                            app.editor_prompt_input.clear();
+                        } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && key.code == KeyCode::Char('f')
+                        {
+                            app.editor_prompt = EditorPrompt::Search;
+                            app.editor_prompt_input.clear();
+                        } else if key.code == KeyCode::F(3)
+                            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                                && key.code == KeyCode::Char('n'))
+                        {
+                            if app.editor_search_query.is_empty() {
+                                app.editor_prompt = EditorPrompt::Search;
+                                app.editor_prompt_input.clear();
+                            } else {
+                                app.editor_find_next(true, editor_inner_area);
+                            }
                         } else {
                             let tab_size = app.settings.tab_size;
                             let mut moved_or_edited = true;
                             match key.code {
                                 KeyCode::Esc => {
                                     app.editing_file = None;
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
                                     app.status_msg = "Edit canceled".into();
                                     moved_or_edited = false;
                                 }
@@ -2667,7 +2947,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         tab_size,
                                     );
                                 }
-                                KeyCode::Char(c) => {
+                                KeyCode::Char(c)
+                                    if !key
+                                        .modifiers
+                                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                {
                                     app.editor_buf.insert(app.editor_cursor, c);
                                     app.editor_cursor += c.len_utf8();
                                 }
@@ -2934,10 +3218,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ensure_editor_cursor_visible, filtered_palette_items, is_relevant_git_event,
-        is_relevant_path, line_col_from_offset, next_char_boundary, offset_from_line_col,
-        parse_color, prev_char_boundary, AgentLauncher, AgentPanelPosition, App, FileEntry,
-        FileStatus, Focus, PaletteAction, Settings, Theme, PALETTE_ITEMS,
+        editor_gutter_width, ensure_editor_cursor_visible, filtered_palette_items, find_next_match,
+        highlight_editor_line, is_relevant_git_event, is_relevant_path, line_col_from_offset,
+        next_char_boundary, offset_from_line_col, parse_color, prev_char_boundary, AgentLauncher,
+        AgentPanelPosition, App, EditorPrompt, FileEntry, FileStatus, Focus, PaletteAction,
+        Settings, Theme, PALETTE_ITEMS,
     };
     use git2::Status;
     use notify::event::{AccessKind, CreateKind, EventKind};
@@ -2960,6 +3245,9 @@ mod tests {
             editor_buf: String::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
+            editor_prompt: EditorPrompt::None,
+            editor_prompt_input: String::new(),
+            editor_search_query: String::new(),
             diff_scroll: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -3455,5 +3743,60 @@ mod tests {
             FileStatus::from_git2(Status::INDEX_DELETED | Status::WT_NEW),
             FileStatus::New
         );
+    }
+
+    #[test]
+    fn editor_gutter_width_scales_with_line_count() {
+        assert_eq!(editor_gutter_width(1), 3);
+        assert_eq!(editor_gutter_width(9), 3);
+        assert_eq!(editor_gutter_width(10), 4);
+        assert_eq!(editor_gutter_width(999), 5);
+    }
+
+    #[test]
+    fn editor_goto_line_and_search_next_work_with_wrap_around() {
+        let mut app = test_app();
+        app.open_editor(
+            "test.rs".into(),
+            "alpha\nbeta Alpha\ngamma\nALPHA delta".into(),
+        );
+        let viewport = Rect::new(0, 0, 40, 2);
+
+        app.editor_goto_line(3, viewport);
+        assert_eq!(
+            line_col_from_offset(&app.editor_buf, app.editor_cursor, 4),
+            (2, 0)
+        );
+        app.editor_goto_line(99, viewport);
+        assert_eq!(
+            line_col_from_offset(&app.editor_buf, app.editor_cursor, 4),
+            (3, 0)
+        );
+
+        app.editor_cursor = 0;
+        app.editor_search_query = "alpha".into();
+        assert!(app.editor_find_next(false, viewport));
+        assert_eq!(app.editor_cursor, 0);
+
+        assert!(app.editor_find_next(true, viewport));
+        assert_eq!(
+            line_col_from_offset(&app.editor_buf, app.editor_cursor, 4),
+            (1, 5)
+        );
+
+        assert!(app.editor_find_next(true, viewport));
+        assert_eq!(
+            line_col_from_offset(&app.editor_buf, app.editor_cursor, 4),
+            (3, 0)
+        );
+
+        assert!(app.editor_find_next(true, viewport));
+        assert_eq!(app.editor_cursor, 0);
+
+        assert_eq!(find_next_match("hello", "missing", 0), None);
+        let line = highlight_editor_line("\talpha", "alpha", 4, &Theme::default());
+        assert_eq!(line.spans.len(), 2);
+        assert_eq!(line.spans[0].content.as_ref(), "    ");
+        assert_eq!(line.spans[1].content.as_ref(), "alpha");
     }
 }

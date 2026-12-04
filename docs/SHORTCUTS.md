@@ -14,6 +14,9 @@
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running |
 | `Enter` | Open the floating quick editor (in `Files`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+S` (in Editor) | Save changes, close the editor, and refresh the diff |
+| `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
+| `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
+| `Ctrl+G` (in Editor) | Open the go-to-line prompt |
 | `Esc` | Cancel and close the Command Palette, floating editor, or commit popup, or dismiss an Agent error |
 | `F2` | Open the `Commit All` message popup |
 | `F3` | Run `git push` |
