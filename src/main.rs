@@ -1775,7 +1775,7 @@ struct App {
     selected_file: usize,
     files_list_state: ListState,
     diff_lines: Vec<Line<'static>>,
-    history: Vec<String>,
+    history: Vec<HistoryEntry>,
     focus: Focus,
     status_msg: String,
     commit_popup: bool,
@@ -2542,23 +2542,98 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
     lines
 }
 
-fn get_git_history() -> Vec<String> {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CommitLocation {
+    LocalOnly,
+    RemoteOnly,
+    Both,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HistoryEntry {
+    summary: String,
+    location: CommitLocation,
+}
+
+fn get_git_history() -> Vec<HistoryEntry> {
     let Ok(repo) = Repository::open(".") else {
         return vec![];
     };
+    get_git_history_from_repo(&repo)
+}
+
+fn get_git_history_from_repo(repo: &Repository) -> Vec<HistoryEntry> {
+    let Ok(head) = repo.head() else {
+        return vec![];
+    };
+    let Some(head_oid) = head.target() else {
+        return vec![];
+    };
+
+    let upstream_oid = if head.is_branch() {
+        head.shorthand()
+            .ok()
+            .and_then(|name| repo.find_branch(name, git2::BranchType::Local).ok())
+            .and_then(|branch| branch.upstream().ok())
+            .and_then(|upstream| upstream.get().target())
+    } else {
+        None
+    };
+
+    let remote_tips: Vec<git2::Oid> = if let Some(u_oid) = upstream_oid {
+        vec![u_oid]
+    } else if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
+        branches
+            .filter_map(|b| b.ok().and_then(|(branch, _)| branch.get().target()))
+            .collect()
+    } else {
+        vec![]
+    };
+
     let Ok(mut revwalk) = repo.revwalk() else {
         return vec![];
     };
-    let _ = revwalk.push_head();
+    let _ = revwalk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME);
+    let _ = revwalk.push(head_oid);
+    if let Some(u_oid) = upstream_oid {
+        let _ = revwalk.push(u_oid);
+    }
+
     revwalk
         .take(25)
         .filter_map(|oid| {
-            let commit = repo.find_commit(oid.ok()?).ok()?;
-            let hash = &commit.id().to_string()[..7];
-            let msg = commit.summary().ok().flatten().unwrap_or("");
-            Some(format!("{hash} {msg}"))
+            let oid = oid.ok()?;
+            let commit = repo.find_commit(oid).ok()?;
+            let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
+            let in_local =
+                oid == head_oid || repo.graph_descendant_of(head_oid, oid).unwrap_or(false);
+            let in_remote = remote_tips
+                .iter()
+                .any(|&r_oid| oid == r_oid || repo.graph_descendant_of(r_oid, oid).unwrap_or(false));
+            let location = match (in_local, in_remote) {
+                (true, true) => CommitLocation::Both,
+                (true, false) => CommitLocation::LocalOnly,
+                (false, true) => CommitLocation::RemoteOnly,
+                (false, false) => CommitLocation::LocalOnly,
+            };
+            Some(HistoryEntry { summary, location })
         })
         .collect()
+}
+
+fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
+    let (badge, badge_color) = match entry.location {
+        CommitLocation::LocalOnly => ("↑ ", theme.accent_color),
+        CommitLocation::RemoteOnly => ("↓ ", theme.diff_hunk_color),
+        CommitLocation::Both => ("✓ ", theme.diff_add_color),
+    };
+    Line::from(vec![
+        Span::styled(badge, Style::default().fg(badge_color)),
+        Span::styled(
+            entry.summary.as_str(),
+            Style::default().fg(theme.status_color),
+        ),
+    ])
 }
 
 fn should_show_scrollbar(content_len: usize, area: Rect) -> bool {
@@ -3489,12 +3564,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let history_lines: Vec<Line> = app
                 .history
                 .iter()
-                .map(|h| {
-                    Line::from(Span::styled(
-                        h.as_str(),
-                        Style::default().fg(app.settings.theme.status_color),
-                    ))
-                })
+                .map(|h| format_history_line(h, &app.settings.theme))
                 .collect();
             let history_widget =
                 Paragraph::new(history_lines).scroll((app.history_scroll, 0));
@@ -4607,14 +4677,15 @@ mod tests {
         build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, format_palette_item_line, format_status_shortcuts_line,
-        highlight_editor_line, is_relevant_git_event,
-        is_relevant_path, line_col_from_offset, max_vertical_scroll, next_char_boundary,
-        normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
-        render_vertical_scrollbar, resolve_repo_root, should_show_scrollbar, spawn_open_folder,
-        build_new_instance_spec, AgentLauncher, AgentPanelPosition, App, DiffStats,
-        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
-        Settings, ShortcutsConfig, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        find_next_match, format_diff_line, format_history_line, format_palette_item_line,
+        format_status_shortcuts_line, get_git_history_from_repo, highlight_editor_line,
+        is_relevant_git_event, is_relevant_path, line_col_from_offset, max_vertical_scroll,
+        next_char_boundary, normalize_path, offset_from_line_col, parent_summary_line, parse_color,
+        prev_char_boundary, render_vertical_scrollbar, resolve_repo_root, should_show_scrollbar,
+        spawn_open_folder, build_new_instance_spec, AgentLauncher, AgentPanelPosition, App,
+        CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
+        HistoryEntry, PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
+        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
@@ -5887,6 +5958,90 @@ mod tests {
         let (fallback, warn) = Settings::load_from_file(&settings_path).unwrap();
         assert!(warn.unwrap().contains("Keybindings error"));
         assert_eq!(fallback.shortcuts, ShortcutsConfig::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_history_omits_hash_and_marks_local_remote_commits() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-history-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+
+        let make_commit = |message: &str, parents: &[&git2::Commit]| -> git2::Oid {
+            let mut idx = repo.index().unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            repo.commit(None, &sig, &sig, message, &tree, parents)
+                .unwrap()
+        };
+
+        let base_oid = make_commit("base commit", &[]);
+        let base_commit = repo.find_commit(base_oid).unwrap();
+        let local_oid = make_commit("local only commit", &[&base_commit]);
+        let remote_oid = make_commit("remote only commit", &[&base_commit]);
+
+        repo.reference("refs/heads/main", local_oid, true, "init main")
+            .unwrap();
+        repo.reference(
+            "refs/remotes/origin/main",
+            remote_oid,
+            true,
+            "init origin/main",
+        )
+        .unwrap();
+        repo.remote("origin", "https://example.com/repo.git")
+            .unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut branch = repo.find_branch("main", git2::BranchType::Local).unwrap();
+        branch.set_upstream(Some("origin/main")).unwrap();
+
+        let entries = get_git_history_from_repo(&repo);
+        assert_eq!(entries.len(), 3);
+        assert!(entries.contains(&HistoryEntry {
+            summary: "local only commit".to_string(),
+            location: CommitLocation::LocalOnly,
+        }));
+        assert!(entries.contains(&HistoryEntry {
+            summary: "remote only commit".to_string(),
+            location: CommitLocation::RemoteOnly,
+        }));
+        assert!(entries.contains(&HistoryEntry {
+            summary: "base commit".to_string(),
+            location: CommitLocation::Both,
+        }));
+
+        let theme = Theme::default();
+        let local_entry = HistoryEntry {
+            summary: "local only commit".to_string(),
+            location: CommitLocation::LocalOnly,
+        };
+        let local_line = format_history_line(&local_entry, &theme);
+        assert_eq!(local_line.spans[0].content.as_ref(), "↑ ");
+        assert_eq!(local_line.spans[0].style.fg, Some(theme.accent_color));
+        assert_eq!(local_line.spans[1].content.as_ref(), "local only commit");
+
+        let remote_entry = HistoryEntry {
+            summary: "remote only commit".to_string(),
+            location: CommitLocation::RemoteOnly,
+        };
+        let remote_line = format_history_line(&remote_entry, &theme);
+        assert_eq!(remote_line.spans[0].content.as_ref(), "↓ ");
+        assert_eq!(remote_line.spans[0].style.fg, Some(theme.diff_hunk_color));
+        assert_eq!(remote_line.spans[1].content.as_ref(), "remote only commit");
+
+        let both_entry = HistoryEntry {
+            summary: "base commit".to_string(),
+            location: CommitLocation::Both,
+        };
+        let both_line = format_history_line(&both_entry, &theme);
+        assert_eq!(both_line.spans[0].content.as_ref(), "✓ ");
+        assert_eq!(both_line.spans[0].style.fg, Some(theme.diff_add_color));
+        assert_eq!(both_line.spans[1].content.as_ref(), "base commit");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
