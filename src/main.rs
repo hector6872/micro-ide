@@ -1089,11 +1089,7 @@ fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
-fn parent_summary_line(
-    parent: &ParentDiffStats,
-    max_width: u16,
-    theme: &Theme,
-) -> Line<'static> {
+fn parent_summary_line(parent: &ParentDiffStats, max_width: u16, theme: &Theme) -> Line<'static> {
     let count_suffix = format!(" ({})", parent.files_changed);
     let stats_text_len = format!(
         " · +{} -{}",
@@ -1600,10 +1596,7 @@ impl App {
     }
 
     fn update_diff_for_selected(&mut self, reset_scroll: bool) {
-        let selected = self
-            .files
-            .get(self.selected_file)
-            .map(|f| f.path.as_str());
+        let selected = self.files.get(self.selected_file).map(|f| f.path.as_str());
         self.diff_lines = get_git_diff(&self.settings, selected);
         if reset_scroll {
             self.diff_scroll = 0;
@@ -2147,12 +2140,7 @@ fn find_next_match(buf: &str, query: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn highlight_editor_line(
-    line: &str,
-    query: &str,
-    tab_size: usize,
-    theme: &Theme,
-) -> Line<'static> {
+fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme) -> Line<'static> {
     let tab_spaces = " ".repeat(tab_size);
     if query.is_empty() || line.len() < query.len() {
         return Line::from(line.replace('\t', &tab_spaces));
@@ -3217,7 +3205,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Span::raw(app.editor_prompt_input.as_str()),
                     ]);
                     f.render_widget(Paragraph::new(prompt_line), p_area);
-                    let px = p_area.x + (prefix.chars().count() + app.editor_prompt_input.chars().count()) as u16;
+                    let px = p_area.x
+                        + (prefix.chars().count() + app.editor_prompt_input.chars().count()) as u16;
                     if cursor_visible && px < p_area.right() {
                         f.set_cursor_position(Position::new(px, p_area.y));
                     }
@@ -3920,11 +3909,11 @@ mod tests {
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
         find_next_match, format_diff_line, highlight_editor_line, is_relevant_git_event,
-        is_relevant_path, line_col_from_offset, max_diff_scroll, next_char_boundary, normalize_path, offset_from_line_col,
-        parent_summary_line, parse_color, prev_char_boundary, resolve_repo_root, spawn_open_folder,
-        AgentLauncher, AgentPanelPosition, App, DiffStats, EditorPrompt, FileEntry, FileStatus,
-        Focus, FolderOpenSpec, PaletteAction, ParentDiffStats, Settings, Theme,
-        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        is_relevant_path, line_col_from_offset, max_diff_scroll, next_char_boundary,
+        normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
+        resolve_repo_root, spawn_open_folder, AgentLauncher, AgentPanelPosition, App, DiffStats,
+        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
+        Settings, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use git2::{IndexAddOption, Repository, Signature, Status};
     use notify::event::{AccessKind, CreateKind, EventKind};
@@ -4695,7 +4684,10 @@ mod tests {
             },
         };
         let line_truncated = parent_summary_line(&long_branch_pr, 32, &theme);
-        assert_eq!(line_truncated.to_string(), "  vs feature/ver… (7) · +120 -45");
+        assert_eq!(
+            line_truncated.to_string(),
+            "  vs feature/ver… (7) · +120 -45"
+        );
         assert_eq!(line_truncated.to_string().chars().count(), 32);
     }
 
@@ -4931,7 +4923,8 @@ mod tests {
         assert_eq!(del.spans[1].content.as_ref(), "-removed");
         assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
 
-        let hdr = format_diff_line('H', None, None, "@@ -10,3 +12,3 @@ struct App {", &theme).unwrap();
+        let hdr =
+            format_diff_line('H', None, None, "@@ -10,3 +12,3 @@ struct App {", &theme).unwrap();
         assert_eq!(hdr.spans.len(), 1);
         assert_eq!(hdr.spans[0].content.as_ref(), "───────── │ struct App {");
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
@@ -4948,7 +4941,9 @@ mod tests {
         assert_eq!(max_diff_scroll(25, 10), 15);
 
         let mut app = test_app();
-        app.diff_lines = (0..20).map(|i| ratatui::text::Line::from(format!("line {i}"))).collect();
+        app.diff_lines = (0..20)
+            .map(|i| ratatui::text::Line::from(format!("line {i}")))
+            .collect();
         app.diff_viewport_height = 8;
 
         app.scroll_diff_down(5);
