@@ -344,6 +344,25 @@ fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
         .collect()
 }
 
+fn format_palette_item_line(
+    label: &str,
+    shortcut: &str,
+    width: usize,
+    muted_color: Color,
+) -> Line<'static> {
+    if shortcut.is_empty() {
+        return Line::from(Span::raw(label.to_string()));
+    }
+    let shortcut_text = format!("[{shortcut}]");
+    let label_len = label.chars().count();
+    let shortcut_len = shortcut_text.chars().count();
+    let gap = width.saturating_sub(label_len + shortcut_len).max(1);
+    Line::from(vec![
+        Span::raw(format!("{label}{}", " ".repeat(gap))),
+        Span::styled(shortcut_text, Style::default().fg(muted_color)),
+    ])
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum AgentPanelPosition {
     Left,
@@ -3304,6 +3323,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 f.render_widget(query_widget, chunks[0]);
 
+                let item_width = usize::from(chunks[1].width.saturating_sub(2));
                 let matches = filtered_palette_items(&app.palette_query);
                 let items: Vec<ListItem> = if matches.is_empty() {
                     vec![ListItem::new(Span::styled(
@@ -3314,14 +3334,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matches
                         .iter()
                         .map(|item| {
-                            let mut spans = vec![Span::raw(format!("{} ", item.label))];
-                            if !item.shortcut.is_empty() {
-                                spans.push(Span::styled(
-                                    format!("[{}]", item.shortcut),
-                                    Style::default().fg(app.settings.theme.muted_color),
-                                ));
-                            }
-                            ListItem::new(Line::from(spans))
+                            ListItem::new(format_palette_item_line(
+                                item.label,
+                                item.shortcut,
+                                item_width,
+                                app.settings.theme.muted_color,
+                            ))
                         })
                         .collect()
                 };
@@ -3913,7 +3931,8 @@ mod tests {
         build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, highlight_editor_line, is_relevant_git_event,
+        find_next_match, format_diff_line, format_palette_item_line, highlight_editor_line,
+        is_relevant_git_event,
         is_relevant_path, line_col_from_offset, max_vertical_scroll, next_char_boundary,
         normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
         resolve_repo_root, spawn_open_folder, AgentLauncher, AgentPanelPosition, App, DiffStats,
@@ -4975,5 +4994,23 @@ mod tests {
         app.editor_scroll.0 = 0;
         app.scroll_editor_down(5, 25);
         assert_eq!(app.editor_scroll.0, 0);
+    }
+
+    #[test]
+    fn palette_item_line_right_aligns_shortcuts() {
+        let line = format_palette_item_line("Git: Push", "F3", 30, Color::DarkGray);
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered.chars().count(), 30);
+        assert!(rendered.starts_with("Git: Push"));
+        assert!(rendered.ends_with("[F3]"));
+
+        let no_shortcut = format_palette_item_line("Settings: Reload", "", 30, Color::DarkGray);
+        let rendered_no_shortcut: String =
+            no_shortcut.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered_no_shortcut, "Settings: Reload");
+
+        let narrow = format_palette_item_line("Very Long Command", "Ctrl+Q", 10, Color::DarkGray);
+        let rendered_narrow: String = narrow.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered_narrow, "Very Long Command [Ctrl+Q]");
     }
 }
