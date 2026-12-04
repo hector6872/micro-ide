@@ -1235,7 +1235,7 @@ impl App {
             Ok((s, Some(warn))) => (s, warn),
             Ok((s, None)) => (
                 s,
-                format!("Ready | {MOD_KEY}+J/K or F5/F6: switch panel | F7: mouse on/off"),
+                "Ready".to_string(),
             ),
             Err(e) => (
                 Settings::default(),
@@ -1601,14 +1601,20 @@ impl App {
         if reset_scroll {
             self.diff_scroll = 0;
         } else {
-            let max_scroll = max_diff_scroll(self.diff_lines.len(), self.diff_viewport_height);
+            let max_scroll = max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
             self.diff_scroll = self.diff_scroll.min(max_scroll);
         }
     }
 
     fn scroll_diff_down(&mut self, lines: u16) {
-        let max_scroll = max_diff_scroll(self.diff_lines.len(), self.diff_viewport_height);
+        let max_scroll = max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
         self.diff_scroll = self.diff_scroll.saturating_add(lines).min(max_scroll);
+    }
+
+    fn scroll_editor_down(&mut self, lines: u16, viewport_height: u16) {
+        let line_count = self.editor_buf.split('\n').count();
+        let max_scroll = max_vertical_scroll(line_count, viewport_height);
+        self.editor_scroll.0 = self.editor_scroll.0.saturating_add(lines).min(max_scroll);
     }
 
     fn git_commit_all(&mut self) {
@@ -1826,7 +1832,7 @@ fn get_parent_diff_stats() -> Option<ParentDiffStats> {
     compute_parent_diff_stats(&repo)
 }
 
-fn max_diff_scroll(line_count: usize, viewport_height: u16) -> u16 {
+fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
     let visible = usize::from(viewport_height.max(1));
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
@@ -2818,7 +2824,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.diff_viewport_height = diff_body.height;
             app.diff_scroll = app
                 .diff_scroll
-                .min(max_diff_scroll(app.diff_lines.len(), diff_body.height));
+                .min(max_vertical_scroll(app.diff_lines.len(), diff_body.height));
             let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
             f.render_widget(diff_widget, diff_body);
 
@@ -3039,14 +3045,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     " Palette  ·  ",
                     Style::default().fg(app.settings.theme.muted_color),
                 ),
-                Span::styled(
-                    format!("{MOD_KEY}+J/K"),
-                    Style::default().fg(app.settings.theme.status_color),
-                ),
-                Span::styled(
-                    " Panels  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
                 Span::styled("F2", Style::default().fg(app.settings.theme.status_color)),
                 Span::styled(
                     " Commit  ·  ",
@@ -3055,6 +3053,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Span::styled("F3", Style::default().fg(app.settings.theme.status_color)),
                 Span::styled(
                     " Push  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
+                Span::styled("F7", Style::default().fg(app.settings.theme.status_color)),
+                Span::styled(
+                    " Mouse  ·  ",
                     Style::default().fg(app.settings.theme.muted_color),
                 ),
                 Span::styled("F8", Style::default().fg(app.settings.theme.status_color)),
@@ -3153,6 +3156,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .split(body_area);
                 let gutter_area = cols[0];
                 editor_inner_area = cols[1];
+
+                app.editor_scroll.0 = app
+                    .editor_scroll
+                    .0
+                    .min(max_vertical_scroll(total_lines, editor_inner_area.height));
 
                 let gutter_lines: Vec<Line> = (0..total_lines)
                     .map(|idx| {
@@ -3365,10 +3373,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
                             }
                             MouseEventKind::ScrollDown => {
-                                let max_scroll =
-                                    app.editor_buf.split('\n').count().saturating_sub(1) as u16;
-                                app.editor_scroll.0 =
-                                    app.editor_scroll.0.saturating_add(3).min(max_scroll);
+                                app.scroll_editor_down(3, editor_inner_area.height);
                             }
                             _ => {}
                         }
@@ -3909,7 +3914,7 @@ mod tests {
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
         find_next_match, format_diff_line, highlight_editor_line, is_relevant_git_event,
-        is_relevant_path, line_col_from_offset, max_diff_scroll, next_char_boundary,
+        is_relevant_path, line_col_from_offset, max_vertical_scroll, next_char_boundary,
         normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
         resolve_repo_root, spawn_open_folder, AgentLauncher, AgentPanelPosition, App, DiffStats,
         EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
@@ -4935,10 +4940,10 @@ mod tests {
 
     #[test]
     fn diff_scroll_clamps_to_last_visible_line() {
-        assert_eq!(max_diff_scroll(0, 10), 0);
-        assert_eq!(max_diff_scroll(8, 10), 0);
-        assert_eq!(max_diff_scroll(10, 10), 0);
-        assert_eq!(max_diff_scroll(25, 10), 15);
+        assert_eq!(max_vertical_scroll(0, 10), 0);
+        assert_eq!(max_vertical_scroll(8, 10), 0);
+        assert_eq!(max_vertical_scroll(10, 10), 0);
+        assert_eq!(max_vertical_scroll(25, 10), 15);
 
         let mut app = test_app();
         app.diff_lines = (0..20)
@@ -4951,5 +4956,24 @@ mod tests {
 
         app.scroll_diff_down(50);
         assert_eq!(app.diff_scroll, 12);
+    }
+
+    #[test]
+    fn editor_scroll_clamps_to_last_visible_line() {
+        let mut app = test_app();
+        app.editor_buf = (0..20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        app.scroll_editor_down(5, 8);
+        assert_eq!(app.editor_scroll.0, 5);
+
+        app.scroll_editor_down(50, 8);
+        assert_eq!(app.editor_scroll.0, 12);
+
+        app.editor_scroll.0 = 0;
+        app.scroll_editor_down(5, 25);
+        assert_eq!(app.editor_scroll.0, 0);
     }
 }
