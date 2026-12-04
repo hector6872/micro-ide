@@ -1,7 +1,7 @@
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseButton, MouseEventKind,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
 };
@@ -287,8 +287,6 @@ struct PaletteItem {
     action: PaletteAction,
 }
 
-const MOD_KEY: &str = "Ctrl";
-const PANEL_SHORTCUT: &str = "Ctrl+J/K, F5/F6";
 #[cfg(target_os = "macos")]
 const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in Finder";
 #[cfg(windows)]
@@ -299,17 +297,17 @@ const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in File Manager";
 const PALETTE_ITEMS: &[PaletteItem] = &[
     PaletteItem {
         label: "Git: Commit All",
-        shortcut: "F2",
+        shortcut: "",
         action: PaletteAction::CommitAll,
     },
     PaletteItem {
         label: "Git: Push",
-        shortcut: "F3",
+        shortcut: "",
         action: PaletteAction::GitPush,
     },
     PaletteItem {
         label: "Git: Pull",
-        shortcut: "F4",
+        shortcut: "",
         action: PaletteAction::GitPull,
     },
     PaletteItem {
@@ -324,37 +322,37 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: OPEN_FOLDER_PALETTE_LABEL,
-        shortcut: "o, F9",
+        shortcut: "",
         action: PaletteAction::OpenFolder,
     },
     PaletteItem {
         label: "View: Focus Files",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusFiles,
     },
     PaletteItem {
         label: "View: Focus History",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusHistory,
     },
     PaletteItem {
         label: "View: Focus Diff",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusDiff,
     },
     PaletteItem {
         label: "View: Focus Terminal",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusTerm,
     },
     PaletteItem {
         label: "View: Focus Agent Panel",
-        shortcut: PANEL_SHORTCUT,
+        shortcut: "",
         action: PaletteAction::FocusAgent,
     },
     PaletteItem {
         label: "Agent: Toggle Side Panel",
-        shortcut: "F8",
+        shortcut: "",
         action: PaletteAction::ToggleAgentPanel,
     },
     PaletteItem {
@@ -369,7 +367,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "View: Toggle Mouse Capture",
-        shortcut: "F7",
+        shortcut: "",
         action: PaletteAction::ToggleMouse,
     },
     PaletteItem {
@@ -389,7 +387,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "App: Quit",
-        shortcut: "Ctrl+Q",
+        shortcut: "",
         action: PaletteAction::Quit,
     },
 ];
@@ -422,6 +420,30 @@ fn format_palette_item_line(
         Span::raw(format!("{label}{}", " ".repeat(gap))),
         Span::styled(shortcut_text, Style::default().fg(muted_color)),
     ])
+}
+
+fn format_status_shortcuts_line(shortcuts: &ShortcutsConfig, theme: &Theme) -> Line<'static> {
+    let items = shortcuts.status_bar_items();
+    let mut spans = Vec::with_capacity(items.len() * 3);
+    for (idx, (key, label)) in items.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(
+                "  ·  ",
+                Style::default().fg(theme.muted_color),
+            ));
+        }
+        spans.push(Span::styled(
+            (*key).to_string(),
+            Style::default().fg(theme.status_color),
+        ));
+        let suffix = if idx + 1 == items.len() {
+            format!(" {label} ")
+        } else {
+            format!(" {label}")
+        };
+        spans.push(Span::styled(suffix, Style::default().fg(theme.muted_color)));
+    }
+    Line::from(spans)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -531,6 +553,429 @@ impl Theme {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct KeyChord {
+    modifiers: KeyModifiers,
+    allow_super_as_mod: bool,
+    code: KeyCode,
+    display: String,
+}
+
+impl KeyChord {
+    fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Empty shortcut chord".to_string());
+        }
+
+        // Handle trailing '+' like "Ctrl++" as well as standard "Ctrl+P".
+        let mut parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
+        let key_part = if trimmed.ends_with("++") {
+            parts.pop();
+            parts.pop();
+            "+"
+        } else {
+            parts.pop().unwrap_or("")
+        };
+
+        if key_part.is_empty() {
+            return Err(format!("Missing key in shortcut '{raw}'"));
+        }
+
+        let mut modifiers = KeyModifiers::NONE;
+        let mut allow_super_as_mod = false;
+
+        for m in parts {
+            if m.is_empty() {
+                return Err(format!("Empty modifier in shortcut '{raw}'"));
+            }
+            match m.to_ascii_lowercase().as_str() {
+                "mod" | "cmdorctrl" | "primary" => {
+                    modifiers |= KeyModifiers::CONTROL;
+                    allow_super_as_mod = true;
+                }
+                "ctrl" | "control" => {
+                    modifiers |= KeyModifiers::CONTROL;
+                }
+                "alt" | "opt" | "option" | "meta" => {
+                    modifiers |= KeyModifiers::ALT;
+                }
+                "shift" => {
+                    modifiers |= KeyModifiers::SHIFT;
+                }
+                "super" | "cmd" | "command" | "win" => {
+                    modifiers |= KeyModifiers::SUPER;
+                }
+                _ => return Err(format!("Unknown modifier '{m}' in shortcut '{raw}'")),
+            }
+        }
+
+        let (code, key_label) = parse_shortcut_key(key_part, !modifiers.is_empty(), raw)?;
+
+        let mut labels = Vec::new();
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            labels.push("Ctrl");
+        }
+        if modifiers.contains(KeyModifiers::ALT) {
+            labels.push("Alt");
+        }
+        if modifiers.contains(KeyModifiers::SHIFT) {
+            labels.push("Shift");
+        }
+        if modifiers.contains(KeyModifiers::SUPER) {
+            #[cfg(target_os = "macos")]
+            labels.push("Cmd");
+            #[cfg(not(target_os = "macos"))]
+            labels.push("Super");
+        }
+        labels.push(&key_label);
+
+        Ok(Self {
+            modifiers,
+            allow_super_as_mod,
+            code,
+            display: labels.join("+"),
+        })
+    }
+
+    fn matches(&self, key: &KeyEvent) -> bool {
+        let code_matches = match (self.code, key.code) {
+            (KeyCode::Char(expected), KeyCode::Char(actual)) => {
+                if self
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+                    || self.modifiers.contains(KeyModifiers::SHIFT)
+                    || self.allow_super_as_mod
+                {
+                    expected.eq_ignore_ascii_case(&actual)
+                } else {
+                    expected == actual
+                }
+            }
+            _ => self.code == key.code,
+        };
+        if !code_matches {
+            return false;
+        }
+
+        let actual = key.modifiers;
+        let ctrl_ok = if self.allow_super_as_mod {
+            actual.contains(KeyModifiers::CONTROL) || actual.contains(KeyModifiers::SUPER)
+        } else {
+            actual.contains(KeyModifiers::CONTROL) == self.modifiers.contains(KeyModifiers::CONTROL)
+        };
+        if !ctrl_ok {
+            return false;
+        }
+
+        let super_ok = if self.allow_super_as_mod && !self.modifiers.contains(KeyModifiers::SUPER) {
+            true
+        } else {
+            actual.contains(KeyModifiers::SUPER) == self.modifiers.contains(KeyModifiers::SUPER)
+        };
+        if !super_ok {
+            return false;
+        }
+
+        if actual.contains(KeyModifiers::ALT) != self.modifiers.contains(KeyModifiers::ALT) {
+            return false;
+        }
+
+        let allow_implicit_shift = self.modifiers.is_empty()
+            && matches!(self.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+        if !allow_implicit_shift
+            && actual.contains(KeyModifiers::SHIFT) != self.modifiers.contains(KeyModifiers::SHIFT)
+        {
+            return false;
+        }
+
+        true
+    }
+}
+
+fn parse_shortcut_key(
+    key_part: &str,
+    has_modifiers: bool,
+    raw: &str,
+) -> Result<(KeyCode, String), String> {
+    let lower = key_part.to_ascii_lowercase();
+    if let Some(num_str) = lower.strip_prefix('f') {
+        if let Ok(n) = num_str.parse::<u8>() {
+            if (1..=24).contains(&n) {
+                return Ok((KeyCode::F(n), format!("F{n}")));
+            }
+        }
+    }
+    match lower.as_str() {
+        "enter" | "return" => return Ok((KeyCode::Enter, "Enter".to_string())),
+        "esc" | "escape" => return Ok((KeyCode::Esc, "Esc".to_string())),
+        "tab" => return Ok((KeyCode::Tab, "Tab".to_string())),
+        "space" => return Ok((KeyCode::Char(' '), "Space".to_string())),
+        "backspace" => return Ok((KeyCode::Backspace, "Backspace".to_string())),
+        "delete" | "del" => return Ok((KeyCode::Delete, "Del".to_string())),
+        "insert" | "ins" => return Ok((KeyCode::Insert, "Ins".to_string())),
+        "home" => return Ok((KeyCode::Home, "Home".to_string())),
+        "end" => return Ok((KeyCode::End, "End".to_string())),
+        "pageup" | "pgup" => return Ok((KeyCode::PageUp, "PageUp".to_string())),
+        "pagedown" | "pgdn" => return Ok((KeyCode::PageDown, "PageDown".to_string())),
+        "up" => return Ok((KeyCode::Up, "Up".to_string())),
+        "down" => return Ok((KeyCode::Down, "Down".to_string())),
+        "left" => return Ok((KeyCode::Left, "Left".to_string())),
+        "right" => return Ok((KeyCode::Right, "Right".to_string())),
+        "plus" => return Ok((KeyCode::Char('+'), "+".to_string())),
+        _ => {}
+    }
+
+    let mut chars = key_part.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        if has_modifiers {
+            return Ok((
+                KeyCode::Char(ch.to_ascii_lowercase()),
+                ch.to_ascii_uppercase().to_string(),
+            ));
+        }
+        return Ok((KeyCode::Char(ch), ch.to_string()));
+    }
+
+    Err(format!("Unknown key '{key_part}' in shortcut '{raw}'"))
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ShortcutBinding {
+    chords: Vec<KeyChord>,
+    display: String,
+}
+
+impl ShortcutBinding {
+    fn parse(spec: &str) -> Result<Self, String> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("unbound")
+        {
+            return Ok(Self {
+                chords: Vec::new(),
+                display: String::new(),
+            });
+        }
+        let mut chords = Vec::new();
+        for part in trimmed.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            chords.push(KeyChord::parse(part)?);
+        }
+        if chords.is_empty() {
+            return Ok(Self {
+                chords,
+                display: String::new(),
+            });
+        }
+        let display = chords
+            .iter()
+            .map(|c| c.display.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Ok(Self { chords, display })
+    }
+
+    fn matches(&self, key: &KeyEvent) -> bool {
+        self.chords.iter().any(|c| c.matches(key))
+    }
+
+    fn primary_display(&self) -> &str {
+        self.chords
+            .first()
+            .map(|c| c.display.as_str())
+            .unwrap_or("")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ShortcutsConfig {
+    palette: ShortcutBinding,
+    commit: ShortcutBinding,
+    push: ShortcutBinding,
+    pull: ShortcutBinding,
+    focus_prev: ShortcutBinding,
+    focus_next: ShortcutBinding,
+    toggle_mouse: ShortcutBinding,
+    toggle_agent: ShortcutBinding,
+    open_folder: ShortcutBinding,
+    quit: ShortcutBinding,
+}
+
+impl Default for ShortcutsConfig {
+    fn default() -> Self {
+        Self {
+            palette: ShortcutBinding::parse("Mod+P").expect("valid default"),
+            commit: ShortcutBinding::parse("F2").expect("valid default"),
+            push: ShortcutBinding::parse("F3").expect("valid default"),
+            pull: ShortcutBinding::parse("F4").expect("valid default"),
+            focus_prev: ShortcutBinding::parse("Mod+J, F5").expect("valid default"),
+            focus_next: ShortcutBinding::parse("Mod+K, F6").expect("valid default"),
+            toggle_mouse: ShortcutBinding::parse("F7").expect("valid default"),
+            toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
+            open_folder: ShortcutBinding::parse("F9").expect("valid default"),
+            quit: ShortcutBinding::parse("Mod+Q").expect("valid default"),
+        }
+    }
+}
+
+impl ShortcutsConfig {
+    fn current_platform_key() -> &'static str {
+        #[cfg(target_os = "macos")]
+        {
+            "mac"
+        }
+        #[cfg(windows)]
+        {
+            "windows"
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            "linux"
+        }
+    }
+
+    fn apply_field(&mut self, key: &str, val: &str) -> Result<(), String> {
+        let spec = parse_json_string(val)?;
+        let binding = ShortcutBinding::parse(&spec)?;
+        match key {
+            "palette" => self.palette = binding,
+            "commit" => self.commit = binding,
+            "push" => self.push = binding,
+            "pull" => self.pull = binding,
+            "focus_prev" => self.focus_prev = binding,
+            "focus_next" => self.focus_next = binding,
+            "toggle_mouse" => self.toggle_mouse = binding,
+            "toggle_agent" => self.toggle_agent = binding,
+            "open_folder" => self.open_folder = binding,
+            "quit" => self.quit = binding,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn from_json_val(val: &str) -> Result<Self, String> {
+        Self::from_json_val_for_platform(val, Self::current_platform_key())
+    }
+
+    fn from_json_val_for_platform(val: &str, platform: &str) -> Result<Self, String> {
+        let trimmed = val.trim();
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or_else(|| "Expected JSON object for shortcuts".to_string())?;
+
+        let mut cfg = Self::default();
+        let mut platform_overrides: Option<&str> = None;
+
+        for entry in split_json_top_level(inner, ',')? {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = split_json_key_value(entry)?;
+            let key = unquote_json(k_raw.trim())?;
+            let v = v_raw.trim();
+
+            match key {
+                "mac" | "linux" | "windows" => {
+                    // Validate all platform override blocks even when not active on this OS.
+                    let obj_inner = v
+                        .strip_prefix('{')
+                        .and_then(|s| s.strip_suffix('}'))
+                        .ok_or_else(|| format!("Expected JSON object for shortcuts.{key}"))?;
+                    let mut scratch = Self::default();
+                    for sub in split_json_top_level(obj_inner, ',')? {
+                        let sub = sub.trim();
+                        if sub.is_empty() {
+                            continue;
+                        }
+                        let (sk_raw, sv_raw) = split_json_key_value(sub)?;
+                        let sk = unquote_json(sk_raw.trim())?;
+                        scratch.apply_field(sk, sv_raw.trim())?;
+                    }
+                    if key == platform {
+                        platform_overrides = Some(obj_inner);
+                    }
+                }
+                _ => cfg.apply_field(key, v)?,
+            }
+        }
+
+        if let Some(obj_inner) = platform_overrides {
+            for sub in split_json_top_level(obj_inner, ',')? {
+                let sub = sub.trim();
+                if sub.is_empty() {
+                    continue;
+                }
+                let (sk_raw, sv_raw) = split_json_key_value(sub)?;
+                let sk = unquote_json(sk_raw.trim())?;
+                cfg.apply_field(sk, sv_raw.trim())?;
+            }
+        }
+
+        Ok(cfg)
+    }
+
+    fn palette_shortcut(&self, action: PaletteAction, fallback: &str) -> String {
+        match action {
+            PaletteAction::CommitAll => self.commit.display.clone(),
+            PaletteAction::GitPush => self.push.display.clone(),
+            PaletteAction::GitPull => self.pull.display.clone(),
+            PaletteAction::OpenFolder => {
+                if self.open_folder.display.is_empty() {
+                    "o".to_string()
+                } else {
+                    format!("o, {}", self.open_folder.display)
+                }
+            }
+            PaletteAction::FocusFiles
+            | PaletteAction::FocusHistory
+            | PaletteAction::FocusDiff
+            | PaletteAction::FocusTerm
+            | PaletteAction::FocusAgent => {
+                let parts: Vec<&str> = [
+                    self.focus_prev.display.as_str(),
+                    self.focus_next.display.as_str(),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+                parts.join(", ")
+            }
+            PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
+            PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
+            PaletteAction::Quit => self.quit.display.clone(),
+            _ => fallback.to_string(),
+        }
+    }
+
+    fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
+        [
+            (&self.palette, "Palette"),
+            (&self.commit, "Commit"),
+            (&self.push, "Push"),
+            (&self.toggle_mouse, "Mouse"),
+            (&self.toggle_agent, "Agent"),
+            (&self.quit, "Quit"),
+        ]
+        .into_iter()
+        .filter_map(|(binding, label)| {
+            let key = binding.primary_display();
+            if key.is_empty() {
+                None
+            } else {
+                Some((key, label))
+            }
+        })
+        .collect()
+    }
+}
+
 #[derive(Clone)]
 struct Settings {
     theme_path: Option<String>,
@@ -552,6 +997,7 @@ struct Settings {
     open_folder_command: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
+    shortcuts: ShortcutsConfig,
 }
 
 impl Default for Settings {
@@ -589,6 +1035,7 @@ impl Default for Settings {
             open_folder_command: None,
             tab_size: 2,
             insert_spaces: true,
+            shortcuts: ShortcutsConfig::default(),
         }
     }
 }
@@ -617,7 +1064,19 @@ impl Settings {
   ],
   "open_folder_command": null,
   "tab_size": 2,
-  "insert_spaces": true
+  "insert_spaces": true,
+  "shortcuts": {
+    "palette": "Mod+P",
+    "commit": "F2",
+    "push": "F3",
+    "pull": "F4",
+    "focus_prev": "Mod+J, F5",
+    "focus_next": "Mod+K, F6",
+    "toggle_mouse": "F7",
+    "toggle_agent": "F8",
+    "open_folder": "F9",
+    "quit": "Mod+Q"
+  }
 }
 "#
     }
@@ -737,6 +1196,9 @@ impl Settings {
                         "false" => false,
                         _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
                     };
+                }
+                "shortcuts" => {
+                    s.shortcuts = ShortcutsConfig::from_json_val(val)?;
                 }
                 _ => {}
             }
@@ -3149,44 +3611,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]));
             f.render_widget(status_left, status_cols[0]);
 
-            let shortcuts = Paragraph::new(Line::from(vec![
-                Span::styled(
-                    format!("{MOD_KEY}+P"),
-                    Style::default().fg(app.settings.theme.status_color),
-                ),
-                Span::styled(
-                    " Palette  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled("F2", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(
-                    " Commit  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled("F3", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(
-                    " Push  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled("F7", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(
-                    " Mouse  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled("F8", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(
-                    " Agent  ·  ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-                Span::styled(
-                    "Ctrl+Q",
-                    Style::default().fg(app.settings.theme.status_color),
-                ),
-                Span::styled(
-                    " Quit ",
-                    Style::default().fg(app.settings.theme.muted_color),
-                ),
-            ]))
+            let shortcuts = Paragraph::new(format_status_shortcuts_line(
+                &app.settings.shortcuts,
+                &app.settings.theme,
+            ))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
 
@@ -3428,9 +3856,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matches
                         .iter()
                         .map(|item| {
+                            let shortcut = app
+                                .settings
+                                .shortcuts
+                                .palette_shortcut(item.action, item.shortcut);
                             ListItem::new(format_palette_item_line(
                                 item.label,
-                                item.shortcut,
+                                &shortcut,
                                 item_width,
                                 app.settings.theme.muted_color,
                             ))
@@ -3820,9 +4252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // 3. If the command palette is open
                     if app.palette_open {
-                        let is_palette_toggle = (key.modifiers.contains(KeyModifiers::CONTROL)
-                            || key.modifiers.contains(KeyModifiers::SUPER))
-                            && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'));
+                        let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
                         if is_palette_toggle || key.code == KeyCode::Esc {
                             app.palette_open = false;
                             app.palette_query.clear();
@@ -3872,67 +4302,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     // 4. Global shortcuts
-                    let has_cmd_or_ctrl = key.modifiers.contains(KeyModifiers::CONTROL)
-                        || key.modifiers.contains(KeyModifiers::SUPER);
-                    if has_cmd_or_ctrl
-                        && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P'))
-                    {
+                    if app.settings.shortcuts.palette.matches(&key) {
                         app.palette_open = true;
                         app.palette_query.clear();
                         app.palette_selected = 0;
                         continue;
                     }
-                    if has_cmd_or_ctrl
-                        && matches!(key.code, KeyCode::Char('j') | KeyCode::Char('J'))
-                    {
+                    if app.settings.shortcuts.focus_prev.matches(&key) {
                         app.focus_prev();
                         continue;
                     }
-                    if has_cmd_or_ctrl
-                        && matches!(key.code, KeyCode::Char('k') | KeyCode::Char('K'))
-                    {
+                    if app.settings.shortcuts.focus_next.matches(&key) {
                         app.focus_next();
                         continue;
                     }
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        && key.code == KeyCode::Char('q')
-                    {
+                    if app.settings.shortcuts.quit.matches(&key) {
                         break;
                     }
-                    match key.code {
-                        KeyCode::F(2) => {
-                            app.commit_popup = true;
-                            continue;
-                        }
-                        KeyCode::F(3) => {
-                            app.run_git_cmd(&["push"]);
-                            continue;
-                        }
-                        KeyCode::F(4) => {
-                            app.run_git_cmd(&["pull"]);
-                            continue;
-                        }
-                        KeyCode::F(5) => {
-                            app.focus_prev();
-                            continue;
-                        }
-                        KeyCode::F(6) => {
-                            app.focus_next();
-                            continue;
-                        }
-                        KeyCode::F(7) => {
-                            app.toggle_mouse();
-                            continue;
-                        }
-                        KeyCode::F(8) => {
-                            app.toggle_agent_panel();
-                            continue;
-                        }
-                        KeyCode::F(9) => {
-                            app.open_repo_folder();
-                            continue;
-                        }
-                        _ => {}
+                    if app.settings.shortcuts.commit.matches(&key) {
+                        app.commit_popup = true;
+                        continue;
+                    }
+                    if app.settings.shortcuts.push.matches(&key) {
+                        app.run_git_cmd(&["push"]);
+                        continue;
+                    }
+                    if app.settings.shortcuts.pull.matches(&key) {
+                        app.run_git_cmd(&["pull"]);
+                        continue;
+                    }
+                    if app.settings.shortcuts.toggle_mouse.matches(&key) {
+                        app.toggle_mouse();
+                        continue;
+                    }
+                    if app.settings.shortcuts.toggle_agent.matches(&key) {
+                        app.toggle_agent_panel();
+                        continue;
+                    }
+                    if app.settings.shortcuts.open_folder.matches(&key) {
+                        app.open_repo_folder();
+                        continue;
                     }
 
                     // 4. Controls for the active panel
@@ -4025,14 +4434,15 @@ mod tests {
         build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, format_palette_item_line, highlight_editor_line,
-        is_relevant_git_event,
+        find_next_match, format_diff_line, format_palette_item_line, format_status_shortcuts_line,
+        highlight_editor_line, is_relevant_git_event,
         is_relevant_path, line_col_from_offset, max_vertical_scroll, next_char_boundary,
         normalize_path, offset_from_line_col, parent_summary_line, parse_color, prev_char_boundary,
         resolve_repo_root, spawn_open_folder, build_new_instance_spec, AgentLauncher, AgentPanelPosition, App, DiffStats,
         EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
-        Settings, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        Settings, ShortcutsConfig, Theme, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
     use notify::event::{AccessKind, CreateKind, EventKind};
     use notify::Event;
@@ -4684,7 +5094,11 @@ mod tests {
         let palette_matches = filtered_palette_items("open folder");
         assert_eq!(palette_matches.len(), 1);
         assert_eq!(palette_matches[0].label, OPEN_FOLDER_PALETTE_LABEL);
-        assert_eq!(palette_matches[0].shortcut, "o, F9");
+        assert_eq!(
+            ShortcutsConfig::default()
+                .palette_shortcut(palette_matches[0].action, palette_matches[0].shortcut),
+            "o, F9"
+        );
 
         let repo_root = resolve_repo_root();
         assert!(repo_root.is_dir());
@@ -5146,5 +5560,99 @@ mod tests {
         let narrow = format_palette_item_line("Very Long Command", "Ctrl+Q", 10, Color::DarkGray);
         let rendered_narrow: String = narrow.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered_narrow, "Very Long Command [Ctrl+Q]");
+    }
+
+    #[test]
+    fn parses_and_matches_configurable_shortcuts_with_mod_and_platform_overrides() {
+        let cfg = ShortcutsConfig::from_json_val_for_platform(
+            r#"{
+                "palette": "Mod+P",
+                "commit": "Alt+C, F10",
+                "quit": "",
+                "mac": { "commit": "Ctrl+M" },
+                "linux": { "push": "F11" }
+            }"#,
+            "mac",
+        )
+        .unwrap();
+
+        assert_eq!(cfg.palette.display, "Ctrl+P");
+        assert_eq!(cfg.commit.display, "Ctrl+M");
+        assert_eq!(cfg.push.display, "F3");
+        assert_eq!(cfg.quit.display, "");
+
+        // Mod+P matches both Ctrl+P and Super+P.
+        assert!(cfg
+            .palette
+            .matches(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL)));
+        assert!(cfg
+            .palette
+            .matches(&KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SUPER)));
+        assert!(!cfg
+            .palette
+            .matches(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT)));
+
+        // Unbound shortcut never matches.
+        assert!(!cfg
+            .quit
+            .matches(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL)));
+
+        // Linux platform override applies on linux and not mac.
+        let linux_cfg = ShortcutsConfig::from_json_val_for_platform(
+            r#"{
+                "commit": "Alt+C, F10",
+                "mac": { "commit": "Ctrl+M" },
+                "linux": { "push": "F11" }
+            }"#,
+            "linux",
+        )
+        .unwrap();
+        assert_eq!(linux_cfg.commit.display, "Alt+C, F10");
+        assert_eq!(linux_cfg.push.display, "F11");
+        assert!(linux_cfg
+            .commit
+            .matches(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT)));
+        assert!(linux_cfg
+            .commit
+            .matches(&KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE)));
+
+        // Invalid shortcut in any platform block fails validation.
+        assert!(ShortcutsConfig::from_json_val_for_platform(
+            r#"{ "windows": { "commit": "BogusMod+X" } }"#,
+            "mac",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn settings_json_and_ui_helpers_reflect_custom_shortcuts() {
+        let settings = Settings::from_json_str(
+            r#"{
+                "shortcuts": {
+                    "palette": "Alt+Space",
+                    "commit": "Ctrl+G",
+                    "quit": "none"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            settings
+                .shortcuts
+                .palette_shortcut(PaletteAction::CommitAll, ""),
+            "Ctrl+G"
+        );
+        assert_eq!(
+            settings.shortcuts.palette_shortcut(PaletteAction::Quit, ""),
+            ""
+        );
+
+        let bar = format_status_shortcuts_line(&settings.shortcuts, &settings.theme);
+        let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(
+            rendered,
+            "Alt+Space Palette  ·  Ctrl+G Commit  ·  F3 Push  ·  F7 Mouse  ·  F8 Agent "
+        );
     }
 }

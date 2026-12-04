@@ -1,6 +1,6 @@
 # Keyboard Shortcuts & Mouse
 
-*(Use `Ctrl` on all platforms, including macOS, since macOS terminal emulators intercept `Cmd+K` / `Cmd+P` at the window level.)*
+*(Global shortcuts below are the defaults and can be customized in [`settings.json`](SETTINGS.md#options) under `"shortcuts"` — changes appear dynamically in the bottom bar and Command Palette. Use `Ctrl` / `Mod` on all platforms, including macOS, since macOS terminal emulators intercept `Cmd+K` / `Cmd+P` at the window level.)*
 
 | Shortcut / Action | Description |
 | --- | --- |
