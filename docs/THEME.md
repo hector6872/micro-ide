@@ -16,7 +16,7 @@ Set `"theme"` in [`settings.json`](SETTINGS.md) to a JSON file path (absolute, `
   "palette_select_bg": "darkgray",
   "palette_select_fg": "white",
   "divider_color": "darkgray",
-  "status_color": "gray",
+  "status_color": "darkgray",
   "muted_color": "darkgray",
   "stop_color": "red",
   "diff_add_color": "green",

@@ -383,7 +383,7 @@ impl Default for Theme {
             palette_select_bg: Color::DarkGray,
             palette_select_fg: Color::White,
             divider_color: Color::DarkGray,
-            status_color: Color::Gray,
+            status_color: Color::DarkGray,
             muted_color: Color::DarkGray,
             stop_color: Color::Red,
             diff_add_color: Color::Green,
@@ -403,7 +403,7 @@ impl Theme {
   "palette_select_bg": "darkgray",
   "palette_select_fg": "white",
   "divider_color": "darkgray",
-  "status_color": "gray",
+  "status_color": "darkgray",
   "muted_color": "darkgray",
   "stop_color": "red",
   "diff_add_color": "green",
@@ -1075,14 +1075,9 @@ fn diff_stat_spans(stats: DiffStats, theme: &Theme) -> Vec<Span<'static>> {
 }
 
 fn parent_summary_line(parent: &ParentDiffStats, theme: &Theme) -> Line<'static> {
-    let label_color = if parent.files_changed == 0 {
-        theme.muted_color
-    } else {
-        theme.status_color
-    };
     let mut spans = vec![Span::styled(
         format!("  vs {} ({})", parent.base_branch, parent.files_changed),
-        Style::default().fg(label_color),
+        Style::default().fg(theme.status_color),
     )];
     spans.extend(diff_stat_spans(parent.stats, theme));
     Line::from(spans)
@@ -1090,14 +1085,9 @@ fn parent_summary_line(parent: &ParentDiffStats, theme: &Theme) -> Line<'static>
 
 fn files_summary_line(file_count: usize, stats: DiffStats, theme: &Theme) -> Line<'static> {
     let noun = if file_count == 1 { "file" } else { "files" };
-    let count_color = if file_count == 0 {
-        theme.muted_color
-    } else {
-        theme.status_color
-    };
     let mut spans = vec![Span::styled(
         format!("  {file_count} {noun}"),
-        Style::default().fg(count_color),
+        Style::default().fg(theme.status_color),
     )];
     spans.extend(diff_stat_spans(stats, theme));
     Line::from(spans)
@@ -1872,7 +1862,7 @@ fn split_panel_with_header(
     title: &str,
     hint: Option<&str>,
     active: bool,
-    accent: Color,
+    theme: &Theme,
 ) -> Rect {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -1883,26 +1873,28 @@ fn split_panel_with_header(
         vec![
             Span::styled(
                 "▶ ",
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(theme.accent_color)
+                    .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {title} "),
                 Style::default()
-                    .fg(accent)
+                    .fg(theme.accent_color)
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             ),
         ]
     } else {
         vec![
             Span::raw("  "),
-            Span::styled(title, Style::default().add_modifier(Modifier::DIM)),
+            Span::styled(title, Style::default().fg(theme.muted_color)),
         ]
     };
 
     if let Some(h) = hint {
         spans.push(Span::styled(
             format!("  {h}"),
-            Style::default().add_modifier(Modifier::DIM),
+            Style::default().fg(theme.muted_color),
         ));
     }
 
@@ -1923,7 +1915,12 @@ fn dim_background(f: &mut ratatui::Frame) {
     }
 }
 
-fn popup_block<'a>(title: &'a str, hint: Option<&'a str>, accent: Color) -> Block<'a> {
+fn popup_block<'a>(
+    title: &'a str,
+    hint: Option<&'a str>,
+    accent: Color,
+    muted: Color,
+) -> Block<'a> {
     let mut spans = vec![
         Span::styled(
             "▶ ",
@@ -1937,10 +1934,7 @@ fn popup_block<'a>(title: &'a str, hint: Option<&'a str>, accent: Color) -> Bloc
         ),
     ];
     if let Some(h) = hint {
-        spans.push(Span::styled(
-            format!("  {h}"),
-            Style::default().add_modifier(Modifier::DIM),
-        ));
+        spans.push(Span::styled(format!("  {h}"), Style::default().fg(muted)));
     }
     Block::default()
         .title(Line::from(spans))
@@ -2629,7 +2623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "FILES",
                     None,
                     app.focus == Focus::Files,
-                    app.settings.theme.accent_color,
+                    &app.settings.theme,
                 );
                 f.render_widget(
                     Paragraph::new(Span::styled(
@@ -2646,7 +2640,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "FILES",
                     None,
                     app.focus == Focus::Files,
-                    app.settings.theme.accent_color,
+                    &app.settings.theme,
                 );
                 files_open_hit = Rect::default();
             }
@@ -2710,7 +2704,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "HISTORY",
                 None,
                 app.focus == Focus::History,
-                app.settings.theme.accent_color,
+                &app.settings.theme,
             );
             let history_items: Vec<ListItem> = app
                 .history
@@ -2732,7 +2726,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "GIT DIFF",
                 None,
                 app.focus == Focus::Diff,
-                app.settings.theme.accent_color,
+                &app.settings.theme,
             );
             let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
             f.render_widget(diff_widget, diff_body);
@@ -2752,7 +2746,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &term_title,
                 None,
                 app.focus == Focus::Term,
-                app.settings.theme.accent_color,
+                &app.settings.theme,
             );
 
             main_pty.resize_if_needed(term_body.height, term_body.width);
@@ -2806,7 +2800,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &active_title,
                         None,
                         app.focus == Focus::Agent,
-                        app.settings.theme.accent_color,
+                        &app.settings.theme,
                     );
                     f.render_widget(
                         Paragraph::new(Span::styled(
@@ -2831,7 +2825,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         &active_title,
                         None,
                         app.focus == Focus::Agent,
-                        app.settings.theme.accent_color,
+                        &app.settings.theme,
                     );
                     agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
 
@@ -2952,24 +2946,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ),
                 Span::styled(
                     " Palette  ·  ",
-                    Style::default().add_modifier(Modifier::DIM),
+                    Style::default().fg(app.settings.theme.muted_color),
                 ),
                 Span::styled(
                     format!("{MOD_KEY}+J/K"),
                     Style::default().fg(app.settings.theme.status_color),
                 ),
-                Span::styled(" Panels  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Panels  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
                 Span::styled("F2", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(" Commit  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Commit  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
                 Span::styled("F3", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(" Push  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Push  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
                 Span::styled("F8", Style::default().fg(app.settings.theme.status_color)),
-                Span::styled(" Agent  ·  ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Agent  ·  ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
                 Span::styled(
                     "Ctrl+Q",
                     Style::default().fg(app.settings.theme.status_color),
                 ),
-                Span::styled(" Quit ", Style::default().add_modifier(Modifier::DIM)),
+                Span::styled(
+                    " Quit ",
+                    Style::default().fg(app.settings.theme.muted_color),
+                ),
             ]))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
@@ -3011,21 +3020,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cur_row + 1,
                     cur_col + 1
                 );
-                let block = popup_block(&title, None, app.settings.theme.accent_color)
-                    .title_bottom(
-                        Line::from(Span::styled(
-                            " Ctrl+F: find | F3: next | Ctrl+G: line ",
-                            Style::default().add_modifier(Modifier::DIM),
-                        ))
-                        .alignment(Alignment::Left),
-                    )
-                    .title_bottom(
-                        Line::from(Span::styled(
-                            bottom_info,
-                            Style::default().add_modifier(Modifier::DIM),
-                        ))
-                        .alignment(Alignment::Right),
-                    );
+                let block = popup_block(
+                    &title,
+                    None,
+                    app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        " Ctrl+F: find | F3: next | Ctrl+G: line ",
+                        Style::default().fg(app.settings.theme.muted_color),
+                    ))
+                    .alignment(Alignment::Left),
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        bottom_info,
+                        Style::default().fg(app.settings.theme.muted_color),
+                    ))
+                    .alignment(Alignment::Right),
+                );
                 let inner = block.inner(area);
                 f.render_widget(block, area);
 
@@ -3141,6 +3155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "COMMIT MESSAGE",
                     Some("Enter: confirm | Esc: cancel"),
                     app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
                 ));
                 f.render_widget(input, area);
             }
@@ -3159,7 +3174,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.render_widget(Block::default().style(base_style), area);
                 }
 
-                let block = popup_block("COMMAND PALETTE", None, app.settings.theme.palette_color);
+                let block = popup_block(
+                    "COMMAND PALETTE",
+                    None,
+                    app.settings.theme.palette_color,
+                    app.settings.theme.muted_color,
+                );
                 let inner = block.inner(area);
                 f.render_widget(block, area);
 
@@ -4474,7 +4494,7 @@ mod tests {
 
         let empty = files_summary_line(0, DiffStats::default(), &theme);
         assert_eq!(empty.to_string(), "  0 files · +0 -0");
-        assert_eq!(empty.spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(empty.spans[0].style.fg, Some(theme.status_color));
         assert_eq!(empty.spans[2].style.fg, Some(theme.muted_color));
         assert_eq!(empty.spans[4].style.fg, Some(theme.muted_color));
 
@@ -4546,7 +4566,7 @@ mod tests {
         };
         let line_empty = parent_summary_line(&empty_pr, &theme);
         assert_eq!(line_empty.to_string(), "  vs main (0) · +0 -0");
-        assert_eq!(line_empty.spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(line_empty.spans[0].style.fg, Some(theme.status_color));
         assert_eq!(line_empty.spans[2].style.fg, Some(theme.muted_color));
         assert_eq!(line_empty.spans[4].style.fg, Some(theme.muted_color));
 
