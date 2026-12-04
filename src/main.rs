@@ -1827,6 +1827,32 @@ fn get_parent_diff_stats() -> Option<ParentDiffStats> {
     compute_parent_diff_stats(&repo)
 }
 
+fn format_diff_line(
+    origin: char,
+    old_lineno: Option<u32>,
+    new_lineno: Option<u32>,
+    text: &str,
+    theme: &Theme,
+) -> Line<'static> {
+    let color = match origin {
+        '+' => theme.diff_add_color,
+        '-' => theme.diff_del_color,
+        '@' => theme.diff_hunk_color,
+        _ => Color::Reset,
+    };
+    let content_span = Span::styled(format!("{origin}{text}"), Style::default().fg(color));
+    if old_lineno.is_none() && new_lineno.is_none() {
+        return Line::from(content_span);
+    }
+    let old_col = old_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
+    let new_col = new_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
+    let gutter_span = Span::styled(
+        format!("{old_col} {new_col} │ "),
+        Style::default().fg(theme.muted_color),
+    );
+    Line::from(vec![gutter_span, content_span])
+}
+
 fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
     let Ok(repo) = Repository::open(".") else {
         return vec![Line::from("Not a Git repository")];
@@ -1844,16 +1870,13 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
         let text = String::from_utf8_lossy(line.content())
             .trim_end()
             .to_string();
-        let color = match line.origin() {
-            '+' => settings.theme.diff_add_color,
-            '-' => settings.theme.diff_del_color,
-            '@' => settings.theme.diff_hunk_color,
-            _ => Color::Reset,
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{}{}", line.origin(), text),
-            Style::default().fg(color),
-        )));
+        lines.push(format_diff_line(
+            line.origin(),
+            line.old_lineno(),
+            line.new_lineno(),
+            &text,
+            &settings.theme,
+        ));
         true
     });
     if lines.is_empty() {
@@ -3851,7 +3874,7 @@ mod tests {
         build_open_folder_spec, compute_parent_diff_stats, compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, highlight_editor_line, is_relevant_git_event, is_relevant_path,
+        find_next_match, format_diff_line, highlight_editor_line, is_relevant_git_event, is_relevant_path,
         line_col_from_offset, next_char_boundary, normalize_path, offset_from_line_col,
         parent_summary_line, parse_color, prev_char_boundary, resolve_repo_root, spawn_open_folder,
         AgentLauncher, AgentPanelPosition, App, DiffStats, EditorPrompt, FileEntry, FileStatus,
@@ -4834,5 +4857,32 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_diff_line_renders_old_and_new_line_numbers() {
+        let theme = Theme::default();
+
+        let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", &theme);
+        assert_eq!(ctx.spans.len(), 2);
+        assert_eq!(ctx.spans[0].content.as_ref(), "  10   12 │ ");
+        assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(ctx.spans[1].content.as_ref(), " unchanged");
+        assert_eq!(ctx.spans[1].style.fg, Some(Color::Reset));
+
+        let add = format_diff_line('+', None, Some(13), "added", &theme);
+        assert_eq!(add.spans[0].content.as_ref(), "       13 │ ");
+        assert_eq!(add.spans[1].content.as_ref(), "+added");
+        assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color));
+
+        let del = format_diff_line('-', Some(11), None, "removed", &theme);
+        assert_eq!(del.spans[0].content.as_ref(), "  11      │ ");
+        assert_eq!(del.spans[1].content.as_ref(), "-removed");
+        assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
+
+        let hdr = format_diff_line('@', None, None, "@ -10,3 +12,3 @@", &theme);
+        assert_eq!(hdr.spans.len(), 1);
+        assert_eq!(hdr.spans[0].content.as_ref(), "@@ -10,3 +12,3 @@");
+        assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
     }
 }
