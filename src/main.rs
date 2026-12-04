@@ -2760,10 +2760,21 @@ fn get_git_history_from_repo(
             }
         }
     }
-    local_branches.sort_by(|a, b| {
-        let a_is_head = a.0 == head_branch;
-        let b_is_head = b.0 == head_branch;
-        b_is_head.cmp(&a_is_head).then_with(|| a.0.cmp(&b.0))
+    let default_base_name = resolve_default_base_branch(repo).map(|(name, _)| name);
+    local_branches.sort_by(|(name_a, tip_a), (name_b, tip_b)| {
+        if tip_a != tip_b {
+            if repo.graph_descendant_of(*tip_b, *tip_a).unwrap_or(false) {
+                return std::cmp::Ordering::Less;
+            }
+            if repo.graph_descendant_of(*tip_a, *tip_b).unwrap_or(false) {
+                return std::cmp::Ordering::Greater;
+            }
+        }
+        let a_is_default = default_base_name.as_deref() == Some(name_a.as_str());
+        let b_is_default = default_base_name.as_deref() == Some(name_b.as_str());
+        b_is_default
+            .cmp(&a_is_default)
+            .then_with(|| name_a.cmp(name_b))
     });
 
     let remote_tips: Vec<git2::Oid> = if let Some(u_oid) = upstream_oid {
@@ -6252,7 +6263,7 @@ mod tests {
             .find(|e| e.summary == "base commit")
             .unwrap();
         assert!(!shared_base.on_current_branch);
-        assert_eq!(shared_base.branch, "feat/test, main");
+        assert_eq!(shared_base.branch, "main, feat/test");
 
         let (only_feat_entries, _, _) = get_git_history_from_repo(&repo, 25, true);
         assert_eq!(only_feat_entries.len(), 1);
