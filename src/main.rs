@@ -875,6 +875,7 @@ enum EditorPrompt {
     None,
     GotoLine,
     Search,
+    ConfirmSave,
 }
 
 struct App {
@@ -888,11 +889,13 @@ struct App {
     commit_msg: String,
     editing_file: Option<String>,
     editor_buf: String,
+    editor_orig_buf: String,
     editor_cursor: usize,
     editor_scroll: (u16, u16),
     editor_prompt: EditorPrompt,
     editor_prompt_input: String,
     editor_search_query: String,
+    editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
     palette_open: bool,
     palette_query: String,
@@ -936,11 +939,13 @@ impl App {
             commit_msg: String::new(),
             editing_file: None,
             editor_buf: String::new(),
+            editor_orig_buf: String::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
             editor_prompt_input: String::new(),
             editor_search_query: String::new(),
+            editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -984,11 +989,29 @@ impl App {
 
     fn open_editor(&mut self, path: String, content: String) {
         self.editor_buf = content.replace("\r\n", "\n");
+        self.editor_orig_buf = self.editor_buf.clone();
         self.editor_cursor = 0;
         self.editor_scroll = (0, 0);
         self.editor_prompt = EditorPrompt::None;
         self.editor_prompt_input.clear();
+        self.editor_cursor_blink = std::time::Instant::now();
         self.editing_file = Some(path);
+    }
+
+    fn save_and_close_editor(&mut self, path: &str) {
+        if let Err(err) = fs::write(path, &self.editor_buf) {
+            self.status_msg = format!("Failed to save {path}: {err}");
+        } else {
+            self.editing_file = None;
+            self.editor_prompt = EditorPrompt::None;
+            self.editor_prompt_input.clear();
+            if Path::new(path) == self.settings_path {
+                self.reload_settings();
+            } else {
+                self.refresh_git();
+                self.status_msg = format!("{path} saved");
+            }
+        }
     }
 
     fn editor_goto_line(&mut self, line_num_1based: usize, viewport: Rect) {
@@ -2456,24 +2479,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     format!("Tab: {tab_size}")
                 };
-                let title = format!("EDITING · {path}");
+                let is_dirty = app.editor_buf != app.editor_orig_buf;
+                let title = if is_dirty {
+                    format!("EDITING · {path} *")
+                } else {
+                    format!("EDITING · {path}")
+                };
                 let bottom_info = format!(
                     " Ln {}/{total_lines}, Col {}  ·  {indent_label} ",
                     cur_row + 1,
                     cur_col + 1
                 );
-                let block = popup_block(
-                    &title,
-                    Some("Ctrl+S: save | Ctrl+F: find | F3: next | Ctrl+G: line | Esc: close"),
-                    app.settings.theme.accent_color,
-                )
-                .title_bottom(
-                    Line::from(Span::styled(
-                        bottom_info,
-                        Style::default().add_modifier(Modifier::DIM),
-                    ))
-                    .alignment(Alignment::Right),
-                );
+                let block = popup_block(&title, None, app.settings.theme.accent_color)
+                    .title_bottom(
+                        Line::from(Span::styled(
+                            " Ctrl+F: find | F3: next | Ctrl+G: line ",
+                            Style::default().add_modifier(Modifier::DIM),
+                        ))
+                        .alignment(Alignment::Left),
+                    )
+                    .title_bottom(
+                        Line::from(Span::styled(
+                            bottom_info,
+                            Style::default().add_modifier(Modifier::DIM),
+                        ))
+                        .alignment(Alignment::Right),
+                    );
                 let inner = block.inner(area);
                 f.render_widget(block, area);
 
@@ -2530,10 +2561,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let editor = Paragraph::new(editor_lines).scroll(app.editor_scroll);
                 f.render_widget(editor, editor_inner_area);
 
+                let cursor_visible = app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530;
                 if let Some(p_area) = prompt_area {
                     let prefix = match app.editor_prompt {
                         EditorPrompt::GotoLine => "Go to line: ",
                         EditorPrompt::Search => "Find: ",
+                        EditorPrompt::ConfirmSave => "Save changes? (y/n): ",
                         EditorPrompt::None => "",
                     };
                     let prompt_line = Line::from(vec![
@@ -2547,7 +2580,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ]);
                     f.render_widget(Paragraph::new(prompt_line), p_area);
                     let px = p_area.x + (prefix.chars().count() + app.editor_prompt_input.chars().count()) as u16;
-                    if px < p_area.right() {
+                    if cursor_visible && px < p_area.right() {
                         f.set_cursor_position(Position::new(px, p_area.y));
                     }
                 } else if editor_inner_area.width > 0 && editor_inner_area.height > 0 {
@@ -2555,7 +2588,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let scroll_x = app.editor_scroll.1 as usize;
                     let vh = editor_inner_area.height as usize;
                     let vw = editor_inner_area.width as usize;
-                    if cur_row >= scroll_y
+                    if cursor_visible
+                        && cur_row >= scroll_y
                         && cur_row < scroll_y + vh
                         && cur_col >= scroll_x
                         && cur_col < scroll_x + vw
@@ -2684,6 +2718,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         clicked_col,
                                         app.settings.tab_size,
                                     );
+                                    app.editor_cursor_blink = std::time::Instant::now();
                                     ensure_editor_cursor_visible(
                                         &app.editor_buf,
                                         app.editor_cursor,
@@ -2771,21 +2806,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // 1. If the floating editor is open
                     if let Some(path) = app.editing_file.clone() {
-                        if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && key.code == KeyCode::Char('s')
-                        {
-                            if let Err(err) = fs::write(&path, &app.editor_buf) {
-                                app.status_msg = format!("Failed to save {path}: {err}");
-                            } else {
-                                app.editing_file = None;
-                                app.editor_prompt = EditorPrompt::None;
-                                app.editor_prompt_input.clear();
-                                if Path::new(&path) == app.settings_path {
-                                    app.reload_settings();
-                                } else {
-                                    app.refresh_git();
-                                    app.status_msg = format!("{path} saved");
+                        app.editor_cursor_blink = std::time::Instant::now();
+                        if app.editor_prompt == EditorPrompt::ConfirmSave {
+                            match key.code {
+                                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                    app.save_and_close_editor(&path);
                                 }
+                                KeyCode::Char('n') | KeyCode::Char('N') => {
+                                    app.editing_file = None;
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
+                                    app.status_msg = "Edit canceled".into();
+                                }
+                                KeyCode::Esc => {
+                                    app.editor_prompt = EditorPrompt::None;
+                                    app.editor_prompt_input.clear();
+                                }
+                                _ => {}
                             }
                         } else if app.editor_prompt != EditorPrompt::None {
                             match key.code {
@@ -2811,7 +2848,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 app.editor_find_next(false, editor_inner_area);
                                             }
                                         }
-                                        EditorPrompt::None => {}
+                                        EditorPrompt::None | EditorPrompt::ConfirmSave => {}
                                     }
                                     app.editor_prompt = EditorPrompt::None;
                                     app.editor_prompt_input.clear();
@@ -2855,10 +2892,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut moved_or_edited = true;
                             match key.code {
                                 KeyCode::Esc => {
-                                    app.editing_file = None;
-                                    app.editor_prompt = EditorPrompt::None;
-                                    app.editor_prompt_input.clear();
-                                    app.status_msg = "Edit canceled".into();
+                                    if app.editor_buf != app.editor_orig_buf {
+                                        app.editor_prompt = EditorPrompt::ConfirmSave;
+                                        app.editor_prompt_input.clear();
+                                    } else {
+                                        app.editing_file = None;
+                                        app.editor_prompt = EditorPrompt::None;
+                                        app.editor_prompt_input.clear();
+                                        app.status_msg = "Editor closed".into();
+                                    }
                                     moved_or_edited = false;
                                 }
                                 KeyCode::Left => {
@@ -3243,11 +3285,13 @@ mod tests {
             commit_msg: String::new(),
             editing_file: None,
             editor_buf: String::new(),
+            editor_orig_buf: String::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
             editor_prompt_input: String::new(),
             editor_search_query: String::new(),
+            editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
             palette_open: false,
             palette_query: String::new(),
