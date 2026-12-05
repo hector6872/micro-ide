@@ -2641,6 +2641,10 @@ impl App {
     fn open_worktree_modal(&mut self) {
         match list_git_worktrees() {
             Ok(entries) => {
+                if entries.len() <= 1 {
+                    self.status_msg = "No additional worktrees found".into();
+                    return;
+                }
                 let selected = entries.iter().position(|e| e.is_current).unwrap_or(0);
                 self.worktree_modal = Some(WorktreeModalState {
                     entries,
@@ -2656,16 +2660,22 @@ impl App {
     }
 
     fn refresh_worktree_modal(&mut self) {
-        let Some(ref mut modal) = self.worktree_modal else {
+        if self.worktree_modal.is_none() {
             return;
-        };
+        }
         match list_git_worktrees() {
             Ok(entries) => {
+                if entries.len() <= 1 {
+                    self.worktree_modal = None;
+                    self.status_msg = "No additional worktrees found".into();
+                    return;
+                }
+                let Some(ref mut modal) = self.worktree_modal else {
+                    return;
+                };
                 let prev_path = modal.entries.get(modal.selected).map(|e| e.path.clone());
                 modal.entries = entries;
-                if modal.entries.is_empty() {
-                    modal.selected = 0;
-                } else if let Some(prev) = prev_path {
+                if let Some(prev) = prev_path {
                     modal.selected = modal
                         .entries
                         .iter()
@@ -2677,7 +2687,9 @@ impl App {
                 modal.error = None;
             }
             Err(err) => {
-                modal.error = Some(err);
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(err);
+                }
             }
         }
     }
