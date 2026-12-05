@@ -263,6 +263,7 @@ enum PaletteAction {
     GitPush,
     GitPull,
     GitRefresh,
+    Worktrees,
     RevertSelectedFile,
     RevertAllChanges,
     CopyCommitHash,
@@ -317,6 +318,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Refresh",
         shortcut: "r",
         action: PaletteAction::GitRefresh,
+    },
+    PaletteItem {
+        label: "Git: Worktrees",
+        shortcut: "",
+        action: PaletteAction::Worktrees,
     },
     PaletteItem {
         label: "Git: Revert Selected File",
@@ -821,6 +827,7 @@ struct ShortcutsConfig {
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
     open_folder: ShortcutBinding,
+    worktrees: ShortcutBinding,
     quit: ShortcutBinding,
 }
 
@@ -836,6 +843,7 @@ impl Default for ShortcutsConfig {
             toggle_mouse: ShortcutBinding::parse("F7").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
+            worktrees: ShortcutBinding::parse("F10").expect("valid default"),
             quit: ShortcutBinding::parse("Mod+Q").expect("valid default"),
         }
     }
@@ -853,6 +861,7 @@ impl ShortcutsConfig {
   "toggle_mouse": "F7",
   "toggle_agent": "F8",
   "open_folder": "F9",
+  "worktrees": "F10",
   "quit": "Mod+Q"
 }
 "#
@@ -886,6 +895,7 @@ impl ShortcutsConfig {
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
             "open_folder" => self.open_folder = binding,
+            "worktrees" => self.worktrees = binding,
             "quit" => self.quit = binding,
             _ => {}
         }
@@ -983,6 +993,7 @@ impl ShortcutsConfig {
             }
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
+            PaletteAction::Worktrees => self.worktrees.display.clone(),
             PaletteAction::Quit => self.quit.display.clone(),
             _ => fallback.to_string(),
         }
@@ -1791,6 +1802,40 @@ enum RevertTarget {
     All,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct WorktreeEntry {
+    path: PathBuf,
+    branch: String,
+    branch_ref: Option<String>,
+    head_short: String,
+    is_main: bool,
+    is_current: bool,
+    is_dirty: bool,
+    is_locked: bool,
+    is_prunable: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum WorktreeModalMode {
+    List,
+    ConfirmUnsavedSwitch {
+        target_path: PathBuf,
+    },
+    ConfirmDelete {
+        target: WorktreeEntry,
+        force: bool,
+        delete_branch: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct WorktreeModalState {
+    entries: Vec<WorktreeEntry>,
+    selected: usize,
+    mode: WorktreeModalMode,
+    error: Option<String>,
+}
+
 struct App {
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
@@ -1810,6 +1855,8 @@ struct App {
     commit_popup: bool,
     commit_msg: String,
     confirm_revert: Option<RevertTarget>,
+    worktree_modal: Option<WorktreeModalState>,
+    pending_worktree_cd: Option<PathBuf>,
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
@@ -1869,6 +1916,8 @@ impl App {
             commit_popup: false,
             commit_msg: String::new(),
             confirm_revert: None,
+            worktree_modal: None,
+            pending_worktree_cd: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -2083,6 +2132,7 @@ impl App {
             PaletteAction::GitPush => self.run_git_cmd(&["push"]),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::Worktrees => self.open_worktree_modal(),
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
@@ -2115,6 +2165,11 @@ impl App {
     }
 
     fn launch_new_instance(&mut self) {
+        let root = resolve_repo_root();
+        self.launch_new_instance_at(&root);
+    }
+
+    fn launch_new_instance_at(&mut self, root: &Path) {
         let exe = match std::env::current_exe() {
             Ok(path) => path,
             Err(err) => {
@@ -2122,8 +2177,7 @@ impl App {
                 return;
             }
         };
-        let root = resolve_repo_root();
-        let spec = build_new_instance_spec(&exe, &root);
+        let spec = build_new_instance_spec(&exe, root);
         match spawn_open_folder(&spec) {
             Ok(()) => {
                 self.status_msg =
@@ -2131,6 +2185,167 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Failed to launch new instance: {err}");
+            }
+        }
+    }
+
+    fn open_worktree_modal(&mut self) {
+        match list_git_worktrees() {
+            Ok(entries) => {
+                let selected = entries.iter().position(|e| e.is_current).unwrap_or(0);
+                self.worktree_modal = Some(WorktreeModalState {
+                    entries,
+                    selected,
+                    mode: WorktreeModalMode::List,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                self.status_msg = format!("Worktrees error: {err}");
+            }
+        }
+    }
+
+    fn refresh_worktree_modal(&mut self) {
+        let Some(ref mut modal) = self.worktree_modal else {
+            return;
+        };
+        match list_git_worktrees() {
+            Ok(entries) => {
+                let prev_path = modal.entries.get(modal.selected).map(|e| e.path.clone());
+                modal.entries = entries;
+                if modal.entries.is_empty() {
+                    modal.selected = 0;
+                } else if let Some(prev) = prev_path {
+                    modal.selected = modal
+                        .entries
+                        .iter()
+                        .position(|e| e.path == prev)
+                        .unwrap_or_else(|| modal.selected.min(modal.entries.len() - 1));
+                } else {
+                    modal.selected = modal.selected.min(modal.entries.len() - 1);
+                }
+                modal.error = None;
+            }
+            Err(err) => {
+                modal.error = Some(err);
+            }
+        }
+    }
+
+    fn has_unsaved_editor_changes(&self) -> bool {
+        self.editing_file.is_some() && self.editor_buf != self.editor_orig_buf
+    }
+
+    fn request_switch_worktree(&mut self, target_path: PathBuf) {
+        let current_root = resolve_repo_root();
+        let norm_target = normalize_path(&target_path);
+        if paths_refer_to_same_dir(&current_root, &norm_target) {
+            self.worktree_modal = None;
+            self.status_msg = "Already on this worktree".into();
+            return;
+        }
+        if self.has_unsaved_editor_changes() {
+            if let Some(ref mut modal) = self.worktree_modal {
+                modal.mode = WorktreeModalMode::ConfirmUnsavedSwitch { target_path };
+                modal.error = None;
+            }
+            return;
+        }
+        self.switch_to_worktree(&target_path);
+    }
+
+    fn save_editor_and_switch_worktree(&mut self, target_path: &Path) {
+        if let Some(path) = self.editing_file.clone() {
+            if let Err(err) = fs::write(&path, &self.editor_buf) {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(format!("Failed to save {path}: {err}"));
+                } else {
+                    self.status_msg = format!("Failed to save {path}: {err}");
+                }
+                return;
+            }
+            self.editor_orig_buf = self.editor_buf.clone();
+            if Path::new(&path) == self.settings_path {
+                self.reload_settings();
+            }
+        }
+        self.switch_to_worktree(target_path);
+    }
+
+    fn switch_to_worktree(&mut self, target_path: &Path) {
+        if let Err(err) = std::env::set_current_dir(target_path) {
+            if let Some(ref mut modal) = self.worktree_modal {
+                modal.error = Some(format!(
+                    "Failed to switch to {}: {err}",
+                    target_path.display()
+                ));
+            } else {
+                self.status_msg = format!("Failed to switch worktree: {err}");
+            }
+            return;
+        }
+        self.editing_file = None;
+        self.editor_buf.clear();
+        self.editor_orig_buf.clear();
+        self.editor_prompt = EditorPrompt::None;
+        self.editor_prompt_input.clear();
+        self.selected_file = 0;
+        self.selected_history = 0;
+        self.diff_scroll = 0;
+        self.history_limit = 25;
+        self.worktree_modal = None;
+        self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.refresh_git();
+        self.status_msg = format!("Switched worktree to {}", target_path.display());
+    }
+
+    fn request_delete_worktree(&mut self, entry: WorktreeEntry) {
+        let Some(ref mut modal) = self.worktree_modal else {
+            return;
+        };
+        if entry.is_main {
+            modal.error = Some("Cannot remove the main worktree".into());
+            return;
+        }
+        if entry.is_current {
+            modal.error =
+                Some("Cannot remove the active worktree (switch to another first)".into());
+            return;
+        }
+        modal.error = None;
+        modal.mode = WorktreeModalMode::ConfirmDelete {
+            target: entry,
+            force: false,
+            delete_branch: false,
+        };
+    }
+
+    fn execute_delete_worktree(
+        &mut self,
+        target: WorktreeEntry,
+        force: bool,
+        delete_branch: bool,
+    ) {
+        let branch_to_delete = if delete_branch {
+            target.branch_ref.as_deref()
+        } else {
+            None
+        };
+        match remove_git_worktree(&target.path, force, branch_to_delete) {
+            Ok(note) => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.mode = WorktreeModalMode::List;
+                    modal.error = None;
+                }
+                self.refresh_worktree_modal();
+                self.refresh_git();
+                self.status_msg = note;
+            }
+            Err(err) => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(err);
+                }
             }
         }
     }
@@ -2441,6 +2656,219 @@ impl App {
             Err(e) => self.status_msg = format!("Error: {e}"),
         }
     }
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if normalize_path(a) == normalize_path(b) {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_worktree_dirty(path: &Path) -> bool {
+    let Ok(repo) = Repository::open(path) else {
+        return false;
+    };
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
+        return false;
+    };
+    statuses
+        .iter()
+        .any(|entry| entry.status() != Status::CURRENT && !entry.status().is_ignored())
+}
+
+fn parse_worktree_list_porcelain(output: &str, current_root: &Path) -> Vec<WorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut path: Option<PathBuf> = None;
+    let mut head_short = String::new();
+    let mut branch: Option<String> = None;
+    let mut branch_ref: Option<String> = None;
+    let mut is_bare = false;
+    let mut is_detached = false;
+    let mut is_locked = false;
+    let mut is_prunable = false;
+
+    let flush_entry = |entries: &mut Vec<WorktreeEntry>,
+                       path: &mut Option<PathBuf>,
+                       head_short: &mut String,
+                       branch: &mut Option<String>,
+                       branch_ref: &mut Option<String>,
+                       is_bare: &mut bool,
+                       is_detached: &mut bool,
+                       is_locked: &mut bool,
+                       is_prunable: &mut bool| {
+        if let Some(p) = path.take() {
+            let is_main = entries.is_empty();
+            let is_current = !*is_bare && paths_refer_to_same_dir(&p, current_root);
+            let branch_label = if *is_bare {
+                "(bare)".to_string()
+            } else if let Some(b) = branch.take() {
+                b
+            } else if *is_detached {
+                if head_short.is_empty() {
+                    "(detached)".to_string()
+                } else {
+                    format!("detached ({head_short})")
+                }
+            } else {
+                "(unknown)".to_string()
+            };
+            entries.push(WorktreeEntry {
+                path: p,
+                branch: branch_label,
+                branch_ref: branch_ref.take(),
+                head_short: std::mem::take(head_short),
+                is_main,
+                is_current,
+                is_dirty: false,
+                is_locked: *is_locked,
+                is_prunable: *is_prunable,
+            });
+        }
+        head_short.clear();
+        *branch = None;
+        *branch_ref = None;
+        *is_bare = false;
+        *is_detached = false;
+        *is_locked = false;
+        *is_prunable = false;
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            flush_entry(
+                &mut entries,
+                &mut path,
+                &mut head_short,
+                &mut branch,
+                &mut branch_ref,
+                &mut is_bare,
+                &mut is_detached,
+                &mut is_locked,
+                &mut is_prunable,
+            );
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            flush_entry(
+                &mut entries,
+                &mut path,
+                &mut head_short,
+                &mut branch,
+                &mut branch_ref,
+                &mut is_bare,
+                &mut is_detached,
+                &mut is_locked,
+                &mut is_prunable,
+            );
+            path = Some(normalize_path(Path::new(rest)));
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            head_short = rest.chars().take(7).collect();
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            let short = rest.strip_prefix("refs/heads/").unwrap_or(rest).to_string();
+            branch = Some(short.clone());
+            branch_ref = Some(short);
+        } else if line == "bare" {
+            is_bare = true;
+        } else if line == "detached" {
+            is_detached = true;
+        } else if line == "locked" || line.starts_with("locked ") {
+            is_locked = true;
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            is_prunable = true;
+        }
+    }
+
+    flush_entry(
+        &mut entries,
+        &mut path,
+        &mut head_short,
+        &mut branch,
+        &mut branch_ref,
+        &mut is_bare,
+        &mut is_detached,
+        &mut is_locked,
+        &mut is_prunable,
+    );
+
+    entries
+}
+
+fn list_git_worktrees() -> Result<Vec<WorktreeEntry>, String> {
+    let output = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .map_err(|e| format!("Failed to run git worktree list: {e}"))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(err
+            .lines()
+            .next()
+            .unwrap_or("git worktree list failed")
+            .to_string());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let current_root = resolve_repo_root();
+    let mut entries = parse_worktree_list_porcelain(&stdout, &current_root);
+    for entry in &mut entries {
+        if entry.path.exists() && entry.branch != "(bare)" {
+            entry.is_dirty = is_worktree_dirty(&entry.path);
+        }
+    }
+    Ok(entries)
+}
+
+fn remove_git_worktree(
+    path: &Path,
+    force: bool,
+    delete_branch: Option<&str>,
+) -> Result<String, String> {
+    let path_str = path.to_string_lossy().to_string();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&path_str);
+
+    let out = Command::new("git")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("Failed to run git worktree remove: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err
+            .lines()
+            .next()
+            .unwrap_or("git worktree remove failed")
+            .to_string());
+    }
+
+    if let Some(branch) = delete_branch {
+        let branch_flag = if force { "-D" } else { "-d" };
+        let branch_out = Command::new("git")
+            .args(["branch", branch_flag, branch])
+            .output()
+            .map_err(|e| format!("Worktree removed, but failed to delete branch {branch}: {e}"))?;
+        if !branch_out.status.success() {
+            let err = String::from_utf8_lossy(&branch_out.stderr);
+            return Err(format!(
+                "Worktree removed, but branch '{branch}' not deleted: {}",
+                err.lines().next().unwrap_or("failed")
+            ));
+        }
+        return Ok(format!(
+            "Removed worktree {} and branch '{branch}'",
+            path.display()
+        ));
+    }
+
+    Ok(format!("Removed worktree {}", path.display()))
 }
 
 fn get_modified_files() -> Vec<FileEntry> {
@@ -3644,6 +4072,17 @@ impl PtySession {
         lines[keep..].join("\n")
     }
 
+    fn send_cd(&self, path: &Path) {
+        #[cfg(windows)]
+        let cmd = format!("cd /d \"{}\"\r", path.to_string_lossy().replace('"', "\"\""));
+        #[cfg(not(windows))]
+        let cmd = format!(" cd {}\r", shell_quote_path(path));
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(cmd.as_bytes());
+            let _ = w.flush();
+        }
+    }
+
     fn resize_if_needed(&mut self, rows: u16, cols: u16) {
         let rows = rows.max(1);
         let cols = cols.max(1);
@@ -3771,7 +4210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_pty: Option<PtySession> = None;
     let mut agent_last_size = (24u16, 40u16);
 
-    let git_watcher = start_git_watcher();
+    let mut git_watcher = start_git_watcher();
     let mut pending_git_refresh: Option<Instant> = None;
 
     let mut terminal = ratatui::init();
@@ -3857,6 +4296,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
+        if let Some(new_root) = app.pending_worktree_cd.take() {
+            main_pty.send_cd(&new_root);
+            drop(git_watcher.take());
+            git_watcher = start_git_watcher();
+            pending_git_refresh = None;
         }
         if let Some((_, ref dirty)) = git_watcher {
             if dirty.swap(false, Ordering::Relaxed) {
@@ -4693,12 +5138,211 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 f.render_stateful_widget(list, chunks[1], &mut state);
             }
+
+            // Worktrees modal popup
+            if let Some(ref modal) = app.worktree_modal {
+                match &modal.mode {
+                    WorktreeModalMode::List => {
+                        let area = centered_rect(72, 60, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let block = popup_block(
+                            "GIT WORKTREES",
+                            Some("Enter: switch | o: new window | d: delete | r: refresh | Esc: close"),
+                            app.settings.theme.accent_color,
+                            app.settings.theme.muted_color,
+                        );
+                        let inner = block.inner(area);
+                        f.render_widget(block, area);
+
+                        let has_err = modal.error.is_some();
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints(if has_err {
+                                vec![Constraint::Fill(1), Constraint::Length(1)]
+                            } else {
+                                vec![Constraint::Fill(1)]
+                            })
+                            .split(inner);
+
+                        let items: Vec<ListItem> = if modal.entries.is_empty() {
+                            vec![ListItem::new(Span::styled(
+                                "  (No worktrees found)",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ))]
+                        } else {
+                            modal
+                                .entries
+                                .iter()
+                                .map(|entry| {
+                                    let mut spans = Vec::new();
+                                    if entry.is_current {
+                                        spans.push(Span::styled(
+                                            "[CURRENT] ",
+                                            Style::default()
+                                                .fg(app.settings.theme.accent_color)
+                                                .add_modifier(Modifier::BOLD),
+                                        ));
+                                    } else if entry.is_main {
+                                        spans.push(Span::styled(
+                                            "[MAIN] ",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    spans.push(Span::styled(
+                                        entry.branch.clone(),
+                                        Style::default().add_modifier(Modifier::BOLD),
+                                    ));
+                                    if entry.is_dirty {
+                                        spans.push(Span::styled(
+                                            " [dirty]",
+                                            Style::default().fg(app.settings.theme.stop_color),
+                                        ));
+                                    }
+                                    if entry.is_locked {
+                                        spans.push(Span::styled(
+                                            " [locked]",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    if entry.is_prunable {
+                                        spans.push(Span::styled(
+                                            " [prunable]",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    spans.push(Span::styled(
+                                        format!("  {}", entry.path.display()),
+                                        Style::default().fg(app.settings.theme.muted_color),
+                                    ));
+                                    ListItem::new(Line::from(spans))
+                                })
+                                .collect()
+                        };
+
+                        let list = List::new(items)
+                            .highlight_style(
+                                Style::default()
+                                    .bg(app.settings.theme.palette_select_bg)
+                                    .fg(app.settings.theme.palette_select_fg)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                            .highlight_symbol("› ");
+                        let mut state = ListState::default();
+                        if !modal.entries.is_empty() {
+                            state.select(Some(modal.selected.min(modal.entries.len() - 1)));
+                        }
+                        f.render_stateful_widget(list, chunks[0], &mut state);
+
+                        if let Some(ref err) = modal.error {
+                            let err_line = Paragraph::new(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            ));
+                            f.render_widget(err_line, chunks[1]);
+                        }
+                    }
+                    WorktreeModalMode::ConfirmUnsavedSwitch { target_path } => {
+                        let area = centered_rect(60, 22, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let file_name = app.editing_file.as_deref().unwrap_or("current file");
+                        let mut lines = vec![
+                            Line::from(format!(
+                                "Unsaved changes in \"{file_name}\" before switching to:"
+                            )),
+                            Line::from(Span::styled(
+                                target_path.display().to_string(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                        ];
+                        if let Some(ref err) = modal.error {
+                            lines.push(Line::from(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        let confirm_box = Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .block(popup_block(
+                                "UNSAVED CHANGES",
+                                Some("s: save & switch | d: discard & switch | Esc: cancel"),
+                                app.settings.theme.accent_color,
+                                app.settings.theme.muted_color,
+                            ));
+                        f.render_widget(confirm_box, area);
+                    }
+                    WorktreeModalMode::ConfirmDelete {
+                        target,
+                        force,
+                        delete_branch,
+                    } => {
+                        let area = centered_rect(64, 28, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let mut lines = vec![
+                            Line::from(format!("Remove worktree \"{}\"?", target.branch)),
+                            Line::from(Span::styled(
+                                target.path.display().to_string(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                        ];
+                        if target.is_dirty {
+                            lines.push(Line::from(Span::styled(
+                                "Warning: worktree has uncommitted changes!",
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        lines.push(Line::from(format!(
+                            "[f] Force remove (--force): {}",
+                            if *force { "ON" } else { "OFF" }
+                        )));
+                        if let Some(ref b) = target.branch_ref {
+                            lines.push(Line::from(format!(
+                                "[b] Also delete branch '{b}': {}",
+                                if *delete_branch { "ON" } else { "OFF" }
+                            )));
+                        }
+                        if let Some(ref err) = modal.error {
+                            lines.push(Line::from(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        let confirm_box = Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .block(popup_block(
+                                "DELETE WORKTREE",
+                                Some("y / Enter: confirm | n / Esc: cancel"),
+                                app.settings.theme.stop_color,
+                                app.settings.theme.muted_color,
+                            ));
+                        f.render_widget(confirm_box, area);
+                    }
+                }
+            }
         })?;
 
         if event::poll(Duration::from_millis(30))? {
             match event::read()? {
                 Event::Mouse(mouse) => {
-                    if app.editing_file.is_some() && !app.commit_popup && !app.palette_open {
+                    if app.editing_file.is_some()
+                        && !app.commit_popup
+                        && !app.palette_open
+                        && app.worktree_modal.is_none()
+                    {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
@@ -4731,7 +5375,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             _ => {}
                         }
-                    } else if app.editing_file.is_none() && !app.commit_popup && !app.palette_open {
+                    } else if app.editing_file.is_none()
+                        && !app.commit_popup
+                        && !app.palette_open
+                        && app.worktree_modal.is_none()
+                    {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
@@ -4814,6 +5462,125 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    // 0. If the worktree modal is open
+                    if let Some(mode) = app.worktree_modal.as_ref().map(|m| m.mode.clone()) {
+                        let is_worktree_toggle = app.settings.shortcuts.worktrees.matches(&key);
+                        match mode {
+                            WorktreeModalMode::List => {
+                                if is_worktree_toggle || key.code == KeyCode::Esc {
+                                    app.worktree_modal = None;
+                                    continue;
+                                }
+                                match key.code {
+                                    KeyCode::Down | KeyCode::Char('j') => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.selected =
+                                                cycle_index(modal.selected, modal.entries.len(), true);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Up | KeyCode::Char('k') => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.selected = cycle_index(
+                                                modal.selected,
+                                                modal.entries.len(),
+                                                false,
+                                            );
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Enter => {
+                                        let target = app.worktree_modal.as_ref().and_then(|m| {
+                                            m.entries.get(m.selected).map(|e| e.path.clone())
+                                        });
+                                        if let Some(path) = target {
+                                            app.request_switch_worktree(path);
+                                        }
+                                    }
+                                    KeyCode::Char('o') | KeyCode::Char('O') => {
+                                        let target = app.worktree_modal.as_ref().and_then(|m| {
+                                            m.entries.get(m.selected).map(|e| e.path.clone())
+                                        });
+                                        if let Some(path) = target {
+                                            app.worktree_modal = None;
+                                            app.launch_new_instance_at(&path);
+                                        }
+                                    }
+                                    KeyCode::Char('d')
+                                    | KeyCode::Char('D')
+                                    | KeyCode::Delete
+                                    | KeyCode::Backspace => {
+                                        let target = app.worktree_modal.as_ref().and_then(|m| {
+                                            m.entries.get(m.selected).cloned()
+                                        });
+                                        if let Some(entry) = target {
+                                            app.request_delete_worktree(entry);
+                                        }
+                                    }
+                                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                                        app.refresh_worktree_modal();
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            WorktreeModalMode::ConfirmUnsavedSwitch { target_path } => {
+                                match key.code {
+                                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                                        app.save_editor_and_switch_worktree(&target_path);
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                                        app.switch_to_worktree(&target_path);
+                                    }
+                                    KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('n') => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.mode = WorktreeModalMode::List;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            WorktreeModalMode::ConfirmDelete {
+                                target,
+                                force,
+                                delete_branch,
+                            } => match key.code {
+                                KeyCode::Char('f') | KeyCode::Char('F') => {
+                                    if let Some(ref mut modal) = app.worktree_modal {
+                                        modal.mode = WorktreeModalMode::ConfirmDelete {
+                                            target,
+                                            force: !force,
+                                            delete_branch,
+                                        };
+                                        modal.error = None;
+                                    }
+                                }
+                                KeyCode::Char('b') | KeyCode::Char('B') => {
+                                    if target.branch_ref.is_some() {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.mode = WorktreeModalMode::ConfirmDelete {
+                                                target,
+                                                force,
+                                                delete_branch: !delete_branch,
+                                            };
+                                            modal.error = None;
+                                        }
+                                    }
+                                }
+                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                    app.execute_delete_worktree(target, force, delete_branch);
+                                }
+                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                    if let Some(ref mut modal) = app.worktree_modal {
+                                        modal.mode = WorktreeModalMode::List;
+                                        modal.error = None;
+                                    }
+                                }
+                                _ => {}
+                            },
+                        }
                         continue;
                     }
                     // 1. If the floating editor is open
@@ -5186,6 +5953,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.open_repo_folder();
                         continue;
                     }
+                    if app.settings.shortcuts.worktrees.matches(&key) {
+                        app.open_worktree_modal();
+                        continue;
+                    }
 
                     // 4. Controls for the active panel
                     match app.focus {
@@ -5301,12 +6072,13 @@ mod tests {
         files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
         format_diff_line, format_git_time, format_history_line, format_history_status,
         format_palette_item_line, format_status_shortcuts_line, get_git_history_from_repo,
-        highlight_editor_line, is_relevant_git_event, is_relevant_path, line_col_from_offset,
-        max_vertical_scroll, next_char_boundary, normalize_path, offset_from_line_col,
-        parent_summary_line, parse_color, prev_char_boundary, resolve_repo_root,
-        revert_all_in_repo, revert_file_in_repo, spawn_open_folder, AgentLauncher,
-        AgentPanelPosition, App, CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus,
-        Focus, FolderOpenSpec, PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
+        highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
+        line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
+        offset_from_line_col, parent_summary_line, parse_color, parse_worktree_list_porcelain,
+        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
+        spawn_open_folder, AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats,
+        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
+        Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode, WorktreeModalState,
         OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -5337,6 +6109,8 @@ mod tests {
             commit_popup: false,
             commit_msg: String::new(),
             confirm_revert: None,
+            worktree_modal: None,
+            pending_worktree_cd: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -6796,5 +7570,185 @@ struct App {"
         assert!(!dir.join("d.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_git_worktree_list_porcelain() {
+        let porcelain = "\
+worktree /repo/main
+HEAD 1234567890abcdef1234567890abcdef12345678
+branch refs/heads/main
+
+worktree /repo/wt-feature
+HEAD abcdef1234567890abcdef1234567890abcdef12
+branch refs/heads/feature/test
+locked reason here
+
+worktree /repo/wt-detached
+HEAD 9999999000000000000000000000000000000000
+detached
+prunable gitdir file points to non-existent location
+";
+        let entries = parse_worktree_list_porcelain(porcelain, Path::new("/repo/wt-feature"));
+        assert_eq!(entries.len(), 3);
+
+        assert_eq!(entries[0].path, PathBuf::from("/repo/main"));
+        assert_eq!(entries[0].branch, "main");
+        assert_eq!(entries[0].branch_ref.as_deref(), Some("main"));
+        assert!(entries[0].is_main);
+        assert!(!entries[0].is_current);
+
+        assert_eq!(entries[1].path, PathBuf::from("/repo/wt-feature"));
+        assert_eq!(entries[1].branch, "feature/test");
+        assert_eq!(entries[1].branch_ref.as_deref(), Some("feature/test"));
+        assert!(!entries[1].is_main);
+        assert!(entries[1].is_current);
+        assert!(entries[1].is_locked);
+
+        assert_eq!(entries[2].path, PathBuf::from("/repo/wt-detached"));
+        assert_eq!(entries[2].branch, "detached (9999999)");
+        assert!(entries[2].branch_ref.is_none());
+        assert!(entries[2].is_prunable);
+    }
+
+    #[test]
+    fn worktree_delete_guards_main_and_current() {
+        let main_wt = WorktreeEntry {
+            path: PathBuf::from("/repo/main"),
+            branch: "main".into(),
+            branch_ref: Some("main".into()),
+            head_short: "1234567".into(),
+            is_main: true,
+            is_current: false,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+        let current_wt = WorktreeEntry {
+            path: PathBuf::from("/repo/wt-1"),
+            branch: "wt-1".into(),
+            branch_ref: Some("wt-1".into()),
+            head_short: "2345678".into(),
+            is_main: false,
+            is_current: true,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+        let other_wt = WorktreeEntry {
+            path: PathBuf::from("/repo/wt-2"),
+            branch: "wt-2".into(),
+            branch_ref: Some("wt-2".into()),
+            head_short: "3456789".into(),
+            is_main: false,
+            is_current: false,
+            is_dirty: true,
+            is_locked: false,
+            is_prunable: false,
+        };
+
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: vec![main_wt.clone(), current_wt.clone(), other_wt.clone()],
+            selected: 0,
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+
+        app.request_delete_worktree(main_wt);
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(modal.mode, WorktreeModalMode::List);
+        assert!(modal.error.as_deref().unwrap().contains("main"));
+
+        app.request_delete_worktree(current_wt);
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(modal.mode, WorktreeModalMode::List);
+        assert!(modal.error.as_deref().unwrap().contains("active"));
+
+        app.request_delete_worktree(other_wt.clone());
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(
+            modal.mode,
+            WorktreeModalMode::ConfirmDelete {
+                target: other_wt,
+                force: false,
+                delete_branch: false,
+            }
+        );
+        assert!(modal.error.is_none());
+    }
+
+    #[test]
+    fn worktree_switch_prompts_when_editor_has_unsaved_changes() {
+        let mut app = test_app();
+        app.open_editor("src/main.rs".into(), "original".into());
+        app.editor_buf = "modified".into();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: Vec::new(),
+            selected: 0,
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+
+        let target = PathBuf::from("/tmp/some-other-worktree");
+        app.request_switch_worktree(target.clone());
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(
+            modal.mode,
+            WorktreeModalMode::ConfirmUnsavedSwitch {
+                target_path: target
+            }
+        );
+    }
+
+    #[test]
+    fn worktree_dirty_detection_in_real_git_repo() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_dir = std::env::temp_dir().join(format!("micro_ide_wt_test_{unique}"));
+        let main_dir = base_dir.join("main");
+        let wt_dir = base_dir.join("wt-feat");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&main_dir).unwrap();
+
+        let repo = git2::Repository::init(&main_dir).unwrap();
+        let sig = git2::Signature::now("Test User", "test@example.com").unwrap();
+        std::fs::write(main_dir.join("file.txt"), "hello\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("file.txt")).unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+
+        let out = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "feat-wt",
+                wt_dir.to_str().unwrap(),
+            ])
+            .current_dir(&main_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        assert!(!is_worktree_dirty(&main_dir));
+        assert!(!is_worktree_dirty(&wt_dir));
+
+        std::fs::write(wt_dir.join("file.txt"), "dirty\n").unwrap();
+        assert!(is_worktree_dirty(&wt_dir));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
     }
 }

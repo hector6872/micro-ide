@@ -20,13 +20,14 @@
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
-| `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent error |
+| `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, Worktrees modal, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent error |
 | `F2` | Open the `Commit All` message popup |
 | `F3` | Run `git push` |
 | `F4` | Run `git pull` |
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
+| `F10` | Open the **Git Worktrees** modal (`Enter`: switch in same window, `o`: open in new window, `d`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `r`: refresh, `Esc`: close) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
 | `R` (`Shift+R` in `Files`) | Revert (discard) all working tree changes (with confirmation) |
 | `r` (in `History` / `Diff`) | Manually refresh status, diff, and history (resets diff scroll) |
@@ -51,6 +52,7 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "toggle_mouse": "F7",
   "toggle_agent": "F8",
   "open_folder": "F9",
+  "worktrees": "F10",
   "quit": "Mod+Q"
 }
 ```
@@ -63,6 +65,6 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   {
     "commit": "F2",
     "mac": { "commit": "Ctrl+G" },
-    "linux": { "open_folder": "F10" }
+    "linux": { "open_folder": "F11" }
   }
   ```

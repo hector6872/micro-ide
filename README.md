@@ -21,6 +21,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 - **Minimalist borderless UI**: clean single-line dividers between panels, theme-adaptive active panel headers, and a dedicated bottom status & shortcut bar.
 - **Configurable `settings.json`**: customize UI/diff colors and panel proportions, edit `settings.json` inline via the Command Palette (auto-reloaded on save), or reload external edits via `Settings: Reload`.
 - **Quick Git actions**: Commit All, Git Push, Git Pull, Revert File / Revert All, and manual Refresh (see [Keyboard Shortcuts & Mouse](docs/SHORTCUTS.md) for all keybindings).
+- **Git Worktrees (`F10` / `Git: Worktrees`)**: list repository worktrees (with `[CURRENT]`, `[MAIN]`, and `[dirty]` indicators), switch worktrees in the same window (prompting to save/discard unsaved editor changes and updating the integrated terminal), open a worktree in a new window, or delete linked worktrees (with optional `--force` and branch deletion).
 
 ---
 

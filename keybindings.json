@@ -8,5 +8,6 @@
   "toggle_mouse": "F7",
   "toggle_agent": "F8",
   "open_folder": "F9",
+  "worktrees": "F10",
   "quit": "Mod+Q"
 }
