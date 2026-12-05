@@ -463,6 +463,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
 ];
 
+#[cfg(test)]
 fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -2380,6 +2381,7 @@ impl App {
             .collect()
     }
 
+    #[cfg(test)]
     fn execute_palette_action(&mut self, action: PaletteAction) {
         self.execute_palette_action_with_viewport(action, Rect::new(0, 0, 80, 24));
     }
