@@ -3687,7 +3687,7 @@ fn popup_block<'a>(
     accent: Color,
     muted: Color,
 ) -> Block<'a> {
-    let mut spans = vec![
+    let spans = vec![
         Span::styled(
             "▶ ",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
@@ -3699,15 +3699,19 @@ fn popup_block<'a>(
                 .add_modifier(Modifier::REVERSED | Modifier::BOLD),
         ),
     ];
-    if let Some(h) = hint {
-        spans.push(Span::styled(format!("  {h}"), Style::default().fg(muted)));
-    }
-    Block::default()
+    let mut block = Block::default()
         .title(Line::from(spans))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent))
-        .padding(Padding::new(2, 2, 1, 0))
+        .padding(Padding::new(2, 2, 1, 0));
+    if let Some(h) = hint {
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {h} "),
+            Style::default().fg(muted),
+        )));
+    }
+    block
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -5152,7 +5156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let block = popup_block(
                             "GIT WORKTREES",
-                            Some("Enter: switch | o: new window | d: delete | r: refresh | Esc: close"),
+                            Some("o: new window | d: delete | r: refresh"),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
                         );
