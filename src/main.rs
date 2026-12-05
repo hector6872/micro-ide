@@ -257,7 +257,7 @@ enum Focus {
     Agent,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PaletteAction {
     CommitAll,
     GitPush,
@@ -268,6 +268,7 @@ enum PaletteAction {
     RevertAllChanges,
     CopyCommitHash,
     OpenCommitInBrowser,
+    ToggleHistoryBranchOnly,
     EditSelected,
     OpenFolder,
     FocusFiles,
@@ -275,6 +276,7 @@ enum PaletteAction {
     FocusDiff,
     FocusTerm,
     FocusAgent,
+    LaunchSelectedAgent,
     ToggleAgentPanel,
     ToggleAgentPosition,
     StopAgent,
@@ -283,11 +285,41 @@ enum PaletteAction {
     ReloadSettings,
     NewInstance,
     Quit,
+    // Modal-specific actions
+    WorktreeSwitchCurrent,
+    WorktreeOpenNewWindow,
+    WorktreeDeleteSelected,
+    WorktreeRefresh,
+    WorktreeClose,
+    WorktreeConfirmDelete,
+    WorktreeToggleForce,
+    WorktreeToggleDeleteBranch,
+    WorktreeCancelSubmode,
+    WorktreeSaveAndSwitch,
+    WorktreeDiscardAndSwitch,
+    EditorSaveAndClose,
+    EditorDiscardAndClose,
+    EditorFind,
+    EditorFindNext,
+    EditorGotoLine,
+    EditorClose,
+    EditorCancelPrompt,
+    CommitConfirm,
+    CommitCancel,
+    RevertConfirm,
+    RevertCancel,
 }
 
 struct PaletteItem {
     label: &'static str,
     shortcut: &'static str,
+    action: PaletteAction,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct PaletteEntry {
+    label: String,
+    shortcut: String,
     action: PaletteAction,
 }
 
@@ -345,6 +377,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::OpenCommitInBrowser,
     },
     PaletteItem {
+        label: "Git: Toggle Branch-Only History",
+        shortcut: "b",
+        action: PaletteAction::ToggleHistoryBranchOnly,
+    },
+    PaletteItem {
         label: "File: Edit Selected",
         shortcut: "Enter",
         action: PaletteAction::EditSelected,
@@ -378,6 +415,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "View: Focus Agent Panel",
         shortcut: "",
         action: PaletteAction::FocusAgent,
+    },
+    PaletteItem {
+        label: "Agent: Launch Selected",
+        shortcut: "Enter",
+        action: PaletteAction::LaunchSelectedAgent,
     },
     PaletteItem {
         label: "Agent: Toggle Side Panel",
@@ -2126,7 +2168,227 @@ impl App {
         }
     }
 
+    fn context_palette_entries(&self) -> Vec<PaletteEntry> {
+        let make_entry = |label: &str, shortcut: &str, action: PaletteAction| PaletteEntry {
+            label: label.to_string(),
+            shortcut: shortcut.to_string(),
+            action,
+        };
+
+        // 1. If a modal is open, show ONLY that modal's specific actions
+        if let Some(ref modal) = self.worktree_modal {
+            return match &modal.mode {
+                WorktreeModalMode::List => vec![
+                    make_entry(
+                        "Worktree: Switch in Current Window",
+                        "Enter",
+                        PaletteAction::WorktreeSwitchCurrent,
+                    ),
+                    make_entry(
+                        "Worktree: Open in New Window",
+                        "o",
+                        PaletteAction::WorktreeOpenNewWindow,
+                    ),
+                    make_entry(
+                        "Worktree: Delete Selected",
+                        "d, Del",
+                        PaletteAction::WorktreeDeleteSelected,
+                    ),
+                    make_entry(
+                        "Worktree: Refresh List",
+                        "r",
+                        PaletteAction::WorktreeRefresh,
+                    ),
+                    make_entry("Worktree: Close", "Esc", PaletteAction::WorktreeClose),
+                ],
+                WorktreeModalMode::ConfirmDelete {
+                    target,
+                    force,
+                    delete_branch,
+                } => {
+                    let mut out = vec![
+                        make_entry(
+                            "Worktree: Confirm Delete",
+                            "y, Enter",
+                            PaletteAction::WorktreeConfirmDelete,
+                        ),
+                        make_entry(
+                            &format!(
+                                "Worktree: Toggle Force (--force: {})",
+                                if *force { "ON" } else { "OFF" }
+                            ),
+                            "f",
+                            PaletteAction::WorktreeToggleForce,
+                        ),
+                    ];
+                    if target.branch_ref.is_some() {
+                        out.push(make_entry(
+                            &format!(
+                                "Worktree: Toggle Delete Branch ({})",
+                                if *delete_branch { "ON" } else { "OFF" }
+                            ),
+                            "b",
+                            PaletteAction::WorktreeToggleDeleteBranch,
+                        ));
+                    }
+                    out.push(make_entry(
+                        "Worktree: Cancel Delete",
+                        "n, Esc",
+                        PaletteAction::WorktreeCancelSubmode,
+                    ));
+                    out
+                }
+                WorktreeModalMode::ConfirmUnsavedSwitch { .. } => vec![
+                    make_entry(
+                        "Worktree: Save & Switch",
+                        "s",
+                        PaletteAction::WorktreeSaveAndSwitch,
+                    ),
+                    make_entry(
+                        "Worktree: Discard & Switch",
+                        "d",
+                        PaletteAction::WorktreeDiscardAndSwitch,
+                    ),
+                    make_entry(
+                        "Worktree: Cancel Switch",
+                        "Esc",
+                        PaletteAction::WorktreeCancelSubmode,
+                    ),
+                ],
+            };
+        }
+
+        if self.editing_file.is_some() {
+            if self.editor_prompt == EditorPrompt::ConfirmSave {
+                return vec![
+                    make_entry(
+                        "Editor: Save & Close",
+                        "y",
+                        PaletteAction::EditorSaveAndClose,
+                    ),
+                    make_entry(
+                        "Editor: Discard Changes & Close",
+                        "n",
+                        PaletteAction::EditorDiscardAndClose,
+                    ),
+                    make_entry(
+                        "Editor: Continue Editing",
+                        "Esc",
+                        PaletteAction::EditorCancelPrompt,
+                    ),
+                ];
+            }
+            return vec![
+                make_entry(
+                    "Editor: Save & Close",
+                    "Ctrl+S",
+                    PaletteAction::EditorSaveAndClose,
+                ),
+                make_entry("Editor: Find", "Ctrl+F", PaletteAction::EditorFind),
+                make_entry(
+                    "Editor: Find Next",
+                    "F3, Ctrl+N",
+                    PaletteAction::EditorFindNext,
+                ),
+                make_entry(
+                    "Editor: Go to Line",
+                    "Ctrl+G",
+                    PaletteAction::EditorGotoLine,
+                ),
+                make_entry("Editor: Close", "Esc", PaletteAction::EditorClose),
+            ];
+        }
+
+        if self.commit_popup {
+            return vec![
+                make_entry(
+                    "Commit: Confirm Commit",
+                    "Enter",
+                    PaletteAction::CommitConfirm,
+                ),
+                make_entry("Commit: Cancel", "Esc", PaletteAction::CommitCancel),
+            ];
+        }
+
+        if self.confirm_revert.is_some() {
+            return vec![
+                make_entry(
+                    "Revert: Confirm",
+                    "y, Enter",
+                    PaletteAction::RevertConfirm,
+                ),
+                make_entry("Revert: Cancel", "n, Esc", PaletteAction::RevertCancel),
+            ];
+        }
+
+        // 2. No modal open: prioritize active panel's specific actions at the top
+        let priority_actions: &[PaletteAction] = match self.focus {
+            Focus::Files => &[
+                PaletteAction::EditSelected,
+                PaletteAction::OpenFolder,
+                PaletteAction::RevertSelectedFile,
+                PaletteAction::RevertAllChanges,
+            ],
+            Focus::History => &[
+                PaletteAction::CopyCommitHash,
+                PaletteAction::OpenCommitInBrowser,
+                PaletteAction::ToggleHistoryBranchOnly,
+                PaletteAction::GitRefresh,
+            ],
+            Focus::Diff => &[PaletteAction::GitRefresh],
+            Focus::Agent => &[
+                PaletteAction::LaunchSelectedAgent,
+                PaletteAction::StopAgent,
+                PaletteAction::ToggleAgentPanel,
+                PaletteAction::ToggleAgentPosition,
+            ],
+            Focus::Term => &[],
+        };
+
+        let to_entry = |item: &PaletteItem| PaletteEntry {
+            label: item.label.to_string(),
+            shortcut: self
+                .settings
+                .shortcuts
+                .palette_shortcut(item.action, item.shortcut),
+            action: item.action,
+        };
+
+        let mut entries = Vec::with_capacity(PALETTE_ITEMS.len());
+        for &prio in priority_actions {
+            if let Some(item) = PALETTE_ITEMS.iter().find(|i| i.action == prio) {
+                entries.push(to_entry(item));
+            }
+        }
+        for item in PALETTE_ITEMS {
+            if !priority_actions.contains(&item.action) {
+                entries.push(to_entry(item));
+            }
+        }
+        entries
+    }
+
+    fn filtered_context_palette_entries(&self) -> Vec<PaletteEntry> {
+        let entries = self.context_palette_entries();
+        let q = self.palette_query.trim().to_lowercase();
+        if q.is_empty() {
+            return entries;
+        }
+        entries
+            .into_iter()
+            .filter(|entry| entry.label.to_lowercase().contains(&q))
+            .collect()
+    }
+
     fn execute_palette_action(&mut self, action: PaletteAction) {
+        self.execute_palette_action_with_viewport(action, Rect::new(0, 0, 80, 24));
+    }
+
+    fn execute_palette_action_with_viewport(
+        &mut self,
+        action: PaletteAction,
+        editor_viewport: Rect,
+    ) {
         match action {
             PaletteAction::CommitAll => self.commit_popup = true,
             PaletteAction::GitPush => self.run_git_cmd(&["push"]),
@@ -2137,6 +2399,7 @@ impl App {
             PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
+            PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
@@ -2153,6 +2416,13 @@ impl App {
                 }
                 self.focus = Focus::Agent;
             }
+            PaletteAction::LaunchSelectedAgent => {
+                let len = self.settings.agent_launchers.len();
+                if len > 0 {
+                    let idx = self.agent_selected_launcher.min(len - 1);
+                    self.request_launch_agent(idx);
+                }
+            }
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
             PaletteAction::ToggleAgentPosition => self.toggle_agent_position(),
             PaletteAction::StopAgent => self.agent_pending_stop = true,
@@ -2161,6 +2431,183 @@ impl App {
             PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::NewInstance => self.launch_new_instance(),
             PaletteAction::Quit => self.should_quit = true,
+            // Modal-specific actions
+            PaletteAction::WorktreeSwitchCurrent => {
+                let target = self
+                    .worktree_modal
+                    .as_ref()
+                    .and_then(|m| m.entries.get(m.selected).map(|e| e.path.clone()));
+                if let Some(path) = target {
+                    self.request_switch_worktree(path);
+                }
+            }
+            PaletteAction::WorktreeOpenNewWindow => {
+                let target = self
+                    .worktree_modal
+                    .as_ref()
+                    .and_then(|m| m.entries.get(m.selected).map(|e| e.path.clone()));
+                if let Some(path) = target {
+                    self.worktree_modal = None;
+                    self.launch_new_instance_at(&path);
+                }
+            }
+            PaletteAction::WorktreeDeleteSelected => {
+                let target = self
+                    .worktree_modal
+                    .as_ref()
+                    .and_then(|m| m.entries.get(m.selected).cloned());
+                if let Some(entry) = target {
+                    self.request_delete_worktree(entry);
+                }
+            }
+            PaletteAction::WorktreeRefresh => self.refresh_worktree_modal(),
+            PaletteAction::WorktreeClose => self.worktree_modal = None,
+            PaletteAction::WorktreeConfirmDelete => {
+                let confirm = self.worktree_modal.as_ref().and_then(|m| {
+                    if let WorktreeModalMode::ConfirmDelete {
+                        target,
+                        force,
+                        delete_branch,
+                    } = &m.mode
+                    {
+                        Some((target.clone(), *force, *delete_branch))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((target, force, delete_branch)) = confirm {
+                    self.execute_delete_worktree(target, force, delete_branch);
+                }
+            }
+            PaletteAction::WorktreeToggleForce => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    if let WorktreeModalMode::ConfirmDelete {
+                        target,
+                        force,
+                        delete_branch,
+                    } = &modal.mode
+                    {
+                        modal.mode = WorktreeModalMode::ConfirmDelete {
+                            target: target.clone(),
+                            force: !*force,
+                            delete_branch: *delete_branch,
+                        };
+                        modal.error = None;
+                    }
+                }
+            }
+            PaletteAction::WorktreeToggleDeleteBranch => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    if let WorktreeModalMode::ConfirmDelete {
+                        target,
+                        force,
+                        delete_branch,
+                    } = &modal.mode
+                    {
+                        if target.branch_ref.is_some() {
+                            modal.mode = WorktreeModalMode::ConfirmDelete {
+                                target: target.clone(),
+                                force: *force,
+                                delete_branch: !*delete_branch,
+                            };
+                            modal.error = None;
+                        }
+                    }
+                }
+            }
+            PaletteAction::WorktreeCancelSubmode => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.mode = WorktreeModalMode::List;
+                    modal.error = None;
+                }
+            }
+            PaletteAction::WorktreeSaveAndSwitch => {
+                let target = self.worktree_modal.as_ref().and_then(|m| {
+                    if let WorktreeModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = target {
+                    self.save_editor_and_switch_worktree(&path);
+                }
+            }
+            PaletteAction::WorktreeDiscardAndSwitch => {
+                let target = self.worktree_modal.as_ref().and_then(|m| {
+                    if let WorktreeModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = target {
+                    self.switch_to_worktree(&path);
+                }
+            }
+            PaletteAction::EditorSaveAndClose => {
+                if let Some(path) = self.editing_file.clone() {
+                    self.save_and_close_editor(&path);
+                }
+            }
+            PaletteAction::EditorDiscardAndClose => {
+                self.editing_file = None;
+                self.editor_prompt = EditorPrompt::None;
+                self.editor_prompt_input.clear();
+                self.status_msg = "Edit canceled".into();
+            }
+            PaletteAction::EditorFind => {
+                if self.editing_file.is_some() {
+                    self.editor_prompt = EditorPrompt::Search;
+                    self.editor_prompt_input = self.editor_search_query.clone();
+                }
+            }
+            PaletteAction::EditorFindNext => {
+                if self.editing_file.is_some() {
+                    self.editor_find_next(true, editor_viewport);
+                }
+            }
+            PaletteAction::EditorGotoLine => {
+                if self.editing_file.is_some() {
+                    self.editor_prompt = EditorPrompt::GotoLine;
+                    self.editor_prompt_input.clear();
+                }
+            }
+            PaletteAction::EditorClose => {
+                if self.editing_file.is_some() {
+                    if self.has_unsaved_editor_changes() {
+                        self.editor_prompt = EditorPrompt::ConfirmSave;
+                        self.editor_prompt_input.clear();
+                    } else {
+                        self.editing_file = None;
+                        self.editor_prompt = EditorPrompt::None;
+                        self.editor_prompt_input.clear();
+                    }
+                }
+            }
+            PaletteAction::EditorCancelPrompt => {
+                self.editor_prompt = EditorPrompt::None;
+                self.editor_prompt_input.clear();
+            }
+            PaletteAction::CommitConfirm => {
+                self.commit_popup = false;
+                if !self.commit_msg.trim().is_empty() {
+                    self.git_commit_all();
+                }
+            }
+            PaletteAction::CommitCancel => {
+                self.commit_popup = false;
+                self.commit_msg.clear();
+            }
+            PaletteAction::RevertConfirm => {
+                if let Some(target) = self.confirm_revert.take() {
+                    self.execute_revert(target);
+                }
+            }
+            PaletteAction::RevertCancel => {
+                self.confirm_revert = None;
+                self.status_msg = "Revert canceled".into();
+            }
         }
     }
 
@@ -5060,89 +5507,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(confirm_box, area);
             }
 
-            // Command palette popup
-            if app.palette_open {
-                let area = centered_rect(
-                    app.settings.palette_width_percent,
-                    app.settings.palette_height_percent,
-                    f.area(),
-                );
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
-
-                let block = popup_block(
-                    "COMMAND PALETTE",
-                    None,
-                    app.settings.theme.palette_color,
-                    app.settings.theme.muted_color,
-                );
-                let inner = block.inner(area);
-                f.render_widget(block, area);
-
-                let chunks = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(2), Constraint::Fill(1)])
-                    .split(inner);
-
-                let query_widget = Paragraph::new(Line::from(vec![
-                    Span::styled(
-                        "› ",
-                        Style::default()
-                            .fg(app.settings.theme.palette_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(app.palette_query.as_str()),
-                ]))
-                .block(
-                    Block::default()
-                        .borders(Borders::BOTTOM)
-                        .border_style(Style::default().fg(app.settings.theme.divider_color)),
-                );
-                f.render_widget(query_widget, chunks[0]);
-
-                let item_width = usize::from(chunks[1].width.saturating_sub(2));
-                let matches = filtered_palette_items(&app.palette_query);
-                let items: Vec<ListItem> = if matches.is_empty() {
-                    vec![ListItem::new(Span::styled(
-                        "  (No matching commands)",
-                        Style::default().fg(app.settings.theme.muted_color),
-                    ))]
-                } else {
-                    matches
-                        .iter()
-                        .map(|item| {
-                            let shortcut = app
-                                .settings
-                                .shortcuts
-                                .palette_shortcut(item.action, item.shortcut);
-                            ListItem::new(format_palette_item_line(
-                                item.label,
-                                &shortcut,
-                                item_width,
-                                app.settings.theme.muted_color,
-                            ))
-                        })
-                        .collect()
-                };
-                let list = List::new(items)
-                    .highlight_style(
-                        Style::default()
-                            .bg(app.settings.theme.palette_select_bg)
-                            .fg(app.settings.theme.palette_select_fg)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                    .highlight_symbol("› ");
-                let mut state = ListState::default();
-                if !matches.is_empty() {
-                    state.select(Some(app.palette_selected.min(matches.len() - 1)));
-                }
-                f.render_stateful_widget(list, chunks[1], &mut state);
-            }
-
             // Worktrees modal popup
             if let Some(ref modal) = app.worktree_modal {
                 match &modal.mode {
@@ -5337,6 +5701,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+
+            // Command palette popup (rendered last so it overlays any open modal)
+            if app.palette_open {
+                let area = centered_rect(
+                    app.settings.palette_width_percent,
+                    app.settings.palette_height_percent,
+                    f.area(),
+                );
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+
+                let block = popup_block(
+                    "COMMAND PALETTE",
+                    None,
+                    app.settings.theme.palette_color,
+                    app.settings.theme.muted_color,
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(2), Constraint::Fill(1)])
+                    .split(inner);
+
+                let query_widget = Paragraph::new(Line::from(vec![
+                    Span::styled(
+                        "› ",
+                        Style::default()
+                            .fg(app.settings.theme.palette_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(app.palette_query.as_str()),
+                ]))
+                .block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(Style::default().fg(app.settings.theme.divider_color)),
+                );
+                f.render_widget(query_widget, chunks[0]);
+
+                let item_width = usize::from(chunks[1].width.saturating_sub(2));
+                let matches = app.filtered_context_palette_entries();
+                let items: Vec<ListItem> = if matches.is_empty() {
+                    vec![ListItem::new(Span::styled(
+                        "  (No matching commands)",
+                        Style::default().fg(app.settings.theme.muted_color),
+                    ))]
+                } else {
+                    matches
+                        .iter()
+                        .map(|item| {
+                            ListItem::new(format_palette_item_line(
+                                &item.label,
+                                &item.shortcut,
+                                item_width,
+                                app.settings.theme.muted_color,
+                            ))
+                        })
+                        .collect()
+                };
+                let list = List::new(items)
+                    .highlight_style(
+                        Style::default()
+                            .bg(app.settings.theme.palette_select_bg)
+                            .fg(app.settings.theme.palette_select_fg)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .highlight_symbol("› ");
+                let mut state = ListState::default();
+                if !matches.is_empty() {
+                    state.select(Some(app.palette_selected.min(matches.len() - 1)));
+                }
+                f.render_stateful_widget(list, chunks[1], &mut state);
+            }
         })?;
 
         if event::poll(Duration::from_millis(30))? {
@@ -5466,6 +5909,65 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    // 0a. If the command palette is open (works on top of any modal or panel)
+                    if app.palette_open {
+                        let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
+                        if is_palette_toggle || key.code == KeyCode::Esc {
+                            app.palette_open = false;
+                            app.palette_query.clear();
+                            app.palette_selected = 0;
+                            continue;
+                        }
+
+                        let matches = app.filtered_context_palette_entries();
+                        match key.code {
+                            KeyCode::Down => {
+                                app.palette_selected =
+                                    cycle_index(app.palette_selected, matches.len(), true);
+                            }
+                            KeyCode::Up => {
+                                app.palette_selected =
+                                    cycle_index(app.palette_selected, matches.len(), false);
+                            }
+                            KeyCode::Enter => {
+                                if let Some(item) = matches
+                                    .get(app.palette_selected.min(matches.len().saturating_sub(1)))
+                                {
+                                    let action = item.action;
+                                    app.palette_open = false;
+                                    app.palette_query.clear();
+                                    app.palette_selected = 0;
+                                    app.execute_palette_action_with_viewport(
+                                        action,
+                                        editor_inner_area,
+                                    );
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                app.palette_query.pop();
+                                app.palette_selected = 0;
+                            }
+                            KeyCode::Char(c)
+                                if !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                                ) =>
+                            {
+                                app.palette_query.push(c);
+                                app.palette_selected = 0;
+                            }
+                            _ => {}
+                        }
+                        if app.should_quit {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.settings.shortcuts.palette.matches(&key) {
+                        app.palette_open = true;
+                        app.palette_query.clear();
+                        app.palette_selected = 0;
                         continue;
                     }
                     // 0. If the worktree modal is open
@@ -5864,64 +6366,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    // 3. If the command palette is open
-                    if app.palette_open {
-                        let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
-                        if is_palette_toggle || key.code == KeyCode::Esc {
-                            app.palette_open = false;
-                            app.palette_query.clear();
-                            app.palette_selected = 0;
-                            continue;
-                        }
-
-                        let matches = filtered_palette_items(&app.palette_query);
-                        match key.code {
-                            KeyCode::Down => {
-                                app.palette_selected =
-                                    cycle_index(app.palette_selected, matches.len(), true);
-                            }
-                            KeyCode::Up => {
-                                app.palette_selected =
-                                    cycle_index(app.palette_selected, matches.len(), false);
-                            }
-                            KeyCode::Enter => {
-                                if let Some(item) = matches
-                                    .get(app.palette_selected.min(matches.len().saturating_sub(1)))
-                                {
-                                    let action = item.action;
-                                    app.palette_open = false;
-                                    app.palette_query.clear();
-                                    app.palette_selected = 0;
-                                    app.execute_palette_action(action);
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                app.palette_query.pop();
-                                app.palette_selected = 0;
-                            }
-                            KeyCode::Char(c)
-                                if !key.modifiers.intersects(
-                                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
-                                ) =>
-                            {
-                                app.palette_query.push(c);
-                                app.palette_selected = 0;
-                            }
-                            _ => {}
-                        }
-                        if app.should_quit {
-                            break;
-                        }
-                        continue;
-                    }
-
                     // 4. Global shortcuts
-                    if app.settings.shortcuts.palette.matches(&key) {
-                        app.palette_open = true;
-                        app.palette_query.clear();
-                        app.palette_selected = 0;
-                        continue;
-                    }
                     if app.settings.shortcuts.focus_prev.matches(&key) {
                         app.focus_prev();
                         continue;
@@ -7754,5 +8199,68 @@ prunable gitdir file points to non-existent location
         assert!(is_worktree_dirty(&wt_dir));
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn palette_prioritizes_active_panel_actions_at_top() {
+        let mut app = test_app();
+
+        app.focus = Focus::Files;
+        let files_entries = app.context_palette_entries();
+        assert_eq!(files_entries[0].action, PaletteAction::EditSelected);
+        assert_eq!(files_entries[1].action, PaletteAction::OpenFolder);
+        assert_eq!(files_entries[2].action, PaletteAction::RevertSelectedFile);
+        assert_eq!(files_entries[3].action, PaletteAction::RevertAllChanges);
+        assert_eq!(files_entries.len(), PALETTE_ITEMS.len());
+
+        app.focus = Focus::History;
+        let history_entries = app.context_palette_entries();
+        assert_eq!(history_entries[0].action, PaletteAction::CopyCommitHash);
+        assert_eq!(history_entries[1].action, PaletteAction::OpenCommitInBrowser);
+        assert_eq!(
+            history_entries[2].action,
+            PaletteAction::ToggleHistoryBranchOnly
+        );
+        assert_eq!(history_entries[3].action, PaletteAction::GitRefresh);
+
+        app.focus = Focus::Agent;
+        let agent_entries = app.context_palette_entries();
+        assert_eq!(agent_entries[0].action, PaletteAction::LaunchSelectedAgent);
+        assert_eq!(agent_entries[1].action, PaletteAction::StopAgent);
+    }
+
+    #[test]
+    fn palette_shows_only_modal_actions_when_modal_is_open() {
+        let mut app = test_app();
+
+        // Worktree modal
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: Vec::new(),
+            selected: 0,
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+        let wt_entries = app.context_palette_entries();
+        assert_eq!(wt_entries.len(), 5);
+        assert!(wt_entries
+            .iter()
+            .all(|e| e.label.starts_with("Worktree: ")));
+        app.worktree_modal = None;
+
+        // Floating editor modal
+        app.open_editor("src/main.rs".into(), "hello".into());
+        let ed_entries = app.context_palette_entries();
+        assert_eq!(ed_entries.len(), 5);
+        assert!(ed_entries.iter().all(|e| e.label.starts_with("Editor: ")));
+        app.editing_file = None;
+
+        // Commit popup modal
+        app.commit_popup = true;
+        let commit_entries = app.context_palette_entries();
+        assert_eq!(commit_entries.len(), 2);
+        assert!(commit_entries
+            .iter()
+            .all(|e| e.label.starts_with("Commit: ")));
+        app.commit_popup = false;
     }
 }
