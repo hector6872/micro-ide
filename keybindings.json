@@ -9,5 +9,6 @@
   "toggle_agent": "F8",
   "open_folder": "F9",
   "worktrees": "F10",
+  "toggle_term_maximize": "F11",
   "quit": "Mod+Q"
 }

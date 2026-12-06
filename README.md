@@ -16,7 +16,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 - **Automatic Git refresh**: watches the repository with `notify` (debounced) to automatically update modified files, diff, and history while preserving your diff scroll position.
 - **Command Palette**: filter and run Git, navigation, and app commands from any panel (including the integrated terminal).
 - **Floating quick editor**: fast inline editing for the selected file with automatic diff refresh on save.
-- **Integrated terminal**: launches the system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) with dynamic resizing and full shell autocompletion.
+- **Split Local & Remote terminals**: launches your system's default shell (`$SHELL` on macOS/Linux or `%COMSPEC%`/`cmd.exe` on Windows) side-by-side with a lazy-loaded SSH terminal (auto-discovering hosts from `~/.ssh/config` or custom `user@host`), with `F11` to maximize either terminal and minimize the other to a bottom tab.
 - **Agent panel**: collapsible side PTY panel on the right or left to launch AI CLI agents (`Claude`, `Antigravity`, `Codex`, or custom `agent_launchers`), stop them anytime, and view launch/exit errors inline.
 - **Minimalist borderless UI**: clean single-line dividers between panels, theme-adaptive active panel headers, and a dedicated bottom status & shortcut bar.
 - **Configurable `settings.json`**: customize UI/diff colors and panel proportions, edit `settings.json` inline via the Command Palette (auto-reloaded on save), or reload external edits via `Settings: Reload`.
