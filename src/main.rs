@@ -7028,7 +7028,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let block = popup_block(
                             "PROJECTS",
-                            Some("Enter: switch | Ctrl+A: add current | Del/Ctrl+D: remove"),
+                            Some("Ctrl+A: add current | Del/Ctrl+D: remove"),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
                         );
