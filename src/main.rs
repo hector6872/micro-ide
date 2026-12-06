@@ -2776,7 +2776,7 @@ impl App {
                     ),
                     make_entry(
                         "Project: Delete Selected",
-                        "Del, Ctrl+D",
+                        "Del, Backspace, Ctrl+D",
                         PaletteAction::ProjectDeleteSelected,
                     ),
                     make_entry("Project: Close", "Esc", PaletteAction::ProjectClose),
@@ -7028,7 +7028,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let block = popup_block(
                             "PROJECTS",
-                            Some("Ctrl+A: add current | Del/Ctrl+D: remove"),
+                            Some("Ctrl+A: add current | Del/Backspace/Ctrl+D: remove"),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
                         );
@@ -7684,7 +7684,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.delete_selected_project();
                                     }
                                     KeyCode::Backspace => {
-                                        if let Some(ref mut modal) = app.project_modal {
+                                        let should_delete = key.modifiers.contains(KeyModifiers::CONTROL)
+                                            || app
+                                                .project_modal
+                                                .as_ref()
+                                                .is_some_and(|m| m.query.is_empty());
+                                        if should_delete {
+                                            app.delete_selected_project();
+                                        } else if let Some(ref mut modal) = app.project_modal {
                                             modal.query.pop();
                                             modal.selected = 0;
                                             modal.error = None;
