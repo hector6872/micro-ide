@@ -32,6 +32,8 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
   ],
   "terminal_commands": [],
   "open_folder_command": null,
+  "projects": [],
+  "last_project": null,
   "tab_size": 2,
   "insert_spaces": true
 }
@@ -44,5 +46,6 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
 - **Agent panel**: `agent_panel_open` (`true`/`false`), `agent_panel_position` (`"right"` or `"left"`, also switchable via `Agent: Toggle Position` in the Command Palette), and `agent_launchers` (array of `{ "name": "...", "command": "..." }` entries executed in your shell).
 - **Terminal commands**: `terminal_commands` (array of up to 10 `{ "name": "...", "command": "..." }` entries) appears in the Command Palette only when `Local Terminal` or `Remote Terminal` is focused, and can be executed immediately with `0`–`9` (or `Enter`) in the active terminal.
 - **Open folder command**: `open_folder_command` (`null` by default) opens the repository root using the OS file manager (`open` on macOS, `explorer` on Windows, `xdg-open` on Linux). Set it to any custom shell command (e.g. `"code ."`, `"cursor ."`, or `"open -a \"Visual Studio Code\" {path}"`) to open the repository root in another app; it runs with the repository root as the working directory and optionally expands `{path}`.
+- **Projects**: `projects` (array of folder paths) stores predefined projects accessible via `Project: Switch / Manage` in the Command Palette (sorted by last modification time, with live text search, add current path, and remove). `last_project` automatically tracks the previous folder you switched from and appears as a `[LAST]` entry when different from the current directory.
 - **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
 - **Keybindings**: set `"keybindings"` to a keybindings JSON file path (default `"keybindings.json"`, resolved relative to `settings.json`, `~/...`, or absolute) — see [Keyboard Shortcuts & `keybindings.json`](SHORTCUTS.md) for all actions, `Mod`, and per-OS overrides.

@@ -105,6 +105,53 @@ fn resolve_repo_root() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("."))
 }
 
+fn expand_project_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return normalize_path(&PathBuf::from(home).join(rest));
+        }
+    } else if trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return normalize_path(&PathBuf::from(home));
+        }
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| normalize_path(&cwd.join(&p)))
+            .unwrap_or_else(|_| normalize_path(&p))
+    } else {
+        normalize_path(&p)
+    }
+}
+
+fn project_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn filtered_project_entries(modal: &ProjectModalState) -> Vec<&ProjectEntry> {
+    let q = modal.query.trim().to_lowercase();
+    if q.is_empty() {
+        return modal.entries.iter().collect();
+    }
+    modal
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.name.to_lowercase().contains(&q)
+                || entry.path.to_string_lossy().to_lowercase().contains(&q)
+                || entry.raw_path.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 fn shell_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     #[cfg(windows)]
@@ -312,6 +359,14 @@ enum PaletteAction {
     NewInstance,
     Quit,
     // Modal-specific actions
+    Projects,
+    ProjectSwitchCurrent,
+    ProjectAddCurrent,
+    ProjectDeleteSelected,
+    ProjectClose,
+    ProjectSaveAndSwitch,
+    ProjectDiscardAndSwitch,
+    ProjectCancelSubmode,
     WorktreeSwitchCurrent,
     WorktreeOpenNewWindow,
     WorktreeDeleteSelected,
@@ -416,6 +471,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: OPEN_FOLDER_PALETTE_LABEL,
         shortcut: "",
         action: PaletteAction::OpenFolder,
+    },
+    PaletteItem {
+        label: "Project: Switch / Manage",
+        shortcut: "",
+        action: PaletteAction::Projects,
     },
     PaletteItem {
         label: "View: Focus Files",
@@ -1138,6 +1198,8 @@ struct Settings {
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
+    projects: Vec<String>,
+    last_project: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
     shortcuts: ShortcutsConfig,
@@ -1178,6 +1240,8 @@ impl Default for Settings {
             ],
             terminal_commands: Vec::new(),
             open_folder_command: None,
+            projects: Vec::new(),
+            last_project: None,
             tab_size: 2,
             insert_spaces: true,
             shortcuts: ShortcutsConfig::default(),
@@ -1210,6 +1274,8 @@ impl Settings {
   ],
   "terminal_commands": [],
   "open_folder_command": null,
+  "projects": [],
+  "last_project": null,
   "tab_size": 2,
   "insert_spaces": true
 }
@@ -1313,6 +1379,21 @@ impl Settings {
                             None
                         } else {
                             Some(raw_cmd)
+                        };
+                    }
+                }
+                "projects" => {
+                    s.projects = parse_string_array(val, "projects")?;
+                }
+                "last_project" => {
+                    if val == "null" {
+                        s.last_project = None;
+                    } else {
+                        let raw_path = parse_json_string(val)?.trim().to_string();
+                        s.last_project = if raw_path.is_empty() {
+                            None
+                        } else {
+                            Some(raw_path)
                         };
                     }
                 }
@@ -1565,6 +1646,169 @@ fn parse_terminal_commands(val: &str) -> Result<Vec<TerminalCommand>, String> {
         }
     }
     Ok(commands)
+}
+
+fn parse_string_array(val: &str, key_name: &str) -> Result<Vec<String>, String> {
+    let inner = val
+        .trim()
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| format!("Expected JSON array for {key_name}"))?;
+    let mut items = Vec::new();
+    for item in split_json_top_level(inner, ',')? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let s = parse_json_string(item)?.trim().to_string();
+        if !s.is_empty() && !items.contains(&s) {
+            items.push(s);
+        }
+    }
+    Ok(items)
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn find_top_level_json_value_span(raw: &str, target_key: &str) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    let skip_string = |idx: &mut usize| -> Option<()> {
+        if *idx >= len || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        while *idx < len {
+            if bytes[*idx] == b'\\' {
+                *idx += 2;
+                continue;
+            }
+            if bytes[*idx] == b'"' {
+                *idx += 1;
+                return Some(());
+            }
+            *idx += 1;
+        }
+        None
+    };
+
+    loop {
+        skip_ws(&mut i);
+        if i >= len || bytes[i] == b'}' {
+            return None;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let key_start = i;
+        skip_string(&mut i)?;
+        let key_end = i;
+        let key_str = parse_json_string(&raw[key_start..key_end]).ok()?;
+
+        skip_ws(&mut i);
+        if i >= len || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let val_start = i;
+
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        while i < len {
+            let b = bytes[i];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => {
+                    in_str = true;
+                    i += 1;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' if depth == 0 => break,
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        let val_end = raw[val_start..i].trim_end().len() + val_start;
+        if key_str == target_key {
+            return Some((val_start, val_end));
+        }
+    }
+}
+
+fn upsert_json_value(raw: &str, key: &str, value_json: &str) -> Option<String> {
+    if let Some((val_start, val_end)) = find_top_level_json_value_span(raw, key) {
+        let mut out = String::with_capacity(raw.len() + value_json.len());
+        out.push_str(&raw[..val_start]);
+        out.push_str(value_json);
+        out.push_str(&raw[val_end..]);
+        return Some(out);
+    }
+
+    let close_brace = raw.rfind('}')?;
+    let before = raw[..close_brace].trim_end();
+    let needs_comma = !before.ends_with('{') && !before.ends_with(',');
+    let mut out = String::with_capacity(raw.len() + key.len() + value_json.len() + 16);
+    out.push_str(before);
+    if needs_comma {
+        out.push(',');
+    }
+    out.push_str(&format!("\n  \"{key}\": {value_json}\n"));
+    out.push_str(&raw[close_brace..]);
+    Some(out)
 }
 
 fn upsert_json_bool(raw: &str, key: &str, value: bool) -> Option<String> {
@@ -1984,6 +2228,33 @@ struct WorktreeModalState {
     error: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ProjectEntry {
+    raw_path: String,
+    path: PathBuf,
+    name: String,
+    modified: Option<std::time::SystemTime>,
+    is_current: bool,
+    is_last: bool,
+    exists: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum ProjectModalMode {
+    List,
+    ConfirmUnsavedSwitch { target_path: PathBuf },
+}
+
+#[derive(Clone, Debug)]
+struct ProjectModalState {
+    entries: Vec<ProjectEntry>,
+    query: String,
+    selected: usize,
+    mode: ProjectModalMode,
+    error: Option<String>,
+    status: Option<String>,
+}
+
 fn parse_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
     let mut entries: Vec<SshHostEntry> = Vec::new();
     let mut current_aliases: Vec<String> = Vec::new();
@@ -2102,6 +2373,7 @@ struct App {
     commit_msg: String,
     confirm_revert: Option<RevertTarget>,
     worktree_modal: Option<WorktreeModalState>,
+    project_modal: Option<ProjectModalState>,
     pending_worktree_cd: Option<PathBuf>,
     editing_file: Option<String>,
     editor_buf: String,
@@ -2141,7 +2413,14 @@ struct App {
 
 impl App {
     fn new() -> Self {
-        let settings_path = settings_file_path();
+        let raw_settings_path = settings_file_path();
+        let settings_path = if raw_settings_path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| normalize_path(&cwd.join(&raw_settings_path)))
+                .unwrap_or(raw_settings_path)
+        } else {
+            raw_settings_path
+        };
         ensure_settings_file(&settings_path);
         let (settings, init_status) = match Settings::load_from_file(&settings_path) {
             Ok((s, Some(warn))) => (s, warn),
@@ -2173,6 +2452,7 @@ impl App {
             commit_msg: String::new(),
             confirm_revert: None,
             worktree_modal: None,
+            project_modal: None,
             pending_worktree_cd: None,
             editing_file: None,
             editor_buf: String::new(),
@@ -2481,6 +2761,46 @@ impl App {
             };
         }
 
+        if let Some(ref modal) = self.project_modal {
+            return match &modal.mode {
+                ProjectModalMode::List => vec![
+                    make_entry(
+                        "Project: Switch to Selected",
+                        "Enter",
+                        PaletteAction::ProjectSwitchCurrent,
+                    ),
+                    make_entry(
+                        "Project: Add Current Path",
+                        "Ctrl+A",
+                        PaletteAction::ProjectAddCurrent,
+                    ),
+                    make_entry(
+                        "Project: Delete Selected",
+                        "Del, Ctrl+D",
+                        PaletteAction::ProjectDeleteSelected,
+                    ),
+                    make_entry("Project: Close", "Esc", PaletteAction::ProjectClose),
+                ],
+                ProjectModalMode::ConfirmUnsavedSwitch { .. } => vec![
+                    make_entry(
+                        "Project: Save & Switch",
+                        "s",
+                        PaletteAction::ProjectSaveAndSwitch,
+                    ),
+                    make_entry(
+                        "Project: Discard & Switch",
+                        "d",
+                        PaletteAction::ProjectDiscardAndSwitch,
+                    ),
+                    make_entry(
+                        "Project: Cancel Switch",
+                        "Esc",
+                        PaletteAction::ProjectCancelSubmode,
+                    ),
+                ],
+            };
+        }
+
         if self.editing_file.is_some() {
             if self.editor_prompt == EditorPrompt::ConfirmSave {
                 return vec![
@@ -2678,6 +2998,7 @@ impl App {
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
+            PaletteAction::Projects => self.open_project_modal(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
             PaletteAction::FocusHistory => {
                 self.focus = Focus::History;
@@ -2718,6 +3039,53 @@ impl App {
             PaletteAction::NewInstance => self.launch_new_instance(),
             PaletteAction::Quit => self.should_quit = true,
             // Modal-specific actions
+            PaletteAction::ProjectSwitchCurrent => {
+                let target = self
+                    .project_modal
+                    .as_ref()
+                    .and_then(|m| {
+                        let filtered = filtered_project_entries(m);
+                        filtered
+                            .get(m.selected.min(filtered.len().saturating_sub(1)))
+                            .map(|e| e.path.clone())
+                    });
+                if let Some(path) = target {
+                    self.request_switch_project(path);
+                }
+            }
+            PaletteAction::ProjectAddCurrent => self.add_current_project(),
+            PaletteAction::ProjectDeleteSelected => self.delete_selected_project(),
+            PaletteAction::ProjectClose => self.project_modal = None,
+            PaletteAction::ProjectSaveAndSwitch => {
+                let target = self.project_modal.as_ref().and_then(|m| {
+                    if let ProjectModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = target {
+                    self.save_editor_and_switch_project(&path);
+                }
+            }
+            PaletteAction::ProjectDiscardAndSwitch => {
+                let target = self.project_modal.as_ref().and_then(|m| {
+                    if let ProjectModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = target {
+                    self.switch_to_project(&path);
+                }
+            }
+            PaletteAction::ProjectCancelSubmode => {
+                if let Some(ref mut modal) = self.project_modal {
+                    modal.mode = ProjectModalMode::List;
+                    modal.error = None;
+                }
+            }
             PaletteAction::WorktreeSwitchCurrent => {
                 let target = self
                     .worktree_modal
@@ -2922,6 +3290,281 @@ impl App {
         }
     }
 
+    fn persist_projects(&self) {
+        if self.settings_path.as_os_str().is_empty() {
+            return;
+        }
+        let val_json = if self.settings.projects.is_empty() {
+            "[]".to_string()
+        } else {
+            let items: Vec<String> = self
+                .settings
+                .projects
+                .iter()
+                .map(|p| format!("    {}", escape_json_string(p)))
+                .collect();
+            format!("[\n{}\n  ]", items.join(",\n"))
+        };
+        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+            if let Some(updated) = upsert_json_value(&raw, "projects", &val_json) {
+                let _ = fs::write(&self.settings_path, updated);
+            }
+        }
+    }
+
+    fn persist_last_project(&self) {
+        if self.settings_path.as_os_str().is_empty() {
+            return;
+        }
+        let val_json = match &self.settings.last_project {
+            Some(p) => escape_json_string(p),
+            None => "null".to_string(),
+        };
+        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+            if let Some(updated) = upsert_json_value(&raw, "last_project", &val_json) {
+                let _ = fs::write(&self.settings_path, updated);
+            }
+        }
+    }
+
+    fn build_project_entries(&self) -> Vec<ProjectEntry> {
+        let current_root = resolve_repo_root();
+        let last_proj = self
+            .settings
+            .last_project
+            .as_deref()
+            .map(expand_project_path)
+            .filter(|lp| !paths_refer_to_same_dir(lp, &current_root));
+
+        let mut entries: Vec<ProjectEntry> = Vec::new();
+        for raw in &self.settings.projects {
+            let path = expand_project_path(raw);
+            if entries
+                .iter()
+                .any(|e| paths_refer_to_same_dir(&e.path, &path))
+            {
+                continue;
+            }
+            let is_current = paths_refer_to_same_dir(&path, &current_root);
+            let is_last = last_proj
+                .as_ref()
+                .is_some_and(|lp| paths_refer_to_same_dir(&path, lp));
+            let exists = path.is_dir();
+            let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let name = project_display_name(&path);
+            entries.push(ProjectEntry {
+                raw_path: raw.clone(),
+                path,
+                name,
+                modified,
+                is_current,
+                is_last,
+                exists,
+            });
+        }
+
+        if let Some(ref lp) = last_proj {
+            if !entries.iter().any(|e| paths_refer_to_same_dir(&e.path, lp)) {
+                let raw_path = self.settings.last_project.clone().unwrap_or_default();
+                let exists = lp.is_dir();
+                let modified = fs::metadata(lp).and_then(|m| m.modified()).ok();
+                let name = project_display_name(lp);
+                entries.push(ProjectEntry {
+                    raw_path,
+                    path: lp.clone(),
+                    name,
+                    modified,
+                    is_current: false,
+                    is_last: true,
+                    exists,
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_last
+                .cmp(&a.is_last)
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        entries
+    }
+
+    fn open_project_modal(&mut self) {
+        let entries = self.build_project_entries();
+        self.project_modal = Some(ProjectModalState {
+            entries,
+            query: String::new(),
+            selected: 0,
+            mode: ProjectModalMode::List,
+            error: None,
+            status: None,
+        });
+    }
+
+    fn add_current_project(&mut self) {
+        let current_root = resolve_repo_root();
+        let already_exists = self
+            .settings
+            .projects
+            .iter()
+            .any(|p| paths_refer_to_same_dir(&expand_project_path(p), &current_root));
+
+        if already_exists {
+            if let Some(ref mut modal) = self.project_modal {
+                modal.status = Some("Current path is already in projects".into());
+                modal.error = None;
+            } else {
+                self.status_msg = "Current path is already in projects".into();
+            }
+            return;
+        }
+
+        let current_str = current_root.to_string_lossy().to_string();
+        self.settings.projects.push(current_str);
+        self.persist_projects();
+
+        let new_entries = self.build_project_entries();
+        if let Some(ref mut modal) = self.project_modal {
+            modal.entries = new_entries;
+            modal.error = None;
+            modal.status = Some(format!("Added {}", current_root.display()));
+            let filtered = filtered_project_entries(modal);
+            if let Some(pos) = filtered
+                .iter()
+                .position(|e| paths_refer_to_same_dir(&e.path, &current_root))
+            {
+                modal.selected = pos;
+            } else {
+                modal.selected = 0;
+            }
+        } else {
+            self.status_msg = format!("Added project {}", current_root.display());
+        }
+    }
+
+    fn delete_selected_project(&mut self) {
+        let selected_entry = self.project_modal.as_ref().and_then(|m| {
+            let filtered = filtered_project_entries(m);
+            filtered
+                .get(m.selected.min(filtered.len().saturating_sub(1)))
+                .cloned()
+                .cloned()
+        });
+        let Some(entry) = selected_entry else {
+            return;
+        };
+
+        let before_len = self.settings.projects.len();
+        self.settings
+            .projects
+            .retain(|p| !paths_refer_to_same_dir(&expand_project_path(p), &entry.path));
+        let removed_from_projects = self.settings.projects.len() != before_len;
+        if removed_from_projects {
+            self.persist_projects();
+        }
+
+        if entry.is_last && !removed_from_projects {
+            self.settings.last_project = None;
+            self.persist_last_project();
+        }
+
+        let new_entries = self.build_project_entries();
+        if let Some(ref mut modal) = self.project_modal {
+            modal.entries = new_entries;
+            let filtered_len = filtered_project_entries(modal).len();
+            if filtered_len == 0 {
+                modal.selected = 0;
+            } else {
+                modal.selected = modal.selected.min(filtered_len - 1);
+            }
+            modal.error = None;
+            modal.status = Some(format!("Removed {}", entry.path.display()));
+        }
+    }
+
+    fn request_switch_project(&mut self, target_path: PathBuf) {
+        if !target_path.is_dir() {
+            if let Some(ref mut modal) = self.project_modal {
+                modal.error = Some(format!(
+                    "Directory does not exist: {}",
+                    target_path.display()
+                ));
+                modal.status = None;
+            } else {
+                self.status_msg = format!("Directory does not exist: {}", target_path.display());
+            }
+            return;
+        }
+        let current_root = resolve_repo_root();
+        let norm_target = normalize_path(&target_path);
+        if paths_refer_to_same_dir(&current_root, &norm_target) {
+            self.project_modal = None;
+            self.status_msg = "Already in this project".into();
+            return;
+        }
+        if self.has_unsaved_editor_changes() {
+            if let Some(ref mut modal) = self.project_modal {
+                modal.mode = ProjectModalMode::ConfirmUnsavedSwitch { target_path };
+                modal.error = None;
+                modal.status = None;
+            }
+            return;
+        }
+        self.switch_to_project(&target_path);
+    }
+
+    fn save_editor_and_switch_project(&mut self, target_path: &Path) {
+        if let Some(path) = self.editing_file.clone() {
+            if let Err(err) = fs::write(&path, &self.editor_buf) {
+                if let Some(ref mut modal) = self.project_modal {
+                    modal.error = Some(format!("Failed to save {path}: {err}"));
+                } else {
+                    self.status_msg = format!("Failed to save {path}: {err}");
+                }
+                return;
+            }
+            self.editor_orig_buf = self.editor_buf.clone();
+            if Path::new(&path) == self.settings_path {
+                self.reload_settings();
+            }
+        }
+        self.switch_to_project(target_path);
+    }
+
+    fn switch_to_project(&mut self, target_path: &Path) {
+        let old_root = resolve_repo_root();
+        if let Err(err) = std::env::set_current_dir(target_path) {
+            if let Some(ref mut modal) = self.project_modal {
+                modal.error = Some(format!(
+                    "Failed to switch to {}: {err}",
+                    target_path.display()
+                ));
+            } else {
+                self.status_msg = format!("Failed to switch project: {err}");
+            }
+            return;
+        }
+        if !paths_refer_to_same_dir(&old_root, target_path) {
+            self.settings.last_project = Some(old_root.to_string_lossy().to_string());
+            self.persist_last_project();
+        }
+        self.editing_file = None;
+        self.editor_buf.clear();
+        self.editor_orig_buf.clear();
+        self.editor_prompt = EditorPrompt::None;
+        self.editor_prompt_input.clear();
+        self.selected_file = 0;
+        self.selected_history = 0;
+        self.diff_scroll = 0;
+        self.history_limit = 25;
+        self.project_modal = None;
+        self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.refresh_git();
+        self.status_msg = format!("Switched project to {}", target_path.display());
+    }
+
     fn open_worktree_modal(&mut self) {
         match list_git_worktrees() {
             Ok(entries) => {
@@ -3019,6 +3662,7 @@ impl App {
     }
 
     fn switch_to_worktree(&mut self, target_path: &Path) {
+        let old_root = resolve_repo_root();
         if let Err(err) = std::env::set_current_dir(target_path) {
             if let Some(ref mut modal) = self.worktree_modal {
                 modal.error = Some(format!(
@@ -3029,6 +3673,10 @@ impl App {
                 self.status_msg = format!("Failed to switch worktree: {err}");
             }
             return;
+        }
+        if !paths_refer_to_same_dir(&old_root, target_path) {
+            self.settings.last_project = Some(old_root.to_string_lossy().to_string());
+            self.persist_last_project();
         }
         self.editing_file = None;
         self.editor_buf.clear();
@@ -5954,6 +6602,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if app.editing_file.is_some()
                 || app.commit_popup
                 || app.confirm_revert.is_some()
+                || app.worktree_modal.is_some()
+                || app.project_modal.is_some()
                 || app.palette_open
             {
                 dim_background(f);
@@ -6365,6 +7015,172 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            // Projects modal popup
+            if let Some(ref modal) = app.project_modal {
+                match &modal.mode {
+                    ProjectModalMode::List => {
+                        let area = centered_rect(72, 60, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let block = popup_block(
+                            "PROJECTS",
+                            Some("Enter: switch | Ctrl+A: add current | Del/Ctrl+D: remove"),
+                            app.settings.theme.accent_color,
+                            app.settings.theme.muted_color,
+                        );
+                        let inner = block.inner(area);
+                        f.render_widget(block, area);
+
+                        let has_footer = modal.error.is_some() || modal.status.is_some();
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints(if has_footer {
+                                vec![
+                                    Constraint::Length(2),
+                                    Constraint::Fill(1),
+                                    Constraint::Length(1),
+                                ]
+                            } else {
+                                vec![Constraint::Length(2), Constraint::Fill(1)]
+                            })
+                            .split(inner);
+
+                        let query_widget = Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                "› ",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(modal.query.as_str()),
+                        ]))
+                        .block(
+                            Block::default()
+                                .borders(Borders::BOTTOM)
+                                .border_style(Style::default().fg(app.settings.theme.divider_color)),
+                        );
+                        f.render_widget(query_widget, chunks[0]);
+
+                        let filtered = filtered_project_entries(modal);
+                        let items: Vec<ListItem> = if filtered.is_empty() {
+                            let empty_msg = if modal.entries.is_empty() {
+                                "  (No projects saved yet — press Ctrl+A to add current path)"
+                            } else {
+                                "  (No matching projects)"
+                            };
+                            vec![ListItem::new(Span::styled(
+                                empty_msg,
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ))]
+                        } else {
+                            filtered
+                                .iter()
+                                .map(|entry| {
+                                    let mut spans = Vec::new();
+                                    if entry.is_last {
+                                        spans.push(Span::styled(
+                                            "[LAST] ",
+                                            Style::default()
+                                                .fg(app.settings.theme.palette_color)
+                                                .add_modifier(Modifier::BOLD),
+                                        ));
+                                    }
+                                    if entry.is_current {
+                                        spans.push(Span::styled(
+                                            "[CURRENT] ",
+                                            Style::default()
+                                                .fg(app.settings.theme.accent_color)
+                                                .add_modifier(Modifier::BOLD),
+                                        ));
+                                    }
+                                    spans.push(Span::styled(
+                                        entry.name.clone(),
+                                        Style::default().add_modifier(Modifier::BOLD),
+                                    ));
+                                    if !entry.exists {
+                                        spans.push(Span::styled(
+                                            " [missing]",
+                                            Style::default().fg(app.settings.theme.stop_color),
+                                        ));
+                                    }
+                                    spans.push(Span::styled(
+                                        format!("  {}", entry.path.display()),
+                                        Style::default().fg(app.settings.theme.muted_color),
+                                    ));
+                                    ListItem::new(Line::from(spans))
+                                })
+                                .collect()
+                        };
+
+                        let list = List::new(items)
+                            .highlight_style(
+                                Style::default()
+                                    .bg(app.settings.theme.palette_select_bg)
+                                    .fg(app.settings.theme.palette_select_fg)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                            .highlight_symbol("› ");
+                        let mut state = ListState::default();
+                        if !filtered.is_empty() {
+                            state.select(Some(modal.selected.min(filtered.len() - 1)));
+                        }
+                        f.render_stateful_widget(list, chunks[1], &mut state);
+
+                        if let Some(ref err) = modal.error {
+                            let err_line = Paragraph::new(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            ));
+                            f.render_widget(err_line, chunks[2]);
+                        } else if let Some(ref status) = modal.status {
+                            let status_line = Paragraph::new(Span::styled(
+                                status.as_str(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ));
+                            f.render_widget(status_line, chunks[2]);
+                        }
+                    }
+                    ProjectModalMode::ConfirmUnsavedSwitch { target_path } => {
+                        let area = centered_rect(60, 22, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let file_name = app.editing_file.as_deref().unwrap_or("current file");
+                        let mut lines = vec![
+                            Line::from(format!(
+                                "Unsaved changes in \"{file_name}\" before switching to:"
+                            )),
+                            Line::from(Span::styled(
+                                target_path.display().to_string(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                        ];
+                        if let Some(ref err) = modal.error {
+                            lines.push(Line::from(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        let confirm_box = Paragraph::new(lines)
+                            .wrap(Wrap { trim: false })
+                            .block(popup_block(
+                                "UNSAVED CHANGES",
+                                Some("s: save & switch | d: discard & switch | Esc: cancel"),
+                                app.settings.theme.accent_color,
+                                app.settings.theme.muted_color,
+                            ));
+                        f.render_widget(confirm_box, area);
+                    }
+                }
+            }
+
             // Command palette popup (rendered last so it overlays any open modal)
             if app.palette_open {
                 let area = centered_rect(
@@ -6452,6 +7268,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && !app.commit_popup
                         && !app.palette_open
                         && app.worktree_modal.is_none()
+&& app.project_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -6489,6 +7306,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && !app.commit_popup
                         && !app.palette_open
                         && app.worktree_modal.is_none()
+&& app.project_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -6648,6 +7466,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Char(c @ '0'..='9')
                                 if app.palette_query.is_empty()
                                     && app.worktree_modal.is_none()
+                                    && app.project_modal.is_none()
                                     && app.editing_file.is_none()
                                     && !app.commit_popup
                                     && app.confirm_revert.is_none()
@@ -6806,6 +7625,106 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 _ => {}
                             },
+                        }
+                        continue;
+                    }
+                    // 0b. If the project modal is open
+                    if let Some(mode) = app.project_modal.as_ref().map(|m| m.mode.clone()) {
+                        match mode {
+                            ProjectModalMode::List => {
+                                if key.code == KeyCode::Esc {
+                                    app.project_modal = None;
+                                    continue;
+                                }
+                                let filtered_len = app
+                                    .project_modal
+                                    .as_ref()
+                                    .map(|m| filtered_project_entries(m).len())
+                                    .unwrap_or(0);
+                                match key.code {
+                                    KeyCode::Down => {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.selected =
+                                                cycle_index(modal.selected, filtered_len, true);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Up => {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.selected =
+                                                cycle_index(modal.selected, filtered_len, false);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Enter => {
+                                        let target = app.project_modal.as_ref().and_then(|m| {
+                                            let filtered = filtered_project_entries(m);
+                                            filtered
+                                                .get(m.selected.min(filtered.len().saturating_sub(1)))
+                                                .map(|e| e.path.clone())
+                                        });
+                                        if let Some(path) = target {
+                                            app.request_switch_project(path);
+                                        }
+                                    }
+                                    KeyCode::Char('a') | KeyCode::Char('A')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.add_current_project();
+                                    }
+                                    KeyCode::Insert => {
+                                        app.add_current_project();
+                                    }
+                                    KeyCode::Delete => {
+                                        app.delete_selected_project();
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.delete_selected_project();
+                                    }
+                                    KeyCode::Backspace => {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.query.pop();
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                            modal.status = None;
+                                        }
+                                    }
+                                    KeyCode::Char(c)
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL
+                                                | KeyModifiers::SUPER
+                                                | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.query.push(c);
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                            modal.status = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            ProjectModalMode::ConfirmUnsavedSwitch { target_path } => {
+                                match key.code {
+                                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                                        app.save_editor_and_switch_project(&target_path);
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                                        app.switch_to_project(&target_path);
+                                    }
+                                    KeyCode::Esc => {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.mode = ProjectModalMode::List;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         continue;
                     }
@@ -7373,6 +8292,7 @@ mod tests {
             commit_msg: String::new(),
             confirm_revert: None,
             worktree_modal: None,
+            project_modal: None,
             pending_worktree_cd: None,
             editing_file: None,
             editor_buf: String::new(),
@@ -9214,5 +10134,146 @@ Host *.internal !excluded
         // Executing queues the command
         app.execute_palette_action(PaletteAction::RunTerminalCommand(1));
         assert_eq!(app.terminal_pending_command.as_deref(), Some("cargo build"));
+    }
+
+    #[test]
+    fn parses_and_persists_projects_and_last_project_in_settings() {
+        let raw = r#"{
+  "projects": [
+    "/tmp/alpha",
+    "/tmp/beta",
+    "/tmp/alpha"
+  ],
+  "last_project": "/tmp/gamma"
+}"#;
+        let parsed = Settings::from_json_str(raw).unwrap();
+        assert_eq!(parsed.projects, vec!["/tmp/alpha", "/tmp/beta"]);
+        assert_eq!(parsed.last_project.as_deref(), Some("/tmp/gamma"));
+
+        let updated = super::upsert_json_value(
+            raw,
+            "projects",
+            "[\n    \"/tmp/alpha\",\n    \"/tmp/delta\"\n  ]",
+        )
+        .unwrap();
+        let reparsed = Settings::from_json_str(&updated).unwrap();
+        assert_eq!(reparsed.projects, vec!["/tmp/alpha", "/tmp/delta"]);
+        assert_eq!(reparsed.last_project.as_deref(), Some("/tmp/gamma"));
+
+        let updated_last =
+            super::upsert_json_value(&updated, "last_project", "null").unwrap();
+        let reparsed2 = Settings::from_json_str(&updated_last).unwrap();
+        assert_eq!(reparsed2.last_project, None);
+    }
+
+    #[test]
+    fn projects_palette_entry_has_no_shortcut_and_opens_modal() {
+        let item = PALETTE_ITEMS
+            .iter()
+            .find(|i| i.action == PaletteAction::Projects)
+            .expect("Projects item should exist in PALETTE_ITEMS");
+        assert_eq!(item.shortcut, "");
+
+        let mut app = test_app();
+        assert!(app.project_modal.is_none());
+        app.execute_palette_action(PaletteAction::Projects);
+        assert!(app.project_modal.is_some());
+
+        // When project_modal is open, command palette shows modal actions
+        let modal_entries = app.filtered_context_palette_entries();
+        assert!(modal_entries
+            .iter()
+            .all(|e| e.label.starts_with("Project: ")));
+    }
+
+    #[test]
+    fn project_modal_sorts_by_mtime_filters_and_handles_last_project() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_proj_sort_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_old = base.join("alpha-old");
+        let dir_new = base.join("zeta-new");
+        let dir_last = base.join("prev-last");
+        std::fs::create_dir_all(&dir_old).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(&dir_new).unwrap();
+        std::fs::create_dir_all(&dir_last).unwrap();
+
+        let mut app = test_app();
+        app.settings.projects = vec![
+            dir_old.to_string_lossy().to_string(),
+            dir_new.to_string_lossy().to_string(),
+        ];
+        app.settings.last_project = Some(dir_last.to_string_lossy().to_string());
+
+        app.open_project_modal();
+        let modal = app.project_modal.as_ref().unwrap();
+        // Special last_project comes first, then newer mtime before older mtime
+        assert_eq!(modal.entries.len(), 3);
+        assert!(modal.entries[0].is_last);
+        assert_eq!(modal.entries[0].path, super::normalize_path(&dir_last));
+        assert_eq!(modal.entries[1].path, super::normalize_path(&dir_new));
+        assert_eq!(modal.entries[2].path, super::normalize_path(&dir_old));
+
+        // Text filtering matches name or path case-insensitively
+        let mut filtered_modal = modal.clone();
+        filtered_modal.query = "ZETA".to_string();
+        let filtered = super::filtered_project_entries(&filtered_modal);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].path, super::normalize_path(&dir_new));
+
+        // If last_project equals current root, it is NOT shown as special project
+        let current_root = resolve_repo_root();
+        app.settings.last_project = Some(current_root.to_string_lossy().to_string());
+        app.open_project_modal();
+        let modal2 = app.project_modal.as_ref().unwrap();
+        assert_eq!(modal2.entries.len(), 2);
+        assert!(modal2.entries.iter().all(|e| !e.is_last));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_modal_add_current_dedupes_and_delete_persists() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_proj_persist_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let settings_path = base.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        app.open_project_modal();
+
+        // Add current path
+        app.add_current_project();
+        assert_eq!(app.settings.projects.len(), 1);
+        let saved = Settings::load_from_file(&settings_path).unwrap().0;
+        assert_eq!(saved.projects.len(), 1);
+
+        // Adding again should not duplicate
+        app.add_current_project();
+        assert_eq!(app.settings.projects.len(), 1);
+        assert_eq!(
+            app.project_modal.as_ref().unwrap().status.as_deref(),
+            Some("Current path is already in projects")
+        );
+
+        // Delete selected project
+        app.delete_selected_project();
+        assert!(app.settings.projects.is_empty());
+        let saved_after = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(saved_after.projects.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
