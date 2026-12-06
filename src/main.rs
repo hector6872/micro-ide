@@ -5476,12 +5476,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             f.render_widget(term_block, main_rows[1]);
 
             remote_host_hits.clear();
-            let max_key = app
-                .settings
-                .shortcuts
-                .toggle_term_maximize
-                .primary_display()
-                .to_string();
             let (opt_local_rect, opt_remote_rect, opt_min_tab_rect) = match app.terminal_maximized {
                 TerminalMaximized::None => {
                     let cols = Layout::default()
@@ -5517,18 +5511,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(local_rect) = opt_local_rect {
                 let local_title = format!("LOCAL · {shell_name}");
-                let local_hint = if max_key.is_empty() || app.focus != Focus::Term {
-                    None
-                } else if app.terminal_maximized == TerminalMaximized::Local {
-                    Some(format!("{max_key} restore"))
-                } else {
-                    Some(format!("{max_key} max"))
-                };
                 let term_body = split_panel_with_header(
                     f,
                     local_rect,
                     &local_title,
-                    local_hint.as_deref(),
+                    None,
                     app.focus == Focus::Term,
                     &app.settings.theme,
                 );
@@ -5560,18 +5547,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "REMOTE · SSH".to_string()
                     }
                 };
-                let remote_hint = if max_key.is_empty() || app.focus != Focus::RemoteTerm {
-                    None
-                } else if app.terminal_maximized == TerminalMaximized::Remote {
-                    Some(format!("{max_key} restore"))
-                } else {
-                    Some(format!("{max_key} max"))
-                };
                 let remote_body = split_panel_with_header(
                     f,
                     remote_inner,
                     &remote_title,
-                    remote_hint.as_deref(),
+                    None,
                     app.focus == Focus::RemoteTerm,
                     &app.settings.theme,
                 );
@@ -5761,11 +5741,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     TerminalMaximized::Remote => format!("LOCAL · {shell_name}"),
                     TerminalMaximized::None => String::new(),
                 };
-                let restore_hint = if max_key.is_empty() {
-                    "click to restore".to_string()
-                } else {
-                    format!("click or {max_key} to restore")
-                };
                 let tab_line = Line::from(vec![
                     Span::styled(
                         " ▾ ",
@@ -5778,10 +5753,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Style::default()
                             .fg(app.settings.theme.accent_color)
                             .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("  {restore_hint}"),
-                        Style::default().fg(app.settings.theme.muted_color),
                     ),
                 ]);
                 f.render_widget(Paragraph::new(tab_line), tab_rect);
