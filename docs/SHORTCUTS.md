@@ -16,6 +16,7 @@
 | `o` (in `History`) | Open the selected commit in the web browser (when present on remote) |
 | `b` (in `History`) | Toggle between current branch commits only and all commits |
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running |
+| `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
 | `Enter` | Open the floating quick editor (in `Files`), copy the commit hash (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |

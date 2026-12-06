@@ -300,6 +300,7 @@ enum PaletteAction {
     FocusRemoteTerm,
     ToggleTermMaximize,
     DisconnectRemoteTerm,
+    RunTerminalCommand(usize),
     FocusAgent,
     LaunchSelectedAgent,
     ToggleAgentPanel,
@@ -566,6 +567,12 @@ enum AgentPanelPosition {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct AgentLauncher {
+    name: String,
+    command: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TerminalCommand {
     name: String,
     command: String,
 }
@@ -1129,6 +1136,7 @@ struct Settings {
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
     agent_launchers: Vec<AgentLauncher>,
+    terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
@@ -1168,6 +1176,7 @@ impl Default for Settings {
                     command: "codex".to_string(),
                 },
             ],
+            terminal_commands: Vec::new(),
             open_folder_command: None,
             tab_size: 2,
             insert_spaces: true,
@@ -1199,6 +1208,7 @@ impl Settings {
     { "name": "Antigravity", "command": "agy" },
     { "name": "Codex", "command": "codex" }
   ],
+  "terminal_commands": [],
   "open_folder_command": null,
   "tab_size": 2,
   "insert_spaces": true
@@ -1290,6 +1300,9 @@ impl Settings {
                 }
                 "agent_launchers" => {
                     s.agent_launchers = parse_agent_launchers(val)?;
+                }
+                "terminal_commands" => {
+                    s.terminal_commands = parse_terminal_commands(val)?;
                 }
                 "open_folder_command" => {
                     if val == "null" {
@@ -1506,6 +1519,52 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
         launchers.push(AgentLauncher { name, command });
     }
     Ok(launchers)
+}
+
+fn parse_terminal_commands(val: &str) -> Result<Vec<TerminalCommand>, String> {
+    let trimmed = val.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| "Expected JSON array for terminal_commands".to_string())?;
+
+    let mut commands = Vec::new();
+    for item in split_json_top_level(inner, ',')? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let obj_inner = item
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or_else(|| format!("Expected JSON object in terminal_commands: {item}"))?;
+        let mut name: Option<String> = None;
+        let mut command: Option<String> = None;
+        for field in split_json_top_level(obj_inner, ',')? {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = split_json_key_value(field)?;
+            let k = unquote_json(k_raw.trim())?;
+            let v = unquote_json(v_raw.trim())?;
+            match k {
+                "name" => name = Some(v.to_string()),
+                "command" => command = Some(v.to_string()),
+                _ => {}
+            }
+        }
+        let name = name
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| format!("Missing 'name' in terminal_commands item: {item}"))?;
+        let command = command
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| format!("Missing 'command' in terminal_commands item: {item}"))?;
+        if commands.len() < 10 {
+            commands.push(TerminalCommand { name, command });
+        }
+    }
+    Ok(commands)
 }
 
 fn upsert_json_bool(raw: &str, key: &str, value: bool) -> Option<String> {
@@ -2075,6 +2134,7 @@ struct App {
     remote_pending_connect: Option<String>,
     remote_pending_disconnect: bool,
     remote_error: Option<String>,
+    terminal_pending_command: Option<String>,
     settings: Settings,
     settings_path: PathBuf,
 }
@@ -2145,6 +2205,7 @@ impl App {
             remote_pending_connect: None,
             remote_pending_disconnect: false,
             remote_error: None,
+            terminal_pending_command: None,
             settings,
             settings_path,
         };
@@ -2524,7 +2585,18 @@ impl App {
             action: item.action,
         };
 
-        let mut entries = Vec::with_capacity(PALETTE_ITEMS.len());
+        let mut entries = Vec::with_capacity(
+            PALETTE_ITEMS.len() + self.settings.terminal_commands.len().min(10),
+        );
+        if matches!(self.focus, Focus::Term | Focus::RemoteTerm) {
+            for (idx, cmd) in self.settings.terminal_commands.iter().take(10).enumerate() {
+                entries.push(make_entry(
+                    &format!("Terminal: {}", cmd.name),
+                    &idx.to_string(),
+                    PaletteAction::RunTerminalCommand(idx),
+                ));
+            }
+        }
         for &prio in priority_actions {
             if let Some(item) = PALETTE_ITEMS.iter().find(|i| i.action == prio) {
                 entries.push(to_entry(item));
@@ -2617,6 +2689,11 @@ impl App {
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize(),
             PaletteAction::DisconnectRemoteTerm => {
                 self.remote_pending_disconnect = true;
+            }
+            PaletteAction::RunTerminalCommand(idx) => {
+                if let Some(cmd) = self.settings.terminal_commands.get(idx) {
+                    self.terminal_pending_command = Some(cmd.command.clone());
+                }
             }
             PaletteAction::FocusAgent => {
                 if !self.agent_panel_open {
@@ -4810,6 +4887,13 @@ impl PtySession {
             write_key_to_writer(&mut **w, key);
         }
     }
+
+    fn write_command(&mut self, command: &str) {
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = write!(w, "{command}\r");
+            let _ = w.flush();
+        }
+    }
 }
 
 fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
@@ -4973,6 +5057,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.remote_term_state = RemoteTermState::Selecting;
                     app.remote_error = Some(format!("Failed to launch ssh {host}: {err}"));
                     app.status_msg = format!("Failed to launch ssh {host}: {err}");
+                }
+            }
+        }
+        if let Some(cmd) = app.terminal_pending_command.take() {
+            match app.focus {
+                Focus::Term => {
+                    main_pty.write_command(&cmd);
+                    app.status_msg = format!("Ran in local terminal: {cmd}");
+                }
+                Focus::RemoteTerm => {
+                    if let Some(ref mut pty) = remote_pty {
+                        pty.write_command(&cmd);
+                        app.status_msg = format!("Ran in remote terminal: {cmd}");
+                    } else {
+                        app.status_msg = "Remote terminal is not connected".into();
+                    }
+                }
+                _ => {
+                    app.status_msg = "Focus a terminal to run terminal commands".into();
                 }
             }
         }
@@ -6571,6 +6674,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.palette_query.pop();
                                 app.palette_selected = 0;
                             }
+                            KeyCode::Char(c @ '0'..='9')
+                                if app.palette_query.is_empty()
+                                    && app.worktree_modal.is_none()
+                                    && app.editing_file.is_none()
+                                    && !app.commit_popup
+                                    && app.confirm_revert.is_none()
+                                    && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
+                                    && !key.modifiers.intersects(
+                                        KeyModifiers::CONTROL
+                                            | KeyModifiers::SUPER
+                                            | KeyModifiers::ALT,
+                                    )
+                                    && ((c as usize) - ('0' as usize))
+                                        < app.settings.terminal_commands.len().min(10) =>
+                            {
+                                let idx = (c as usize) - ('0' as usize);
+                                app.palette_open = false;
+                                app.palette_query.clear();
+                                app.palette_selected = 0;
+                                app.execute_palette_action_with_viewport(
+                                    PaletteAction::RunTerminalCommand(idx),
+                                    editor_inner_area,
+                                );
+                            }
                             KeyCode::Char(c)
                                 if !key.modifiers.intersects(
                                     KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
@@ -7307,6 +7434,7 @@ mod tests {
             remote_pending_connect: None,
             remote_pending_disconnect: false,
             remote_error: None,
+            terminal_pending_command: None,
             settings: Settings::default(),
             settings_path: PathBuf::new(),
         }
@@ -9053,5 +9181,67 @@ Host *.internal !excluded
         // Toggling again restores 50/50 split
         app.toggle_term_maximize();
         assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+    }
+
+    #[test]
+    fn parses_terminal_commands_and_caps_at_ten() {
+        let json = r#"{
+          "terminal_commands": [
+            { "name": "Status", "command": "git status" },
+            { "name": "Tests", "command": "cargo test" },
+            { "name": "C2", "command": "echo 2" },
+            { "name": "C3", "command": "echo 3" },
+            { "name": "C4", "command": "echo 4" },
+            { "name": "C5", "command": "echo 5" },
+            { "name": "C6", "command": "echo 6" },
+            { "name": "C7", "command": "echo 7" },
+            { "name": "C8", "command": "echo 8" },
+            { "name": "C9", "command": "echo 9" },
+            { "name": "Extra", "command": "echo 10" }
+          ]
+        }"#;
+        let s = Settings::from_json_str(json).unwrap();
+        assert_eq!(s.terminal_commands.len(), 10);
+        assert_eq!(s.terminal_commands[0].name, "Status");
+        assert_eq!(s.terminal_commands[0].command, "git status");
+        assert_eq!(s.terminal_commands[9].name, "C9");
+    }
+
+    #[test]
+    fn palette_shows_terminal_commands_only_when_focused_on_terminal() {
+        let mut app = test_app();
+        app.settings.terminal_commands = vec![
+            super::TerminalCommand {
+                name: "Status".into(),
+                command: "git status".into(),
+            },
+            super::TerminalCommand {
+                name: "Build".into(),
+                command: "cargo build".into(),
+            },
+        ];
+
+        // Hidden when focused on Files/History/Diff/Agent
+        app.focus = Focus::Files;
+        let files_items = app.filtered_context_palette_entries();
+        assert!(!files_items
+            .iter()
+            .any(|i| matches!(i.action, PaletteAction::RunTerminalCommand(_))));
+
+        // Visible with 0..9 shortcuts when focused on Local or Remote terminal
+        for term_focus in [Focus::Term, Focus::RemoteTerm] {
+            app.focus = term_focus;
+            let items = app.filtered_context_palette_entries();
+            assert_eq!(items[0].label, "Terminal: Status");
+            assert_eq!(items[0].shortcut, "0");
+            assert!(matches!(items[0].action, PaletteAction::RunTerminalCommand(0)));
+            assert_eq!(items[1].label, "Terminal: Build");
+            assert_eq!(items[1].shortcut, "1");
+            assert!(matches!(items[1].action, PaletteAction::RunTerminalCommand(1)));
+        }
+
+        // Executing queues the command
+        app.execute_palette_action(PaletteAction::RunTerminalCommand(1));
+        assert_eq!(app.terminal_pending_command.as_deref(), Some("cargo build"));
     }
 }
