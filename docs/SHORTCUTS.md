@@ -28,7 +28,7 @@
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
-| `F10` | Open the **Git Worktrees** modal (`Enter`: switch in same window, `o`: open in new window, `d`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `r`: refresh, `Esc`: close) |
+| `F10` | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
 | `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
 | `R` (`Shift+R` in `Files`) | Revert (discard) all working tree changes (with confirmation) |

@@ -2224,8 +2224,36 @@ enum WorktreeModalMode {
 struct WorktreeModalState {
     entries: Vec<WorktreeEntry>,
     selected: usize,
+    query: String,
     mode: WorktreeModalMode,
     error: Option<String>,
+}
+
+impl WorktreeModalState {
+    fn filtered_entries(&self) -> Vec<&WorktreeEntry> {
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.entries.iter().collect();
+        }
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.branch.to_lowercase().contains(&q)
+                    || e.path.to_string_lossy().to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    fn selected_entry(&self) -> Option<&WorktreeEntry> {
+        let filtered = self.filtered_entries();
+        if filtered.is_empty() {
+            None
+        } else {
+            filtered
+                .get(self.selected.min(filtered.len() - 1))
+                .copied()
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2689,17 +2717,17 @@ impl App {
                     ),
                     make_entry(
                         "Worktree: Open in New Window",
-                        "o",
+                        "Ctrl+O",
                         PaletteAction::WorktreeOpenNewWindow,
                     ),
                     make_entry(
                         "Worktree: Delete Selected",
-                        "d, Del",
+                        "Ctrl+D, Del",
                         PaletteAction::WorktreeDeleteSelected,
                     ),
                     make_entry(
                         "Worktree: Refresh List",
-                        "r",
+                        "Ctrl+R",
                         PaletteAction::WorktreeRefresh,
                     ),
                     make_entry("Worktree: Close", "Esc", PaletteAction::WorktreeClose),
@@ -3090,7 +3118,7 @@ impl App {
                 let target = self
                     .worktree_modal
                     .as_ref()
-                    .and_then(|m| m.entries.get(m.selected).map(|e| e.path.clone()));
+                    .and_then(|m| m.selected_entry().map(|e| e.path.clone()));
                 if let Some(path) = target {
                     self.request_switch_worktree(path);
                 }
@@ -3099,7 +3127,7 @@ impl App {
                 let target = self
                     .worktree_modal
                     .as_ref()
-                    .and_then(|m| m.entries.get(m.selected).map(|e| e.path.clone()));
+                    .and_then(|m| m.selected_entry().map(|e| e.path.clone()));
                 if let Some(path) = target {
                     self.worktree_modal = None;
                     self.launch_new_instance_at(&path);
@@ -3109,7 +3137,7 @@ impl App {
                 let target = self
                     .worktree_modal
                     .as_ref()
-                    .and_then(|m| m.entries.get(m.selected).cloned());
+                    .and_then(|m| m.selected_entry().cloned());
                 if let Some(entry) = target {
                     self.request_delete_worktree(entry);
                 }
@@ -3576,6 +3604,7 @@ impl App {
                 self.worktree_modal = Some(WorktreeModalState {
                     entries,
                     selected,
+                    query: String::new(),
                     mode: WorktreeModalMode::List,
                     error: None,
                 });
@@ -6833,7 +6862,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let block = popup_block(
                             "GIT WORKTREES",
-                            Some("o: new window | d: delete | r: refresh"),
+                            Some("Ctrl+O: new window | Ctrl+D / Del: delete | Ctrl+R: refresh"),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
                         );
@@ -6844,20 +6873,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let chunks = Layout::default()
                             .direction(Direction::Vertical)
                             .constraints(if has_err {
-                                vec![Constraint::Fill(1), Constraint::Length(1)]
+                                vec![
+                                    Constraint::Length(2),
+                                    Constraint::Fill(1),
+                                    Constraint::Length(1),
+                                ]
                             } else {
-                                vec![Constraint::Fill(1)]
+                                vec![Constraint::Length(2), Constraint::Fill(1)]
                             })
                             .split(inner);
 
-                        let items: Vec<ListItem> = if modal.entries.is_empty() {
+                        let query_widget = Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                "› ",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(modal.query.as_str()),
+                        ]))
+                        .block(
+                            Block::default()
+                                .borders(Borders::BOTTOM)
+                                .border_style(
+                                    Style::default().fg(app.settings.theme.divider_color),
+                                ),
+                        );
+                        f.render_widget(query_widget, chunks[0]);
+
+                        let filtered = modal.filtered_entries();
+                        let items: Vec<ListItem> = if filtered.is_empty() {
                             vec![ListItem::new(Span::styled(
-                                "  (No worktrees found)",
+                                "  (No matching worktrees)",
                                 Style::default().fg(app.settings.theme.muted_color),
                             ))]
                         } else {
-                            modal
-                                .entries
+                            filtered
                                 .iter()
                                 .map(|entry| {
                                     let mut spans = Vec::new();
@@ -6914,17 +6965,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )
                             .highlight_symbol("› ");
                         let mut state = ListState::default();
-                        if !modal.entries.is_empty() {
-                            state.select(Some(modal.selected.min(modal.entries.len() - 1)));
+                        if !filtered.is_empty() {
+                            state.select(Some(modal.selected.min(filtered.len() - 1)));
                         }
-                        f.render_stateful_widget(list, chunks[0], &mut state);
+                        f.render_stateful_widget(list, chunks[1], &mut state);
 
                         if let Some(ref err) = modal.error {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
                             ));
-                            f.render_widget(err_line, chunks[1]);
+                            f.render_widget(err_line, chunks[2]);
                         }
                     }
                     WorktreeModalMode::ConfirmUnsavedSwitch { target_path } => {
@@ -7518,54 +7569,78 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.worktree_modal = None;
                                     continue;
                                 }
+                                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                                 match key.code {
-                                    KeyCode::Down | KeyCode::Char('j') => {
+                                    KeyCode::Down => {
                                         if let Some(ref mut modal) = app.worktree_modal {
-                                            modal.selected =
-                                                cycle_index(modal.selected, modal.entries.len(), true);
+                                            let len = modal.filtered_entries().len();
+                                            modal.selected = cycle_index(modal.selected, len, true);
                                             modal.error = None;
                                         }
                                     }
-                                    KeyCode::Up | KeyCode::Char('k') => {
+                                    KeyCode::Up => {
                                         if let Some(ref mut modal) = app.worktree_modal {
-                                            modal.selected = cycle_index(
-                                                modal.selected,
-                                                modal.entries.len(),
-                                                false,
-                                            );
+                                            let len = modal.filtered_entries().len();
+                                            modal.selected =
+                                                cycle_index(modal.selected, len, false);
                                             modal.error = None;
                                         }
                                     }
                                     KeyCode::Enter => {
                                         let target = app.worktree_modal.as_ref().and_then(|m| {
-                                            m.entries.get(m.selected).map(|e| e.path.clone())
+                                            m.selected_entry().map(|e| e.path.clone())
                                         });
                                         if let Some(path) = target {
                                             app.request_switch_worktree(path);
                                         }
                                     }
-                                    KeyCode::Char('o') | KeyCode::Char('O') => {
+                                    KeyCode::Char('o') | KeyCode::Char('O') if ctrl => {
                                         let target = app.worktree_modal.as_ref().and_then(|m| {
-                                            m.entries.get(m.selected).map(|e| e.path.clone())
+                                            m.selected_entry().map(|e| e.path.clone())
                                         });
                                         if let Some(path) = target {
                                             app.worktree_modal = None;
                                             app.launch_new_instance_at(&path);
                                         }
                                     }
-                                    KeyCode::Char('d')
-                                    | KeyCode::Char('D')
-                                    | KeyCode::Delete
-                                    | KeyCode::Backspace => {
+                                    KeyCode::Char('d') | KeyCode::Char('D') if ctrl => {
                                         let target = app.worktree_modal.as_ref().and_then(|m| {
-                                            m.entries.get(m.selected).cloned()
+                                            m.selected_entry().cloned()
                                         });
                                         if let Some(entry) = target {
                                             app.request_delete_worktree(entry);
                                         }
                                     }
-                                    KeyCode::Char('r') | KeyCode::Char('R') => {
+                                    KeyCode::Delete => {
+                                        let target = app.worktree_modal.as_ref().and_then(|m| {
+                                            m.selected_entry().cloned()
+                                        });
+                                        if let Some(entry) = target {
+                                            app.request_delete_worktree(entry);
+                                        }
+                                    }
+                                    KeyCode::Char('r') | KeyCode::Char('R') if ctrl => {
                                         app.refresh_worktree_modal();
+                                    }
+                                    KeyCode::Backspace => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.query.pop();
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Char(c)
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL
+                                                | KeyModifiers::SUPER
+                                                | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.query.push(c);
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -9856,6 +9931,7 @@ prunable gitdir file points to non-existent location
         app.worktree_modal = Some(WorktreeModalState {
             entries: vec![main_wt.clone(), current_wt.clone(), other_wt.clone()],
             selected: 0,
+            query: String::new(),
             mode: WorktreeModalMode::List,
             error: None,
         });
@@ -9891,6 +9967,7 @@ prunable gitdir file points to non-existent location
         app.worktree_modal = Some(WorktreeModalState {
             entries: Vec::new(),
             selected: 0,
+            query: String::new(),
             mode: WorktreeModalMode::List,
             error: None,
         });
@@ -9993,6 +10070,7 @@ prunable gitdir file points to non-existent location
         app.worktree_modal = Some(WorktreeModalState {
             entries: Vec::new(),
             selected: 0,
+            query: String::new(),
             mode: WorktreeModalMode::List,
             error: None,
         });
@@ -10282,5 +10360,44 @@ Host *.internal !excluded
         assert!(saved_after.projects.is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worktree_modal_filters_by_branch_and_path() {
+        let make = |branch: &str, path: &str| WorktreeEntry {
+            path: PathBuf::from(path),
+            branch: branch.into(),
+            branch_ref: Some(branch.into()),
+            head_short: "1234567".into(),
+            is_main: false,
+            is_current: false,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+        let mut modal = WorktreeModalState {
+            entries: vec![
+                make("main", "/repos/app"),
+                make("feat/auth", "/repos/app-auth"),
+                make("fix/bug", "/tmp/hotfix"),
+            ],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        };
+
+        assert_eq!(modal.filtered_entries().len(), 3);
+
+        modal.query = "AUTH".into();
+        let filtered = modal.filtered_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].branch, "feat/auth");
+        assert_eq!(modal.selected_entry().unwrap().branch, "feat/auth");
+
+        modal.query = "hotfix".into();
+        let filtered = modal.filtered_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].branch, "fix/bug");
     }
 }
