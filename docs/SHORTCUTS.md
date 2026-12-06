@@ -29,7 +29,7 @@
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | `F10` | Open the **Git Worktrees** modal (`Enter`: switch in same window, `o`: open in new window, `d`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `r`: refresh, `Esc`: close) |
-| `F11` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
+| `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
 | `R` (`Shift+R` in `Files`) | Revert (discard) all working tree changes (with confirmation) |
 | `r` (in `History` / `Diff` / `Remote SSH`) | Manually refresh status, diff, history, or reload `~/.ssh/config` hosts |
@@ -55,7 +55,7 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "toggle_agent": "F8",
   "open_folder": "F9",
   "worktrees": "F10",
-  "toggle_term_maximize": "F11",
+  "toggle_term_maximize": "F12",
   "quit": "Mod+Q"
 }
 ```

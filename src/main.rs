@@ -935,7 +935,7 @@ impl Default for ShortcutsConfig {
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("F10").expect("valid default"),
-            toggle_term_maximize: ShortcutBinding::parse("F11").expect("valid default"),
+            toggle_term_maximize: ShortcutBinding::parse("F12").expect("valid default"),
             quit: ShortcutBinding::parse("Mod+Q").expect("valid default"),
         }
     }
@@ -954,7 +954,7 @@ impl ShortcutsConfig {
   "toggle_agent": "F8",
   "open_folder": "F9",
   "worktrees": "F10",
-  "toggle_term_maximize": "F11",
+  "toggle_term_maximize": "F12",
   "quit": "Mod+Q"
 }
 "#
