@@ -998,9 +998,9 @@ impl Default for ShortcutsConfig {
             focus_history: ShortcutBinding::parse("F4").expect("valid default"),
             focus_diff: ShortcutBinding::parse("F5").expect("valid default"),
             focus_agent: ShortcutBinding::parse("F6").expect("valid default"),
-            commit: ShortcutBinding::parse("").expect("valid default"),
-            push: ShortcutBinding::parse("").expect("valid default"),
-            pull: ShortcutBinding::parse("").expect("valid default"),
+            commit: ShortcutBinding::parse("Alt+C").expect("valid default"),
+            push: ShortcutBinding::parse("Alt+P").expect("valid default"),
+            pull: ShortcutBinding::parse("Alt+L").expect("valid default"),
             focus_prev: ShortcutBinding::parse("Mod+J").expect("valid default"),
             focus_next: ShortcutBinding::parse("Mod+K").expect("valid default"),
             toggle_mouse: ShortcutBinding::parse("F7").expect("valid default"),
@@ -1023,9 +1023,9 @@ impl ShortcutsConfig {
   "focus_history": "F4",
   "focus_diff": "F5",
   "focus_agent": "F6",
-  "commit": "",
-  "push": "",
-  "pull": "",
+  "commit": "Alt+C",
+  "push": "Alt+P",
+  "pull": "Alt+L",
   "focus_prev": "Mod+J",
   "focus_next": "Mod+K",
   "toggle_mouse": "F7",
@@ -1173,10 +1173,7 @@ impl ShortcutsConfig {
     fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
         [
             (&self.palette, "Palette"),
-            (&self.commit, "Commit"),
-            (&self.push, "Push"),
             (&self.toggle_mouse, "Mouse"),
-            (&self.toggle_agent, "Agent"),
             (&self.quit, "Quit"),
         ]
         .into_iter()
@@ -9608,7 +9605,8 @@ struct App {"
 
         assert_eq!(cfg.palette.display, "Ctrl+P");
         assert_eq!(cfg.commit.display, "Ctrl+M");
-        assert_eq!(cfg.push.display, "");
+        assert_eq!(cfg.push.display, "Alt+P");
+        assert_eq!(cfg.pull.display, "Alt+L");
         assert_eq!(cfg.focus_files.display, "F3");
         assert_eq!(cfg.quit.display, "");
 
@@ -9729,7 +9727,7 @@ struct App {"
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(
             rendered,
-            "Alt+Space Palette  ·  Ctrl+G Commit  ·  F7 Mouse  ·  F8 Agent "
+            "Alt+Space Palette  ·  F7 Mouse "
         );
 
         // Missing or invalid keybindings file falls back to defaults with a warning.

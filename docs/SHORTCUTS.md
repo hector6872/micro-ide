@@ -28,6 +28,9 @@
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
 | `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, Worktrees modal, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent/Remote error |
+| `Alt+C` | Open the `Commit All` message popup |
+| `Alt+P` | Run `git push` |
+| `Alt+L` | Run `git pull` |
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
@@ -55,9 +58,9 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "focus_history": "F4",
   "focus_diff": "F5",
   "focus_agent": "F6",
-  "commit": "",
-  "push": "",
-  "pull": "",
+  "commit": "Alt+C",
+  "push": "Alt+P",
+  "pull": "Alt+L",
   "focus_prev": "Mod+J",
   "focus_next": "Mod+K",
   "toggle_mouse": "F7",
