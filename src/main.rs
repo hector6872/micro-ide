@@ -2450,7 +2450,7 @@ impl App {
             raw_settings_path
         };
         ensure_settings_file(&settings_path);
-        let (settings, init_status) = match Settings::load_from_file(&settings_path) {
+        let (settings, mut init_status) = match Settings::load_from_file(&settings_path) {
             Ok((s, Some(warn))) => (s, warn),
             Ok((s, None)) => (s, "Ready".to_string()),
             Err(e) => (
@@ -2458,6 +2458,9 @@ impl App {
                 format!("Settings error (using defaults): {e}"),
             ),
         };
+        if init_status == "Ready" && !is_git_cli_available() {
+            init_status = format!("Warning: {GIT_CLI_MISSING_MSG}");
+        }
         let remote_hosts = load_ssh_config_hosts();
 
         let mut app = Self {
@@ -4089,8 +4092,27 @@ impl App {
                 let err = String::from_utf8_lossy(&out.stderr);
                 self.status_msg = format!("Error: {}", err.lines().next().unwrap_or("failed"));
             }
-            Err(e) => self.status_msg = format!("Error: {e}"),
+            Err(e) => self.status_msg = format_git_spawn_error("Error", &e),
         }
+    }
+}
+
+const GIT_CLI_MISSING_MSG: &str = "git CLI is not installed (push/pull/worktrees unavailable)";
+
+fn is_git_cli_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn format_git_spawn_error(action: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        "git CLI is not installed".to_string()
+    } else {
+        format!("{action}: {err}")
     }
 }
 
@@ -4240,7 +4262,7 @@ fn list_git_worktrees() -> Result<Vec<WorktreeEntry>, String> {
     let output = Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .output()
-        .map_err(|e| format!("Failed to run git worktree list: {e}"))?;
+        .map_err(|e| format_git_spawn_error("Failed to run git worktree list", &e))?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         return Err(err
@@ -4275,7 +4297,7 @@ fn remove_git_worktree(
     let out = Command::new("git")
         .args(&args)
         .output()
-        .map_err(|e| format!("Failed to run git worktree remove: {e}"))?;
+        .map_err(|e| format_git_spawn_error("Failed to run git worktree remove", &e))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(err
@@ -4290,7 +4312,12 @@ fn remove_git_worktree(
         let branch_out = Command::new("git")
             .args(["branch", branch_flag, branch])
             .output()
-            .map_err(|e| format!("Worktree removed, but failed to delete branch {branch}: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Worktree removed, but failed to delete branch {branch}: {}",
+                    format_git_spawn_error("git branch", &e)
+                )
+            })?;
         if !branch_out.status.success() {
             let err = String::from_utf8_lossy(&branch_out.stderr);
             return Err(format!(
@@ -10399,5 +10426,20 @@ Host *.internal !excluded
         let filtered = modal.filtered_entries();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].branch, "fix/bug");
+    }
+
+    #[test]
+    fn format_git_spawn_error_distinguishes_missing_git_cli() {
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        assert_eq!(
+            super::format_git_spawn_error("Error", &not_found),
+            "git CLI is not installed"
+        );
+
+        let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            super::format_git_spawn_error("Error", &perm),
+            "Error: denied"
+        );
     }
 }
