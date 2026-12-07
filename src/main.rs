@@ -969,6 +969,12 @@ impl ShortcutBinding {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct ShortcutsConfig {
     palette: ShortcutBinding,
+    focus_term: ShortcutBinding,
+    focus_remote_term: ShortcutBinding,
+    focus_files: ShortcutBinding,
+    focus_history: ShortcutBinding,
+    focus_diff: ShortcutBinding,
+    focus_agent: ShortcutBinding,
     commit: ShortcutBinding,
     push: ShortcutBinding,
     pull: ShortcutBinding,
@@ -986,11 +992,17 @@ impl Default for ShortcutsConfig {
     fn default() -> Self {
         Self {
             palette: ShortcutBinding::parse("Mod+P").expect("valid default"),
-            commit: ShortcutBinding::parse("F2").expect("valid default"),
-            push: ShortcutBinding::parse("F3").expect("valid default"),
-            pull: ShortcutBinding::parse("F4").expect("valid default"),
-            focus_prev: ShortcutBinding::parse("Mod+J, F5").expect("valid default"),
-            focus_next: ShortcutBinding::parse("Mod+K, F6").expect("valid default"),
+            focus_term: ShortcutBinding::parse("F1").expect("valid default"),
+            focus_remote_term: ShortcutBinding::parse("F2").expect("valid default"),
+            focus_files: ShortcutBinding::parse("F3").expect("valid default"),
+            focus_history: ShortcutBinding::parse("F4").expect("valid default"),
+            focus_diff: ShortcutBinding::parse("F5").expect("valid default"),
+            focus_agent: ShortcutBinding::parse("F6").expect("valid default"),
+            commit: ShortcutBinding::parse("").expect("valid default"),
+            push: ShortcutBinding::parse("").expect("valid default"),
+            pull: ShortcutBinding::parse("").expect("valid default"),
+            focus_prev: ShortcutBinding::parse("Mod+J").expect("valid default"),
+            focus_next: ShortcutBinding::parse("Mod+K").expect("valid default"),
             toggle_mouse: ShortcutBinding::parse("F7").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
@@ -1005,11 +1017,17 @@ impl ShortcutsConfig {
     fn default_json() -> &'static str {
         r#"{
   "palette": "Mod+P",
-  "commit": "F2",
-  "push": "F3",
-  "pull": "F4",
-  "focus_prev": "Mod+J, F5",
-  "focus_next": "Mod+K, F6",
+  "focus_term": "F1",
+  "focus_remote_term": "F2",
+  "focus_files": "F3",
+  "focus_history": "F4",
+  "focus_diff": "F5",
+  "focus_agent": "F6",
+  "commit": "",
+  "push": "",
+  "pull": "",
+  "focus_prev": "Mod+J",
+  "focus_next": "Mod+K",
   "toggle_mouse": "F7",
   "toggle_agent": "F8",
   "open_folder": "F9",
@@ -1040,6 +1058,12 @@ impl ShortcutsConfig {
         let binding = ShortcutBinding::parse(&spec)?;
         match key {
             "palette" => self.palette = binding,
+            "focus_term" => self.focus_term = binding,
+            "focus_remote_term" => self.focus_remote_term = binding,
+            "focus_files" => self.focus_files = binding,
+            "focus_history" => self.focus_history = binding,
+            "focus_diff" => self.focus_diff = binding,
+            "focus_agent" => self.focus_agent = binding,
             "commit" => self.commit = binding,
             "push" => self.push = binding,
             "pull" => self.pull = binding,
@@ -1131,21 +1155,12 @@ impl ShortcutsConfig {
                     format!("o, {}", self.open_folder.display)
                 }
             }
-            PaletteAction::FocusFiles
-            | PaletteAction::FocusHistory
-            | PaletteAction::FocusDiff
-            | PaletteAction::FocusTerm
-            | PaletteAction::FocusRemoteTerm
-            | PaletteAction::FocusAgent => {
-                let parts: Vec<&str> = [
-                    self.focus_prev.display.as_str(),
-                    self.focus_next.display.as_str(),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
-                parts.join(", ")
-            }
+            PaletteAction::FocusFiles => self.focus_files.display.clone(),
+            PaletteAction::FocusHistory => self.focus_history.display.clone(),
+            PaletteAction::FocusDiff => self.focus_diff.display.clone(),
+            PaletteAction::FocusTerm => self.focus_term.display.clone(),
+            PaletteAction::FocusRemoteTerm => self.focus_remote_term.display.clone(),
+            PaletteAction::FocusAgent => self.focus_agent.display.clone(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
@@ -2477,7 +2492,7 @@ impl App {
             history_has_more: false,
             history_branch_only: false,
             history_branch_commit_count: 0,
-            focus: Focus::Files,
+            focus: Focus::Term,
             status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
@@ -3006,6 +3021,43 @@ impl App {
         self.focus = Focus::RemoteTerm;
     }
 
+    fn focus_agent_panel(&mut self) {
+        if !self.agent_panel_open {
+            self.agent_panel_open = true;
+            self.persist_agent_panel_open();
+        }
+        self.focus = Focus::Agent;
+    }
+
+    fn handle_global_focus_shortcut(&mut self, key: &KeyEvent) -> bool {
+        if self.settings.shortcuts.focus_term.matches(key) {
+            self.focus_local_term();
+            return true;
+        }
+        if self.settings.shortcuts.focus_remote_term.matches(key) {
+            self.focus_remote_term();
+            return true;
+        }
+        if self.settings.shortcuts.focus_files.matches(key) {
+            self.focus = Focus::Files;
+            return true;
+        }
+        if self.settings.shortcuts.focus_history.matches(key) {
+            self.focus = Focus::History;
+            self.update_history_status();
+            return true;
+        }
+        if self.settings.shortcuts.focus_diff.matches(key) {
+            self.focus = Focus::Diff;
+            return true;
+        }
+        if self.settings.shortcuts.focus_agent.matches(key) {
+            self.focus_agent_panel();
+            return true;
+        }
+        false
+    }
+
     #[cfg(test)]
     fn execute_palette_action(&mut self, action: PaletteAction) {
         self.execute_palette_action_with_viewport(action, Rect::new(0, 0, 80, 24));
@@ -3047,13 +3099,7 @@ impl App {
                     self.terminal_pending_command = Some(cmd.command.clone());
                 }
             }
-            PaletteAction::FocusAgent => {
-                if !self.agent_panel_open {
-                    self.agent_panel_open = true;
-                    self.persist_agent_panel_open();
-                }
-                self.focus = Focus::Agent;
-            }
+            PaletteAction::FocusAgent => self.focus_agent_panel(),
             PaletteAction::LaunchSelectedAgent => {
                 let len = self.settings.agent_launchers.len();
                 if len > 0 {
@@ -8115,6 +8161,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
 
                     // 4. Global shortcuts
+                    if app.handle_global_focus_shortcut(&key) {
+                        continue;
+                    }
                     if app.settings.shortcuts.focus_prev.matches(&key) {
                         app.focus_prev();
                         continue;
@@ -8395,7 +8444,7 @@ mod tests {
             history_has_more: false,
             history_branch_only: false,
             history_branch_commit_count: 0,
-            focus: Focus::Files,
+            focus: Focus::Term,
             status_msg: String::new(),
             commit_popup: false,
             commit_msg: String::new(),
@@ -8665,6 +8714,10 @@ mod tests {
     #[test]
     fn app_focus_cycles_editor_normalizes_crlf_and_palette_actions_work() {
         let mut app = test_app();
+        assert!(app.focus == Focus::Term);
+        app.focus_next();
+        assert!(app.focus == Focus::RemoteTerm);
+        app.focus_next();
         assert!(app.focus == Focus::Files);
         app.focus_next();
         assert!(app.focus == Focus::History);
@@ -8672,14 +8725,10 @@ mod tests {
         assert!(app.focus == Focus::Diff);
         app.focus_next();
         assert!(app.focus == Focus::Term);
-        app.focus_next();
-        assert!(app.focus == Focus::RemoteTerm);
-        app.focus_next();
-        assert!(app.focus == Focus::Files);
         app.focus_prev();
-        assert!(app.focus == Focus::RemoteTerm);
+        assert!(app.focus == Focus::Diff);
         app.focus_prev();
-        assert!(app.focus == Focus::Term);
+        assert!(app.focus == Focus::History);
 
         app.editor_cursor = 5;
         app.editor_scroll = (3, 4);
@@ -9559,7 +9608,8 @@ struct App {"
 
         assert_eq!(cfg.palette.display, "Ctrl+P");
         assert_eq!(cfg.commit.display, "Ctrl+M");
-        assert_eq!(cfg.push.display, "F3");
+        assert_eq!(cfg.push.display, "");
+        assert_eq!(cfg.focus_files.display, "F3");
         assert_eq!(cfg.quit.display, "");
 
         // Mod+P matches both Ctrl+P and Super+P.
@@ -9603,6 +9653,32 @@ struct App {"
             "mac",
         )
         .is_err());
+    }
+
+    #[test]
+    fn f1_to_f6_focus_each_panel_globally() {
+        let mut app = test_app();
+        assert_eq!(app.focus, Focus::Term);
+        assert!(!app.agent_panel_open);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::RemoteTerm);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Files);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::History);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Diff);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Agent);
+        assert!(app.agent_panel_open);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Term);
     }
 
     #[test]
@@ -9653,7 +9729,7 @@ struct App {"
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(
             rendered,
-            "Alt+Space Palette  ·  Ctrl+G Commit  ·  F3 Push  ·  F7 Mouse  ·  F8 Agent "
+            "Alt+Space Palette  ·  Ctrl+G Commit  ·  F7 Mouse  ·  F8 Agent "
         );
 
         // Missing or invalid keybindings file falls back to defaults with a warning.

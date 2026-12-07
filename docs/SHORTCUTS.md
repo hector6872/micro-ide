@@ -7,8 +7,14 @@
 | `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, connect to an SSH host in `Remote Terminal`, click the minimized terminal tab at the bottom to restore the 50/50 split, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, or launch/stop an agent in `Agent` |
 | `Mouse Wheel` (in `Diff` / `Files` / `History`) | Scroll the Git Diff or move through `Files` / `History` (automatically paginating `History` at the bottom) |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
-| `Ctrl+K` or `F6` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` if open) |
-| `Ctrl+J` or `F5` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` if open) |
+| `Ctrl+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` if open) |
+| `Ctrl+J` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` if open) |
+| `F1` | Focus the `Local Terminal` panel |
+| `F2` | Focus the `Remote Terminal` panel |
+| `F3` | Focus the `Files` panel |
+| `F4` | Focus the `History` panel |
+| `F5` | Focus the `Git Diff` panel |
+| `F6` | Focus the `Agent` panel (opens it if hidden) |
 | `Tab` (in Terminal / Agent) | Send `Tab` to the active PTY |
 | `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Remote SSH`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
@@ -22,9 +28,6 @@
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
 | `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, Worktrees modal, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent/Remote error |
-| `F2` | Open the `Commit All` message popup |
-| `F3` | Run `git push` |
-| `F4` | Run `git pull` |
 | `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
@@ -46,11 +49,17 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
 ```json
 {
   "palette": "Mod+P",
-  "commit": "F2",
-  "push": "F3",
-  "pull": "F4",
-  "focus_prev": "Mod+J, F5",
-  "focus_next": "Mod+K, F6",
+  "focus_term": "F1",
+  "focus_remote_term": "F2",
+  "focus_files": "F3",
+  "focus_history": "F4",
+  "focus_diff": "F5",
+  "focus_agent": "F6",
+  "commit": "",
+  "push": "",
+  "pull": "",
+  "focus_prev": "Mod+J",
+  "focus_next": "Mod+K",
   "toggle_mouse": "F7",
   "toggle_agent": "F8",
   "open_folder": "F9",
