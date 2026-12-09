@@ -6196,6 +6196,18 @@ fn sgr_needs_normalization(params: &[u8]) -> bool {
     params.split(|&b| b == b';').any(|p| p == b"58" || p == b"59")
 }
 
+fn csi_cursor_alias(final_byte: u8) -> Option<u8> {
+    match final_byte {
+        b'`' => Some(b'G'), // HPA -> CHA
+        b'a' => Some(b'C'), // HPR -> CUF
+        b'e' => Some(b'B'), // VPR -> CUD
+        b'f' => Some(b'H'), // HVP -> CUP
+        b'j' => Some(b'D'), // HPB -> CUB
+        b'k' => Some(b'A'), // VPB -> CUU
+        _ => None,
+    }
+}
+
 fn needs_vt100_normalization(data: &[u8]) -> bool {
     let mut i = 0;
     while i + 1 < data.len() {
@@ -6207,8 +6219,13 @@ fn needs_vt100_normalization(data: &[u8]) -> bool {
             while j < data.len() && matches!(data[j], b'0'..=b'9' | b';' | b':') {
                 j += 1;
             }
-            if j < data.len() && data[j] == b'm' && sgr_needs_normalization(&data[i + 2..j]) {
-                return true;
+            if j < data.len() {
+                if data[j] == b'm' && sgr_needs_normalization(&data[i + 2..j]) {
+                    return true;
+                }
+                if csi_cursor_alias(data[j]).is_some() && !data[i + 2..j].contains(&b':') {
+                    return true;
+                }
             }
             i = j;
             continue;
@@ -6306,6 +6323,14 @@ fn normalize_vt100_sequences(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
                 normalize_sgr_params(&data[i + 2..j], &mut out);
                 i = j + 1;
                 continue;
+            }
+            if j < data.len() && !data[i + 2..j].contains(&b':') {
+                if let Some(mapped) = csi_cursor_alias(data[j]) {
+                    out.extend_from_slice(&data[i..j]);
+                    out.push(mapped);
+                    i = j + 1;
+                    continue;
+                }
             }
         }
         out.push(data[i]);
@@ -12582,5 +12607,20 @@ Host *.internal !excluded
         assert_eq!(buf[(0, 0)].fg, Color::Indexed(196));
         assert_eq!(buf[(0, 0)].bg, Color::Indexed(16));
         assert_eq!(buf[(1, 0)].fg, Color::Indexed(33));
+    }
+
+    #[test]
+    fn normalize_vt100_sequences_maps_ecma48_cursor_aliases() {
+        let mut parser = vt100::Parser::new(4, 30, 0);
+        // Write "auto mode", then use HPA (`) + EL (K) to replace the line, and HVP (f) to move.
+        let raw = b"auto mode\x1b[1`\x1b[2Kplan mode\x1b[2;3fhi\x1b[2e\x1b[1k\x1b[4a\x1b[2j!";
+        let norm = super::normalize_vt100_sequences(raw);
+        parser.process(&norm);
+        let contents = parser.screen().contents();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.first().copied(), Some("plan mode"));
+        assert_eq!(lines.get(1).copied(), Some("  hi"));
+        // Row 2 (1-based) + 2 down (e) - 1 up (k) = row 3 (2 in 0-based), col 4 + 4 right (a) - 2 left (j) = col 6.
+        assert_eq!(lines.get(2).copied(), Some("      !"));
     }
 }
