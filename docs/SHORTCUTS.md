@@ -33,17 +33,17 @@
 | `Alt+C` | Open the `Commit All` message popup |
 | `Alt+P` | Run `git push` |
 | `Alt+L` | Run `git pull` |
-| `F11` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
+| `Alt+M` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
-| `F10` | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
+| *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
 | `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
 | `R` (`Shift+R` in `Files`) | Revert (discard) all working tree changes (with confirmation) |
 | `r` (in `History` / `Diff` / `Remote SSH`) | Manually refresh status, diff, history, or reload `~/.ssh/config` hosts |
 | `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
-> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F11`** to temporarily turn mouse capture OFF.
+> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`Alt+M`** to temporarily turn mouse capture OFF.
 
 ---
 
@@ -70,10 +70,10 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "focus_down": "Alt+Down",
   "focus_up": "Alt+Up",
   "focus_right": "Alt+Right",
-  "toggle_mouse": "F11",
+  "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
   "open_folder": "F9",
-  "worktrees": "F10",
+  "worktrees": "none",
   "toggle_term_maximize": "F12",
   "quit": "Mod+Q"
 }

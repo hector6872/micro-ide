@@ -16,10 +16,10 @@
   "focus_down": "Alt+Down",
   "focus_up": "Alt+Up",
   "focus_right": "Alt+Right",
-  "toggle_mouse": "F11",
+  "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
   "open_folder": "F9",
-  "worktrees": "F10",
+  "worktrees": "none",
   "toggle_term_maximize": "F12",
   "quit": "Mod+Q"
 }
