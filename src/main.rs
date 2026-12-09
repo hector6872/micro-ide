@@ -3219,6 +3219,64 @@ impl App {
         match key.code {
             KeyCode::Enter => self.commit_agent_queue_input(),
             KeyCode::Esc => self.cancel_agent_queue_input(),
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::SUPER) => {
+                self.agent_queue_cursor = 0;
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::SUPER) => {
+                self.agent_queue_cursor = self.agent_queue_input.len();
+            }
+            KeyCode::Left if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+                self.agent_queue_cursor =
+                    prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            }
+            KeyCode::Right if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+                self.agent_queue_cursor =
+                    next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            }
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.agent_queue_cursor = 0;
+            }
+            KeyCode::Char('e') | KeyCode::Char('E')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.agent_queue_cursor = self.agent_queue_input.len();
+            }
+            KeyCode::Char('b') | KeyCode::Char('B')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.agent_queue_cursor =
+                    prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            }
+            KeyCode::Char('f') | KeyCode::Char('F')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.agent_queue_cursor =
+                    next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            }
+            KeyCode::Char('b') | KeyCode::Char('B')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if self.agent_queue_cursor > 0 {
+                    self.agent_queue_cursor =
+                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                }
+            }
+            KeyCode::Char('f') | KeyCode::Char('F')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if self.agent_queue_cursor < self.agent_queue_input.len() {
+                    self.agent_queue_cursor =
+                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                }
+            }
             KeyCode::Left => {
                 if self.agent_queue_cursor > 0 {
                     self.agent_queue_cursor =
@@ -3233,6 +3291,58 @@ impl App {
             }
             KeyCode::Home => self.agent_queue_cursor = 0,
             KeyCode::End => self.agent_queue_cursor = self.agent_queue_input.len(),
+            KeyCode::Backspace if key.modifiers.contains(KeyModifiers::SUPER) => {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                self.agent_queue_input.drain(..cursor);
+                self.agent_queue_cursor = 0;
+            }
+            KeyCode::Backspace
+                if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                let prev = prev_word_boundary(&self.agent_queue_input, cursor);
+                self.agent_queue_input.drain(prev..cursor);
+                self.agent_queue_cursor = prev;
+            }
+            KeyCode::Char('w') | KeyCode::Char('W')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                let prev = prev_word_boundary(&self.agent_queue_input, cursor);
+                self.agent_queue_input.drain(prev..cursor);
+                self.agent_queue_cursor = prev;
+            }
+            KeyCode::Delete
+                if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                let next = next_word_boundary(&self.agent_queue_input, cursor);
+                self.agent_queue_input.drain(cursor..next);
+            }
+            KeyCode::Char('d') | KeyCode::Char('D')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                let next = next_word_boundary(&self.agent_queue_input, cursor);
+                self.agent_queue_input.drain(cursor..next);
+            }
+            KeyCode::Char('u') | KeyCode::Char('U')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                self.agent_queue_input.drain(..cursor);
+                self.agent_queue_cursor = 0;
+            }
+            KeyCode::Char('k') | KeyCode::Char('K')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                self.agent_queue_input.drain(cursor..);
+            }
             KeyCode::Backspace => {
                 if self.agent_queue_cursor > 0 {
                     let prev = prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
@@ -6249,6 +6359,48 @@ fn next_char_boundary(buf: &str, offset: usize) -> usize {
     pos += 1;
     while pos < buf.len() && !buf.is_char_boundary(pos) {
         pos += 1;
+    }
+    pos
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn prev_word_boundary(buf: &str, offset: usize) -> usize {
+    let mut pos = offset.min(buf.len());
+    while pos > 0 {
+        let ch = buf[..pos].chars().next_back().unwrap();
+        if is_word_char(ch) {
+            break;
+        }
+        pos -= ch.len_utf8();
+    }
+    while pos > 0 {
+        let ch = buf[..pos].chars().next_back().unwrap();
+        if !is_word_char(ch) {
+            break;
+        }
+        pos -= ch.len_utf8();
+    }
+    pos
+}
+
+fn next_word_boundary(buf: &str, offset: usize) -> usize {
+    let mut pos = offset.min(buf.len());
+    while pos < buf.len() {
+        let ch = buf[pos..].chars().next().unwrap();
+        if is_word_char(ch) {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    while pos < buf.len() {
+        let ch = buf[pos..].chars().next().unwrap();
+        if !is_word_char(ch) {
+            break;
+        }
+        pos += ch.len_utf8();
     }
     pos
 }
@@ -11074,6 +11226,57 @@ mod tests {
         app.agent_queue = vec!["a".into(), "b".into()];
         app.clear_agent_queue();
         assert!(app.agent_queue.is_empty());
+    }
+
+    #[test]
+    fn agent_queue_word_navigation() {
+        let mut app = test_app();
+        app.start_agent_queue_add();
+        app.agent_queue_input = "fix src/main.rs now".to_string();
+        app.agent_queue_cursor = app.agent_queue_input.len();
+
+        // Alt+Left moves backward by word
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 16); // "now"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 13); // "rs"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_cursor, 8); // "main"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 4); // "src"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 0); // "fix"
+
+        // Alt+Right / Ctrl+Right / Alt+f moves forward by word
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 3); // after "fix"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 7); // after "src"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_cursor, 12); // after "main"
+
+        // Ctrl+E / End / Super+Right go to end; Ctrl+A / Home / Super+Left go to start
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_cursor, app.agent_queue_input.len());
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_cursor, 0);
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::SUPER));
+        assert_eq!(app.agent_queue_cursor, app.agent_queue_input.len());
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::SUPER));
+        assert_eq!(app.agent_queue_cursor, 0);
+
+        // Word and line deletions (Alt+d, Ctrl+w, Ctrl+k, Ctrl+u)
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_input, " src/main.rs now");
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_input, " src/main.rs ");
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_input, " src");
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_input, "");
     }
 
     #[test]
