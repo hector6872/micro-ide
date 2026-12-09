@@ -1114,12 +1114,7 @@ impl Default for ShortcutsConfig {
             focus_down: ShortcutBinding::parse("none").expect("valid default"),
             focus_up: ShortcutBinding::parse("none").expect("valid default"),
             focus_right: ShortcutBinding::parse("none").expect("valid default"),
-            toggle_mouse: ShortcutBinding::parse(if cfg!(target_os = "macos") {
-                "F10"
-            } else {
-                "Alt+M"
-            })
-            .expect("valid default"),
+            toggle_mouse: ShortcutBinding::parse("none").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
@@ -1149,15 +1144,12 @@ impl ShortcutsConfig {
   "focus_down": "none",
   "focus_up": "none",
   "focus_right": "none",
-  "toggle_mouse": "Alt+M",
+  "toggle_mouse": "none",
   "toggle_agent": "F8",
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",
-  "quit": "Mod+Q",
-  "mac": {
-    "toggle_mouse": "F10"
-  }
+  "quit": "Mod+Q"
 }
 "#
     }
@@ -1309,7 +1301,6 @@ impl ShortcutsConfig {
     fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
         [
             (&self.palette, "Palette"),
-            (&self.toggle_mouse, "Mouse Capture"),
             (&self.quit, "Quit"),
         ]
         .into_iter()
@@ -11823,12 +11814,7 @@ struct App {"
         assert_eq!(app.settings.shortcuts.focus_up.display, "");
         assert_eq!(app.settings.shortcuts.focus_right.display, "");
         assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
-        let expected_mouse = if cfg!(target_os = "macos") {
-            "F10"
-        } else {
-            "Alt+M"
-        };
-        assert_eq!(app.settings.shortcuts.toggle_mouse.display, expected_mouse);
+        assert_eq!(app.settings.shortcuts.toggle_mouse.display, "");
 
         // Alt+arrow keys are unbound by default so PTY apps receive Option/Alt+arrow word motions.
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
@@ -11928,12 +11914,7 @@ struct App {"
 
         let bar = format_status_shortcuts_line(&settings.shortcuts, &settings.theme);
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
-        let expected_bar = if cfg!(target_os = "macos") {
-            "Alt+Space Palette  ·  F10 Mouse Capture "
-        } else {
-            "Alt+Space Palette  ·  Alt+M Mouse Capture "
-        };
-        assert_eq!(rendered, expected_bar);
+        assert_eq!(rendered, "Alt+Space Palette ");
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
         std::fs::write(&kb_path, r#"{ "commit": "InvalidMod+X" }"#).unwrap();
