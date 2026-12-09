@@ -6189,6 +6189,27 @@ fn trailing_prefix_len(data: &[u8], needle: &[u8]) -> usize {
     0
 }
 
+fn trailing_incomplete_escape_len(data: &[u8]) -> usize {
+    let start = data.len().saturating_sub(64);
+    let tail = &data[start..];
+    let Some(rel_esc) = tail.iter().rposition(|&b| b == 0x1b) else {
+        return 0;
+    };
+    let esc_pos = start + rel_esc;
+    if esc_pos + 1 == data.len() {
+        return 1;
+    }
+    if data[esc_pos + 1] == b'[' {
+        if data[esc_pos + 2..]
+            .iter()
+            .all(|&b| matches!(b, 0x20..=0x3f))
+        {
+            return data.len() - esc_pos;
+        }
+    }
+    0
+}
+
 fn sgr_needs_normalization(params: &[u8]) -> bool {
     if params.contains(&b':') {
         return true;
@@ -6368,7 +6389,8 @@ impl SyncOutputBuffer {
                     self.in_sync = true;
                     self.sync_started = Instant::now();
                 } else {
-                    let keep = trailing_prefix_len(&self.buf, SYNC_BEGIN);
+                    let keep = trailing_prefix_len(&self.buf, SYNC_BEGIN)
+                        .max(trailing_incomplete_escape_len(&self.buf));
                     let emit_len = self.buf.len() - keep;
                     if emit_len > 0 {
                         emit(&self.buf[..emit_len]);
@@ -12622,5 +12644,25 @@ Host *.internal !excluded
         assert_eq!(lines.get(1).copied(), Some("  hi"));
         // Row 2 (1-based) + 2 down (e) - 1 up (k) = row 3 (2 in 0-based), col 4 + 4 right (a) - 2 left (j) = col 6.
         assert_eq!(lines.get(2).copied(), Some("      !"));
+    }
+
+    #[test]
+    fn sync_output_buffer_holds_split_csi_sequences_for_normalization() {
+        let mut sync = super::SyncOutputBuffer::new();
+        let mut parser = vt100::Parser::new(4, 20, 0);
+
+        // Split "\x1b[s" and "\x1b[u" across read chunks.
+        for chunk in [
+            b"abc\x1b[".as_slice(),
+            b"s\r\nstream\x1b[".as_slice(),
+            b"ud".as_slice(),
+        ] {
+            sync.push(chunk, |c| {
+                let norm = super::normalize_vt100_sequences(c);
+                parser.process(&norm);
+            });
+        }
+        assert_eq!(parser.screen().contents().lines().next(), Some("abcd"));
+        assert_eq!(parser.screen().cursor_position(), (0, 4));
     }
 }
