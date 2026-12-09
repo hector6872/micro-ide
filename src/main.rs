@@ -2583,11 +2583,11 @@ struct App {
     agent_panel_open: bool,
     agent_selected_launcher: usize,
     agent_active_launcher: Option<usize>,
+    agent_launch_cwd: Option<PathBuf>,
+    local_term_cwd: Option<PathBuf>,
     agent_pending_launch: Option<usize>,
     agent_pending_stop: bool,
     agent_error: Option<String>,
-    agent_turn_active: bool,
-    agent_turn_start_seq: u64,
     agent_done_notify: bool,
     agent_done_at: Option<Instant>,
     agent_queue: Vec<String>,
@@ -2677,11 +2677,11 @@ impl App {
             agent_panel_open: settings.agent_panel_open,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
+            agent_launch_cwd: None,
+            local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
             agent_pending_stop: false,
             agent_error: None,
-            agent_turn_active: false,
-            agent_turn_start_seq: 0,
             agent_done_notify: false,
             agent_done_at: None,
             agent_queue: Vec::new(),
@@ -2886,26 +2886,38 @@ impl App {
             self.agent_selected_launcher = index;
             self.agent_pending_launch = Some(index);
             self.agent_error = None;
-            self.agent_turn_active = false;
             self.clear_agent_done_notify();
         }
     }
 
-    /// Mark that the user submitted a prompt to the active agent PTY, recording the current output sequence.
-    fn mark_agent_turn_started(&mut self, output_seq: u64) {
-        self.agent_turn_active = true;
-        self.agent_turn_start_seq = output_seq;
-        self.clear_agent_done_notify();
+    fn agent_folder_diff_label(&self) -> Option<String> {
+        let agent_dir = self.agent_launch_cwd.as_ref()?;
+        let current_dir = self
+            .local_term_cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())?;
+        if paths_refer_to_same_dir(agent_dir, &current_dir) {
+            return None;
+        }
+        let dir_label = |path: &Path| -> String {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string())
+        };
+        let agent_name = dir_label(agent_dir);
+        let current_name = dir_label(&current_dir);
+        if agent_name == current_name {
+            Some(format!("⚠ folder diff: {}", agent_dir.display()))
+        } else {
+            Some(format!("⚠ folder diff: {agent_name} -> {current_name}"))
+        }
     }
 
-    /// Detect when an active agent turn finishes (either via BEL `\x07` or 10s of PTY silence after output).
-    fn check_agent_turn_finished(&mut self, output_seq: u64, idle_ms: u64, bel_seen: bool) -> bool {
-        const AGENT_IDLE_NOTIFY_MS: u64 = 10_000;
-        let idle_done = self.agent_turn_active
-            && output_seq > self.agent_turn_start_seq
-            && idle_ms >= AGENT_IDLE_NOTIFY_MS;
-        if idle_done || bel_seen {
-            self.agent_turn_active = false;
+    /// Detect when an agent turn finishes via BEL `\x07`.
+    fn check_agent_turn_finished(&mut self, bel_seen: bool) -> bool {
+        if bel_seen {
             self.agent_done_notify = true;
             self.agent_done_at = Some(Instant::now());
             true
@@ -6038,15 +6050,55 @@ struct PtySession {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     parser: Arc<Mutex<Parser>>,
     reader_done: Arc<AtomicBool>,
-    session_start: Instant,
-    last_output_ms: Arc<AtomicU64>,
     output_seq: Arc<AtomicU64>,
     bel_seen: Arc<AtomicBool>,
     size: (u16, u16),
 }
 
+fn process_cwd(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            if let Some(path_str) = line.strip_prefix('n') {
+                let path = PathBuf::from(path_str);
+                if path.is_dir() {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .filter(|p| p.is_dir())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 impl PtySession {
     fn spawn(command: Option<&str>, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::spawn_in_dir(command, size, None)
+    }
+
+    fn spawn_in_dir(
+        command: Option<&str>,
+        size: (u16, u16),
+        cwd: Option<&Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let shell_cmd = default_shell();
         let mut cmd = if let Some(command_str) = command {
             #[cfg(windows)]
@@ -6064,8 +6116,16 @@ impl PtySession {
         } else {
             CommandBuilder::new(&shell_cmd)
         };
-        cmd.cwd(std::env::current_dir()?);
+        let target_cwd = match cwd {
+            Some(dir) if dir.is_dir() => dir.to_path_buf(),
+            _ => std::env::current_dir()?,
+        };
+        cmd.cwd(target_cwd);
         Self::spawn_builder(cmd, size)
+    }
+
+    fn current_cwd(&self) -> Option<PathBuf> {
+        self.child.process_id().and_then(process_cwd)
     }
 
     fn spawn_ssh(host: &str, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
@@ -6099,9 +6159,6 @@ impl PtySession {
         let parser_clone = Arc::clone(&parser);
         let reader_done = Arc::new(AtomicBool::new(false));
         let reader_done_clone = Arc::clone(&reader_done);
-        let session_start = Instant::now();
-        let last_output_ms = Arc::new(AtomicU64::new(0));
-        let last_output_ms_clone = Arc::clone(&last_output_ms);
         let output_seq = Arc::new(AtomicU64::new(0));
         let output_seq_clone = Arc::clone(&output_seq);
         let bel_seen = Arc::new(AtomicBool::new(false));
@@ -6131,10 +6188,6 @@ impl PtySession {
                     };
                 }
                 parser_clone.lock().unwrap().process(&buf[..n]);
-                last_output_ms_clone.store(
-                    session_start.elapsed().as_millis() as u64,
-                    Ordering::Release,
-                );
                 output_seq_clone.fetch_add(1, Ordering::Release);
                 if dsr_requests > 0 {
                     let (row, col) = parser_clone.lock().unwrap().screen().cursor_position();
@@ -6155,8 +6208,6 @@ impl PtySession {
             child,
             parser,
             reader_done,
-            session_start,
-            last_output_ms,
             output_seq,
             bel_seen,
             size: (rows, cols),
@@ -6165,12 +6216,6 @@ impl PtySession {
 
     fn output_seq(&self) -> u64 {
         self.output_seq.load(Ordering::Acquire)
-    }
-
-    fn millis_since_last_output(&self) -> u64 {
-        let now = self.session_start.elapsed().as_millis() as u64;
-        let last = self.last_output_ms.load(Ordering::Acquire);
-        now.saturating_sub(last)
     }
 
     fn take_bel_seen(&self) -> bool {
@@ -6372,9 +6417,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
     let mut editor_inner_area = Rect::default();
+    let mut last_main_seq = main_pty.output_seq();
+    let mut last_cwd_check = Instant::now();
     loop {
         if main_pty.has_exited() {
             break;
+        }
+        let main_seq = main_pty.output_seq();
+        if main_seq != last_main_seq && last_cwd_check.elapsed() >= Duration::from_millis(400) {
+            last_main_seq = main_seq;
+            last_cwd_check = Instant::now();
+            if let Some(cwd) = main_pty.current_cwd() {
+                app.local_term_cwd = Some(cwd);
+            }
         }
         if let Some(ref mut pty) = remote_pty {
             if let Some(status) = pty.try_wait_exit() {
@@ -6469,7 +6524,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 agent_pty = None;
                 app.agent_active_launcher = None;
-                app.agent_turn_active = false;
+                app.agent_launch_cwd = None;
                 if !app.window_focused {
                     app.agent_done_notify = true;
                     app.agent_done_at = Some(Instant::now());
@@ -6483,8 +6538,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(mut pty) = agent_pty.take() {
                 pty.kill();
                 app.agent_active_launcher = None;
+                app.agent_launch_cwd = None;
                 app.agent_error = None;
-                app.agent_turn_active = false;
                 app.clear_agent_done_notify();
                 app.status_msg = "Agent command stopped".into();
             }
@@ -6494,19 +6549,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(mut old) = agent_pty.take() {
                     old.kill();
                 }
-                match PtySession::spawn(Some(&launcher.command), agent_last_size) {
+                let launch_cwd = main_pty
+                    .current_cwd()
+                    .or_else(|| std::env::current_dir().ok());
+                if let Some(ref cwd) = launch_cwd {
+                    app.local_term_cwd = Some(cwd.clone());
+                }
+                match PtySession::spawn_in_dir(
+                    Some(&launcher.command),
+                    agent_last_size,
+                    launch_cwd.as_deref(),
+                ) {
                     Ok(pty) => {
                         agent_pty = Some(pty);
                         app.agent_active_launcher = Some(idx);
+                        app.agent_launch_cwd = launch_cwd;
                         app.agent_error = None;
-                        app.agent_turn_active = false;
                         app.clear_agent_done_notify();
                         app.status_msg =
                             format!("Launched {} ({})", launcher.name, launcher.command);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
-                        app.agent_turn_active = false;
+                        app.agent_launch_cwd = None;
                         app.clear_agent_done_notify();
                         app.agent_error = Some(format!(
                             "Failed to launch {} ({}):\n{err}",
@@ -6519,9 +6584,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(msg) = app.agent_queue_pending_send.take() {
             if let Some(ref mut pty) = agent_pty {
-                let seq = pty.output_seq();
                 pty.write_command(&msg);
-                app.mark_agent_turn_started(seq);
+                app.clear_agent_done_notify();
                 let preview: String = msg.chars().take(40).collect();
                 let ellipsis = if msg.chars().count() > 40 { "…" } else { "" };
                 app.status_msg = format!("Sent to agent: {preview}{ellipsis}");
@@ -6533,9 +6597,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(ref pty) = agent_pty {
             let bel = pty.take_bel_seen();
-            let seq = pty.output_seq();
-            let idle_ms = pty.millis_since_last_output();
-            if app.check_agent_turn_finished(seq, idle_ms, bel) {
+            if app.check_agent_turn_finished(bel) {
                 let agent_name = app
                     .agent_active_launcher
                     .and_then(|i| app.settings.agent_launchers.get(i))
@@ -6550,6 +6612,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(new_root) = app.pending_worktree_cd.take() {
             main_pty.send_cd(&new_root);
+            app.local_term_cwd = Some(new_root);
             drop(git_watcher.take());
             git_watcher = start_git_watcher();
             pending_git_refresh = None;
@@ -7204,19 +7267,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     0
                 };
 
+                let folder_diff = app.agent_folder_diff_label();
+                let diff_h: u16 = if folder_diff.is_some() && agent_inner.height >= 6 {
+                    1
+                } else {
+                    0
+                };
                 let agent_rows = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([
                         Constraint::Length(1),
                         Constraint::Fill(1),
+                        Constraint::Length(diff_h),
                         Constraint::Length(queue_h),
                     ])
                     .split(agent_inner);
                 let header_row = agent_rows[0];
                 let agent_body = agent_rows[1];
-                let queue_area = agent_rows[2];
+                let folder_diff_row = agent_rows[2];
+                let queue_area = agent_rows[3];
 
-                let agent_blink = app.should_blink_agent_done(Instant::now());
                 if agent_pty.is_some() {
                     let stop_label = "× Stop";
                     let stop_w = stop_label.chars().count() as u16;
@@ -7224,17 +7294,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .direction(Direction::Horizontal)
                         .constraints([Constraint::Fill(1), Constraint::Length(stop_w)])
                         .split(header_row);
-                    let done_hint = if app.agent_done_notify {
-                        Some("● DONE")
-                    } else {
-                        None
-                    };
                     split_panel_with_header(
                         f,
                         header_cols[0],
                         &active_title,
-                        done_hint,
-                        app.focus == Focus::Agent || agent_blink,
+                        None,
+                        app.focus == Focus::Agent,
                         &app.settings.theme,
                     );
                     f.render_widget(
@@ -7353,6 +7418,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut state = ListState::default();
                         state.select(Some(selected));
                         f.render_stateful_widget(list, list_area, &mut state);
+                    }
+                }
+
+                if diff_h > 0 {
+                    if let Some(ref diff_text) = folder_diff {
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                diff_text.as_str(),
+                                Style::default().fg(app.settings.theme.accent_color),
+                            )),
+                            folder_diff_row,
+                        );
                     }
                 }
 
@@ -9200,13 +9277,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Focus::Agent => {
                             if let Some(ref mut pty) = agent_pty {
-                                let seq = pty.output_seq();
                                 pty.write_key(&key);
-                                if key.code == KeyCode::Enter {
-                                    app.mark_agent_turn_started(seq);
-                                } else {
-                                    app.clear_agent_done_notify();
-                                }
+                                app.clear_agent_done_notify();
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
                             } else if !app.settings.agent_launchers.is_empty() {
@@ -9392,11 +9464,11 @@ mod tests {
             agent_panel_open: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
+            agent_launch_cwd: None,
+            local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
             agent_pending_stop: false,
             agent_error: None,
-            agent_turn_active: false,
-            agent_turn_start_seq: 0,
             agent_done_notify: false,
             agent_done_at: None,
             agent_queue: Vec::new(),
@@ -11598,22 +11670,12 @@ Host *.internal !excluded
     fn agent_turn_completion_and_unfocused_blink() {
         let mut app = test_app();
 
-        // Not active yet and no BEL -> does not trigger
-        assert!(!app.check_agent_turn_finished(10, 5000, false));
+        // No BEL -> does not trigger
+        assert!(!app.check_agent_turn_finished(false));
         assert!(!app.agent_done_notify);
 
-        // Start turn at output_seq 5
-        app.mark_agent_turn_started(5);
-        assert!(app.agent_turn_active);
-
-        // No new output yet -> does not trigger even if idle
-        assert!(!app.check_agent_turn_finished(5, 15_000, false));
-        // New output arrived, but not idle long enough
-        assert!(!app.check_agent_turn_finished(8, 5_000, false));
-
-        // New output + idle >= 10_000ms -> triggers
-        assert!(app.check_agent_turn_finished(8, 10_000, false));
-        assert!(!app.agent_turn_active);
+        // BEL triggers immediately
+        assert!(app.check_agent_turn_finished(true));
         assert!(app.agent_done_notify);
 
         // Does not blink while window is focused
@@ -11631,9 +11693,49 @@ Host *.internal !excluded
         app.clear_agent_done_notify();
         assert!(!app.agent_done_notify);
         assert!(!app.should_blink_agent_done(done_at + std::time::Duration::from_millis(1100)));
+    }
 
-        // BEL triggers immediately even without prior turn start
-        assert!(app.check_agent_turn_finished(8, 0, true));
-        assert!(app.agent_done_notify);
+    #[test]
+    fn agent_folder_diff_label_detects_mismatch() {
+        let mut app = test_app();
+        let base = std::env::temp_dir().join(format!("micro_ide_folder_diff_{}", std::process::id()));
+        let dir_a = base.join("folder_diff_a");
+        let dir_b = base.join("folder_diff_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // No active agent -> no diff label
+        app.local_term_cwd = Some(dir_a.clone());
+        assert_eq!(app.agent_folder_diff_label(), None);
+
+        // Agent in same directory -> no diff label
+        app.agent_launch_cwd = Some(dir_a.clone());
+        assert_eq!(app.agent_folder_diff_label(), None);
+
+        // Local terminal / project changed -> shows folder diff
+        app.local_term_cwd = Some(dir_b.clone());
+        let label = app.agent_folder_diff_label().expect("expected folder diff");
+        assert!(label.starts_with("⚠ folder diff: "), "got: {label}");
+        assert!(label.contains("->"), "got: {label}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn pty_session_spawn_in_dir_and_current_cwd() {
+        let dir = std::env::temp_dir().join(format!("micro_ide_pty_cwd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pty = super::PtySession::spawn_in_dir(Some("sleep 5"), (24, 80), Some(&dir))
+            .expect("spawn_in_dir should succeed");
+        let observed = pty.current_cwd().expect("current_cwd should resolve");
+        assert!(
+            super::paths_refer_to_same_dir(&observed, &dir),
+            "expected {}, got {}",
+            dir.display(),
+            observed.display()
+        );
+        pty.kill();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
