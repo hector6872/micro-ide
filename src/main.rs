@@ -6405,6 +6405,53 @@ fn next_word_boundary(buf: &str, offset: usize) -> usize {
     pos
 }
 
+fn build_queue_input_line(
+    prefix: &str,
+    input: &str,
+    cursor: usize,
+    width: u16,
+    active: bool,
+    accent_color: Color,
+) -> Line<'static> {
+    let prefix_w = prefix.chars().count();
+    let avail_w = (width as usize).saturating_sub(prefix_w + 1);
+    let cursor_byte = cursor.min(input.len());
+    let before_chars: Vec<char> = input[..cursor_byte].chars().collect();
+    let after_chars: Vec<char> = input[cursor_byte..].chars().collect();
+    let scroll_chars = if avail_w == 0 {
+        before_chars.len()
+    } else {
+        before_chars.len().saturating_sub(avail_w.saturating_sub(1))
+    };
+    let vis_before: String = before_chars[scroll_chars..].iter().collect();
+    let (cursor_ch, rest_start) = if let Some(&ch) = after_chars.first() {
+        (ch.to_string(), 1)
+    } else {
+        (" ".to_string(), 0)
+    };
+    let rem_w = avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
+    let vis_after: String = after_chars[rest_start..].iter().take(rem_w).collect();
+
+    Line::from(vec![
+        Span::styled(
+            prefix.to_string(),
+            Style::default()
+                .fg(accent_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(vis_before),
+        Span::styled(
+            cursor_ch,
+            if active {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            },
+        ),
+        Span::raw(vis_after),
+    ])
+}
+
 fn editor_gutter_width(total_lines: usize) -> u16 {
     let digits = total_lines.max(1).to_string().len();
     (digits + 2) as u16
@@ -8352,13 +8399,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "AGENT".to_string()
                 };
 
-                let editing_h: u16 = if app.agent_queue_editing.is_some() {
-                    1
-                } else {
-                    0
-                };
+                let editing_h: u16 =
+                    if matches!(app.agent_queue_editing, Some(AgentQueueEditMode::Adding)) {
+                        1
+                    } else {
+                        0
+                    };
                 let list_h: u16 = if app.agent_queue.is_empty() {
-                    if app.agent_queue_editing.is_some() {
+                    if editing_h > 0 {
                         0
                     } else {
                         1
@@ -8560,9 +8608,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.render_widget(q_block, queue_area);
 
                     if q_inner.height > 0 {
+                        let show_bottom_input =
+                            matches!(app.agent_queue_editing, Some(AgentQueueEditMode::Adding));
                         let q_rows = Layout::default()
                             .direction(Direction::Vertical)
-                            .constraints(if app.agent_queue_editing.is_some() {
+                            .constraints(if show_bottom_input {
                                 vec![
                                     Constraint::Length(1),
                                     Constraint::Fill(1),
@@ -8602,39 +8652,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     q_list_area,
                                 );
                             } else {
-                                let is_adding = matches!(
-                                    app.agent_queue_editing,
-                                    Some(AgentQueueEditMode::Adding)
-                                );
+                                let is_adding = show_bottom_input;
+                                let editing_idx = match app.agent_queue_editing {
+                                    Some(AgentQueueEditMode::Editing(idx)) => Some(idx),
+                                    _ => None,
+                                };
                                 let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
                                 let q_items: Vec<ListItem> = app
                                     .agent_queue
                                     .iter()
                                     .enumerate()
                                     .map(|(i, msg)| {
-                                        if i == sel && q_active && !is_adding {
+                                        if editing_idx == Some(i) {
+                                            ListItem::new(build_queue_input_line(
+                                                &format!("{}. ✎ ", i + 1),
+                                                &app.agent_queue_input,
+                                                app.agent_queue_cursor,
+                                                q_list_area.width.saturating_sub(2),
+                                                q_active,
+                                                app.settings.theme.accent_color,
+                                            ))
+                                        } else if i == sel
+                                            && q_active
+                                            && !is_adding
+                                            && editing_idx.is_none()
+                                        {
                                             ListItem::new(format!("{}. {}", i + 1, msg))
                                         } else {
                                             ListItem::new(Line::from(vec![
                                                 Span::styled(
                                                     format!("{}. ", i + 1),
-                                                    Style::default().fg(if i == sel && !is_adding {
-                                                        app.settings.theme.accent_color
-                                                    } else {
-                                                        app.settings.theme.muted_color
-                                                    }),
+                                                    Style::default().fg(
+                                                        if i == sel
+                                                            && !is_adding
+                                                            && editing_idx.is_none()
+                                                        {
+                                                            app.settings.theme.accent_color
+                                                        } else {
+                                                            app.settings.theme.muted_color
+                                                        },
+                                                    ),
                                                 ),
                                                 Span::raw(msg.as_str()),
                                             ]))
                                         }
                                     })
                                     .collect();
-                                let q_list = if q_active && !is_adding {
+                                let q_list = if q_active && !is_adding && editing_idx.is_none() {
                                     List::new(q_items)
                                         .highlight_style(
                                             Style::default()
                                                 .add_modifier(Modifier::REVERSED | Modifier::BOLD),
                                         )
+                                        .highlight_symbol("› ")
+                                        .highlight_spacing(HighlightSpacing::Always)
+                                } else if q_active && editing_idx.is_some() {
+                                    List::new(q_items)
                                         .highlight_symbol("› ")
                                         .highlight_spacing(HighlightSpacing::Always)
                                 } else {
@@ -8648,6 +8721,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .agent_queue
                                         .len()
                                         .saturating_sub(q_list_area.height as usize);
+                                } else if let Some(idx) = editing_idx {
+                                    app.agent_queue_list_state
+                                        .select(Some(idx.min(app.agent_queue.len() - 1)));
                                 } else {
                                     app.agent_queue_list_state.select(Some(sel));
                                 }
@@ -8659,60 +8735,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
 
-                        // Inline input bar at the bottom when adding or editing
-                        if let Some(edit_mode) = app.agent_queue_editing {
-                            if q_input_area.height > 0 {
-                                let prefix = match edit_mode {
-                                    AgentQueueEditMode::Adding => "+ ",
-                                    AgentQueueEditMode::Editing(_) => "✎ ",
-                                };
-                                let prefix_w = prefix.chars().count();
-                                let avail_w =
-                                    (q_input_area.width as usize).saturating_sub(prefix_w + 1);
-                                let cursor_byte =
-                                    app.agent_queue_cursor.min(app.agent_queue_input.len());
-                                let before_chars: Vec<char> =
-                                    app.agent_queue_input[..cursor_byte].chars().collect();
-                                let after_chars: Vec<char> =
-                                    app.agent_queue_input[cursor_byte..].chars().collect();
-                                let scroll_chars = if avail_w == 0 {
-                                    before_chars.len()
-                                } else {
-                                    before_chars.len().saturating_sub(avail_w.saturating_sub(1))
-                                };
-                                let vis_before: String =
-                                    before_chars[scroll_chars..].iter().collect();
-                                let (cursor_ch, rest_start) =
-                                    if let Some(&ch) = after_chars.first() {
-                                        (ch.to_string(), 1)
-                                    } else {
-                                        (" ".to_string(), 0)
-                                    };
-                                let rem_w =
-                                    avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
-                                let vis_after: String =
-                                    after_chars[rest_start..].iter().take(rem_w).collect();
-
-                                let input_line = Line::from(vec![
-                                    Span::styled(
-                                        prefix,
-                                        Style::default()
-                                            .fg(app.settings.theme.accent_color)
-                                            .add_modifier(Modifier::BOLD),
-                                    ),
-                                    Span::raw(vis_before),
-                                    Span::styled(
-                                        cursor_ch,
-                                        if q_active {
-                                            Style::default().add_modifier(Modifier::REVERSED)
-                                        } else {
-                                            Style::default()
-                                        },
-                                    ),
-                                    Span::raw(vis_after),
-                                ]);
-                                f.render_widget(Paragraph::new(input_line), q_input_area);
-                            }
+                        // Inline input bar at the bottom when adding
+                        if show_bottom_input && q_input_area.height > 0 {
+                            let input_line = build_queue_input_line(
+                                "+ ",
+                                &app.agent_queue_input,
+                                app.agent_queue_cursor,
+                                q_input_area.width,
+                                q_active,
+                                app.settings.theme.accent_color,
+                            );
+                            f.render_widget(Paragraph::new(input_line), q_input_area);
                         }
                     }
                 }
