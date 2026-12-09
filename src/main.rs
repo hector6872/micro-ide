@@ -1,7 +1,7 @@
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
-        KeyModifiers, MouseButton, MouseEventKind,
+        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
 };
@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -2486,6 +2486,7 @@ struct App {
     palette_query: String,
     palette_selected: usize,
     mouse_enabled: bool,
+    window_focused: bool,
     should_quit: bool,
     agent_panel_open: bool,
     agent_selected_launcher: usize,
@@ -2493,6 +2494,10 @@ struct App {
     agent_pending_launch: Option<usize>,
     agent_pending_stop: bool,
     agent_error: Option<String>,
+    agent_turn_active: bool,
+    agent_turn_start_seq: u64,
+    agent_done_notify: bool,
+    agent_done_at: Option<Instant>,
     agent_queue: Vec<String>,
     agent_queue_selected: usize,
     agent_queue_list_state: ListState,
@@ -2575,6 +2580,7 @@ impl App {
             palette_query: String::new(),
             palette_selected: 0,
             mouse_enabled: true,
+            window_focused: true,
             should_quit: false,
             agent_panel_open: settings.agent_panel_open,
             agent_selected_launcher: 0,
@@ -2582,6 +2588,10 @@ impl App {
             agent_pending_launch: None,
             agent_pending_stop: false,
             agent_error: None,
+            agent_turn_active: false,
+            agent_turn_start_seq: 0,
+            agent_done_notify: false,
+            agent_done_at: None,
             agent_queue: Vec::new(),
             agent_queue_selected: 0,
             agent_queue_list_state: ListState::default(),
@@ -2781,7 +2791,47 @@ impl App {
             self.agent_selected_launcher = index;
             self.agent_pending_launch = Some(index);
             self.agent_error = None;
+            self.agent_turn_active = false;
+            self.clear_agent_done_notify();
         }
+    }
+
+    /// Mark that the user submitted a prompt to the active agent PTY, recording the current output sequence.
+    fn mark_agent_turn_started(&mut self, output_seq: u64) {
+        self.agent_turn_active = true;
+        self.agent_turn_start_seq = output_seq;
+        self.clear_agent_done_notify();
+    }
+
+    /// Detect when an active agent turn finishes (either via BEL `\x07` or 10s of PTY silence after output).
+    fn check_agent_turn_finished(&mut self, output_seq: u64, idle_ms: u64, bel_seen: bool) -> bool {
+        const AGENT_IDLE_NOTIFY_MS: u64 = 10_000;
+        let idle_done = self.agent_turn_active
+            && output_seq > self.agent_turn_start_seq
+            && idle_ms >= AGENT_IDLE_NOTIFY_MS;
+        if idle_done || bel_seen {
+            self.agent_turn_active = false;
+            self.agent_done_notify = true;
+            self.agent_done_at = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear any pending agent completion notification and stop blinking.
+    fn clear_agent_done_notify(&mut self) {
+        self.agent_done_notify = false;
+        self.agent_done_at = None;
+    }
+
+    /// Return `true` on the 500ms "on" phase when an agent finished while the terminal window lacked focus.
+    fn should_blink_agent_done(&self, now: Instant) -> bool {
+        self.agent_done_notify
+            && !self.window_focused
+            && self
+                .agent_done_at
+                .is_some_and(|t| (now.saturating_duration_since(t).as_millis() / 500) % 2 == 0)
     }
 
     fn start_agent_queue_add(&mut self) {
@@ -5750,6 +5800,10 @@ struct PtySession {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     parser: Arc<Mutex<Parser>>,
     reader_done: Arc<AtomicBool>,
+    session_start: Instant,
+    last_output_ms: Arc<AtomicU64>,
+    output_seq: Arc<AtomicU64>,
+    bel_seen: Arc<AtomicBool>,
     size: (u16, u16),
 }
 
@@ -5807,6 +5861,13 @@ impl PtySession {
         let parser_clone = Arc::clone(&parser);
         let reader_done = Arc::new(AtomicBool::new(false));
         let reader_done_clone = Arc::clone(&reader_done);
+        let session_start = Instant::now();
+        let last_output_ms = Arc::new(AtomicU64::new(0));
+        let last_output_ms_clone = Arc::clone(&last_output_ms);
+        let output_seq = Arc::new(AtomicU64::new(0));
+        let output_seq_clone = Arc::clone(&output_seq);
+        let bel_seen = Arc::new(AtomicBool::new(false));
+        let bel_seen_clone = Arc::clone(&bel_seen);
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
@@ -5817,6 +5878,9 @@ impl PtySession {
                 }
                 let mut dsr_requests = 0usize;
                 for &b in &buf[..n] {
+                    if b == 0x07 {
+                        bel_seen_clone.store(true, Ordering::Release);
+                    }
                     dsr_state = match (dsr_state, b) {
                         (_, 0x1b) => 1,
                         (1, b'[') => 2,
@@ -5829,6 +5893,11 @@ impl PtySession {
                     };
                 }
                 parser_clone.lock().unwrap().process(&buf[..n]);
+                last_output_ms_clone.store(
+                    session_start.elapsed().as_millis() as u64,
+                    Ordering::Release,
+                );
+                output_seq_clone.fetch_add(1, Ordering::Release);
                 if dsr_requests > 0 {
                     let (row, col) = parser_clone.lock().unwrap().screen().cursor_position();
                     if let Ok(mut w) = writer_clone.lock() {
@@ -5848,8 +5917,26 @@ impl PtySession {
             child,
             parser,
             reader_done,
+            session_start,
+            last_output_ms,
+            output_seq,
+            bel_seen,
             size: (rows, cols),
         })
+    }
+
+    fn output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::Acquire)
+    }
+
+    fn millis_since_last_output(&self) -> u64 {
+        let now = self.session_start.elapsed().as_millis() as u64;
+        let last = self.last_output_ms.load(Ordering::Acquire);
+        now.saturating_sub(last)
+    }
+
+    fn take_bel_seen(&self) -> bool {
+        self.bel_seen.swap(false, Ordering::AcqRel)
     }
 
     fn try_wait_exit(&mut self) -> Option<portable_pty::ExitStatus> {
@@ -6030,7 +6117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_git_refresh: Option<Instant> = None;
 
     let mut terminal = ratatui::init();
-    execute!(std::io::stdout(), EnableMouseCapture)?;
+    execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange)?;
     let mut files_area = Rect::default();
     let mut files_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
@@ -6144,6 +6231,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 agent_pty = None;
                 app.agent_active_launcher = None;
+                app.agent_turn_active = false;
+                if !app.window_focused {
+                    app.agent_done_notify = true;
+                    app.agent_done_at = Some(Instant::now());
+                    let _ = std::io::stdout().write_all(b"\x07");
+                    let _ = std::io::stdout().flush();
+                }
             }
         }
         if app.agent_pending_stop {
@@ -6152,6 +6246,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pty.kill();
                 app.agent_active_launcher = None;
                 app.agent_error = None;
+                app.agent_turn_active = false;
+                app.clear_agent_done_notify();
                 app.status_msg = "Agent command stopped".into();
             }
         }
@@ -6165,11 +6261,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         agent_pty = Some(pty);
                         app.agent_active_launcher = Some(idx);
                         app.agent_error = None;
+                        app.agent_turn_active = false;
+                        app.clear_agent_done_notify();
                         app.status_msg =
                             format!("Launched {} ({})", launcher.name, launcher.command);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
+                        app.agent_turn_active = false;
+                        app.clear_agent_done_notify();
                         app.agent_error = Some(format!(
                             "Failed to launch {} ({}):\n{err}",
                             launcher.name, launcher.command
@@ -6181,7 +6281,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(msg) = app.agent_queue_pending_send.take() {
             if let Some(ref mut pty) = agent_pty {
+                let seq = pty.output_seq();
                 pty.write_command(&msg);
+                app.mark_agent_turn_started(seq);
                 let preview: String = msg.chars().take(40).collect();
                 let ellipsis = if msg.chars().count() > 40 { "…" } else { "" };
                 app.status_msg = format!("Sent to agent: {preview}{ellipsis}");
@@ -6189,6 +6291,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.agent_queue.insert(0, msg);
                 app.agent_queue_selected = 0;
                 app.status_msg = "No active agent running (start an agent first)".into();
+            }
+        }
+        if let Some(ref pty) = agent_pty {
+            let bel = pty.take_bel_seen();
+            let seq = pty.output_seq();
+            let idle_ms = pty.millis_since_last_output();
+            if app.check_agent_turn_finished(seq, idle_ms, bel) {
+                let agent_name = app
+                    .agent_active_launcher
+                    .and_then(|i| app.settings.agent_launchers.get(i))
+                    .map(|l| l.name.as_str())
+                    .unwrap_or("Agent");
+                app.status_msg = format!("{agent_name} finished");
+                if !app.window_focused {
+                    let _ = std::io::stdout().write_all(b"\x07");
+                    let _ = std::io::stdout().flush();
+                }
             }
         }
         if let Some(new_root) = app.pending_worktree_cd.take() {
@@ -6859,6 +6978,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let agent_body = agent_rows[1];
                 let queue_area = agent_rows[2];
 
+                let agent_blink = app.should_blink_agent_done(Instant::now());
                 if agent_pty.is_some() {
                     let stop_label = "× Stop";
                     let stop_w = stop_label.chars().count() as u16;
@@ -6866,12 +6986,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .direction(Direction::Horizontal)
                         .constraints([Constraint::Fill(1), Constraint::Length(stop_w)])
                         .split(header_row);
+                    let done_hint = if app.agent_done_notify {
+                        Some("● DONE")
+                    } else {
+                        None
+                    };
                     split_panel_with_header(
                         f,
                         header_cols[0],
                         &active_title,
-                        None,
-                        app.focus == Focus::Agent,
+                        done_hint,
+                        app.focus == Focus::Agent || agent_blink,
                         &app.settings.theme,
                     );
                     f.render_widget(
@@ -7153,12 +7278,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ])
                 .split(root_rows[1]);
 
+            let status_blink = app.should_blink_agent_done(Instant::now());
+            let status_style = if status_blink {
+                Style::default()
+                    .fg(app.settings.theme.accent_color)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else if app.agent_done_notify {
+                Style::default()
+                    .fg(app.settings.theme.accent_color)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.settings.theme.status_color)
+            };
             let status_left = Paragraph::new(Line::from(vec![
                 Span::raw(" "),
-                Span::styled(
-                    app.status_msg.as_str(),
-                    Style::default().fg(app.settings.theme.status_color),
-                ),
+                Span::styled(app.status_msg.as_str(), status_style),
             ]));
             f.render_widget(status_left, status_cols[0]);
 
@@ -8828,7 +8962,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Focus::Agent => {
                             if let Some(ref mut pty) = agent_pty {
+                                let seq = pty.output_seq();
                                 pty.write_key(&key);
+                                if key.code == KeyCode::Enter {
+                                    app.mark_agent_turn_started(seq);
+                                } else {
+                                    app.clear_agent_done_notify();
+                                }
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
                             } else if !app.settings.agent_launchers.is_empty() {
@@ -8927,12 +9067,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     }
                 }
+                Event::FocusGained => {
+                    app.window_focused = true;
+                    app.clear_agent_done_notify();
+                }
+                Event::FocusLost => {
+                    app.window_focused = false;
+                }
                 _ => {}
             }
         }
     }
 
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableFocusChange);
     ratatui::restore();
     Ok(())
 }
@@ -9002,6 +9149,7 @@ mod tests {
             palette_query: String::new(),
             palette_selected: 0,
             mouse_enabled: true,
+            window_focused: true,
             should_quit: false,
             agent_panel_open: false,
             agent_selected_launcher: 0,
@@ -9009,6 +9157,10 @@ mod tests {
             agent_pending_launch: None,
             agent_pending_stop: false,
             agent_error: None,
+            agent_turn_active: false,
+            agent_turn_start_seq: 0,
+            agent_done_notify: false,
+            agent_done_at: None,
             agent_queue: Vec::new(),
             agent_queue_selected: 0,
             agent_queue_list_state: ratatui::widgets::ListState::default(),
@@ -11123,5 +11275,48 @@ Host *.internal !excluded
             super::format_git_spawn_error("Error", &perm),
             "Error: denied"
         );
+    }
+
+    #[test]
+    fn agent_turn_completion_and_unfocused_blink() {
+        let mut app = test_app();
+
+        // Not active yet and no BEL -> does not trigger
+        assert!(!app.check_agent_turn_finished(10, 5000, false));
+        assert!(!app.agent_done_notify);
+
+        // Start turn at output_seq 5
+        app.mark_agent_turn_started(5);
+        assert!(app.agent_turn_active);
+
+        // No new output yet -> does not trigger even if idle
+        assert!(!app.check_agent_turn_finished(5, 15_000, false));
+        // New output arrived, but not idle long enough
+        assert!(!app.check_agent_turn_finished(8, 5_000, false));
+
+        // New output + idle >= 10_000ms -> triggers
+        assert!(app.check_agent_turn_finished(8, 10_000, false));
+        assert!(!app.agent_turn_active);
+        assert!(app.agent_done_notify);
+
+        // Does not blink while window is focused
+        let done_at = app.agent_done_at.unwrap();
+        assert!(!app.should_blink_agent_done(done_at));
+
+        // Blinks every 500ms when unfocused
+        app.window_focused = false;
+        assert!(app.should_blink_agent_done(done_at + std::time::Duration::from_millis(100)));
+        assert!(!app.should_blink_agent_done(done_at + std::time::Duration::from_millis(600)));
+        assert!(app.should_blink_agent_done(done_at + std::time::Duration::from_millis(1100)));
+
+        // FocusGained / clear stops notification & blink
+        app.window_focused = true;
+        app.clear_agent_done_notify();
+        assert!(!app.agent_done_notify);
+        assert!(!app.should_blink_agent_done(done_at + std::time::Duration::from_millis(1100)));
+
+        // BEL triggers immediately even without prior turn start
+        assert!(app.check_agent_turn_finished(8, 0, true));
+        assert!(app.agent_done_notify);
     }
 }
