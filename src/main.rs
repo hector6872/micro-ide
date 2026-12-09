@@ -1989,6 +1989,7 @@ fn upsert_json_value(raw: &str, key: &str, value_json: &str) -> Option<String> {
     Some(out)
 }
 
+#[cfg(test)]
 fn upsert_json_bool(raw: &str, key: &str, value: bool) -> Option<String> {
     let val_str = if value { "true" } else { "false" };
     let needle = format!("\"{key}\"");
