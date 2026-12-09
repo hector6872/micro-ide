@@ -7,14 +7,16 @@
 | `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, connect to an SSH host in `Remote Terminal`, click the minimized terminal tab at the bottom to restore the 50/50 split, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, or launch/stop an agent in `Agent` |
 | `Mouse Wheel` (in `Diff` / `Files` / `History`) | Scroll the Git Diff or move through `Files` / `History` (automatically paginating `History` at the bottom) |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
-| `Ctrl+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` if open) |
-| `Ctrl+J` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` if open) |
+| `Alt+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` → `Agent Queue` if open) |
+| `Alt+J` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` ← `Agent Queue` if open) |
+| `Alt+←` / `Alt+↓` / `Alt+↑` / `Alt+→` | Move focus directionally (left / down / up / right) across visible panels |
 | `F1` | Focus the `Local Terminal` panel |
 | `F2` | Focus the `Remote Terminal` panel |
 | `F3` | Focus the `Files` panel |
 | `F4` | Focus the `History` panel |
 | `F5` | Focus the `Git Diff` panel |
 | `F6` | Focus the `Agent` panel (opens it if hidden) |
+| `F7` | Focus the `Agent Queue` panel (opens the Agent side panel if hidden) |
 | `Tab` (in Terminal / Agent) | Send `Tab` to the active PTY |
 | `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Remote SSH`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
@@ -31,7 +33,7 @@
 | `Alt+C` | Open the `Commit All` message popup |
 | `Alt+P` | Run `git push` |
 | `Alt+L` | Run `git pull` |
-| `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
+| `F11` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | `F10` | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
@@ -41,7 +43,7 @@
 | `r` (in `History` / `Diff` / `Remote SSH`) | Manually refresh status, diff, history, or reload `~/.ssh/config` hosts |
 | `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
-> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F7`** to temporarily turn mouse capture OFF.
+> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F11`** to temporarily turn mouse capture OFF.
 
 ---
 
@@ -58,12 +60,17 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "focus_history": "F4",
   "focus_diff": "F5",
   "focus_agent": "F6",
+  "focus_agent_queue": "F7",
   "commit": "Alt+C",
   "push": "Alt+P",
   "pull": "Alt+L",
-  "focus_prev": "Mod+J",
-  "focus_next": "Mod+K",
-  "toggle_mouse": "F7",
+  "focus_prev": "Alt+J",
+  "focus_next": "Alt+K",
+  "focus_left": "Alt+Left",
+  "focus_down": "Alt+Down",
+  "focus_up": "Alt+Up",
+  "focus_right": "Alt+Right",
+  "toggle_mouse": "F11",
   "toggle_agent": "F8",
   "open_folder": "F9",
   "worktrees": "F10",

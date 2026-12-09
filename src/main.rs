@@ -350,6 +350,13 @@ enum PaletteAction {
     DisconnectRemoteTerm,
     RunTerminalCommand(usize),
     FocusAgent,
+    FocusAgentQueue,
+    FocusPrev,
+    FocusNext,
+    FocusLeft,
+    FocusDown,
+    FocusUp,
+    FocusRight,
     LaunchSelectedAgent,
     ToggleAgentPanel,
     ToggleAgentPosition,
@@ -525,6 +532,41 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "View: Focus Agent Panel",
         shortcut: "",
         action: PaletteAction::FocusAgent,
+    },
+    PaletteItem {
+        label: "View: Focus Agent Queue",
+        shortcut: "",
+        action: PaletteAction::FocusAgentQueue,
+    },
+    PaletteItem {
+        label: "View: Focus Previous Panel",
+        shortcut: "",
+        action: PaletteAction::FocusPrev,
+    },
+    PaletteItem {
+        label: "View: Focus Next Panel",
+        shortcut: "",
+        action: PaletteAction::FocusNext,
+    },
+    PaletteItem {
+        label: "View: Focus Panel Left",
+        shortcut: "",
+        action: PaletteAction::FocusLeft,
+    },
+    PaletteItem {
+        label: "View: Focus Panel Down",
+        shortcut: "",
+        action: PaletteAction::FocusDown,
+    },
+    PaletteItem {
+        label: "View: Focus Panel Up",
+        shortcut: "",
+        action: PaletteAction::FocusUp,
+    },
+    PaletteItem {
+        label: "View: Focus Panel Right",
+        shortcut: "",
+        action: PaletteAction::FocusRight,
     },
     PaletteItem {
         label: "Agent: Launch Selected",
@@ -1030,11 +1072,16 @@ struct ShortcutsConfig {
     focus_history: ShortcutBinding,
     focus_diff: ShortcutBinding,
     focus_agent: ShortcutBinding,
+    focus_agent_queue: ShortcutBinding,
     commit: ShortcutBinding,
     push: ShortcutBinding,
     pull: ShortcutBinding,
     focus_prev: ShortcutBinding,
     focus_next: ShortcutBinding,
+    focus_left: ShortcutBinding,
+    focus_down: ShortcutBinding,
+    focus_up: ShortcutBinding,
+    focus_right: ShortcutBinding,
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
     open_folder: ShortcutBinding,
@@ -1053,12 +1100,17 @@ impl Default for ShortcutsConfig {
             focus_history: ShortcutBinding::parse("F4").expect("valid default"),
             focus_diff: ShortcutBinding::parse("F5").expect("valid default"),
             focus_agent: ShortcutBinding::parse("F6").expect("valid default"),
+            focus_agent_queue: ShortcutBinding::parse("F7").expect("valid default"),
             commit: ShortcutBinding::parse("Alt+C").expect("valid default"),
             push: ShortcutBinding::parse("Alt+P").expect("valid default"),
             pull: ShortcutBinding::parse("Alt+L").expect("valid default"),
-            focus_prev: ShortcutBinding::parse("Mod+J").expect("valid default"),
-            focus_next: ShortcutBinding::parse("Mod+K").expect("valid default"),
-            toggle_mouse: ShortcutBinding::parse("F7").expect("valid default"),
+            focus_prev: ShortcutBinding::parse("Alt+J").expect("valid default"),
+            focus_next: ShortcutBinding::parse("Alt+K").expect("valid default"),
+            focus_left: ShortcutBinding::parse("Alt+Left").expect("valid default"),
+            focus_down: ShortcutBinding::parse("Alt+Down").expect("valid default"),
+            focus_up: ShortcutBinding::parse("Alt+Up").expect("valid default"),
+            focus_right: ShortcutBinding::parse("Alt+Right").expect("valid default"),
+            toggle_mouse: ShortcutBinding::parse("F11").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("F10").expect("valid default"),
@@ -1078,12 +1130,17 @@ impl ShortcutsConfig {
   "focus_history": "F4",
   "focus_diff": "F5",
   "focus_agent": "F6",
+  "focus_agent_queue": "F7",
   "commit": "Alt+C",
   "push": "Alt+P",
   "pull": "Alt+L",
-  "focus_prev": "Mod+J",
-  "focus_next": "Mod+K",
-  "toggle_mouse": "F7",
+  "focus_prev": "Alt+J",
+  "focus_next": "Alt+K",
+  "focus_left": "Alt+Left",
+  "focus_down": "Alt+Down",
+  "focus_up": "Alt+Up",
+  "focus_right": "Alt+Right",
+  "toggle_mouse": "F11",
   "toggle_agent": "F8",
   "open_folder": "F9",
   "worktrees": "F10",
@@ -1119,11 +1176,16 @@ impl ShortcutsConfig {
             "focus_history" => self.focus_history = binding,
             "focus_diff" => self.focus_diff = binding,
             "focus_agent" => self.focus_agent = binding,
+            "focus_agent_queue" => self.focus_agent_queue = binding,
             "commit" => self.commit = binding,
             "push" => self.push = binding,
             "pull" => self.pull = binding,
             "focus_prev" => self.focus_prev = binding,
             "focus_next" => self.focus_next = binding,
+            "focus_left" => self.focus_left = binding,
+            "focus_down" => self.focus_down = binding,
+            "focus_up" => self.focus_up = binding,
+            "focus_right" => self.focus_right = binding,
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
             "open_folder" => self.open_folder = binding,
@@ -1216,6 +1278,13 @@ impl ShortcutsConfig {
             PaletteAction::FocusTerm => self.focus_term.display.clone(),
             PaletteAction::FocusRemoteTerm => self.focus_remote_term.display.clone(),
             PaletteAction::FocusAgent => self.focus_agent.display.clone(),
+            PaletteAction::FocusAgentQueue => self.focus_agent_queue.display.clone(),
+            PaletteAction::FocusPrev => self.focus_prev.display.clone(),
+            PaletteAction::FocusNext => self.focus_next.display.clone(),
+            PaletteAction::FocusLeft => self.focus_left.display.clone(),
+            PaletteAction::FocusDown => self.focus_down.display.clone(),
+            PaletteAction::FocusUp => self.focus_up.display.clone(),
+            PaletteAction::FocusRight => self.focus_right.display.clone(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
@@ -2727,13 +2796,16 @@ impl App {
 
     fn toggle_mouse(&mut self) {
         self.mouse_enabled = !self.mouse_enabled;
+        let key = self.settings.shortcuts.toggle_mouse.primary_display();
+        let key_hint = if key.is_empty() { "palette" } else { key };
         if self.mouse_enabled {
             let _ = execute!(std::io::stdout(), EnableMouseCapture);
-            self.status_msg = "Mouse capture: ON (F7 to disable for text selection)".into();
+            self.status_msg = format!("Mouse capture: ON ({key_hint} to disable for text selection)");
         } else {
             let _ = execute!(std::io::stdout(), DisableMouseCapture);
-            self.status_msg =
-                "Mouse capture: OFF (native text selection enabled, F7 to re-enable)".into();
+            self.status_msg = format!(
+                "Mouse capture: OFF (native text selection enabled, {key_hint} to re-enable)"
+            );
         }
     }
 
@@ -3344,6 +3416,14 @@ impl App {
         self.focus = Focus::Agent;
     }
 
+    fn focus_agent_queue_panel(&mut self) {
+        if !self.agent_panel_open {
+            self.agent_panel_open = true;
+            self.persist_agent_panel_open();
+        }
+        self.focus = Focus::AgentQueue;
+    }
+
     fn handle_global_focus_shortcut(&mut self, key: &KeyEvent) -> bool {
         if self.settings.shortcuts.focus_term.matches(key) {
             self.focus_local_term();
@@ -3368,6 +3448,26 @@ impl App {
         }
         if self.settings.shortcuts.focus_agent.matches(key) {
             self.focus_agent_panel();
+            return true;
+        }
+        if self.settings.shortcuts.focus_agent_queue.matches(key) {
+            self.focus_agent_queue_panel();
+            return true;
+        }
+        if self.settings.shortcuts.focus_left.matches(key) {
+            self.focus_left();
+            return true;
+        }
+        if self.settings.shortcuts.focus_down.matches(key) {
+            self.focus_down();
+            return true;
+        }
+        if self.settings.shortcuts.focus_up.matches(key) {
+            self.focus_up();
+            return true;
+        }
+        if self.settings.shortcuts.focus_right.matches(key) {
+            self.focus_right();
             return true;
         }
         false
@@ -3415,6 +3515,13 @@ impl App {
                 }
             }
             PaletteAction::FocusAgent => self.focus_agent_panel(),
+            PaletteAction::FocusAgentQueue => self.focus_agent_queue_panel(),
+            PaletteAction::FocusPrev => self.focus_prev(),
+            PaletteAction::FocusNext => self.focus_next(),
+            PaletteAction::FocusLeft => self.focus_left(),
+            PaletteAction::FocusDown => self.focus_down(),
+            PaletteAction::FocusUp => self.focus_up(),
+            PaletteAction::FocusRight => self.focus_right(),
             PaletteAction::LaunchSelectedAgent => {
                 let len = self.settings.agent_launchers.len();
                 if len > 0 {
@@ -4220,6 +4327,18 @@ impl App {
         }
     }
 
+    fn normalize_focus_side_effects(&mut self) {
+        if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
+            || (self.focus == Focus::RemoteTerm
+                && self.terminal_maximized == TerminalMaximized::Local)
+        {
+            self.terminal_maximized = TerminalMaximized::None;
+        }
+        if self.focus == Focus::History {
+            self.update_history_status();
+        }
+    }
+
     fn focus_prev(&mut self) {
         self.focus = match self.focus {
             Focus::Files => {
@@ -4236,15 +4355,7 @@ impl App {
             Focus::Agent => Focus::RemoteTerm,
             Focus::AgentQueue => Focus::Agent,
         };
-        if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
-            || (self.focus == Focus::RemoteTerm
-                && self.terminal_maximized == TerminalMaximized::Local)
-        {
-            self.terminal_maximized = TerminalMaximized::None;
-        }
-        if self.focus == Focus::History {
-            self.update_history_status();
-        }
+        self.normalize_focus_side_effects();
     }
 
     fn focus_next(&mut self) {
@@ -4263,15 +4374,113 @@ impl App {
             Focus::Agent => Focus::AgentQueue,
             Focus::AgentQueue => Focus::Files,
         };
-        if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
-            || (self.focus == Focus::RemoteTerm
-                && self.terminal_maximized == TerminalMaximized::Local)
-        {
-            self.terminal_maximized = TerminalMaximized::None;
-        }
-        if self.focus == Focus::History {
-            self.update_history_status();
-        }
+        self.normalize_focus_side_effects();
+    }
+
+    fn focus_left(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files | Focus::History => {
+                if self.agent_panel_open
+                    && self.settings.agent_panel_position == AgentPanelPosition::Left
+                {
+                    Focus::Agent
+                } else {
+                    self.focus
+                }
+            }
+            Focus::Diff => Focus::Files,
+            Focus::Term => {
+                if self.agent_panel_open
+                    && self.settings.agent_panel_position == AgentPanelPosition::Left
+                {
+                    Focus::AgentQueue
+                } else {
+                    Focus::Term
+                }
+            }
+            Focus::RemoteTerm => Focus::Term,
+            Focus::Agent => {
+                if self.settings.agent_panel_position == AgentPanelPosition::Right {
+                    Focus::Diff
+                } else {
+                    Focus::Agent
+                }
+            }
+            Focus::AgentQueue => {
+                if self.settings.agent_panel_position == AgentPanelPosition::Right {
+                    Focus::RemoteTerm
+                } else {
+                    Focus::AgentQueue
+                }
+            }
+        };
+        self.normalize_focus_side_effects();
+    }
+
+    fn focus_right(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files | Focus::History => Focus::Diff,
+            Focus::Diff => {
+                if self.agent_panel_open
+                    && self.settings.agent_panel_position == AgentPanelPosition::Right
+                {
+                    Focus::Agent
+                } else {
+                    Focus::Diff
+                }
+            }
+            Focus::Term => Focus::RemoteTerm,
+            Focus::RemoteTerm => {
+                if self.agent_panel_open
+                    && self.settings.agent_panel_position == AgentPanelPosition::Right
+                {
+                    Focus::AgentQueue
+                } else {
+                    Focus::RemoteTerm
+                }
+            }
+            Focus::Agent => {
+                if self.settings.agent_panel_position == AgentPanelPosition::Left {
+                    Focus::Files
+                } else {
+                    Focus::Agent
+                }
+            }
+            Focus::AgentQueue => {
+                if self.settings.agent_panel_position == AgentPanelPosition::Left {
+                    Focus::Term
+                } else {
+                    Focus::AgentQueue
+                }
+            }
+        };
+        self.normalize_focus_side_effects();
+    }
+
+    fn focus_up(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files => Focus::Files,
+            Focus::History => Focus::Files,
+            Focus::Diff => Focus::Diff,
+            Focus::Term => Focus::History,
+            Focus::RemoteTerm => Focus::Diff,
+            Focus::Agent => Focus::Agent,
+            Focus::AgentQueue => Focus::Agent,
+        };
+        self.normalize_focus_side_effects();
+    }
+
+    fn focus_down(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files => Focus::History,
+            Focus::History => Focus::Term,
+            Focus::Diff => Focus::RemoteTerm,
+            Focus::Term => Focus::Term,
+            Focus::RemoteTerm => Focus::RemoteTerm,
+            Focus::Agent => Focus::AgentQueue,
+            Focus::AgentQueue => Focus::AgentQueue,
+        };
+        self.normalize_focus_side_effects();
     }
 
     fn refresh_git(&mut self) {
@@ -10414,7 +10623,7 @@ struct App {"
     }
 
     #[test]
-    fn f1_to_f6_focus_each_panel_globally() {
+    fn f1_to_f7_focus_each_panel_globally() {
         let mut app = test_app();
         assert_eq!(app.focus, Focus::Term);
         assert!(!app.agent_panel_open);
@@ -10435,8 +10644,71 @@ struct App {"
         assert_eq!(app.focus, Focus::Agent);
         assert!(app.agent_panel_open);
 
+        app.agent_panel_open = false;
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::AgentQueue);
+        assert!(app.agent_panel_open);
+
         assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)));
         assert_eq!(app.focus, Focus::Term);
+    }
+
+    #[test]
+    fn directional_and_alt_jk_focus_navigation_and_palette_actions() {
+        let mut app = test_app();
+        assert_eq!(app.settings.shortcuts.focus_prev.display, "Alt+J");
+        assert_eq!(app.settings.shortcuts.focus_next.display, "Alt+K");
+        assert_eq!(app.settings.shortcuts.focus_left.display, "Alt+Left");
+        assert_eq!(app.settings.shortcuts.focus_down.display, "Alt+Down");
+        assert_eq!(app.settings.shortcuts.focus_up.display, "Alt+Up");
+        assert_eq!(app.settings.shortcuts.focus_right.display, "Alt+Right");
+        assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
+        assert_eq!(app.settings.shortcuts.toggle_mouse.display, "F11");
+
+        // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
+        app.agent_panel_open = false;
+        app.focus = Focus::Files;
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::Diff);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::RemoteTerm);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::Term);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::History);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::Files);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::History);
+
+        // Agent panel open on Right: Diff -> Agent -> AgentQueue -> RemoteTerm
+        app.agent_panel_open = true;
+        app.settings.agent_panel_position = AgentPanelPosition::Right;
+        app.focus = Focus::Diff;
+        app.execute_palette_action(PaletteAction::FocusRight);
+        assert_eq!(app.focus, Focus::Agent);
+        app.execute_palette_action(PaletteAction::FocusDown);
+        assert_eq!(app.focus, Focus::AgentQueue);
+        app.execute_palette_action(PaletteAction::FocusLeft);
+        assert_eq!(app.focus, Focus::RemoteTerm);
+
+        // Agent panel open on Left: Files -> Agent -> AgentQueue -> Term
+        app.settings.agent_panel_position = AgentPanelPosition::Left;
+        app.focus = Focus::Files;
+        app.execute_palette_action(PaletteAction::FocusLeft);
+        assert_eq!(app.focus, Focus::Agent);
+        app.execute_palette_action(PaletteAction::FocusDown);
+        assert_eq!(app.focus, Focus::AgentQueue);
+        app.execute_palette_action(PaletteAction::FocusRight);
+        assert_eq!(app.focus, Focus::Term);
+
+        // Palette actions for FocusNext / FocusPrev / FocusAgentQueue
+        app.execute_palette_action(PaletteAction::FocusAgentQueue);
+        assert_eq!(app.focus, Focus::AgentQueue);
+        app.execute_palette_action(PaletteAction::FocusPrev);
+        assert_eq!(app.focus, Focus::Agent);
+        app.execute_palette_action(PaletteAction::FocusNext);
+        assert_eq!(app.focus, Focus::AgentQueue);
     }
 
     #[test]
@@ -10487,7 +10759,7 @@ struct App {"
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(
             rendered,
-            "Alt+Space Palette  ·  F7 Mouse "
+            "Alt+Space Palette  ·  F11 Mouse "
         );
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
