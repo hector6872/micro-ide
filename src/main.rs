@@ -1335,6 +1335,7 @@ struct Settings {
     agent_panel_open: bool,
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
+    terminal_maximized: TerminalMaximized,
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
@@ -1366,6 +1367,7 @@ impl Default for Settings {
             agent_panel_open: true,
             agent_panel_width_percent: 32,
             agent_panel_position: AgentPanelPosition::Right,
+            terminal_maximized: TerminalMaximized::None,
             agent_launchers: vec![
                 AgentLauncher {
                     name: "Claude".to_string(),
@@ -1411,6 +1413,7 @@ impl Settings {
   "agent_panel_open": true,
   "agent_panel_width_percent": 32,
   "agent_panel_position": "right",
+  "terminal_maximized": "none",
   "agent_launchers": [
     { "name": "Claude", "command": "claude" },
     { "name": "Antigravity", "command": "agy" },
@@ -1506,6 +1509,18 @@ impl Settings {
                         other => {
                             return Err(format!(
                                 "Invalid agent_panel_position: {other} (expected left or right)"
+                            ))
+                        }
+                    };
+                }
+                "terminal_maximized" => {
+                    s.terminal_maximized = match unquote_json(val)?.trim().to_lowercase().as_str() {
+                        "none" => TerminalMaximized::None,
+                        "local" => TerminalMaximized::Local,
+                        "remote" => TerminalMaximized::Remote,
+                        other => {
+                            return Err(format!(
+                                "Invalid terminal_maximized: {other} (expected none, local or remote)"
                             ))
                         }
                     };
@@ -2695,7 +2710,7 @@ impl App {
             agent_queue_input: String::new(),
             agent_queue_cursor: 0,
             agent_queue_pending_send: None,
-            terminal_maximized: TerminalMaximized::None,
+            terminal_maximized: settings.terminal_maximized,
             remote_hosts,
             remote_selected_host: 0,
             remote_custom_host: String::new(),
@@ -2718,6 +2733,13 @@ impl App {
             Ok((s, theme_warn)) => {
                 self.agent_panel_open = s.agent_panel_open;
                 if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue)
+                {
+                    self.focus = Focus::Files;
+                }
+                self.terminal_maximized = s.terminal_maximized;
+                if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
+                    || (self.focus == Focus::RemoteTerm
+                        && self.terminal_maximized == TerminalMaximized::Local)
                 {
                     self.focus = Focus::Files;
                 }
@@ -2836,17 +2858,39 @@ impl App {
         }
     }
 
-    fn persist_agent_panel_open(&mut self) {
-        self.settings.agent_panel_open = self.agent_panel_open;
+    fn persist_settings_value(&self, key: &str, value_json: &str) {
         if self.settings_path.as_os_str().is_empty() {
             return;
         }
         if let Ok(raw) = fs::read_to_string(&self.settings_path) {
-            if let Some(updated) = upsert_json_bool(&raw, "agent_panel_open", self.agent_panel_open)
-            {
+            if let Some(updated) = upsert_json_value(&raw, key, value_json) {
                 let _ = fs::write(&self.settings_path, updated);
             }
         }
+    }
+
+    fn persist_agent_panel_open(&mut self) {
+        self.settings.agent_panel_open = self.agent_panel_open;
+        let val_json = if self.agent_panel_open { "true" } else { "false" };
+        self.persist_settings_value("agent_panel_open", val_json);
+    }
+
+    fn persist_agent_panel_position(&self) {
+        let val_json = match self.settings.agent_panel_position {
+            AgentPanelPosition::Left => "\"left\"",
+            AgentPanelPosition::Right => "\"right\"",
+        };
+        self.persist_settings_value("agent_panel_position", val_json);
+    }
+
+    fn persist_terminal_maximized(&mut self) {
+        self.settings.terminal_maximized = self.terminal_maximized;
+        let val_json = match self.terminal_maximized {
+            TerminalMaximized::None => "\"none\"",
+            TerminalMaximized::Local => "\"local\"",
+            TerminalMaximized::Remote => "\"remote\"",
+        };
+        self.persist_settings_value("terminal_maximized", val_json);
     }
 
     fn toggle_agent_panel(&mut self) {
@@ -2877,6 +2921,7 @@ impl App {
             self.focus = Focus::Agent;
             self.persist_agent_panel_open();
         }
+        self.persist_agent_panel_position();
         self.status_msg = format!("Agent panel positioned on {side}");
     }
 
@@ -3431,11 +3476,13 @@ impl App {
                 self.status_msg = "Terminal split restored".into();
             }
         }
+        self.persist_terminal_maximized();
     }
 
     fn focus_local_term(&mut self) {
         if self.terminal_maximized == TerminalMaximized::Remote {
             self.terminal_maximized = TerminalMaximized::None;
+            self.persist_terminal_maximized();
         }
         self.focus = Focus::Term;
     }
@@ -3443,6 +3490,7 @@ impl App {
     fn focus_remote_term(&mut self) {
         if self.terminal_maximized == TerminalMaximized::Local {
             self.terminal_maximized = TerminalMaximized::None;
+            self.persist_terminal_maximized();
         }
         self.focus = Focus::RemoteTerm;
     }
@@ -4426,6 +4474,7 @@ impl App {
                 && self.terminal_maximized == TerminalMaximized::Local)
         {
             self.terminal_maximized = TerminalMaximized::None;
+            self.persist_terminal_maximized();
         }
         if self.focus == Focus::History {
             self.update_history_status();
@@ -7784,7 +7833,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         split_panel_with_header(
                             f,
                             q_header,
-                            "QUEUE",
+                            "LOCAL QUEUE",
                             None,
                             q_active,
                             &app.settings.theme,
@@ -11764,6 +11813,57 @@ Host *.internal !excluded
         // Toggling again restores 50/50 split
         app.toggle_term_maximize();
         assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+    }
+
+    #[test]
+    fn persists_and_loads_terminal_maximized_and_agent_panel_position() {
+        assert_eq!(
+            Settings::from_json_str(Settings::default_json())
+                .unwrap()
+                .terminal_maximized,
+            super::TerminalMaximized::None
+        );
+        assert_eq!(
+            Settings::from_json_str(r#"{ "terminal_maximized": "local" }"#)
+                .unwrap()
+                .terminal_maximized,
+            super::TerminalMaximized::Local
+        );
+        assert_eq!(
+            Settings::from_json_str(r#"{ "terminal_maximized": "remote" }"#)
+                .unwrap()
+                .terminal_maximized,
+            super::TerminalMaximized::Remote
+        );
+        assert!(Settings::from_json_str(r#"{ "terminal_maximized": "both" }"#).is_err());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "micro_ide_layout_persist_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let settings_path = tmp.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+
+        app.focus = Focus::Term;
+        app.toggle_term_maximize();
+        app.toggle_agent_position();
+
+        let (reloaded, _) = Settings::load_from_file(&settings_path).unwrap();
+        assert_eq!(reloaded.terminal_maximized, super::TerminalMaximized::Local);
+        assert_eq!(reloaded.agent_panel_position, AgentPanelPosition::Left);
+
+        app.focus_remote_term();
+        let (reloaded_after_focus, _) = Settings::load_from_file(&settings_path).unwrap();
+        assert_eq!(
+            reloaded_after_focus.terminal_maximized,
+            super::TerminalMaximized::None
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
