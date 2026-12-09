@@ -1,12 +1,28 @@
 {
   "palette": "Mod+P",
-  "commit": "F2",
-  "push": "F3",
-  "pull": "F4",
-  "focus_prev": "Mod+J, F5",
-  "focus_next": "Mod+K, F6",
-  "toggle_mouse": "F7",
+  "focus_term": "F1",
+  "focus_remote_term": "F2",
+  "focus_files": "F3",
+  "focus_history": "F4",
+  "focus_diff": "F5",
+  "focus_agent": "F6",
+  "focus_agent_queue": "F7",
+  "commit": "Alt+C",
+  "push": "Alt+P",
+  "pull": "Alt+L",
+  "focus_prev": "Alt+J",
+  "focus_next": "Alt+K",
+  "focus_left": "Alt+Left",
+  "focus_down": "Alt+Down",
+  "focus_up": "Alt+Up",
+  "focus_right": "Alt+Right",
+  "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
   "open_folder": "F9",
-  "quit": "Mod+Q"
+  "worktrees": "none",
+  "toggle_term_maximize": "F12",
+  "quit": "Mod+Q",
+  "mac": {
+    "toggle_mouse": "F10"
+  }
 }

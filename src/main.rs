@@ -1,6 +1,7 @@
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
         KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
@@ -22,7 +23,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -94,15 +95,65 @@ fn normalize_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn resolve_repo_root() -> PathBuf {
-    if let Ok(repo) = Repository::discover(".") {
+fn resolve_repo_root_from(dir: &Path) -> PathBuf {
+    if let Ok(repo) = Repository::discover(dir) {
         if let Some(workdir) = repo.workdir() {
             return normalize_path(workdir);
         }
     }
-    std::env::current_dir()
-        .map(|p| normalize_path(&p))
-        .unwrap_or_else(|_| PathBuf::from("."))
+    normalize_path(dir)
+}
+
+fn resolve_repo_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_repo_root_from(&cwd)
+}
+
+fn expand_project_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return normalize_path(&PathBuf::from(home).join(rest));
+        }
+    } else if trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            return normalize_path(&PathBuf::from(home));
+        }
+    }
+    let p = PathBuf::from(trimmed);
+    if p.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| normalize_path(&cwd.join(&p)))
+            .unwrap_or_else(|_| normalize_path(&p))
+    } else {
+        normalize_path(&p)
+    }
+}
+
+fn project_display_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn filtered_project_entries(modal: &ProjectModalState) -> Vec<&ProjectEntry> {
+    let q = modal.query.trim().to_lowercase();
+    if q.is_empty() {
+        return modal.entries.iter().collect();
+    }
+    modal
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.name.to_lowercase().contains(&q)
+                || entry.path.to_string_lossy().to_lowercase().contains(&q)
+                || entry.raw_path.to_lowercase().contains(&q)
+        })
+        .collect()
 }
 
 fn shell_quote_path(path: &Path) -> String {
@@ -248,45 +299,128 @@ fn spawn_open_folder(spec: &FolderOpenSpec) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Focus {
     Files,
     History,
     Diff,
     Term,
+    RemoteTerm,
     Agent,
+    AgentQueue,
 }
 
-#[derive(Clone, Copy)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+enum TerminalMaximized {
+    None,
+    Local,
+    Remote,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct SshHostEntry {
+    alias: String,
+    detail: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum RemoteTermState {
+    Selecting,
+    EnteringHost,
+    Connected { host: String },
+    Exited { host: String, code: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PaletteAction {
     CommitAll,
     GitPush,
     GitPull,
     GitRefresh,
+    Worktrees,
     RevertSelectedFile,
     RevertAllChanges,
     CopyCommitHash,
     OpenCommitInBrowser,
+    ToggleHistoryBranchOnly,
     EditSelected,
     OpenFolder,
     FocusFiles,
     FocusHistory,
     FocusDiff,
     FocusTerm,
+    FocusRemoteTerm,
+    ToggleTermMaximize,
+    DisconnectRemoteTerm,
+    RunTerminalCommand(usize),
     FocusAgent,
+    FocusAgentQueue,
+    FocusPrev,
+    FocusNext,
+    FocusLeft,
+    FocusDown,
+    FocusUp,
+    FocusRight,
+    LaunchSelectedAgent,
     ToggleAgentPanel,
     ToggleAgentPosition,
     StopAgent,
+    AgentQueueAdd,
+    AgentQueueEdit,
+    AgentQueueSend,
+    AgentQueueCopy,
+    AgentQueueRemove,
+    AgentQueueClear,
+    AgentQueueMoveUp,
+    AgentQueueMoveDown,
     ToggleMouse,
     EditSettings,
     ReloadSettings,
     NewInstance,
     Quit,
+    // Modal-specific actions
+    Projects,
+    ProjectSwitchCurrent,
+    ProjectAddCurrent,
+    ProjectDeleteSelected,
+    ProjectClose,
+    ProjectSaveAndSwitch,
+    ProjectDiscardAndSwitch,
+    ProjectCancelSubmode,
+    WorktreeSwitchCurrent,
+    WorktreeOpenNewWindow,
+    WorktreeDeleteSelected,
+    WorktreeRefresh,
+    WorktreeClose,
+    WorktreeConfirmDelete,
+    WorktreeToggleForce,
+    WorktreeToggleDeleteBranch,
+    WorktreeCancelSubmode,
+    WorktreeSaveAndSwitch,
+    WorktreeDiscardAndSwitch,
+    EditorSaveAndClose,
+    EditorDiscardAndClose,
+    EditorFind,
+    EditorFindNext,
+    EditorGotoLine,
+    EditorClose,
+    EditorCancelPrompt,
+    CommitConfirm,
+    CommitCancel,
+    RevertConfirm,
+    RevertCancel,
 }
 
 struct PaletteItem {
     label: &'static str,
     shortcut: &'static str,
+    action: PaletteAction,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct PaletteEntry {
+    label: String,
+    shortcut: String,
     action: PaletteAction,
 }
 
@@ -319,6 +453,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::GitRefresh,
     },
     PaletteItem {
+        label: "Git: Worktrees",
+        shortcut: "",
+        action: PaletteAction::Worktrees,
+    },
+    PaletteItem {
         label: "Git: Revert Selected File",
         shortcut: "r",
         action: PaletteAction::RevertSelectedFile,
@@ -339,6 +478,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::OpenCommitInBrowser,
     },
     PaletteItem {
+        label: "Git: Toggle Branch-Only History",
+        shortcut: "b",
+        action: PaletteAction::ToggleHistoryBranchOnly,
+    },
+    PaletteItem {
         label: "File: Edit Selected",
         shortcut: "Enter",
         action: PaletteAction::EditSelected,
@@ -347,6 +491,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: OPEN_FOLDER_PALETTE_LABEL,
         shortcut: "",
         action: PaletteAction::OpenFolder,
+    },
+    PaletteItem {
+        label: "Project: Switch / Manage",
+        shortcut: "",
+        action: PaletteAction::Projects,
     },
     PaletteItem {
         label: "View: Focus Files",
@@ -364,14 +513,69 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::FocusDiff,
     },
     PaletteItem {
-        label: "View: Focus Terminal",
+        label: "View: Focus Local Terminal",
         shortcut: "",
         action: PaletteAction::FocusTerm,
+    },
+    PaletteItem {
+        label: "View: Focus Remote Terminal",
+        shortcut: "",
+        action: PaletteAction::FocusRemoteTerm,
+    },
+    PaletteItem {
+        label: "Terminal: Maximize / Restore Active",
+        shortcut: "",
+        action: PaletteAction::ToggleTermMaximize,
+    },
+    PaletteItem {
+        label: "Terminal: Disconnect Remote",
+        shortcut: "",
+        action: PaletteAction::DisconnectRemoteTerm,
     },
     PaletteItem {
         label: "View: Focus Agent Panel",
         shortcut: "",
         action: PaletteAction::FocusAgent,
+    },
+    PaletteItem {
+        label: "View: Focus Agent Queue",
+        shortcut: "",
+        action: PaletteAction::FocusAgentQueue,
+    },
+    PaletteItem {
+        label: "View: Focus Previous Panel",
+        shortcut: "",
+        action: PaletteAction::FocusPrev,
+    },
+    PaletteItem {
+        label: "View: Focus Next Panel",
+        shortcut: "",
+        action: PaletteAction::FocusNext,
+    },
+    PaletteItem {
+        label: "View: Focus Panel Left",
+        shortcut: "",
+        action: PaletteAction::FocusLeft,
+    },
+    PaletteItem {
+        label: "View: Focus Panel Down",
+        shortcut: "",
+        action: PaletteAction::FocusDown,
+    },
+    PaletteItem {
+        label: "View: Focus Panel Up",
+        shortcut: "",
+        action: PaletteAction::FocusUp,
+    },
+    PaletteItem {
+        label: "View: Focus Panel Right",
+        shortcut: "",
+        action: PaletteAction::FocusRight,
+    },
+    PaletteItem {
+        label: "Agent: Launch Selected",
+        shortcut: "Enter",
+        action: PaletteAction::LaunchSelectedAgent,
     },
     PaletteItem {
         label: "Agent: Toggle Side Panel",
@@ -387,6 +591,46 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Agent: Stop Active Command",
         shortcut: "",
         action: PaletteAction::StopAgent,
+    },
+    PaletteItem {
+        label: "Agent Queue: Add Message",
+        shortcut: "a",
+        action: PaletteAction::AgentQueueAdd,
+    },
+    PaletteItem {
+        label: "Agent Queue: Edit Selected",
+        shortcut: "e",
+        action: PaletteAction::AgentQueueEdit,
+    },
+    PaletteItem {
+        label: "Agent Queue: Send Selected to Agent",
+        shortcut: "Enter, s",
+        action: PaletteAction::AgentQueueSend,
+    },
+    PaletteItem {
+        label: "Agent Queue: Copy Selected",
+        shortcut: "c",
+        action: PaletteAction::AgentQueueCopy,
+    },
+    PaletteItem {
+        label: "Agent Queue: Remove Selected",
+        shortcut: "d, Del",
+        action: PaletteAction::AgentQueueRemove,
+    },
+    PaletteItem {
+        label: "Agent Queue: Clear All",
+        shortcut: "C",
+        action: PaletteAction::AgentQueueClear,
+    },
+    PaletteItem {
+        label: "Agent Queue: Move Up",
+        shortcut: "K, Shift+↑",
+        action: PaletteAction::AgentQueueMoveUp,
+    },
+    PaletteItem {
+        label: "Agent Queue: Move Down",
+        shortcut: "J, Shift+↓",
+        action: PaletteAction::AgentQueueMoveDown,
     },
     PaletteItem {
         label: "View: Toggle Mouse Capture",
@@ -415,6 +659,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
 ];
 
+#[cfg(test)]
 fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
@@ -475,8 +720,20 @@ enum AgentPanelPosition {
     Right,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AgentQueueEditMode {
+    Adding,
+    Editing(usize),
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct AgentLauncher {
+    name: String,
+    command: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TerminalCommand {
     name: String,
     command: String,
 }
@@ -813,14 +1070,27 @@ impl ShortcutBinding {
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct ShortcutsConfig {
     palette: ShortcutBinding,
+    focus_term: ShortcutBinding,
+    focus_remote_term: ShortcutBinding,
+    focus_files: ShortcutBinding,
+    focus_history: ShortcutBinding,
+    focus_diff: ShortcutBinding,
+    focus_agent: ShortcutBinding,
+    focus_agent_queue: ShortcutBinding,
     commit: ShortcutBinding,
     push: ShortcutBinding,
     pull: ShortcutBinding,
     focus_prev: ShortcutBinding,
     focus_next: ShortcutBinding,
+    focus_left: ShortcutBinding,
+    focus_down: ShortcutBinding,
+    focus_up: ShortcutBinding,
+    focus_right: ShortcutBinding,
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
     open_folder: ShortcutBinding,
+    worktrees: ShortcutBinding,
+    toggle_term_maximize: ShortcutBinding,
     quit: ShortcutBinding,
 }
 
@@ -828,14 +1098,32 @@ impl Default for ShortcutsConfig {
     fn default() -> Self {
         Self {
             palette: ShortcutBinding::parse("Mod+P").expect("valid default"),
-            commit: ShortcutBinding::parse("F2").expect("valid default"),
-            push: ShortcutBinding::parse("F3").expect("valid default"),
-            pull: ShortcutBinding::parse("F4").expect("valid default"),
-            focus_prev: ShortcutBinding::parse("Mod+J, F5").expect("valid default"),
-            focus_next: ShortcutBinding::parse("Mod+K, F6").expect("valid default"),
-            toggle_mouse: ShortcutBinding::parse("F7").expect("valid default"),
+            focus_term: ShortcutBinding::parse("F1").expect("valid default"),
+            focus_remote_term: ShortcutBinding::parse("F2").expect("valid default"),
+            focus_files: ShortcutBinding::parse("F3").expect("valid default"),
+            focus_history: ShortcutBinding::parse("F4").expect("valid default"),
+            focus_diff: ShortcutBinding::parse("F5").expect("valid default"),
+            focus_agent: ShortcutBinding::parse("F6").expect("valid default"),
+            focus_agent_queue: ShortcutBinding::parse("F7").expect("valid default"),
+            commit: ShortcutBinding::parse("Alt+C").expect("valid default"),
+            push: ShortcutBinding::parse("Alt+P").expect("valid default"),
+            pull: ShortcutBinding::parse("Alt+L").expect("valid default"),
+            focus_prev: ShortcutBinding::parse("Alt+J").expect("valid default"),
+            focus_next: ShortcutBinding::parse("Alt+K").expect("valid default"),
+            focus_left: ShortcutBinding::parse("Alt+Left").expect("valid default"),
+            focus_down: ShortcutBinding::parse("Alt+Down").expect("valid default"),
+            focus_up: ShortcutBinding::parse("Alt+Up").expect("valid default"),
+            focus_right: ShortcutBinding::parse("Alt+Right").expect("valid default"),
+            toggle_mouse: ShortcutBinding::parse(if cfg!(target_os = "macos") {
+                "F10"
+            } else {
+                "Alt+M"
+            })
+            .expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
+            worktrees: ShortcutBinding::parse("none").expect("valid default"),
+            toggle_term_maximize: ShortcutBinding::parse("F12").expect("valid default"),
             quit: ShortcutBinding::parse("Mod+Q").expect("valid default"),
         }
     }
@@ -845,15 +1133,31 @@ impl ShortcutsConfig {
     fn default_json() -> &'static str {
         r#"{
   "palette": "Mod+P",
-  "commit": "F2",
-  "push": "F3",
-  "pull": "F4",
-  "focus_prev": "Mod+J, F5",
-  "focus_next": "Mod+K, F6",
-  "toggle_mouse": "F7",
+  "focus_term": "F1",
+  "focus_remote_term": "F2",
+  "focus_files": "F3",
+  "focus_history": "F4",
+  "focus_diff": "F5",
+  "focus_agent": "F6",
+  "focus_agent_queue": "F7",
+  "commit": "Alt+C",
+  "push": "Alt+P",
+  "pull": "Alt+L",
+  "focus_prev": "Alt+J",
+  "focus_next": "Alt+K",
+  "focus_left": "Alt+Left",
+  "focus_down": "Alt+Down",
+  "focus_up": "Alt+Up",
+  "focus_right": "Alt+Right",
+  "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
   "open_folder": "F9",
-  "quit": "Mod+Q"
+  "worktrees": "none",
+  "toggle_term_maximize": "F12",
+  "quit": "Mod+Q",
+  "mac": {
+    "toggle_mouse": "F10"
+  }
 }
 "#
     }
@@ -878,14 +1182,27 @@ impl ShortcutsConfig {
         let binding = ShortcutBinding::parse(&spec)?;
         match key {
             "palette" => self.palette = binding,
+            "focus_term" => self.focus_term = binding,
+            "focus_remote_term" => self.focus_remote_term = binding,
+            "focus_files" => self.focus_files = binding,
+            "focus_history" => self.focus_history = binding,
+            "focus_diff" => self.focus_diff = binding,
+            "focus_agent" => self.focus_agent = binding,
+            "focus_agent_queue" => self.focus_agent_queue = binding,
             "commit" => self.commit = binding,
             "push" => self.push = binding,
             "pull" => self.pull = binding,
             "focus_prev" => self.focus_prev = binding,
             "focus_next" => self.focus_next = binding,
+            "focus_left" => self.focus_left = binding,
+            "focus_down" => self.focus_down = binding,
+            "focus_up" => self.focus_up = binding,
+            "focus_right" => self.focus_right = binding,
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
             "open_folder" => self.open_folder = binding,
+            "worktrees" => self.worktrees = binding,
+            "toggle_term_maximize" => self.toggle_term_maximize = binding,
             "quit" => self.quit = binding,
             _ => {}
         }
@@ -967,22 +1284,23 @@ impl ShortcutsConfig {
                     format!("o, {}", self.open_folder.display)
                 }
             }
-            PaletteAction::FocusFiles
-            | PaletteAction::FocusHistory
-            | PaletteAction::FocusDiff
-            | PaletteAction::FocusTerm
-            | PaletteAction::FocusAgent => {
-                let parts: Vec<&str> = [
-                    self.focus_prev.display.as_str(),
-                    self.focus_next.display.as_str(),
-                ]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect();
-                parts.join(", ")
-            }
+            PaletteAction::FocusFiles => self.focus_files.display.clone(),
+            PaletteAction::FocusHistory => self.focus_history.display.clone(),
+            PaletteAction::FocusDiff => self.focus_diff.display.clone(),
+            PaletteAction::FocusTerm => self.focus_term.display.clone(),
+            PaletteAction::FocusRemoteTerm => self.focus_remote_term.display.clone(),
+            PaletteAction::FocusAgent => self.focus_agent.display.clone(),
+            PaletteAction::FocusAgentQueue => self.focus_agent_queue.display.clone(),
+            PaletteAction::FocusPrev => self.focus_prev.display.clone(),
+            PaletteAction::FocusNext => self.focus_next.display.clone(),
+            PaletteAction::FocusLeft => self.focus_left.display.clone(),
+            PaletteAction::FocusDown => self.focus_down.display.clone(),
+            PaletteAction::FocusUp => self.focus_up.display.clone(),
+            PaletteAction::FocusRight => self.focus_right.display.clone(),
+            PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
+            PaletteAction::Worktrees => self.worktrees.display.clone(),
             PaletteAction::Quit => self.quit.display.clone(),
             _ => fallback.to_string(),
         }
@@ -991,10 +1309,7 @@ impl ShortcutsConfig {
     fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
         [
             (&self.palette, "Palette"),
-            (&self.commit, "Commit"),
-            (&self.push, "Push"),
-            (&self.toggle_mouse, "Mouse"),
-            (&self.toggle_agent, "Agent"),
+            (&self.toggle_mouse, "Mouse Capture"),
             (&self.quit, "Quit"),
         ]
         .into_iter()
@@ -1028,10 +1343,16 @@ struct Settings {
     agent_panel_open: bool,
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
+    terminal_maximized: TerminalMaximized,
     agent_launchers: Vec<AgentLauncher>,
+    terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
+    projects: Vec<String>,
+    last_project: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
+    diff_ignore_whitespace: bool,
+    diff_context_lines: u32,
     shortcuts: ShortcutsConfig,
 }
 
@@ -1054,6 +1375,7 @@ impl Default for Settings {
             agent_panel_open: true,
             agent_panel_width_percent: 32,
             agent_panel_position: AgentPanelPosition::Right,
+            terminal_maximized: TerminalMaximized::None,
             agent_launchers: vec![
                 AgentLauncher {
                     name: "Claude".to_string(),
@@ -1068,9 +1390,14 @@ impl Default for Settings {
                     command: "codex".to_string(),
                 },
             ],
+            terminal_commands: Vec::new(),
             open_folder_command: None,
+            projects: Vec::new(),
+            last_project: None,
             tab_size: 2,
             insert_spaces: true,
+            diff_ignore_whitespace: true,
+            diff_context_lines: 3,
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -1094,14 +1421,20 @@ impl Settings {
   "agent_panel_open": true,
   "agent_panel_width_percent": 32,
   "agent_panel_position": "right",
+  "terminal_maximized": "none",
   "agent_launchers": [
     { "name": "Claude", "command": "claude" },
     { "name": "Antigravity", "command": "agy" },
     { "name": "Codex", "command": "codex" }
   ],
+  "terminal_commands": [],
   "open_folder_command": null,
+  "projects": [],
+  "last_project": null,
   "tab_size": 2,
-  "insert_spaces": true
+  "insert_spaces": true,
+  "diff_ignore_whitespace": true,
+  "diff_context_lines": 3
 }
 "#
     }
@@ -1188,8 +1521,23 @@ impl Settings {
                         }
                     };
                 }
+                "terminal_maximized" => {
+                    s.terminal_maximized = match unquote_json(val)?.trim().to_lowercase().as_str() {
+                        "none" => TerminalMaximized::None,
+                        "local" => TerminalMaximized::Local,
+                        "remote" => TerminalMaximized::Remote,
+                        other => {
+                            return Err(format!(
+                            "Invalid terminal_maximized: {other} (expected none, local or remote)"
+                        ))
+                        }
+                    };
+                }
                 "agent_launchers" => {
                     s.agent_launchers = parse_agent_launchers(val)?;
+                }
+                "terminal_commands" => {
+                    s.terminal_commands = parse_terminal_commands(val)?;
                 }
                 "open_folder_command" => {
                     if val == "null" {
@@ -1200,6 +1548,21 @@ impl Settings {
                             None
                         } else {
                             Some(raw_cmd)
+                        };
+                    }
+                }
+                "projects" => {
+                    s.projects = parse_string_array(val, "projects")?;
+                }
+                "last_project" => {
+                    if val == "null" {
+                        s.last_project = None;
+                    } else {
+                        let raw_path = parse_json_string(val)?.trim().to_string();
+                        s.last_project = if raw_path.is_empty() {
+                            None
+                        } else {
+                            Some(raw_path)
                         };
                     }
                 }
@@ -1215,6 +1578,23 @@ impl Settings {
                         "false" => false,
                         _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
                     };
+                }
+                "diff_ignore_whitespace" => {
+                    s.diff_ignore_whitespace = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Invalid boolean for diff_ignore_whitespace: {val}"
+                            ))
+                        }
+                    };
+                }
+                "diff_context_lines" => {
+                    let n: u32 = val
+                        .parse()
+                        .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
+                    s.diff_context_lines = n.min(100);
                 }
                 _ => {}
             }
@@ -1408,6 +1788,216 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
     Ok(launchers)
 }
 
+fn parse_terminal_commands(val: &str) -> Result<Vec<TerminalCommand>, String> {
+    let trimmed = val.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| "Expected JSON array for terminal_commands".to_string())?;
+
+    let mut commands = Vec::new();
+    for item in split_json_top_level(inner, ',')? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let obj_inner = item
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))
+            .ok_or_else(|| format!("Expected JSON object in terminal_commands: {item}"))?;
+        let mut name: Option<String> = None;
+        let mut command: Option<String> = None;
+        for field in split_json_top_level(obj_inner, ',')? {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = split_json_key_value(field)?;
+            let k = unquote_json(k_raw.trim())?;
+            let v = unquote_json(v_raw.trim())?;
+            match k {
+                "name" => name = Some(v.to_string()),
+                "command" => command = Some(v.to_string()),
+                _ => {}
+            }
+        }
+        let name = name
+            .filter(|n| !n.trim().is_empty())
+            .ok_or_else(|| format!("Missing 'name' in terminal_commands item: {item}"))?;
+        let command = command
+            .filter(|c| !c.trim().is_empty())
+            .ok_or_else(|| format!("Missing 'command' in terminal_commands item: {item}"))?;
+        if commands.len() < 10 {
+            commands.push(TerminalCommand { name, command });
+        }
+    }
+    Ok(commands)
+}
+
+fn parse_string_array(val: &str, key_name: &str) -> Result<Vec<String>, String> {
+    let inner = val
+        .trim()
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| format!("Expected JSON array for {key_name}"))?;
+    let mut items = Vec::new();
+    for item in split_json_top_level(inner, ',')? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let s = parse_json_string(item)?.trim().to_string();
+        if !s.is_empty() && !items.contains(&s) {
+            items.push(s);
+        }
+    }
+    Ok(items)
+}
+
+fn escape_json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn find_top_level_json_value_span(raw: &str, target_key: &str) -> Option<(usize, usize)> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+
+    let skip_string = |idx: &mut usize| -> Option<()> {
+        if *idx >= len || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        while *idx < len {
+            if bytes[*idx] == b'\\' {
+                *idx += 2;
+                continue;
+            }
+            if bytes[*idx] == b'"' {
+                *idx += 1;
+                return Some(());
+            }
+            *idx += 1;
+        }
+        None
+    };
+
+    loop {
+        skip_ws(&mut i);
+        if i >= len || bytes[i] == b'}' {
+            return None;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let key_start = i;
+        skip_string(&mut i)?;
+        let key_end = i;
+        let key_str = parse_json_string(&raw[key_start..key_end]).ok()?;
+
+        skip_ws(&mut i);
+        if i >= len || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let val_start = i;
+
+        let mut depth = 0usize;
+        let mut in_str = false;
+        let mut escaped = false;
+        while i < len {
+            let b = bytes[i];
+            if in_str {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' => {
+                    in_str = true;
+                    i += 1;
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    i += 1;
+                }
+                b',' if depth == 0 => break,
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        let val_end = raw[val_start..i].trim_end().len() + val_start;
+        if key_str == target_key {
+            return Some((val_start, val_end));
+        }
+    }
+}
+
+fn upsert_json_value(raw: &str, key: &str, value_json: &str) -> Option<String> {
+    if let Some((val_start, val_end)) = find_top_level_json_value_span(raw, key) {
+        let mut out = String::with_capacity(raw.len() + value_json.len());
+        out.push_str(&raw[..val_start]);
+        out.push_str(value_json);
+        out.push_str(&raw[val_end..]);
+        return Some(out);
+    }
+
+    let close_brace = raw.rfind('}')?;
+    let before = raw[..close_brace].trim_end();
+    let needs_comma = !before.ends_with('{') && !before.ends_with(',');
+    let mut out = String::with_capacity(raw.len() + key.len() + value_json.len() + 16);
+    out.push_str(before);
+    if needs_comma {
+        out.push(',');
+    }
+    out.push_str(&format!("\n  \"{key}\": {value_json}\n"));
+    out.push_str(&raw[close_brace..]);
+    Some(out)
+}
+
+#[cfg(test)]
 fn upsert_json_bool(raw: &str, key: &str, value: bool) -> Option<String> {
     let val_str = if value { "true" } else { "false" };
     let needle = format!("\"{key}\"");
@@ -1791,6 +2381,191 @@ enum RevertTarget {
     All,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct WorktreeEntry {
+    path: PathBuf,
+    branch: String,
+    branch_ref: Option<String>,
+    head_short: String,
+    is_main: bool,
+    is_current: bool,
+    is_dirty: bool,
+    is_locked: bool,
+    is_prunable: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum WorktreeModalMode {
+    List,
+    ConfirmUnsavedSwitch {
+        target_path: PathBuf,
+    },
+    ConfirmDelete {
+        target: WorktreeEntry,
+        force: bool,
+        delete_branch: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct WorktreeModalState {
+    entries: Vec<WorktreeEntry>,
+    selected: usize,
+    query: String,
+    mode: WorktreeModalMode,
+    error: Option<String>,
+}
+
+impl WorktreeModalState {
+    fn filtered_entries(&self) -> Vec<&WorktreeEntry> {
+        let q = self.query.trim().to_lowercase();
+        if q.is_empty() {
+            return self.entries.iter().collect();
+        }
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.branch.to_lowercase().contains(&q)
+                    || e.path.to_string_lossy().to_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    fn selected_entry(&self) -> Option<&WorktreeEntry> {
+        let filtered = self.filtered_entries();
+        if filtered.is_empty() {
+            None
+        } else {
+            filtered.get(self.selected.min(filtered.len() - 1)).copied()
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ProjectEntry {
+    raw_path: String,
+    path: PathBuf,
+    name: String,
+    modified: Option<std::time::SystemTime>,
+    is_current: bool,
+    is_last: bool,
+    exists: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum ProjectModalMode {
+    List,
+    ConfirmUnsavedSwitch { target_path: PathBuf },
+}
+
+#[derive(Clone, Debug)]
+struct ProjectModalState {
+    entries: Vec<ProjectEntry>,
+    query: String,
+    selected: usize,
+    mode: ProjectModalMode,
+    error: Option<String>,
+    status: Option<String>,
+}
+
+fn parse_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
+    let mut entries: Vec<SshHostEntry> = Vec::new();
+    let mut current_aliases: Vec<String> = Vec::new();
+    let mut current_hostname: Option<String> = None;
+    let mut current_user: Option<String> = None;
+
+    let flush_block = |entries: &mut Vec<SshHostEntry>,
+                       aliases: &mut Vec<String>,
+                       hostname: &mut Option<String>,
+                       user: &mut Option<String>| {
+        if aliases.is_empty() {
+            *hostname = None;
+            *user = None;
+            return;
+        }
+        let detail = match (user.take(), hostname.take()) {
+            (Some(u), Some(h)) => Some(format!("{u}@{h}")),
+            (None, Some(h)) => Some(h),
+            (Some(u), None) => Some(format!("{u}@")),
+            (None, None) => None,
+        };
+        for alias in aliases.drain(..) {
+            if !entries.iter().any(|e| e.alias == alias) {
+                let block_detail = detail
+                    .as_ref()
+                    .filter(|d| d.as_str() != alias.as_str())
+                    .cloned();
+                entries.push(SshHostEntry {
+                    alias,
+                    detail: block_detail,
+                });
+            }
+        }
+    };
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(keyword) = parts.next() else {
+            continue;
+        };
+        let rest: Vec<&str> = parts.collect();
+        if rest.is_empty() {
+            continue;
+        }
+        if keyword.eq_ignore_ascii_case("Host") {
+            flush_block(
+                &mut entries,
+                &mut current_aliases,
+                &mut current_hostname,
+                &mut current_user,
+            );
+            for pat in rest {
+                if !pat.contains('*') && !pat.contains('?') && !pat.starts_with('!') {
+                    current_aliases.push(pat.to_string());
+                }
+            }
+        } else if keyword.eq_ignore_ascii_case("Match") {
+            flush_block(
+                &mut entries,
+                &mut current_aliases,
+                &mut current_hostname,
+                &mut current_user,
+            );
+        } else if keyword.eq_ignore_ascii_case("HostName") {
+            if current_hostname.is_none() {
+                current_hostname = Some(rest[0].to_string());
+            }
+        } else if keyword.eq_ignore_ascii_case("User") && current_user.is_none() {
+            current_user = Some(rest[0].to_string());
+        }
+    }
+    flush_block(
+        &mut entries,
+        &mut current_aliases,
+        &mut current_hostname,
+        &mut current_user,
+    );
+    entries
+}
+
+fn load_ssh_config_hosts() -> Vec<SshHostEntry> {
+    let home = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    let path = PathBuf::from(home).join(".ssh").join("config");
+    match fs::read_to_string(path) {
+        Ok(content) => parse_ssh_config_str(&content),
+        Err(_) => Vec::new(),
+    }
+}
+
 struct App {
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
@@ -1810,6 +2585,9 @@ struct App {
     commit_popup: bool,
     commit_msg: String,
     confirm_revert: Option<RevertTarget>,
+    worktree_modal: Option<WorktreeModalState>,
+    project_modal: Option<ProjectModalState>,
+    pending_worktree_cd: Option<PathBuf>,
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
@@ -1826,22 +2604,50 @@ struct App {
     palette_query: String,
     palette_selected: usize,
     mouse_enabled: bool,
+    window_focused: bool,
     should_quit: bool,
     agent_panel_open: bool,
     agent_selected_launcher: usize,
     agent_active_launcher: Option<usize>,
+    agent_launch_cwd: Option<PathBuf>,
+    local_term_cwd: Option<PathBuf>,
     agent_pending_launch: Option<usize>,
     agent_pending_stop: bool,
     agent_error: Option<String>,
+    agent_done_notify: bool,
+    agent_done_at: Option<Instant>,
+    agent_queue: Vec<String>,
+    agent_queue_selected: usize,
+    agent_queue_list_state: ListState,
+    agent_queue_editing: Option<AgentQueueEditMode>,
+    agent_queue_input: String,
+    agent_queue_cursor: usize,
+    agent_queue_pending_send: Option<String>,
+    terminal_maximized: TerminalMaximized,
+    remote_hosts: Vec<SshHostEntry>,
+    remote_selected_host: usize,
+    remote_custom_host: String,
+    remote_term_state: RemoteTermState,
+    remote_pending_connect: Option<String>,
+    remote_pending_disconnect: bool,
+    remote_error: Option<String>,
+    terminal_pending_command: Option<String>,
     settings: Settings,
     settings_path: PathBuf,
 }
 
 impl App {
     fn new() -> Self {
-        let settings_path = settings_file_path();
+        let raw_settings_path = settings_file_path();
+        let settings_path = if raw_settings_path.is_relative() {
+            std::env::current_dir()
+                .map(|cwd| normalize_path(&cwd.join(&raw_settings_path)))
+                .unwrap_or(raw_settings_path)
+        } else {
+            raw_settings_path
+        };
         ensure_settings_file(&settings_path);
-        let (settings, init_status) = match Settings::load_from_file(&settings_path) {
+        let (settings, mut init_status) = match Settings::load_from_file(&settings_path) {
             Ok((s, Some(warn))) => (s, warn),
             Ok((s, None)) => (s, "Ready".to_string()),
             Err(e) => (
@@ -1849,6 +2655,10 @@ impl App {
                 format!("Settings error (using defaults): {e}"),
             ),
         };
+        if init_status == "Ready" && !is_git_cli_available() {
+            init_status = format!("Warning: {GIT_CLI_MISSING_MSG}");
+        }
+        let remote_hosts = load_ssh_config_hosts();
 
         let mut app = Self {
             files: Vec::new(),
@@ -1864,11 +2674,14 @@ impl App {
             history_has_more: false,
             history_branch_only: false,
             history_branch_commit_count: 0,
-            focus: Focus::Files,
+            focus: Focus::Term,
             status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
             confirm_revert: None,
+            worktree_modal: None,
+            project_modal: None,
+            pending_worktree_cd: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -1885,13 +2698,34 @@ impl App {
             palette_query: String::new(),
             palette_selected: 0,
             mouse_enabled: true,
+            window_focused: true,
             should_quit: false,
             agent_panel_open: settings.agent_panel_open,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
+            agent_launch_cwd: None,
+            local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
             agent_pending_stop: false,
             agent_error: None,
+            agent_done_notify: false,
+            agent_done_at: None,
+            agent_queue: Vec::new(),
+            agent_queue_selected: 0,
+            agent_queue_list_state: ListState::default(),
+            agent_queue_editing: None,
+            agent_queue_input: String::new(),
+            agent_queue_cursor: 0,
+            agent_queue_pending_send: None,
+            terminal_maximized: settings.terminal_maximized,
+            remote_hosts,
+            remote_selected_host: 0,
+            remote_custom_host: String::new(),
+            remote_term_state: RemoteTermState::Selecting,
+            remote_pending_connect: None,
+            remote_pending_disconnect: false,
+            remote_error: None,
+            terminal_pending_command: None,
             settings,
             settings_path,
         };
@@ -1905,7 +2739,16 @@ impl App {
         match Settings::load_from_file(&self.settings_path) {
             Ok((s, theme_warn)) => {
                 self.agent_panel_open = s.agent_panel_open;
-                if !self.agent_panel_open && self.focus == Focus::Agent {
+                if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue)
+                {
+                    self.focus = Focus::Files;
+                }
+                self.terminal_maximized = s.terminal_maximized;
+                if (self.focus == Focus::Term
+                    && self.terminal_maximized == TerminalMaximized::Remote)
+                    || (self.focus == Focus::RemoteTerm
+                        && self.terminal_maximized == TerminalMaximized::Local)
+                {
                     self.focus = Focus::Files;
                 }
                 self.settings = s;
@@ -2010,27 +2853,57 @@ impl App {
 
     fn toggle_mouse(&mut self) {
         self.mouse_enabled = !self.mouse_enabled;
+        let key = self.settings.shortcuts.toggle_mouse.primary_display();
+        let key_hint = if key.is_empty() { "palette" } else { key };
         if self.mouse_enabled {
             let _ = execute!(std::io::stdout(), EnableMouseCapture);
-            self.status_msg = "Mouse capture: ON (F7 to disable for text selection)".into();
+            self.status_msg =
+                format!("Mouse capture: ON ({key_hint} to disable for text selection)");
         } else {
             let _ = execute!(std::io::stdout(), DisableMouseCapture);
-            self.status_msg =
-                "Mouse capture: OFF (native text selection enabled, F7 to re-enable)".into();
+            self.status_msg = format!(
+                "Mouse capture: OFF (native text selection enabled, {key_hint} to re-enable)"
+            );
+        }
+    }
+
+    fn persist_settings_value(&self, key: &str, value_json: &str) {
+        if self.settings_path.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+            if let Some(updated) = upsert_json_value(&raw, key, value_json) {
+                let _ = fs::write(&self.settings_path, updated);
+            }
         }
     }
 
     fn persist_agent_panel_open(&mut self) {
         self.settings.agent_panel_open = self.agent_panel_open;
-        if self.settings_path.as_os_str().is_empty() {
-            return;
-        }
-        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
-            if let Some(updated) = upsert_json_bool(&raw, "agent_panel_open", self.agent_panel_open)
-            {
-                let _ = fs::write(&self.settings_path, updated);
-            }
-        }
+        let val_json = if self.agent_panel_open {
+            "true"
+        } else {
+            "false"
+        };
+        self.persist_settings_value("agent_panel_open", val_json);
+    }
+
+    fn persist_agent_panel_position(&self) {
+        let val_json = match self.settings.agent_panel_position {
+            AgentPanelPosition::Left => "\"left\"",
+            AgentPanelPosition::Right => "\"right\"",
+        };
+        self.persist_settings_value("agent_panel_position", val_json);
+    }
+
+    fn persist_terminal_maximized(&mut self) {
+        self.settings.terminal_maximized = self.terminal_maximized;
+        let val_json = match self.terminal_maximized {
+            TerminalMaximized::None => "\"none\"",
+            TerminalMaximized::Local => "\"local\"",
+            TerminalMaximized::Remote => "\"remote\"",
+        };
+        self.persist_settings_value("terminal_maximized", val_json);
     }
 
     fn toggle_agent_panel(&mut self) {
@@ -2039,8 +2912,8 @@ impl App {
             self.focus = Focus::Agent;
             self.status_msg = "Agent panel opened (F8 to hide)".into();
         } else {
-            if self.focus == Focus::Agent {
-                self.focus = Focus::Files;
+            if matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
+                self.set_focus(Focus::Files);
             }
             self.status_msg = "Agent panel hidden (F8 to show)".into();
         }
@@ -2061,6 +2934,7 @@ impl App {
             self.focus = Focus::Agent;
             self.persist_agent_panel_open();
         }
+        self.persist_agent_panel_position();
         self.status_msg = format!("Agent panel positioned on {side}");
     }
 
@@ -2074,47 +2948,946 @@ impl App {
             self.agent_selected_launcher = index;
             self.agent_pending_launch = Some(index);
             self.agent_error = None;
+            self.clear_agent_done_notify();
         }
     }
 
+    fn agent_folder_diff_label(&self) -> Option<String> {
+        let agent_dir = self.agent_launch_cwd.as_ref()?;
+        let current_dir = self
+            .local_term_cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())?;
+        if paths_refer_to_same_dir(agent_dir, &current_dir) {
+            return None;
+        }
+        let dir_label = |path: &Path| -> String {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| path.to_string_lossy().to_string())
+        };
+        let agent_name = dir_label(agent_dir);
+        let current_name = dir_label(&current_dir);
+        if agent_name == current_name {
+            Some(format!("⚠ folder diff: {}", agent_dir.display()))
+        } else {
+            Some(format!("⚠ folder diff: {agent_name} -> {current_name}"))
+        }
+    }
+
+    /// Detect when an agent turn finishes via BEL `\x07` while the window is unfocused.
+    fn check_agent_turn_finished(&mut self, bel_seen: bool) -> bool {
+        if bel_seen && !self.window_focused {
+            self.agent_done_notify = true;
+            self.agent_done_at = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear any pending agent completion notification and stop blinking.
+    fn clear_agent_done_notify(&mut self) {
+        self.agent_done_notify = false;
+        self.agent_done_at = None;
+    }
+
+    /// Return `true` on the 500ms "on" phase when an agent finished while the terminal window lacked focus.
+    fn should_blink_agent_done(&self, now: Instant) -> bool {
+        self.agent_done_notify
+            && !self.window_focused
+            && self.agent_done_at.is_some_and(|t| {
+                (now.saturating_duration_since(t).as_millis() / 500).is_multiple_of(2)
+            })
+    }
+
+    fn start_agent_queue_add(&mut self) {
+        self.focus = Focus::AgentQueue;
+        self.agent_queue_editing = Some(AgentQueueEditMode::Adding);
+        self.agent_queue_input.clear();
+        self.agent_queue_cursor = 0;
+    }
+
+    fn start_agent_queue_edit(&mut self) {
+        if self.agent_queue.is_empty() {
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        let msg = self.agent_queue[idx].clone();
+        self.focus = Focus::AgentQueue;
+        self.agent_queue_editing = Some(AgentQueueEditMode::Editing(idx));
+        self.agent_queue_cursor = msg.len();
+        self.agent_queue_input = msg;
+    }
+
+    fn commit_agent_queue_input(&mut self) {
+        let trimmed = self.agent_queue_input.trim().to_string();
+        if let Some(mode) = self.agent_queue_editing.take() {
+            if !trimmed.is_empty() {
+                match mode {
+                    AgentQueueEditMode::Adding => {
+                        self.agent_queue.push(trimmed);
+                        self.agent_queue_selected = self.agent_queue.len() - 1;
+                        self.status_msg =
+                            format!("Queued message ({} in queue)", self.agent_queue.len());
+                    }
+                    AgentQueueEditMode::Editing(idx) => {
+                        if idx < self.agent_queue.len() {
+                            self.agent_queue[idx] = trimmed;
+                            self.agent_queue_selected = idx;
+                            self.status_msg = "Updated queued message".into();
+                        }
+                    }
+                }
+            }
+        }
+        self.agent_queue_input.clear();
+        self.agent_queue_cursor = 0;
+    }
+
+    fn cancel_agent_queue_input(&mut self) {
+        self.agent_queue_editing = None;
+        self.agent_queue_input.clear();
+        self.agent_queue_cursor = 0;
+    }
+
+    fn set_focus(&mut self, focus: Focus) {
+        let prev = self.focus;
+        self.focus = focus;
+        self.on_focus_changed(prev);
+    }
+
+    fn on_focus_changed(&mut self, prev_focus: Focus) {
+        if prev_focus == Focus::AgentQueue
+            && self.focus != Focus::AgentQueue
+            && self.agent_queue_editing.is_some()
+            && self.agent_queue_input.trim().is_empty()
+        {
+            self.cancel_agent_queue_input();
+        }
+    }
+
+    fn select_agent_queue(&mut self, idx: usize) {
+        if self.agent_queue.is_empty() {
+            self.agent_queue_selected = 0;
+        } else {
+            self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
+        }
+    }
+
+    fn remove_agent_queue_selected(&mut self) {
+        if self.agent_queue.is_empty() {
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        self.agent_queue.remove(idx);
+        if self.agent_queue.is_empty() {
+            self.agent_queue_selected = 0;
+            self.agent_queue_list_state.select(None);
+        } else {
+            self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
+        }
+        self.status_msg = format!("Removed message ({} left)", self.agent_queue.len());
+    }
+
+    fn clear_agent_queue(&mut self) {
+        if self.agent_queue.is_empty() {
+            return;
+        }
+        self.agent_queue.clear();
+        self.agent_queue_selected = 0;
+        self.agent_queue_list_state.select(None);
+        self.status_msg = "Cleared agent queue".into();
+    }
+
+    fn move_agent_queue_selected(&mut self, up: bool) {
+        if self.agent_queue.len() < 2 {
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        if up && idx > 0 {
+            self.agent_queue.swap(idx, idx - 1);
+            self.agent_queue_selected = idx - 1;
+        } else if !up && idx + 1 < self.agent_queue.len() {
+            self.agent_queue.swap(idx, idx + 1);
+            self.agent_queue_selected = idx + 1;
+        }
+    }
+
+    fn copy_agent_queue_selected(&mut self) {
+        if self.agent_queue.is_empty() {
+            self.status_msg = "Agent queue is empty".into();
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        let msg = &self.agent_queue[idx];
+        match copy_to_clipboard(msg) {
+            Ok(()) => {
+                self.status_msg = format!("Copied queued message ({} chars)", msg.chars().count());
+            }
+            Err(err) => {
+                self.status_msg = format!("Copy failed: {err}");
+            }
+        }
+    }
+
+    fn send_agent_queue_selected(&mut self) {
+        if self.agent_queue.is_empty() {
+            self.status_msg = "Agent queue is empty".into();
+            return;
+        }
+        if self.agent_active_launcher.is_none() {
+            self.status_msg =
+                "No active agent running (start an agent or press 'c' to copy)".into();
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        let msg = self.agent_queue.remove(idx);
+        if self.agent_queue.is_empty() {
+            self.agent_queue_selected = 0;
+            self.agent_queue_list_state.select(None);
+        } else {
+            self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
+        }
+        self.agent_queue_pending_send = Some(msg);
+    }
+
+    fn handle_agent_queue_input_key(&mut self, key: &KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.commit_agent_queue_input(),
+            KeyCode::Esc => self.cancel_agent_queue_input(),
+            KeyCode::Left => {
+                if self.agent_queue_cursor > 0 {
+                    self.agent_queue_cursor =
+                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                }
+            }
+            KeyCode::Right => {
+                if self.agent_queue_cursor < self.agent_queue_input.len() {
+                    self.agent_queue_cursor =
+                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                }
+            }
+            KeyCode::Home => self.agent_queue_cursor = 0,
+            KeyCode::End => self.agent_queue_cursor = self.agent_queue_input.len(),
+            KeyCode::Backspace => {
+                if self.agent_queue_cursor > 0 {
+                    let prev = prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                    self.agent_queue_input.drain(prev..self.agent_queue_cursor);
+                    self.agent_queue_cursor = prev;
+                }
+            }
+            KeyCode::Delete => {
+                if self.agent_queue_cursor < self.agent_queue_input.len() {
+                    let next = next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                    self.agent_queue_input.drain(self.agent_queue_cursor..next);
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                self.agent_queue_input.insert(cursor, c);
+                self.agent_queue_cursor = cursor + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+
+    fn context_palette_entries(&self) -> Vec<PaletteEntry> {
+        let make_entry = |label: &str, shortcut: &str, action: PaletteAction| PaletteEntry {
+            label: label.to_string(),
+            shortcut: shortcut.to_string(),
+            action,
+        };
+
+        // 1. If a modal is open, show ONLY that modal's specific actions
+        if let Some(ref modal) = self.worktree_modal {
+            return match &modal.mode {
+                WorktreeModalMode::List => vec![
+                    make_entry(
+                        "Worktree: Switch in Current Window",
+                        "Enter",
+                        PaletteAction::WorktreeSwitchCurrent,
+                    ),
+                    make_entry(
+                        "Worktree: Open in New Window",
+                        "Ctrl+O",
+                        PaletteAction::WorktreeOpenNewWindow,
+                    ),
+                    make_entry(
+                        "Worktree: Delete Selected",
+                        "Ctrl+D, Del",
+                        PaletteAction::WorktreeDeleteSelected,
+                    ),
+                    make_entry(
+                        "Worktree: Refresh List",
+                        "Ctrl+R",
+                        PaletteAction::WorktreeRefresh,
+                    ),
+                    make_entry("Worktree: Close", "Esc", PaletteAction::WorktreeClose),
+                ],
+                WorktreeModalMode::ConfirmDelete {
+                    target,
+                    force,
+                    delete_branch,
+                } => {
+                    let mut out = vec![
+                        make_entry(
+                            "Worktree: Confirm Delete",
+                            "y, Enter",
+                            PaletteAction::WorktreeConfirmDelete,
+                        ),
+                        make_entry(
+                            &format!(
+                                "Worktree: Toggle Force (--force: {})",
+                                if *force { "ON" } else { "OFF" }
+                            ),
+                            "f",
+                            PaletteAction::WorktreeToggleForce,
+                        ),
+                    ];
+                    if target.branch_ref.is_some() {
+                        out.push(make_entry(
+                            &format!(
+                                "Worktree: Toggle Delete Branch ({})",
+                                if *delete_branch { "ON" } else { "OFF" }
+                            ),
+                            "b",
+                            PaletteAction::WorktreeToggleDeleteBranch,
+                        ));
+                    }
+                    out.push(make_entry(
+                        "Worktree: Cancel Delete",
+                        "n, Esc",
+                        PaletteAction::WorktreeCancelSubmode,
+                    ));
+                    out
+                }
+                WorktreeModalMode::ConfirmUnsavedSwitch { .. } => vec![
+                    make_entry(
+                        "Worktree: Save & Switch",
+                        "s",
+                        PaletteAction::WorktreeSaveAndSwitch,
+                    ),
+                    make_entry(
+                        "Worktree: Discard & Switch",
+                        "d",
+                        PaletteAction::WorktreeDiscardAndSwitch,
+                    ),
+                    make_entry(
+                        "Worktree: Cancel Switch",
+                        "Esc",
+                        PaletteAction::WorktreeCancelSubmode,
+                    ),
+                ],
+            };
+        }
+
+        if let Some(ref modal) = self.project_modal {
+            return match &modal.mode {
+                ProjectModalMode::List => vec![
+                    make_entry(
+                        "Project: Switch to Selected",
+                        "Enter",
+                        PaletteAction::ProjectSwitchCurrent,
+                    ),
+                    make_entry(
+                        "Project: Add Current Path",
+                        "Ctrl+A",
+                        PaletteAction::ProjectAddCurrent,
+                    ),
+                    make_entry(
+                        "Project: Delete Selected",
+                        "Del, Backspace, Ctrl+D",
+                        PaletteAction::ProjectDeleteSelected,
+                    ),
+                    make_entry("Project: Close", "Esc", PaletteAction::ProjectClose),
+                ],
+                ProjectModalMode::ConfirmUnsavedSwitch { .. } => vec![
+                    make_entry(
+                        "Project: Save & Switch",
+                        "s",
+                        PaletteAction::ProjectSaveAndSwitch,
+                    ),
+                    make_entry(
+                        "Project: Discard & Switch",
+                        "d",
+                        PaletteAction::ProjectDiscardAndSwitch,
+                    ),
+                    make_entry(
+                        "Project: Cancel Switch",
+                        "Esc",
+                        PaletteAction::ProjectCancelSubmode,
+                    ),
+                ],
+            };
+        }
+
+        if self.editing_file.is_some() {
+            if self.editor_prompt == EditorPrompt::ConfirmSave {
+                return vec![
+                    make_entry(
+                        "Editor: Save & Close",
+                        "y",
+                        PaletteAction::EditorSaveAndClose,
+                    ),
+                    make_entry(
+                        "Editor: Discard Changes & Close",
+                        "n",
+                        PaletteAction::EditorDiscardAndClose,
+                    ),
+                    make_entry(
+                        "Editor: Continue Editing",
+                        "Esc",
+                        PaletteAction::EditorCancelPrompt,
+                    ),
+                ];
+            }
+            return vec![
+                make_entry(
+                    "Editor: Save & Close",
+                    "Ctrl+S",
+                    PaletteAction::EditorSaveAndClose,
+                ),
+                make_entry("Editor: Find", "Ctrl+F", PaletteAction::EditorFind),
+                make_entry(
+                    "Editor: Find Next",
+                    "F3, Ctrl+N",
+                    PaletteAction::EditorFindNext,
+                ),
+                make_entry(
+                    "Editor: Go to Line",
+                    "Ctrl+G",
+                    PaletteAction::EditorGotoLine,
+                ),
+                make_entry("Editor: Close", "Esc", PaletteAction::EditorClose),
+            ];
+        }
+
+        if self.commit_popup {
+            return vec![
+                make_entry(
+                    "Commit: Confirm Commit",
+                    "Enter",
+                    PaletteAction::CommitConfirm,
+                ),
+                make_entry("Commit: Cancel", "Esc", PaletteAction::CommitCancel),
+            ];
+        }
+
+        if self.confirm_revert.is_some() {
+            return vec![
+                make_entry("Revert: Confirm", "y, Enter", PaletteAction::RevertConfirm),
+                make_entry("Revert: Cancel", "n, Esc", PaletteAction::RevertCancel),
+            ];
+        }
+
+        // 2. No modal open: prioritize active panel's specific actions at the top
+        let priority_actions: &[PaletteAction] = match self.focus {
+            Focus::Files => &[
+                PaletteAction::EditSelected,
+                PaletteAction::OpenFolder,
+                PaletteAction::RevertSelectedFile,
+                PaletteAction::RevertAllChanges,
+            ],
+            Focus::History => &[
+                PaletteAction::CopyCommitHash,
+                PaletteAction::OpenCommitInBrowser,
+                PaletteAction::ToggleHistoryBranchOnly,
+                PaletteAction::GitRefresh,
+            ],
+            Focus::Diff => &[PaletteAction::GitRefresh],
+            Focus::Agent => &[
+                PaletteAction::LaunchSelectedAgent,
+                PaletteAction::StopAgent,
+                PaletteAction::AgentQueueAdd,
+                PaletteAction::AgentQueueSend,
+                PaletteAction::AgentQueueCopy,
+                PaletteAction::ToggleAgentPanel,
+                PaletteAction::ToggleAgentPosition,
+            ],
+            Focus::AgentQueue => &[
+                PaletteAction::AgentQueueAdd,
+                PaletteAction::AgentQueueSend,
+                PaletteAction::AgentQueueCopy,
+                PaletteAction::AgentQueueEdit,
+                PaletteAction::AgentQueueRemove,
+                PaletteAction::AgentQueueMoveUp,
+                PaletteAction::AgentQueueMoveDown,
+                PaletteAction::AgentQueueClear,
+                PaletteAction::ToggleAgentPanel,
+                PaletteAction::ToggleAgentPosition,
+            ],
+            Focus::Term => &[
+                PaletteAction::ToggleTermMaximize,
+                PaletteAction::FocusRemoteTerm,
+            ],
+            Focus::RemoteTerm => &[
+                PaletteAction::ToggleTermMaximize,
+                PaletteAction::DisconnectRemoteTerm,
+                PaletteAction::FocusTerm,
+            ],
+        };
+
+        let to_entry = |item: &PaletteItem| PaletteEntry {
+            label: item.label.to_string(),
+            shortcut: self
+                .settings
+                .shortcuts
+                .palette_shortcut(item.action, item.shortcut),
+            action: item.action,
+        };
+
+        let mut entries =
+            Vec::with_capacity(PALETTE_ITEMS.len() + self.settings.terminal_commands.len().min(10));
+        if matches!(self.focus, Focus::Term | Focus::RemoteTerm) {
+            for (idx, cmd) in self.settings.terminal_commands.iter().take(10).enumerate() {
+                entries.push(make_entry(
+                    &format!("Terminal: {}", cmd.name),
+                    &idx.to_string(),
+                    PaletteAction::RunTerminalCommand(idx),
+                ));
+            }
+        }
+        for &prio in priority_actions {
+            if let Some(item) = PALETTE_ITEMS.iter().find(|i| i.action == prio) {
+                entries.push(to_entry(item));
+            }
+        }
+        for item in PALETTE_ITEMS {
+            if !priority_actions.contains(&item.action) {
+                entries.push(to_entry(item));
+            }
+        }
+        entries
+    }
+
+    fn filtered_context_palette_entries(&self) -> Vec<PaletteEntry> {
+        let entries = self.context_palette_entries();
+        let q = self.palette_query.trim().to_lowercase();
+        if q.is_empty() {
+            return entries;
+        }
+        entries
+            .into_iter()
+            .filter(|entry| entry.label.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn toggle_term_maximize(&mut self) {
+        match self.terminal_maximized {
+            TerminalMaximized::None => {
+                if self.focus == Focus::RemoteTerm {
+                    self.terminal_maximized = TerminalMaximized::Remote;
+                    self.status_msg = "Remote terminal maximized".into();
+                } else {
+                    self.terminal_maximized = TerminalMaximized::Local;
+                    self.focus = Focus::Term;
+                    self.status_msg = "Local terminal maximized".into();
+                }
+            }
+            TerminalMaximized::Local | TerminalMaximized::Remote => {
+                self.terminal_maximized = TerminalMaximized::None;
+                self.status_msg = "Terminal split restored".into();
+            }
+        }
+        self.persist_terminal_maximized();
+    }
+
+    fn focus_local_term(&mut self) {
+        if self.terminal_maximized == TerminalMaximized::Remote {
+            self.terminal_maximized = TerminalMaximized::None;
+            self.persist_terminal_maximized();
+        }
+        self.focus = Focus::Term;
+    }
+
+    fn focus_remote_term(&mut self) {
+        if self.terminal_maximized == TerminalMaximized::Local {
+            self.terminal_maximized = TerminalMaximized::None;
+            self.persist_terminal_maximized();
+        }
+        self.focus = Focus::RemoteTerm;
+    }
+
+    fn focus_agent_panel(&mut self) {
+        if !self.agent_panel_open {
+            self.agent_panel_open = true;
+            self.persist_agent_panel_open();
+        }
+        self.focus = Focus::Agent;
+    }
+
+    fn focus_agent_queue_panel(&mut self) {
+        if !self.agent_panel_open {
+            self.agent_panel_open = true;
+            self.persist_agent_panel_open();
+        }
+        self.focus = Focus::AgentQueue;
+    }
+
+    fn handle_global_focus_shortcut(&mut self, key: &KeyEvent) -> bool {
+        if self.settings.shortcuts.focus_term.matches(key) {
+            self.focus_local_term();
+            return true;
+        }
+        if self.settings.shortcuts.focus_remote_term.matches(key) {
+            self.focus_remote_term();
+            return true;
+        }
+        if self.settings.shortcuts.focus_files.matches(key) {
+            self.focus = Focus::Files;
+            return true;
+        }
+        if self.settings.shortcuts.focus_history.matches(key) {
+            self.focus = Focus::History;
+            self.update_history_status();
+            return true;
+        }
+        if self.settings.shortcuts.focus_diff.matches(key) {
+            self.focus = Focus::Diff;
+            return true;
+        }
+        if self.settings.shortcuts.focus_agent.matches(key) {
+            self.focus_agent_panel();
+            return true;
+        }
+        if self.settings.shortcuts.focus_agent_queue.matches(key) {
+            self.focus_agent_queue_panel();
+            return true;
+        }
+        if self.settings.shortcuts.focus_left.matches(key) {
+            self.focus_left();
+            return true;
+        }
+        if self.settings.shortcuts.focus_down.matches(key) {
+            self.focus_down();
+            return true;
+        }
+        if self.settings.shortcuts.focus_up.matches(key) {
+            self.focus_up();
+            return true;
+        }
+        if self.settings.shortcuts.focus_right.matches(key) {
+            self.focus_right();
+            return true;
+        }
+        false
+    }
+
+    #[cfg(test)]
     fn execute_palette_action(&mut self, action: PaletteAction) {
+        self.execute_palette_action_with_viewport(action, Rect::new(0, 0, 80, 24));
+    }
+
+    fn execute_palette_action_with_viewport(
+        &mut self,
+        action: PaletteAction,
+        editor_viewport: Rect,
+    ) {
         match action {
             PaletteAction::CommitAll => self.commit_popup = true,
             PaletteAction::GitPush => self.run_git_cmd(&["push"]),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::Worktrees => self.open_worktree_modal(),
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
+            PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
+            PaletteAction::Projects => self.open_project_modal(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
             PaletteAction::FocusHistory => {
                 self.focus = Focus::History;
                 self.update_history_status();
             }
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
-            PaletteAction::FocusTerm => self.focus = Focus::Term,
-            PaletteAction::FocusAgent => {
-                if !self.agent_panel_open {
-                    self.agent_panel_open = true;
-                    self.persist_agent_panel_open();
+            PaletteAction::FocusTerm => self.focus_local_term(),
+            PaletteAction::FocusRemoteTerm => self.focus_remote_term(),
+            PaletteAction::ToggleTermMaximize => self.toggle_term_maximize(),
+            PaletteAction::DisconnectRemoteTerm => {
+                self.remote_pending_disconnect = true;
+            }
+            PaletteAction::RunTerminalCommand(idx) => {
+                if let Some(cmd) = self.settings.terminal_commands.get(idx) {
+                    self.terminal_pending_command = Some(cmd.command.clone());
                 }
-                self.focus = Focus::Agent;
+            }
+            PaletteAction::FocusAgent => self.focus_agent_panel(),
+            PaletteAction::FocusAgentQueue => self.focus_agent_queue_panel(),
+            PaletteAction::FocusPrev => self.focus_prev(),
+            PaletteAction::FocusNext => self.focus_next(),
+            PaletteAction::FocusLeft => self.focus_left(),
+            PaletteAction::FocusDown => self.focus_down(),
+            PaletteAction::FocusUp => self.focus_up(),
+            PaletteAction::FocusRight => self.focus_right(),
+            PaletteAction::LaunchSelectedAgent => {
+                let len = self.settings.agent_launchers.len();
+                if len > 0 {
+                    let idx = self.agent_selected_launcher.min(len - 1);
+                    self.request_launch_agent(idx);
+                }
             }
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
             PaletteAction::ToggleAgentPosition => self.toggle_agent_position(),
             PaletteAction::StopAgent => self.agent_pending_stop = true,
+            PaletteAction::AgentQueueAdd => {
+                if !self.agent_panel_open {
+                    self.agent_panel_open = true;
+                    self.persist_agent_panel_open();
+                }
+                self.start_agent_queue_add();
+            }
+            PaletteAction::AgentQueueEdit => self.start_agent_queue_edit(),
+            PaletteAction::AgentQueueSend => self.send_agent_queue_selected(),
+            PaletteAction::AgentQueueCopy => self.copy_agent_queue_selected(),
+            PaletteAction::AgentQueueRemove => self.remove_agent_queue_selected(),
+            PaletteAction::AgentQueueClear => self.clear_agent_queue(),
+            PaletteAction::AgentQueueMoveUp => self.move_agent_queue_selected(true),
+            PaletteAction::AgentQueueMoveDown => self.move_agent_queue_selected(false),
             PaletteAction::ToggleMouse => self.toggle_mouse(),
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::NewInstance => self.launch_new_instance(),
             PaletteAction::Quit => self.should_quit = true,
+            // Modal-specific actions
+            PaletteAction::ProjectSwitchCurrent => {
+                let target = self.project_modal.as_ref().and_then(|m| {
+                    let filtered = filtered_project_entries(m);
+                    filtered
+                        .get(m.selected.min(filtered.len().saturating_sub(1)))
+                        .map(|e| e.path.clone())
+                });
+                if let Some(path) = target {
+                    self.request_switch_project(path);
+                }
+            }
+            PaletteAction::ProjectAddCurrent => self.add_current_project(),
+            PaletteAction::ProjectDeleteSelected => self.delete_selected_project(),
+            PaletteAction::ProjectClose => self.project_modal = None,
+            PaletteAction::ProjectSaveAndSwitch => {
+                let target = self.project_modal.as_ref().and_then(|m| {
+                    if let ProjectModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = target {
+                    self.save_editor_and_switch_project(&path);
+                }
+            }
+            PaletteAction::ProjectDiscardAndSwitch => {
+                let target = self.project_modal.as_ref().and_then(|m| {
+                    if let ProjectModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = target {
+                    self.switch_to_project(&path);
+                }
+            }
+            PaletteAction::ProjectCancelSubmode => {
+                if let Some(ref mut modal) = self.project_modal {
+                    modal.mode = ProjectModalMode::List;
+                    modal.error = None;
+                }
+            }
+            PaletteAction::WorktreeSwitchCurrent => {
+                let target = self
+                    .worktree_modal
+                    .as_ref()
+                    .and_then(|m| m.selected_entry().map(|e| e.path.clone()));
+                if let Some(path) = target {
+                    self.request_switch_worktree(path);
+                }
+            }
+            PaletteAction::WorktreeOpenNewWindow => {
+                let target = self
+                    .worktree_modal
+                    .as_ref()
+                    .and_then(|m| m.selected_entry().map(|e| e.path.clone()));
+                if let Some(path) = target {
+                    self.worktree_modal = None;
+                    self.launch_new_instance_at(&path);
+                }
+            }
+            PaletteAction::WorktreeDeleteSelected => {
+                let target = self
+                    .worktree_modal
+                    .as_ref()
+                    .and_then(|m| m.selected_entry().cloned());
+                if let Some(entry) = target {
+                    self.request_delete_worktree(entry);
+                }
+            }
+            PaletteAction::WorktreeRefresh => self.refresh_worktree_modal(),
+            PaletteAction::WorktreeClose => self.worktree_modal = None,
+            PaletteAction::WorktreeConfirmDelete => {
+                let confirm = self.worktree_modal.as_ref().and_then(|m| {
+                    if let WorktreeModalMode::ConfirmDelete {
+                        target,
+                        force,
+                        delete_branch,
+                    } = &m.mode
+                    {
+                        Some((target.clone(), *force, *delete_branch))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((target, force, delete_branch)) = confirm {
+                    self.execute_delete_worktree(target, force, delete_branch);
+                }
+            }
+            PaletteAction::WorktreeToggleForce => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    if let WorktreeModalMode::ConfirmDelete {
+                        target,
+                        force,
+                        delete_branch,
+                    } = &modal.mode
+                    {
+                        modal.mode = WorktreeModalMode::ConfirmDelete {
+                            target: target.clone(),
+                            force: !*force,
+                            delete_branch: *delete_branch,
+                        };
+                        modal.error = None;
+                    }
+                }
+            }
+            PaletteAction::WorktreeToggleDeleteBranch => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    if let WorktreeModalMode::ConfirmDelete {
+                        target,
+                        force,
+                        delete_branch,
+                    } = &modal.mode
+                    {
+                        if target.branch_ref.is_some() {
+                            modal.mode = WorktreeModalMode::ConfirmDelete {
+                                target: target.clone(),
+                                force: *force,
+                                delete_branch: !*delete_branch,
+                            };
+                            modal.error = None;
+                        }
+                    }
+                }
+            }
+            PaletteAction::WorktreeCancelSubmode => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.mode = WorktreeModalMode::List;
+                    modal.error = None;
+                }
+            }
+            PaletteAction::WorktreeSaveAndSwitch => {
+                let target = self.worktree_modal.as_ref().and_then(|m| {
+                    if let WorktreeModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = target {
+                    self.save_editor_and_switch_worktree(&path);
+                }
+            }
+            PaletteAction::WorktreeDiscardAndSwitch => {
+                let target = self.worktree_modal.as_ref().and_then(|m| {
+                    if let WorktreeModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
+                        Some(target_path.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(path) = target {
+                    self.switch_to_worktree(&path);
+                }
+            }
+            PaletteAction::EditorSaveAndClose => {
+                if let Some(path) = self.editing_file.clone() {
+                    self.save_and_close_editor(&path);
+                }
+            }
+            PaletteAction::EditorDiscardAndClose => {
+                self.editing_file = None;
+                self.editor_prompt = EditorPrompt::None;
+                self.editor_prompt_input.clear();
+                self.status_msg = "Edit canceled".into();
+            }
+            PaletteAction::EditorFind => {
+                if self.editing_file.is_some() {
+                    self.editor_prompt = EditorPrompt::Search;
+                    self.editor_prompt_input = self.editor_search_query.clone();
+                }
+            }
+            PaletteAction::EditorFindNext => {
+                if self.editing_file.is_some() {
+                    self.editor_find_next(true, editor_viewport);
+                }
+            }
+            PaletteAction::EditorGotoLine => {
+                if self.editing_file.is_some() {
+                    self.editor_prompt = EditorPrompt::GotoLine;
+                    self.editor_prompt_input.clear();
+                }
+            }
+            PaletteAction::EditorClose => {
+                if self.editing_file.is_some() {
+                    if self.has_unsaved_editor_changes() {
+                        self.editor_prompt = EditorPrompt::ConfirmSave;
+                        self.editor_prompt_input.clear();
+                    } else {
+                        self.editing_file = None;
+                        self.editor_prompt = EditorPrompt::None;
+                        self.editor_prompt_input.clear();
+                    }
+                }
+            }
+            PaletteAction::EditorCancelPrompt => {
+                self.editor_prompt = EditorPrompt::None;
+                self.editor_prompt_input.clear();
+            }
+            PaletteAction::CommitConfirm => {
+                self.commit_popup = false;
+                if !self.commit_msg.trim().is_empty() {
+                    self.git_commit_all();
+                }
+            }
+            PaletteAction::CommitCancel => {
+                self.commit_popup = false;
+                self.commit_msg.clear();
+            }
+            PaletteAction::RevertConfirm => {
+                if let Some(target) = self.confirm_revert.take() {
+                    self.execute_revert(target);
+                }
+            }
+            PaletteAction::RevertCancel => {
+                self.confirm_revert = None;
+                self.status_msg = "Revert canceled".into();
+            }
         }
     }
 
     fn launch_new_instance(&mut self) {
+        let root = resolve_repo_root();
+        self.launch_new_instance_at(&root);
+    }
+
+    fn launch_new_instance_at(&mut self, root: &Path) {
         let exe = match std::env::current_exe() {
             Ok(path) => path,
             Err(err) => {
@@ -2122,8 +3895,7 @@ impl App {
                 return;
             }
         };
-        let root = resolve_repo_root();
-        let spec = build_new_instance_spec(&exe, &root);
+        let spec = build_new_instance_spec(&exe, root);
         match spawn_open_folder(&spec) {
             Ok(()) => {
                 self.status_msg =
@@ -2131,6 +3903,509 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Failed to launch new instance: {err}");
+            }
+        }
+    }
+
+    fn persist_projects(&self) {
+        if self.settings_path.as_os_str().is_empty() {
+            return;
+        }
+        let val_json = if self.settings.projects.is_empty() {
+            "[]".to_string()
+        } else {
+            let items: Vec<String> = self
+                .settings
+                .projects
+                .iter()
+                .map(|p| format!("    {}", escape_json_string(p)))
+                .collect();
+            format!("[\n{}\n  ]", items.join(",\n"))
+        };
+        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+            if let Some(updated) = upsert_json_value(&raw, "projects", &val_json) {
+                let _ = fs::write(&self.settings_path, updated);
+            }
+        }
+    }
+
+    fn persist_last_project(&self) {
+        if self.settings_path.as_os_str().is_empty() {
+            return;
+        }
+        let val_json = match &self.settings.last_project {
+            Some(p) => escape_json_string(p),
+            None => "null".to_string(),
+        };
+        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+            if let Some(updated) = upsert_json_value(&raw, "last_project", &val_json) {
+                let _ = fs::write(&self.settings_path, updated);
+            }
+        }
+    }
+
+    fn build_project_entries(&self) -> Vec<ProjectEntry> {
+        let current_root = resolve_repo_root();
+        let last_proj = self
+            .settings
+            .last_project
+            .as_deref()
+            .map(expand_project_path)
+            .filter(|lp| !paths_refer_to_same_dir(lp, &current_root));
+
+        let mut entries: Vec<ProjectEntry> = Vec::new();
+        for raw in &self.settings.projects {
+            let path = expand_project_path(raw);
+            if entries
+                .iter()
+                .any(|e| paths_refer_to_same_dir(&e.path, &path))
+            {
+                continue;
+            }
+            let is_current = paths_refer_to_same_dir(&path, &current_root);
+            let is_last = last_proj
+                .as_ref()
+                .is_some_and(|lp| paths_refer_to_same_dir(&path, lp));
+            let exists = path.is_dir();
+            let modified = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let name = project_display_name(&path);
+            entries.push(ProjectEntry {
+                raw_path: raw.clone(),
+                path,
+                name,
+                modified,
+                is_current,
+                is_last,
+                exists,
+            });
+        }
+
+        if let Some(ref lp) = last_proj {
+            if !entries.iter().any(|e| paths_refer_to_same_dir(&e.path, lp)) {
+                let raw_path = self.settings.last_project.clone().unwrap_or_default();
+                let exists = lp.is_dir();
+                let modified = fs::metadata(lp).and_then(|m| m.modified()).ok();
+                let name = project_display_name(lp);
+                entries.push(ProjectEntry {
+                    raw_path,
+                    path: lp.clone(),
+                    name,
+                    modified,
+                    is_current: false,
+                    is_last: true,
+                    exists,
+                });
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_last
+                .cmp(&a.is_last)
+                .then_with(|| b.modified.cmp(&a.modified))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        entries
+    }
+
+    fn open_project_modal(&mut self) {
+        let entries = self.build_project_entries();
+        self.project_modal = Some(ProjectModalState {
+            entries,
+            query: String::new(),
+            selected: 0,
+            mode: ProjectModalMode::List,
+            error: None,
+            status: None,
+        });
+    }
+
+    fn add_current_project(&mut self) {
+        let current_root = self
+            .local_term_cwd
+            .as_deref()
+            .map(resolve_repo_root_from)
+            .unwrap_or_else(resolve_repo_root);
+        let already_exists = self
+            .settings
+            .projects
+            .iter()
+            .any(|p| paths_refer_to_same_dir(&expand_project_path(p), &current_root));
+
+        if already_exists {
+            if let Some(ref mut modal) = self.project_modal {
+                modal.status = Some("Current path is already in projects".into());
+                modal.error = None;
+            } else {
+                self.status_msg = "Current path is already in projects".into();
+            }
+            return;
+        }
+
+        let current_str = current_root.to_string_lossy().to_string();
+        self.settings.projects.push(current_str);
+        self.persist_projects();
+
+        let new_entries = self.build_project_entries();
+        if let Some(ref mut modal) = self.project_modal {
+            modal.entries = new_entries;
+            modal.error = None;
+            modal.status = Some(format!("Added {}", current_root.display()));
+            let filtered = filtered_project_entries(modal);
+            if let Some(pos) = filtered
+                .iter()
+                .position(|e| paths_refer_to_same_dir(&e.path, &current_root))
+            {
+                modal.selected = pos;
+            } else {
+                modal.selected = 0;
+            }
+        } else {
+            self.status_msg = format!("Added project {}", current_root.display());
+        }
+    }
+
+    fn delete_selected_project(&mut self) {
+        let selected_entry = self.project_modal.as_ref().and_then(|m| {
+            let filtered = filtered_project_entries(m);
+            filtered
+                .get(m.selected.min(filtered.len().saturating_sub(1)))
+                .cloned()
+                .cloned()
+        });
+        let Some(entry) = selected_entry else {
+            return;
+        };
+
+        let before_len = self.settings.projects.len();
+        self.settings
+            .projects
+            .retain(|p| !paths_refer_to_same_dir(&expand_project_path(p), &entry.path));
+        let removed_from_projects = self.settings.projects.len() != before_len;
+        if removed_from_projects {
+            self.persist_projects();
+        }
+
+        if entry.is_last && !removed_from_projects {
+            self.settings.last_project = None;
+            self.persist_last_project();
+        }
+
+        let new_entries = self.build_project_entries();
+        if let Some(ref mut modal) = self.project_modal {
+            modal.entries = new_entries;
+            let filtered_len = filtered_project_entries(modal).len();
+            if filtered_len == 0 {
+                modal.selected = 0;
+            } else {
+                modal.selected = modal.selected.min(filtered_len - 1);
+            }
+            modal.error = None;
+            modal.status = Some(format!("Removed {}", entry.path.display()));
+        }
+    }
+
+    fn request_switch_project(&mut self, target_path: PathBuf) {
+        if !target_path.is_dir() {
+            if let Some(ref mut modal) = self.project_modal {
+                modal.error = Some(format!(
+                    "Directory does not exist: {}",
+                    target_path.display()
+                ));
+                modal.status = None;
+            } else {
+                self.status_msg = format!("Directory does not exist: {}", target_path.display());
+            }
+            return;
+        }
+        let current_root = resolve_repo_root();
+        let norm_target = normalize_path(&target_path);
+        if paths_refer_to_same_dir(&current_root, &norm_target) {
+            self.project_modal = None;
+            self.status_msg = "Already in this project".into();
+            return;
+        }
+        if self.has_unsaved_editor_changes() {
+            if let Some(ref mut modal) = self.project_modal {
+                modal.mode = ProjectModalMode::ConfirmUnsavedSwitch { target_path };
+                modal.error = None;
+                modal.status = None;
+            }
+            return;
+        }
+        self.switch_to_project(&target_path);
+    }
+
+    fn save_editor_and_switch_project(&mut self, target_path: &Path) {
+        if let Some(path) = self.editing_file.clone() {
+            if let Err(err) = fs::write(&path, &self.editor_buf) {
+                if let Some(ref mut modal) = self.project_modal {
+                    modal.error = Some(format!("Failed to save {path}: {err}"));
+                } else {
+                    self.status_msg = format!("Failed to save {path}: {err}");
+                }
+                return;
+            }
+            self.editor_orig_buf = self.editor_buf.clone();
+            if Path::new(&path) == self.settings_path {
+                self.reload_settings();
+            }
+        }
+        self.switch_to_project(target_path);
+    }
+
+    fn switch_to_project(&mut self, target_path: &Path) {
+        let old_root = resolve_repo_root();
+        if let Err(err) = std::env::set_current_dir(target_path) {
+            if let Some(ref mut modal) = self.project_modal {
+                modal.error = Some(format!(
+                    "Failed to switch to {}: {err}",
+                    target_path.display()
+                ));
+            } else {
+                self.status_msg = format!("Failed to switch project: {err}");
+            }
+            return;
+        }
+        if !paths_refer_to_same_dir(&old_root, target_path) {
+            self.settings.last_project = Some(old_root.to_string_lossy().to_string());
+            self.persist_last_project();
+        }
+        self.editing_file = None;
+        self.editor_buf.clear();
+        self.editor_orig_buf.clear();
+        self.editor_prompt = EditorPrompt::None;
+        self.editor_prompt_input.clear();
+        self.selected_file = 0;
+        self.selected_history = 0;
+        self.diff_scroll = 0;
+        self.history_limit = 25;
+        self.project_modal = None;
+        self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.refresh_git();
+        self.status_msg = format!("Switched project to {}", target_path.display());
+    }
+
+    fn sync_terminal_cwd(&mut self, new_cwd: PathBuf) -> bool {
+        let term_changed = self
+            .local_term_cwd
+            .as_ref()
+            .is_none_or(|prev| !paths_refer_to_same_dir(prev, &new_cwd));
+        self.local_term_cwd = Some(new_cwd.clone());
+        if !term_changed {
+            return false;
+        }
+
+        let old_root = resolve_repo_root();
+        let new_root = resolve_repo_root_from(&new_cwd);
+        if paths_refer_to_same_dir(&old_root, &new_root) {
+            return false;
+        }
+
+        if std::env::set_current_dir(&new_root).is_err() {
+            return false;
+        }
+
+        let has_unsaved = self.has_unsaved_editor_changes();
+        if let Some(ref mut path) = self.editing_file {
+            if has_unsaved {
+                let p = Path::new(path.as_str());
+                if p.is_relative() {
+                    *path = old_root.join(p).to_string_lossy().to_string();
+                }
+            } else if Path::new(path.as_str()) != self.settings_path {
+                self.editing_file = None;
+                self.editor_buf.clear();
+                self.editor_orig_buf.clear();
+                self.editor_prompt = EditorPrompt::None;
+                self.editor_prompt_input.clear();
+            }
+        }
+
+        self.selected_file = 0;
+        self.selected_history = 0;
+        self.diff_scroll = 0;
+        self.history_limit = 25;
+        self.refresh_git();
+        if self.project_modal.is_some() {
+            let new_entries = self.build_project_entries();
+            if let Some(ref mut modal) = self.project_modal {
+                modal.entries = new_entries;
+            }
+        }
+        true
+    }
+
+    fn open_worktree_modal(&mut self) {
+        match list_git_worktrees() {
+            Ok(entries) => {
+                if entries.len() <= 1 {
+                    self.status_msg = "No additional worktrees found".into();
+                    return;
+                }
+                let selected = entries.iter().position(|e| e.is_current).unwrap_or(0);
+                self.worktree_modal = Some(WorktreeModalState {
+                    entries,
+                    selected,
+                    query: String::new(),
+                    mode: WorktreeModalMode::List,
+                    error: None,
+                });
+            }
+            Err(err) => {
+                self.status_msg = format!("Worktrees error: {err}");
+            }
+        }
+    }
+
+    fn refresh_worktree_modal(&mut self) {
+        if self.worktree_modal.is_none() {
+            return;
+        }
+        match list_git_worktrees() {
+            Ok(entries) => {
+                if entries.len() <= 1 {
+                    self.worktree_modal = None;
+                    self.status_msg = "No additional worktrees found".into();
+                    return;
+                }
+                let Some(ref mut modal) = self.worktree_modal else {
+                    return;
+                };
+                let prev_path = modal.entries.get(modal.selected).map(|e| e.path.clone());
+                modal.entries = entries;
+                if let Some(prev) = prev_path {
+                    modal.selected = modal
+                        .entries
+                        .iter()
+                        .position(|e| e.path == prev)
+                        .unwrap_or_else(|| modal.selected.min(modal.entries.len() - 1));
+                } else {
+                    modal.selected = modal.selected.min(modal.entries.len() - 1);
+                }
+                modal.error = None;
+            }
+            Err(err) => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn has_unsaved_editor_changes(&self) -> bool {
+        self.editing_file.is_some() && self.editor_buf != self.editor_orig_buf
+    }
+
+    fn request_switch_worktree(&mut self, target_path: PathBuf) {
+        let current_root = resolve_repo_root();
+        let norm_target = normalize_path(&target_path);
+        if paths_refer_to_same_dir(&current_root, &norm_target) {
+            self.worktree_modal = None;
+            self.status_msg = "Already on this worktree".into();
+            return;
+        }
+        if self.has_unsaved_editor_changes() {
+            if let Some(ref mut modal) = self.worktree_modal {
+                modal.mode = WorktreeModalMode::ConfirmUnsavedSwitch { target_path };
+                modal.error = None;
+            }
+            return;
+        }
+        self.switch_to_worktree(&target_path);
+    }
+
+    fn save_editor_and_switch_worktree(&mut self, target_path: &Path) {
+        if let Some(path) = self.editing_file.clone() {
+            if let Err(err) = fs::write(&path, &self.editor_buf) {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(format!("Failed to save {path}: {err}"));
+                } else {
+                    self.status_msg = format!("Failed to save {path}: {err}");
+                }
+                return;
+            }
+            self.editor_orig_buf = self.editor_buf.clone();
+            if Path::new(&path) == self.settings_path {
+                self.reload_settings();
+            }
+        }
+        self.switch_to_worktree(target_path);
+    }
+
+    fn switch_to_worktree(&mut self, target_path: &Path) {
+        let old_root = resolve_repo_root();
+        if let Err(err) = std::env::set_current_dir(target_path) {
+            if let Some(ref mut modal) = self.worktree_modal {
+                modal.error = Some(format!(
+                    "Failed to switch to {}: {err}",
+                    target_path.display()
+                ));
+            } else {
+                self.status_msg = format!("Failed to switch worktree: {err}");
+            }
+            return;
+        }
+        if !paths_refer_to_same_dir(&old_root, target_path) {
+            self.settings.last_project = Some(old_root.to_string_lossy().to_string());
+            self.persist_last_project();
+        }
+        self.editing_file = None;
+        self.editor_buf.clear();
+        self.editor_orig_buf.clear();
+        self.editor_prompt = EditorPrompt::None;
+        self.editor_prompt_input.clear();
+        self.selected_file = 0;
+        self.selected_history = 0;
+        self.diff_scroll = 0;
+        self.history_limit = 25;
+        self.worktree_modal = None;
+        self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.refresh_git();
+        self.status_msg = format!("Switched worktree to {}", target_path.display());
+    }
+
+    fn request_delete_worktree(&mut self, entry: WorktreeEntry) {
+        let Some(ref mut modal) = self.worktree_modal else {
+            return;
+        };
+        if entry.is_main {
+            modal.error = Some("Cannot remove the main worktree".into());
+            return;
+        }
+        if entry.is_current {
+            modal.error =
+                Some("Cannot remove the active worktree (switch to another first)".into());
+            return;
+        }
+        modal.error = None;
+        modal.mode = WorktreeModalMode::ConfirmDelete {
+            target: entry,
+            force: false,
+            delete_branch: false,
+        };
+    }
+
+    fn execute_delete_worktree(&mut self, target: WorktreeEntry, force: bool, delete_branch: bool) {
+        let branch_to_delete = if delete_branch {
+            target.branch_ref.as_deref()
+        } else {
+            None
+        };
+        match remove_git_worktree(&target.path, force, branch_to_delete) {
+            Ok(note) => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.mode = WorktreeModalMode::List;
+                    modal.error = None;
+                }
+                self.refresh_worktree_modal();
+                self.refresh_git();
+                self.status_msg = note;
+            }
+            Err(err) => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(err);
+                }
             }
         }
     }
@@ -2205,42 +4480,179 @@ impl App {
         }
     }
 
-    fn focus_prev(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files => {
-                if self.agent_panel_open {
-                    Focus::Agent
-                } else {
-                    Focus::Term
-                }
-            }
-            Focus::History => Focus::Files,
-            Focus::Diff => Focus::History,
-            Focus::Term => Focus::Diff,
-            Focus::Agent => Focus::Term,
-        };
+    fn normalize_focus_side_effects(&mut self) {
+        if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
+            || (self.focus == Focus::RemoteTerm
+                && self.terminal_maximized == TerminalMaximized::Local)
+        {
+            self.terminal_maximized = TerminalMaximized::None;
+            self.persist_terminal_maximized();
+        }
         if self.focus == Focus::History {
             self.update_history_status();
         }
     }
 
+    fn focus_prev(&mut self) {
+        let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
+        self.focus = match self.focus {
+            Focus::Files => {
+                if self.agent_panel_open {
+                    Focus::AgentQueue
+                } else if remote_minimized {
+                    Focus::Term
+                } else {
+                    Focus::RemoteTerm
+                }
+            }
+            Focus::History => Focus::Files,
+            Focus::Diff => Focus::History,
+            Focus::Term => Focus::Diff,
+            Focus::RemoteTerm => Focus::Term,
+            Focus::Agent => {
+                if remote_minimized {
+                    Focus::Term
+                } else {
+                    Focus::RemoteTerm
+                }
+            }
+            Focus::AgentQueue => Focus::Agent,
+        };
+        self.normalize_focus_side_effects();
+    }
+
     fn focus_next(&mut self) {
+        let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
         self.focus = match self.focus {
             Focus::Files => Focus::History,
             Focus::History => Focus::Diff,
             Focus::Diff => Focus::Term,
             Focus::Term => {
+                if !remote_minimized {
+                    Focus::RemoteTerm
+                } else if self.agent_panel_open {
+                    Focus::Agent
+                } else {
+                    Focus::Files
+                }
+            }
+            Focus::RemoteTerm => {
                 if self.agent_panel_open {
                     Focus::Agent
                 } else {
                     Focus::Files
                 }
             }
-            Focus::Agent => Focus::Files,
+            Focus::Agent => Focus::AgentQueue,
+            Focus::AgentQueue => Focus::Files,
         };
-        if self.focus == Focus::History {
-            self.update_history_status();
-        }
+        self.normalize_focus_side_effects();
+    }
+
+    fn focus_left(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files | Focus::History => {
+                if self.agent_panel_open
+                    && self.settings.agent_panel_position == AgentPanelPosition::Left
+                {
+                    Focus::Agent
+                } else {
+                    self.focus
+                }
+            }
+            Focus::Diff => Focus::Files,
+            Focus::Term => {
+                if self.agent_panel_open
+                    && self.settings.agent_panel_position == AgentPanelPosition::Left
+                {
+                    Focus::AgentQueue
+                } else {
+                    Focus::Term
+                }
+            }
+            Focus::RemoteTerm => Focus::Term,
+            Focus::Agent => {
+                if self.settings.agent_panel_position == AgentPanelPosition::Right {
+                    Focus::Diff
+                } else {
+                    Focus::Agent
+                }
+            }
+            Focus::AgentQueue => {
+                if self.settings.agent_panel_position == AgentPanelPosition::Right {
+                    Focus::RemoteTerm
+                } else {
+                    Focus::AgentQueue
+                }
+            }
+        };
+        self.normalize_focus_side_effects();
+    }
+
+    fn focus_right(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files | Focus::History => Focus::Diff,
+            Focus::Diff => {
+                if self.agent_panel_open
+                    && self.settings.agent_panel_position == AgentPanelPosition::Right
+                {
+                    Focus::Agent
+                } else {
+                    Focus::Diff
+                }
+            }
+            Focus::Term => Focus::RemoteTerm,
+            Focus::RemoteTerm => {
+                if self.agent_panel_open
+                    && self.settings.agent_panel_position == AgentPanelPosition::Right
+                {
+                    Focus::AgentQueue
+                } else {
+                    Focus::RemoteTerm
+                }
+            }
+            Focus::Agent => {
+                if self.settings.agent_panel_position == AgentPanelPosition::Left {
+                    Focus::Files
+                } else {
+                    Focus::Agent
+                }
+            }
+            Focus::AgentQueue => {
+                if self.settings.agent_panel_position == AgentPanelPosition::Left {
+                    Focus::Term
+                } else {
+                    Focus::AgentQueue
+                }
+            }
+        };
+        self.normalize_focus_side_effects();
+    }
+
+    fn focus_up(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files => Focus::Files,
+            Focus::History => Focus::Files,
+            Focus::Diff => Focus::Diff,
+            Focus::Term => Focus::History,
+            Focus::RemoteTerm => Focus::Diff,
+            Focus::Agent => Focus::Agent,
+            Focus::AgentQueue => Focus::Agent,
+        };
+        self.normalize_focus_side_effects();
+    }
+
+    fn focus_down(&mut self) {
+        self.focus = match self.focus {
+            Focus::Files => Focus::History,
+            Focus::History => Focus::Term,
+            Focus::Diff => Focus::RemoteTerm,
+            Focus::Term => Focus::Term,
+            Focus::RemoteTerm => Focus::RemoteTerm,
+            Focus::Agent => Focus::AgentQueue,
+            Focus::AgentQueue => Focus::AgentQueue,
+        };
+        self.normalize_focus_side_effects();
     }
 
     fn refresh_git(&mut self) {
@@ -2438,9 +4850,246 @@ impl App {
                 let err = String::from_utf8_lossy(&out.stderr);
                 self.status_msg = format!("Error: {}", err.lines().next().unwrap_or("failed"));
             }
-            Err(e) => self.status_msg = format!("Error: {e}"),
+            Err(e) => self.status_msg = format_git_spawn_error("Error", &e),
         }
     }
+}
+
+const GIT_CLI_MISSING_MSG: &str = "git CLI is not installed (push/pull/worktrees unavailable)";
+
+fn is_git_cli_available() -> bool {
+    Command::new("git")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn format_git_spawn_error(action: &str, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        "git CLI is not installed".to_string()
+    } else {
+        format!("{action}: {err}")
+    }
+}
+
+fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if normalize_path(a) == normalize_path(b) {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_worktree_dirty(path: &Path) -> bool {
+    let Ok(repo) = Repository::open(path) else {
+        return false;
+    };
+    let mut opts = StatusOptions::new();
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
+        return false;
+    };
+    statuses
+        .iter()
+        .any(|entry| entry.status() != Status::CURRENT && !entry.status().is_ignored())
+}
+
+fn parse_worktree_list_porcelain(output: &str, current_root: &Path) -> Vec<WorktreeEntry> {
+    let mut entries = Vec::new();
+    let mut path: Option<PathBuf> = None;
+    let mut head_short = String::new();
+    let mut branch: Option<String> = None;
+    let mut branch_ref: Option<String> = None;
+    let mut is_bare = false;
+    let mut is_detached = false;
+    let mut is_locked = false;
+    let mut is_prunable = false;
+
+    let flush_entry = |entries: &mut Vec<WorktreeEntry>,
+                       path: &mut Option<PathBuf>,
+                       head_short: &mut String,
+                       branch: &mut Option<String>,
+                       branch_ref: &mut Option<String>,
+                       is_bare: &mut bool,
+                       is_detached: &mut bool,
+                       is_locked: &mut bool,
+                       is_prunable: &mut bool| {
+        if let Some(p) = path.take() {
+            let is_main = entries.is_empty();
+            let is_current = !*is_bare && paths_refer_to_same_dir(&p, current_root);
+            let branch_label = if *is_bare {
+                "(bare)".to_string()
+            } else if let Some(b) = branch.take() {
+                b
+            } else if *is_detached {
+                if head_short.is_empty() {
+                    "(detached)".to_string()
+                } else {
+                    format!("detached ({head_short})")
+                }
+            } else {
+                "(unknown)".to_string()
+            };
+            entries.push(WorktreeEntry {
+                path: p,
+                branch: branch_label,
+                branch_ref: branch_ref.take(),
+                head_short: std::mem::take(head_short),
+                is_main,
+                is_current,
+                is_dirty: false,
+                is_locked: *is_locked,
+                is_prunable: *is_prunable,
+            });
+        }
+        head_short.clear();
+        *branch = None;
+        *branch_ref = None;
+        *is_bare = false;
+        *is_detached = false;
+        *is_locked = false;
+        *is_prunable = false;
+    };
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            flush_entry(
+                &mut entries,
+                &mut path,
+                &mut head_short,
+                &mut branch,
+                &mut branch_ref,
+                &mut is_bare,
+                &mut is_detached,
+                &mut is_locked,
+                &mut is_prunable,
+            );
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("worktree ") {
+            flush_entry(
+                &mut entries,
+                &mut path,
+                &mut head_short,
+                &mut branch,
+                &mut branch_ref,
+                &mut is_bare,
+                &mut is_detached,
+                &mut is_locked,
+                &mut is_prunable,
+            );
+            path = Some(normalize_path(Path::new(rest)));
+        } else if let Some(rest) = line.strip_prefix("HEAD ") {
+            head_short = rest.chars().take(7).collect();
+        } else if let Some(rest) = line.strip_prefix("branch ") {
+            let short = rest.strip_prefix("refs/heads/").unwrap_or(rest).to_string();
+            branch = Some(short.clone());
+            branch_ref = Some(short);
+        } else if line == "bare" {
+            is_bare = true;
+        } else if line == "detached" {
+            is_detached = true;
+        } else if line == "locked" || line.starts_with("locked ") {
+            is_locked = true;
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            is_prunable = true;
+        }
+    }
+
+    flush_entry(
+        &mut entries,
+        &mut path,
+        &mut head_short,
+        &mut branch,
+        &mut branch_ref,
+        &mut is_bare,
+        &mut is_detached,
+        &mut is_locked,
+        &mut is_prunable,
+    );
+
+    entries
+}
+
+fn list_git_worktrees() -> Result<Vec<WorktreeEntry>, String> {
+    let output = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .map_err(|e| format_git_spawn_error("Failed to run git worktree list", &e))?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        return Err(err
+            .lines()
+            .next()
+            .unwrap_or("git worktree list failed")
+            .to_string());
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let current_root = resolve_repo_root();
+    let mut entries = parse_worktree_list_porcelain(&stdout, &current_root);
+    for entry in &mut entries {
+        if entry.path.exists() && entry.branch != "(bare)" {
+            entry.is_dirty = is_worktree_dirty(&entry.path);
+        }
+    }
+    Ok(entries)
+}
+
+fn remove_git_worktree(
+    path: &Path,
+    force: bool,
+    delete_branch: Option<&str>,
+) -> Result<String, String> {
+    let path_str = path.to_string_lossy().to_string();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&path_str);
+
+    let out = Command::new("git")
+        .args(&args)
+        .output()
+        .map_err(|e| format_git_spawn_error("Failed to run git worktree remove", &e))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(err
+            .lines()
+            .next()
+            .unwrap_or("git worktree remove failed")
+            .to_string());
+    }
+
+    if let Some(branch) = delete_branch {
+        let branch_flag = if force { "-D" } else { "-d" };
+        let branch_out = Command::new("git")
+            .args(["branch", branch_flag, branch])
+            .output()
+            .map_err(|e| {
+                format!(
+                    "Worktree removed, but failed to delete branch {branch}: {}",
+                    format_git_spawn_error("git branch", &e)
+                )
+            })?;
+        if !branch_out.status.success() {
+            let err = String::from_utf8_lossy(&branch_out.stderr);
+            return Err(format!(
+                "Worktree removed, but branch '{branch}' not deleted: {}",
+                err.lines().next().unwrap_or("failed")
+            ));
+        }
+        return Ok(format!(
+            "Removed worktree {} and branch '{branch}'",
+            path.display()
+        ));
+    }
+
+    Ok(format!("Removed worktree {}", path.display()))
 }
 
 fn get_modified_files() -> Vec<FileEntry> {
@@ -2721,6 +5370,7 @@ fn format_diff_line(
     old_lineno: Option<u32>,
     new_lineno: Option<u32>,
     text: &str,
+    tab_size: usize,
     theme: &Theme,
 ) -> Option<Line<'static>> {
     match origin {
@@ -2745,7 +5395,8 @@ fn format_diff_line(
         '-' => theme.diff_del_color,
         _ => Color::Reset,
     };
-    let content_span = Span::styled(format!("{origin}{text}"), Style::default().fg(color));
+    let expanded = text.replace('\t', &" ".repeat(tab_size));
+    let content_span = Span::styled(format!("{origin}{expanded}"), Style::default().fg(color));
     if old_lineno.is_none() && new_lineno.is_none() {
         return Some(Line::from(content_span));
     }
@@ -2763,7 +5414,10 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
         return vec![Line::from("Not a Git repository")];
     };
     let mut opts = DiffOptions::new();
-    opts.include_untracked(true).show_untracked_content(true);
+    opts.include_untracked(true)
+        .show_untracked_content(true)
+        .context_lines(settings.diff_context_lines)
+        .ignore_whitespace(settings.diff_ignore_whitespace);
     if let Some(path) = selected_path {
         opts.pathspec(path);
     }
@@ -2780,6 +5434,7 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
             line.old_lineno(),
             line.new_lineno(),
             &text,
+            settings.tab_size,
             &settings.theme,
         ) {
             lines.push(formatted);
@@ -3259,7 +5914,7 @@ fn popup_block<'a>(
     accent: Color,
     muted: Color,
 ) -> Block<'a> {
-    let mut spans = vec![
+    let spans = vec![
         Span::styled(
             "▶ ",
             Style::default().fg(accent).add_modifier(Modifier::BOLD),
@@ -3271,15 +5926,19 @@ fn popup_block<'a>(
                 .add_modifier(Modifier::REVERSED | Modifier::BOLD),
         ),
     ];
-    if let Some(h) = hint {
-        spans.push(Span::styled(format!("  {h}"), Style::default().fg(muted)));
-    }
-    Block::default()
+    let mut block = Block::default()
         .title(Line::from(spans))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent))
-        .padding(Padding::new(2, 2, 1, 0))
+        .padding(Padding::new(2, 2, 1, 0));
+    if let Some(h) = hint {
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {h} "),
+            Style::default().fg(muted),
+        )));
+    }
+    block
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -3522,27 +6181,406 @@ fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
     Some((watcher, dirty))
 }
 
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+const SYNC_MAX_BYTES: usize = 256 * 1024;
+const SYNC_MAX_DURATION: Duration = Duration::from_millis(50);
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn trailing_prefix_len(data: &[u8], needle: &[u8]) -> usize {
+    let max_len = data.len().min(needle.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if data[data.len() - len..] == needle[..len] {
+            return len;
+        }
+    }
+    0
+}
+
+fn trailing_incomplete_escape_len(data: &[u8]) -> usize {
+    let start = data.len().saturating_sub(64);
+    let tail = &data[start..];
+    let Some(rel_esc) = tail.iter().rposition(|&b| b == 0x1b) else {
+        return 0;
+    };
+    let esc_pos = start + rel_esc;
+    if esc_pos + 1 == data.len() {
+        return 1;
+    }
+    if data[esc_pos + 1] == b'['
+        && data[esc_pos + 2..]
+            .iter()
+            .all(|&b| matches!(b, 0x20..=0x3f))
+    {
+        return data.len() - esc_pos;
+    }
+    0
+}
+
+fn sgr_needs_normalization(params: &[u8]) -> bool {
+    if params.contains(&b':') {
+        return true;
+    }
+    params
+        .split(|&b| b == b';')
+        .any(|p| p == b"58" || p == b"59")
+}
+
+fn csi_cursor_alias(final_byte: u8) -> Option<u8> {
+    match final_byte {
+        b'`' => Some(b'G'), // HPA -> CHA
+        b'a' => Some(b'C'), // HPR -> CUF
+        b'e' => Some(b'B'), // VPR -> CUD
+        b'f' => Some(b'H'), // HVP -> CUP
+        b'j' => Some(b'D'), // HPB -> CUB
+        b'k' => Some(b'A'), // VPB -> CUU
+        _ => None,
+    }
+}
+
+fn needs_vt100_normalization(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < data.len() {
+        if data[i] == 0x1b && data[i + 1] == b'[' {
+            if i + 2 < data.len() && (data[i + 2] == b's' || data[i + 2] == b'u') {
+                return true;
+            }
+            let mut j = i + 2;
+            while j < data.len() && matches!(data[j], b'0'..=b'9' | b';' | b':') {
+                j += 1;
+            }
+            if j < data.len() {
+                if data[j] == b'm' && sgr_needs_normalization(&data[i + 2..j]) {
+                    return true;
+                }
+                if csi_cursor_alias(data[j]).is_some() && !data[i + 2..j].contains(&b':') {
+                    return true;
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_rgb_sgr(out: &mut Vec<String>, code: &str, r: &str, g: &str, b: &str) {
+    out.push(code.to_string());
+    out.push("2".to_string());
+    out.push(if r.is_empty() { "0" } else { r }.to_string());
+    out.push(if g.is_empty() { "0" } else { g }.to_string());
+    out.push(if b.is_empty() { "0" } else { b }.to_string());
+}
+
+fn normalize_sgr_params(params: &[u8], out: &mut Vec<u8>) {
+    let s = std::str::from_utf8(params).unwrap_or("");
+    let parts: Vec<&str> = s.split(';').collect();
+    let mut normalized: Vec<String> = Vec::with_capacity(parts.len());
+    let mut idx = 0;
+    while idx < parts.len() {
+        let p = parts[idx];
+        if p.contains(':') {
+            let sub: Vec<&str> = p.split(':').collect();
+            match sub.as_slice() {
+                ["38", "2", _, r, g, b] | ["38", "2", r, g, b] => {
+                    push_rgb_sgr(&mut normalized, "38", r, g, b);
+                }
+                ["48", "2", _, r, g, b] | ["48", "2", r, g, b] => {
+                    push_rgb_sgr(&mut normalized, "48", r, g, b);
+                }
+                ["38", "5", n] => {
+                    normalized.push("38".to_string());
+                    normalized.push("5".to_string());
+                    normalized.push(if n.is_empty() { "0" } else { n }.to_string());
+                }
+                ["48", "5", n] => {
+                    normalized.push("48".to_string());
+                    normalized.push("5".to_string());
+                    normalized.push(if n.is_empty() { "0" } else { n }.to_string());
+                }
+                ["4", "0"] => normalized.push("24".to_string()),
+                ["4", "1" | "2" | "3" | "4" | "5"] => normalized.push("4".to_string()),
+                ["58", ..] => {}
+                _ => normalized.push(p.to_string()),
+            }
+            idx += 1;
+        } else if p == "58" {
+            if idx + 4 < parts.len() && parts[idx + 1] == "2" {
+                idx += 5;
+            } else if idx + 2 < parts.len() && parts[idx + 1] == "5" {
+                idx += 3;
+            } else {
+                idx += 1;
+            }
+        } else if p == "59" {
+            idx += 1;
+        } else {
+            normalized.push(p.to_string());
+            idx += 1;
+        }
+    }
+    if !normalized.is_empty() {
+        out.extend_from_slice(b"\x1b[");
+        out.extend_from_slice(normalized.join(";").as_bytes());
+        out.push(b'm');
+    }
+}
+
+fn normalize_vt100_sequences(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !needs_vt100_normalization(data) {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if i + 1 < data.len() && data[i] == 0x1b && data[i + 1] == b'[' {
+            if i + 2 < data.len() && data[i + 2] == b's' {
+                out.extend_from_slice(b"\x1b7");
+                i += 3;
+                continue;
+            }
+            if i + 2 < data.len() && data[i + 2] == b'u' {
+                out.extend_from_slice(b"\x1b8");
+                i += 3;
+                continue;
+            }
+            let mut j = i + 2;
+            while j < data.len() && matches!(data[j], b'0'..=b'9' | b';' | b':') {
+                j += 1;
+            }
+            if j < data.len() && data[j] == b'm' && sgr_needs_normalization(&data[i + 2..j]) {
+                normalize_sgr_params(&data[i + 2..j], &mut out);
+                i = j + 1;
+                continue;
+            }
+            if j < data.len() && !data[i + 2..j].contains(&b':') {
+                if let Some(mapped) = csi_cursor_alias(data[j]) {
+                    out.extend_from_slice(&data[i..j]);
+                    out.push(mapped);
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Buffers PTY output between synchronized-update markers (`CSI ? 2026 h` / `l`)
+/// so `vt100` processes complete TUI redraws atomically without mid-frame tearing.
+struct SyncOutputBuffer {
+    buf: Vec<u8>,
+    in_sync: bool,
+    sync_started: Instant,
+}
+
+impl SyncOutputBuffer {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            in_sync: false,
+            sync_started: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, data: &[u8], mut emit: impl FnMut(&[u8])) {
+        self.buf.extend_from_slice(data);
+        loop {
+            if !self.in_sync {
+                if let Some(pos) = find_subslice(&self.buf, SYNC_BEGIN) {
+                    if pos > 0 {
+                        emit(&self.buf[..pos]);
+                    }
+                    self.buf.drain(..pos + SYNC_BEGIN.len());
+                    self.in_sync = true;
+                    self.sync_started = Instant::now();
+                } else {
+                    let keep = trailing_prefix_len(&self.buf, SYNC_BEGIN)
+                        .max(trailing_incomplete_escape_len(&self.buf));
+                    let emit_len = self.buf.len() - keep;
+                    if emit_len > 0 {
+                        emit(&self.buf[..emit_len]);
+                        self.buf.drain(..emit_len);
+                    }
+                    break;
+                }
+            } else if let Some(pos) = find_subslice(&self.buf, SYNC_END) {
+                if pos > 0 {
+                    emit(&self.buf[..pos]);
+                }
+                self.buf.drain(..pos + SYNC_END.len());
+                self.in_sync = false;
+            } else {
+                if self.buf.len() >= SYNC_MAX_BYTES
+                    || self.sync_started.elapsed() >= SYNC_MAX_DURATION
+                {
+                    if !self.buf.is_empty() {
+                        emit(&self.buf);
+                        self.buf.clear();
+                    }
+                    self.in_sync = false;
+                }
+                break;
+            }
+        }
+    }
+}
+
 struct PtySession {
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     parser: Arc<Mutex<Parser>>,
     reader_done: Arc<AtomicBool>,
+    output_seq: Arc<AtomicU64>,
+    bel_seen: Arc<AtomicBool>,
     size: (u16, u16),
+}
+
+fn process_cwd(pid: u32) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            if let Some(path_str) = line.strip_prefix('n') {
+                let path = PathBuf::from(path_str);
+                if path.is_dir() {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_link(format!("/proc/{pid}/cwd"))
+            .ok()
+            .filter(|p| p.is_dir())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+fn outer_supports_truecolor() -> bool {
+    static SUPPORTS_TRUECOLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS_TRUECOLOR.get_or_init(|| {
+        if let Ok(ct) = std::env::var("COLORTERM") {
+            let ct = ct.trim().to_ascii_lowercase();
+            if ct == "truecolor" || ct == "24bit" {
+                return true;
+            }
+        }
+        if let Ok(term) = std::env::var("TERM") {
+            if term.contains("direct") || term.contains("truecolor") {
+                return true;
+            }
+        }
+        if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+            if tp == "Apple_Terminal" {
+                return false;
+            }
+            if matches!(
+                tp.as_str(),
+                "iTerm.app"
+                    | "WezTerm"
+                    | "ghostty"
+                    | "Alacritty"
+                    | "vscode"
+                    | "Hyper"
+                    | "Tabby"
+                    | "WarpTerminal"
+            ) {
+                return true;
+            }
+        }
+        std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || std::env::var_os("WT_SESSION").is_some()
+            || std::env::var_os("KONSOLE_VERSION").is_some()
+    })
+}
+
+fn rgb_to_xterm256(r: u8, g: u8, b: u8) -> u8 {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let nearest_cube_axis = |v: u8| -> u8 {
+        let mut best_i = 0u8;
+        let mut best_d = u16::MAX;
+        for (i, &c) in CUBE.iter().enumerate() {
+            let d = v.abs_diff(c) as u16;
+            if d < best_d {
+                best_d = d;
+                best_i = i as u8;
+            }
+        }
+        best_i
+    };
+    let ri = nearest_cube_axis(r);
+    let gi = nearest_cube_axis(g);
+    let bi = nearest_cube_axis(b);
+    let cube_idx = 16 + 36 * ri + 6 * gi + bi;
+    let sq = |a: u8, b: u8| -> u32 {
+        let d = a.abs_diff(b) as u32;
+        d * d
+    };
+    let cube_dist = sq(r, CUBE[ri as usize]) + sq(g, CUBE[gi as usize]) + sq(b, CUBE[bi as usize]);
+
+    let avg = ((r as u16 + g as u16 + b as u16) / 3) as u8;
+    let gray_step = avg.saturating_sub(8).saturating_add(5) / 10;
+    let gray_step = gray_step.min(23);
+    let gv = 8 + 10 * gray_step;
+    let gray_idx = 232 + gray_step;
+    let gray_dist = sq(r, gv) + sq(g, gv) + sq(b, gv);
+
+    if gray_dist < cube_dist {
+        gray_idx
+    } else {
+        cube_idx
+    }
+}
+
+fn quantize_color_to_256(c: Color) -> Color {
+    match c {
+        Color::Rgb(r, g, b) => Color::Indexed(rgb_to_xterm256(r, g, b)),
+        other => other,
+    }
+}
+
+fn quantize_buffer_rgb_to_256(buf: &mut ratatui::buffer::Buffer) {
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.fg = quantize_color_to_256(cell.fg);
+            cell.bg = quantize_color_to_256(cell.bg);
+        }
+    }
 }
 
 impl PtySession {
     fn spawn(command: Option<&str>, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
-        let pty_system = native_pty_system();
-        let rows = size.0.max(1);
-        let cols = size.1.max(1);
-        let portable_pty::PtyPair { master, slave } = pty_system.openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
+        Self::spawn_in_dir(command, size, None)
+    }
 
+    fn spawn_in_dir(
+        command: Option<&str>,
+        size: (u16, u16),
+        cwd: Option<&Path>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let shell_cmd = default_shell();
         let mut cmd = if let Some(command_str) = command {
             #[cfg(windows)]
@@ -3560,7 +6598,67 @@ impl PtySession {
         } else {
             CommandBuilder::new(&shell_cmd)
         };
+        let target_cwd = match cwd {
+            Some(dir) if dir.is_dir() => dir.to_path_buf(),
+            _ => std::env::current_dir()?,
+        };
+        cmd.cwd(target_cwd);
+        Self::spawn_builder(cmd, size)
+    }
+
+    fn current_cwd(&self) -> Option<PathBuf> {
+        self.child.process_id().and_then(process_cwd)
+    }
+
+    fn spawn_ssh(host: &str, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut cmd = CommandBuilder::new("ssh");
+        cmd.arg(host);
         cmd.cwd(std::env::current_dir()?);
+        Self::spawn_builder(cmd, size)
+    }
+
+    fn spawn_builder(
+        mut cmd: CommandBuilder,
+        size: (u16, u16),
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Emulate a standard xterm-256color environment so child TUI agents do not
+        // enable outer-terminal protocols (Kitty keyboard, proprietary queries, etc.)
+        // that vt100::Parser does not support.
+        cmd.env("TERM", "xterm-256color");
+        if outer_supports_truecolor() {
+            cmd.env("COLORTERM", "truecolor");
+        } else {
+            cmd.env_remove("COLORTERM");
+        }
+        for var in [
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "KITTY_WINDOW_ID",
+            "KITTY_PID",
+            "KITTY_PUBLIC_KEY",
+            "WEZTERM_PANE",
+            "WEZTERM_EXECUTABLE",
+            "GHOSTTY_RESOURCES_DIR",
+            "GHOSTTY_BIN_DIR",
+            "ITERM_SESSION_ID",
+            "ITERM_PROFILE",
+            "KONSOLE_VERSION",
+            "ALACRITTY_SOCKET",
+            "ALACRITTY_LOG",
+            "WT_SESSION",
+        ] {
+            cmd.env_remove(var);
+        }
+
+        let pty_system = native_pty_system();
+        let rows = size.0.max(1);
+        let cols = size.1.max(1);
+        let portable_pty::PtyPair { master, slave } = pty_system.openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
 
         let child = slave.spawn_command(cmd)?;
         drop(slave);
@@ -3572,16 +6670,24 @@ impl PtySession {
         let parser_clone = Arc::clone(&parser);
         let reader_done = Arc::new(AtomicBool::new(false));
         let reader_done_clone = Arc::clone(&reader_done);
+        let output_seq = Arc::new(AtomicU64::new(0));
+        let output_seq_clone = Arc::clone(&output_seq);
+        let bel_seen = Arc::new(AtomicBool::new(false));
+        let bel_seen_clone = Arc::clone(&bel_seen);
 
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut dsr_state: u8 = 0;
+            let mut sync_buf = SyncOutputBuffer::new();
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 let mut dsr_requests = 0usize;
                 for &b in &buf[..n] {
+                    if b == 0x07 {
+                        bel_seen_clone.store(true, Ordering::Release);
+                    }
                     dsr_state = match (dsr_state, b) {
                         (_, 0x1b) => 1,
                         (1, b'[') => 2,
@@ -3593,7 +6699,17 @@ impl PtySession {
                         _ => 0,
                     };
                 }
-                parser_clone.lock().unwrap().process(&buf[..n]);
+                let mut emitted = false;
+                sync_buf.push(&buf[..n], |chunk| {
+                    if !chunk.is_empty() {
+                        let normalized = normalize_vt100_sequences(chunk);
+                        parser_clone.lock().unwrap().process(&normalized);
+                        emitted = true;
+                    }
+                });
+                if emitted {
+                    output_seq_clone.fetch_add(1, Ordering::Release);
+                }
                 if dsr_requests > 0 {
                     let (row, col) = parser_clone.lock().unwrap().screen().cursor_position();
                     if let Ok(mut w) = writer_clone.lock() {
@@ -3613,8 +6729,18 @@ impl PtySession {
             child,
             parser,
             reader_done,
+            output_seq,
+            bel_seen,
             size: (rows, cols),
         })
+    }
+
+    fn output_seq(&self) -> u64 {
+        self.output_seq.load(Ordering::Acquire)
+    }
+
+    fn take_bel_seen(&self) -> bool {
+        self.bel_seen.swap(false, Ordering::AcqRel)
     }
 
     fn try_wait_exit(&mut self) -> Option<portable_pty::ExitStatus> {
@@ -3644,6 +6770,20 @@ impl PtySession {
         lines[keep..].join("\n")
     }
 
+    fn send_cd(&self, path: &Path) {
+        #[cfg(windows)]
+        let cmd = format!(
+            "cd /d \"{}\"\r",
+            path.to_string_lossy().replace('"', "\"\"")
+        );
+        #[cfg(not(windows))]
+        let cmd = format!(" cd {}\r", shell_quote_path(path));
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = w.write_all(cmd.as_bytes());
+            let _ = w.flush();
+        }
+    }
+
     fn resize_if_needed(&mut self, rows: u16, cols: u16) {
         let rows = rows.max(1);
         let cols = cols.max(1);
@@ -3670,49 +6810,140 @@ impl PtySession {
     fn write_key(&mut self, key: &crossterm::event::KeyEvent) {
         if let Ok(mut w) = self.writer.lock() {
             write_key_to_writer(&mut **w, key);
+            let _ = w.flush();
+        }
+    }
+
+    fn write_paste(&mut self, text: &str) {
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = write!(w, "\x1b[200~{text}\x1b[201~");
+            let _ = w.flush();
+        }
+    }
+
+    fn write_command(&mut self, command: &str) {
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = write!(w, "{command}\r");
+            let _ = w.flush();
         }
     }
 }
 
-fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        let _ = write!(writer, "\x03");
-        return;
+fn xterm_modifier(mods: KeyModifiers) -> u8 {
+    let mut m = 1u8;
+    if mods.contains(KeyModifiers::SHIFT) {
+        m += 1;
     }
+    if mods.contains(KeyModifiers::ALT) {
+        m += 2;
+    }
+    if mods.contains(KeyModifiers::CONTROL) {
+        m += 4;
+    }
+    m
+}
+
+fn write_csi_letter(writer: &mut dyn Write, m: u8, final_byte: char) {
+    if m > 1 {
+        let _ = write!(writer, "\x1b[1;{m}{final_byte}");
+    } else {
+        let _ = write!(writer, "\x1b[{final_byte}");
+    }
+}
+
+fn write_csi_tilde(writer: &mut dyn Write, code: u8, m: u8) {
+    if m > 1 {
+        let _ = write!(writer, "\x1b[{code};{m}~");
+    } else {
+        let _ = write!(writer, "\x1b[{code}~");
+    }
+}
+
+fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
+    let m = xterm_modifier(key.modifiers);
     match key.code {
         KeyCode::Char(c) => {
-            let _ = write!(writer, "{c}");
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                let ctrl = match c {
+                    ' ' | '@' => Some(0x00u8),
+                    'a'..='z' => Some(c as u8 - b'a' + 1),
+                    'A'..='Z' => Some(c as u8 - b'A' + 1),
+                    '[' => Some(0x1bu8),
+                    '\\' => Some(0x1cu8),
+                    ']' => Some(0x1du8),
+                    '^' | '6' => Some(0x1eu8),
+                    '_' | '/' => Some(0x1fu8),
+                    _ => None,
+                };
+                if let Some(byte) = ctrl {
+                    if key.modifiers.contains(KeyModifiers::ALT) {
+                        let _ = writer.write_all(&[0x1b, byte]);
+                    } else {
+                        let _ = writer.write_all(&[byte]);
+                    }
+                    return;
+                }
+            }
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                let _ = write!(writer, "\x1b{c}");
+            } else {
+                let _ = write!(writer, "{c}");
+            }
         }
         KeyCode::Enter => {
-            let _ = write!(writer, "\r");
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                let _ = write!(writer, "\x1b\r");
+            } else {
+                let _ = write!(writer, "\r");
+            }
+        }
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            let _ = write!(writer, "\x1b[Z");
         }
         KeyCode::Tab => {
-            let _ = write!(writer, "\t");
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                let _ = write!(writer, "\x1b\t");
+            } else {
+                let _ = write!(writer, "\t");
+            }
+        }
+        KeyCode::BackTab => {
+            let _ = write!(writer, "\x1b[Z");
         }
         KeyCode::Backspace => {
-            let _ = write!(writer, "\x7f");
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                let _ = write!(writer, "\x1b\x7f");
+            } else if key.modifiers.contains(KeyModifiers::CONTROL) {
+                let _ = write!(writer, "\x08");
+            } else {
+                let _ = write!(writer, "\x7f");
+            }
         }
-        KeyCode::Up => {
-            let _ = write!(writer, "\x1b[A");
-        }
-        KeyCode::Down => {
-            let _ = write!(writer, "\x1b[B");
-        }
-        KeyCode::Right => {
-            let _ = write!(writer, "\x1b[C");
-        }
-        KeyCode::Left => {
-            let _ = write!(writer, "\x1b[D");
-        }
-        KeyCode::Home => {
-            let _ = write!(writer, "\x1b[H");
-        }
-        KeyCode::End => {
-            let _ = write!(writer, "\x1b[F");
-        }
-        KeyCode::Delete => {
-            let _ = write!(writer, "\x1b[3~");
-        }
+        KeyCode::Up => write_csi_letter(writer, m, 'A'),
+        KeyCode::Down => write_csi_letter(writer, m, 'B'),
+        KeyCode::Right => write_csi_letter(writer, m, 'C'),
+        KeyCode::Left => write_csi_letter(writer, m, 'D'),
+        KeyCode::Home => write_csi_letter(writer, m, 'H'),
+        KeyCode::End => write_csi_letter(writer, m, 'F'),
+        KeyCode::Insert => write_csi_tilde(writer, 2, m),
+        KeyCode::Delete => write_csi_tilde(writer, 3, m),
+        KeyCode::PageUp => write_csi_tilde(writer, 5, m),
+        KeyCode::PageDown => write_csi_tilde(writer, 6, m),
+        KeyCode::F(n) => match n {
+            1..=4 => {
+                let ch = (b'P' + (n - 1)) as char;
+                if m > 1 {
+                    let _ = write!(writer, "\x1b[1;{m}{ch}");
+                } else {
+                    let _ = write!(writer, "\x1bO{ch}");
+                }
+            }
+            5..=12 => {
+                const F_CODES: [u8; 8] = [15, 17, 18, 19, 20, 21, 23, 24];
+                write_csi_tilde(writer, F_CODES[(n - 5) as usize], m);
+            }
+            _ => {}
+        },
         KeyCode::Esc => {
             let _ = write!(writer, "\x1b");
         }
@@ -3768,14 +6999,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shell_cmd = default_shell();
     let shell_name = shell_display_name(&shell_cmd);
     let mut main_pty = PtySession::spawn(None, (12, 120))?;
+    let mut remote_pty: Option<PtySession> = None;
+    let mut remote_last_size = (12u16, 60u16);
     let mut agent_pty: Option<PtySession> = None;
     let mut agent_last_size = (24u16, 40u16);
 
-    let git_watcher = start_git_watcher();
+    let mut git_watcher = start_git_watcher();
     let mut pending_git_refresh: Option<Instant> = None;
 
     let mut terminal = ratatui::init();
-    execute!(std::io::stdout(), EnableMouseCapture)?;
+    execute!(
+        std::io::stdout(),
+        EnableMouseCapture,
+        EnableFocusChange,
+        EnableBracketedPaste
+    )?;
     let mut files_area = Rect::default();
     let mut files_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
@@ -3784,12 +7022,92 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history_open_hit = Rect::default();
     let mut diff_area = Rect::default();
     let mut term_area = Rect::default();
+    let mut remote_term_area = Rect::default();
+    let mut minimized_term_tab_area = Rect::default();
+    let mut remote_host_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_area = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
+    let mut agent_queue_area = Rect::default();
+    let mut agent_queue_list_area = Rect::default();
     let mut editor_inner_area = Rect::default();
+    let mut last_main_seq = main_pty.output_seq();
+    let mut last_cwd_check = Instant::now();
     loop {
         if main_pty.has_exited() {
             break;
+        }
+        let main_seq = main_pty.output_seq();
+        if main_seq != last_main_seq && last_cwd_check.elapsed() >= Duration::from_millis(400) {
+            last_main_seq = main_seq;
+            last_cwd_check = Instant::now();
+            if let Some(cwd) = main_pty.current_cwd() {
+                if app.sync_terminal_cwd(cwd) {
+                    drop(git_watcher.take());
+                    git_watcher = start_git_watcher();
+                    pending_git_refresh = None;
+                }
+            }
+        }
+        if let Some(ref mut pty) = remote_pty {
+            if let Some(status) = pty.try_wait_exit() {
+                let host = match &app.remote_term_state {
+                    RemoteTermState::Connected { host } => host.clone(),
+                    _ => "remote".to_string(),
+                };
+                let code = status.exit_code();
+                app.remote_term_state = RemoteTermState::Exited {
+                    host: host.clone(),
+                    code,
+                };
+                app.status_msg = format!("SSH {host} disconnected (exit {code})");
+                remote_pty = None;
+            }
+        }
+        if app.remote_pending_disconnect {
+            app.remote_pending_disconnect = false;
+            if let Some(mut pty) = remote_pty.take() {
+                pty.kill();
+                app.status_msg = "Remote terminal disconnected".into();
+            }
+            app.remote_term_state = RemoteTermState::Selecting;
+            app.remote_error = None;
+        }
+        if let Some(host) = app.remote_pending_connect.take() {
+            if let Some(mut old) = remote_pty.take() {
+                old.kill();
+            }
+            match PtySession::spawn_ssh(&host, remote_last_size) {
+                Ok(pty) => {
+                    remote_pty = Some(pty);
+                    app.remote_term_state = RemoteTermState::Connected { host: host.clone() };
+                    app.remote_error = None;
+                    app.status_msg = format!("Connected SSH: {host}");
+                }
+                Err(err) => {
+                    app.remote_term_state = RemoteTermState::Selecting;
+                    app.remote_error = Some(format!("Failed to launch ssh {host}: {err}"));
+                    app.status_msg = format!("Failed to launch ssh {host}: {err}");
+                }
+            }
+        }
+        if let Some(cmd) = app.terminal_pending_command.take() {
+            match app.focus {
+                Focus::Term => {
+                    main_pty.write_command(&cmd);
+                    app.status_msg = format!("Ran in local terminal: {cmd}");
+                }
+                Focus::RemoteTerm => {
+                    if let Some(ref mut pty) = remote_pty {
+                        pty.write_command(&cmd);
+                        app.status_msg = format!("Ran in remote terminal: {cmd}");
+                    } else {
+                        app.status_msg = "Remote terminal is not connected".into();
+                    }
+                }
+                _ => {
+                    app.status_msg = "Focus a terminal to run terminal commands".into();
+                }
+            }
         }
         if let Some(ref mut pty) = agent_pty {
             if let Some(status) = pty.try_wait_exit() {
@@ -3823,6 +7141,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 agent_pty = None;
                 app.agent_active_launcher = None;
+                app.agent_launch_cwd = None;
+                if !app.window_focused {
+                    app.agent_done_notify = true;
+                    app.agent_done_at = Some(Instant::now());
+                    let _ = std::io::stdout().write_all(b"\x07");
+                    let _ = std::io::stdout().flush();
+                }
             }
         }
         if app.agent_pending_stop {
@@ -3830,7 +7155,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(mut pty) = agent_pty.take() {
                 pty.kill();
                 app.agent_active_launcher = None;
+                app.agent_launch_cwd = None;
                 app.agent_error = None;
+                app.clear_agent_done_notify();
                 app.status_msg = "Agent command stopped".into();
             }
         }
@@ -3839,16 +7166,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(mut old) = agent_pty.take() {
                     old.kill();
                 }
-                match PtySession::spawn(Some(&launcher.command), agent_last_size) {
+                let launch_cwd = main_pty
+                    .current_cwd()
+                    .or_else(|| std::env::current_dir().ok());
+                if let Some(ref cwd) = launch_cwd {
+                    app.local_term_cwd = Some(cwd.clone());
+                }
+                match PtySession::spawn_in_dir(
+                    Some(&launcher.command),
+                    agent_last_size,
+                    launch_cwd.as_deref(),
+                ) {
                     Ok(pty) => {
                         agent_pty = Some(pty);
                         app.agent_active_launcher = Some(idx);
+                        app.agent_launch_cwd = launch_cwd;
                         app.agent_error = None;
+                        app.clear_agent_done_notify();
                         app.status_msg =
                             format!("Launched {} ({})", launcher.name, launcher.command);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
+                        app.agent_launch_cwd = None;
+                        app.clear_agent_done_notify();
                         app.agent_error = Some(format!(
                             "Failed to launch {} ({}):\n{err}",
                             launcher.name, launcher.command
@@ -3857,6 +7198,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
             }
+        }
+        if let Some(msg) = app.agent_queue_pending_send.take() {
+            if let Some(ref mut pty) = agent_pty {
+                pty.write_command(&msg);
+                app.clear_agent_done_notify();
+                let preview: String = msg.chars().take(40).collect();
+                let ellipsis = if msg.chars().count() > 40 { "…" } else { "" };
+                app.status_msg = format!("Sent to agent: {preview}{ellipsis}");
+            } else {
+                app.agent_queue.insert(0, msg);
+                app.agent_queue_selected = 0;
+                app.status_msg = "No active agent running (start an agent first)".into();
+            }
+        }
+        if let Some(ref pty) = agent_pty {
+            let bel = pty.take_bel_seen();
+            let notified = app.check_agent_turn_finished(bel);
+            if bel {
+                let agent_name = app
+                    .agent_active_launcher
+                    .and_then(|i| app.settings.agent_launchers.get(i))
+                    .map(|l| l.name.as_str())
+                    .unwrap_or("Agent");
+                app.status_msg = format!("{agent_name} finished");
+            }
+            if notified {
+                let _ = std::io::stdout().write_all(b"\x07");
+                let _ = std::io::stdout().flush();
+            }
+        }
+        if let Some(new_root) = app.pending_worktree_cd.take() {
+            main_pty.send_cd(&new_root);
+            app.local_term_cwd = Some(new_root);
+            drop(git_watcher.take());
+            git_watcher = start_git_watcher();
+            pending_git_refresh = None;
         }
         if let Some((_, ref dirty)) = git_watcher {
             if dirty.swap(false, Ordering::Relaxed) {
@@ -3950,7 +7327,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             files_area = left_rows[0];
             history_area = left_rows[2];
             diff_area = cols[1];
-            term_area = main_rows[1];
 
             // Modified files panel
             let (files_header_row, files_parent_row, files_local_row, files_body) =
@@ -4174,7 +7550,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
             f.render_widget(diff_widget, diff_body);
 
-            // 2. Integrated terminal (single top divider + header)
+            // 2. Integrated terminals (Local + Remote split 50/50, or maximized with bottom tab)
             let term_block = Block::default()
                 .borders(Borders::TOP)
                 .border_style(Style::default().fg(app.settings.theme.divider_color))
@@ -4182,25 +7558,290 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let term_inner = term_block.inner(main_rows[1]);
             f.render_widget(term_block, main_rows[1]);
 
-            let term_title = format!("TERMINAL · {shell_name}");
-            let term_body = split_panel_with_header(
-                f,
-                term_inner,
-                &term_title,
-                None,
-                app.focus == Focus::Term,
-                &app.settings.theme,
-            );
+            remote_host_hits.clear();
+            let (opt_local_rect, opt_remote_rect, opt_min_tab_rect) = match app.terminal_maximized {
+                TerminalMaximized::None => {
+                    let cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(term_inner);
+                    term_area = cols[0];
+                    remote_term_area = cols[1];
+                    minimized_term_tab_area = Rect::default();
+                    (Some(cols[0]), Some(cols[1]), None)
+                }
+                TerminalMaximized::Local => {
+                    let rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Fill(1), Constraint::Length(1)])
+                        .split(term_inner);
+                    term_area = rows[0];
+                    remote_term_area = Rect::default();
+                    minimized_term_tab_area = rows[1];
+                    (Some(rows[0]), None, Some(rows[1]))
+                }
+                TerminalMaximized::Remote => {
+                    let rows = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Fill(1), Constraint::Length(1)])
+                        .split(term_inner);
+                    term_area = Rect::default();
+                    remote_term_area = rows[0];
+                    minimized_term_tab_area = rows[1];
+                    (None, Some(rows[0]), Some(rows[1]))
+                }
+            };
 
-            main_pty.resize_if_needed(term_body.height, term_body.width);
-            {
+            if let Some(local_rect) = opt_local_rect {
+                let local_title = format!("LOCAL · {shell_name}");
+                let term_body = split_panel_with_header(
+                    f,
+                    local_rect,
+                    &local_title,
+                    None,
+                    app.focus == Focus::Term,
+                    &app.settings.theme,
+                );
+                main_pty.resize_if_needed(term_body.height, term_body.width);
                 let screen = main_pty.parser.lock().unwrap();
                 let term_widget = PseudoTerminal::new(screen.screen());
                 f.render_widget(term_widget, term_body);
             }
 
+            if let Some(remote_rect) = opt_remote_rect {
+                let remote_inner = if app.terminal_maximized == TerminalMaximized::None {
+                    let r_block = Block::default()
+                        .borders(Borders::LEFT)
+                        .border_style(Style::default().fg(app.settings.theme.divider_color))
+                        .padding(Padding::left(1));
+                    let inner = r_block.inner(remote_rect);
+                    f.render_widget(r_block, remote_rect);
+                    inner
+                } else {
+                    remote_rect
+                };
+
+                let remote_title = match &app.remote_term_state {
+                    RemoteTermState::Connected { host } => format!("REMOTE · {host}"),
+                    RemoteTermState::Exited { host, .. } => {
+                        format!("REMOTE · {host} (disconnected)")
+                    }
+                    RemoteTermState::Selecting | RemoteTermState::EnteringHost => {
+                        "REMOTE · SSH".to_string()
+                    }
+                };
+                let remote_body = split_panel_with_header(
+                    f,
+                    remote_inner,
+                    &remote_title,
+                    None,
+                    app.focus == Focus::RemoteTerm,
+                    &app.settings.theme,
+                );
+                remote_last_size = (remote_body.height.max(1), remote_body.width.max(1));
+
+                if let Some(ref mut pty) = remote_pty {
+                    pty.resize_if_needed(remote_body.height, remote_body.width);
+                    let screen = pty.parser.lock().unwrap();
+                    let widget = PseudoTerminal::new(screen.screen());
+                    f.render_widget(widget, remote_body);
+                } else {
+                    match &app.remote_term_state {
+                        RemoteTermState::Exited { host, code } => {
+                            let lines = vec![
+                                Line::from(Span::styled(
+                                    format!("[Disconnected] {host} (exit {code})"),
+                                    Style::default()
+                                        .fg(app.settings.theme.stop_color)
+                                        .add_modifier(Modifier::BOLD),
+                                )),
+                                Line::from(Span::styled(
+                                    "Press Enter to reconnect or Esc to close",
+                                    Style::default().fg(app.settings.theme.muted_color),
+                                )),
+                            ];
+                            f.render_widget(
+                                Paragraph::new(lines).wrap(Wrap { trim: false }),
+                                remote_body,
+                            );
+                        }
+                        RemoteTermState::EnteringHost => {
+                            let lines = vec![
+                                Line::from(vec![
+                                    Span::styled(
+                                        "SSH host (user@host): ",
+                                        Style::default().fg(app.settings.theme.accent_color),
+                                    ),
+                                    Span::styled(
+                                        format!("{}_", app.remote_custom_host),
+                                        Style::default().add_modifier(Modifier::BOLD),
+                                    ),
+                                ]),
+                                Line::from(Span::styled(
+                                    "Enter to connect · Esc to go back",
+                                    Style::default().fg(app.settings.theme.muted_color),
+                                )),
+                            ];
+                            f.render_widget(
+                                Paragraph::new(lines).wrap(Wrap { trim: false }),
+                                remote_body,
+                            );
+                        }
+                        RemoteTermState::Selecting => {
+                            let list_area = if let Some(ref err) = app.remote_error {
+                                let chunks = Layout::default()
+                                    .direction(Direction::Vertical)
+                                    .constraints([Constraint::Length(2), Constraint::Fill(1)])
+                                    .split(remote_body);
+                                f.render_widget(
+                                    Paragraph::new(vec![
+                                        Line::from(Span::styled(
+                                            err.as_str(),
+                                            Style::default().fg(app.settings.theme.stop_color),
+                                        )),
+                                        Line::from(Span::styled(
+                                            "Esc to dismiss",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        )),
+                                    ])
+                                    .wrap(Wrap { trim: false }),
+                                    chunks[0],
+                                );
+                                chunks[1]
+                            } else {
+                                remote_body
+                            };
+
+                            let mut rows_render: Vec<(Line<'static>, Option<usize>)> = Vec::new();
+                            let total_items = app.remote_hosts.len() + 1;
+                            let sel = app.remote_selected_host.min(total_items.saturating_sub(1));
+
+                            for (idx, entry) in app.remote_hosts.iter().enumerate() {
+                                let is_sel = app.focus == Focus::RemoteTerm && idx == sel;
+                                let prefix = if is_sel { "› " } else { "  " };
+                                let mut spans = vec![Span::styled(
+                                    format!("{prefix}{}", entry.alias),
+                                    if is_sel {
+                                        Style::default()
+                                            .fg(app.settings.theme.accent_color)
+                                            .add_modifier(Modifier::BOLD)
+                                    } else {
+                                        Style::default()
+                                    },
+                                )];
+                                if let Some(ref detail) = entry.detail {
+                                    spans.push(Span::styled(
+                                        format!("  ({detail})"),
+                                        Style::default().fg(app.settings.theme.muted_color),
+                                    ));
+                                }
+                                rows_render.push((Line::from(spans), Some(idx)));
+                            }
+
+                            let custom_idx = app.remote_hosts.len();
+                            let is_custom_sel = app.focus == Focus::RemoteTerm && sel == custom_idx;
+                            let custom_prefix = if is_custom_sel { "› " } else { "  " };
+                            rows_render.push((
+                                Line::from(Span::styled(
+                                    format!("{custom_prefix}+ Custom user@host..."),
+                                    if is_custom_sel {
+                                        Style::default()
+                                            .fg(app.settings.theme.accent_color)
+                                            .add_modifier(Modifier::BOLD)
+                                    } else {
+                                        Style::default().fg(app.settings.theme.status_color)
+                                    },
+                                )),
+                                None,
+                            ));
+
+                            let footer_h = if list_area.height >= 3 { 1 } else { 0 };
+                            let (items_rect, footer_rect) = if footer_h == 1 {
+                                let parts = Layout::default()
+                                    .direction(Direction::Vertical)
+                                    .constraints([Constraint::Fill(1), Constraint::Length(1)])
+                                    .split(list_area);
+                                (parts[0], Some(parts[1]))
+                            } else {
+                                (list_area, None)
+                            };
+
+                            let visible_h = items_rect.height as usize;
+                            let scroll = if sel >= visible_h && visible_h > 0 {
+                                sel + 1 - visible_h
+                            } else {
+                                0
+                            };
+                            for (row_offset, (line, hit_idx)) in rows_render
+                                .into_iter()
+                                .skip(scroll)
+                                .take(visible_h)
+                                .enumerate()
+                            {
+                                let r = Rect {
+                                    x: items_rect.x,
+                                    y: items_rect.y + row_offset as u16,
+                                    width: items_rect.width,
+                                    height: 1,
+                                };
+                                f.render_widget(Paragraph::new(line), r);
+                                remote_host_hits.push((r, hit_idx));
+                            }
+                            if let Some(fr) = footer_rect {
+                                let hint = if app.remote_hosts.is_empty() {
+                                    "No hosts in ~/.ssh/config · Enter for custom host · r reload"
+                                } else {
+                                    "↑/↓ select · Enter connect · r reload ~/.ssh/config"
+                                };
+                                f.render_widget(
+                                    Paragraph::new(Span::styled(
+                                        hint,
+                                        Style::default().fg(app.settings.theme.muted_color),
+                                    )),
+                                    fr,
+                                );
+                            }
+                        }
+                        RemoteTermState::Connected { .. } => {}
+                    }
+                }
+            }
+
+            if let Some(tab_rect) = opt_min_tab_rect {
+                let min_label = match app.terminal_maximized {
+                    TerminalMaximized::Local => match &app.remote_term_state {
+                        RemoteTermState::Connected { host } => format!("REMOTE · {host}"),
+                        RemoteTermState::Exited { host, .. } => {
+                            format!("REMOTE · {host} (disconnected)")
+                        }
+                        RemoteTermState::Selecting | RemoteTermState::EnteringHost => {
+                            "REMOTE · SSH".to_string()
+                        }
+                    },
+                    TerminalMaximized::Remote => format!("LOCAL · {shell_name}"),
+                    TerminalMaximized::None => String::new(),
+                };
+                let tab_line = Line::from(vec![
+                    Span::styled(
+                        " ▾ ",
+                        Style::default()
+                            .fg(app.settings.theme.accent_color)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!(" {min_label} "),
+                        Style::default()
+                            .fg(app.settings.theme.accent_color)
+                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    ),
+                ]);
+                f.render_widget(Paragraph::new(tab_line), tab_rect);
+            }
+
             // 2b. Optional collapsible Agent side panel
             agent_quick_hits.clear();
+            agent_queue_area = Rect::default();
+            agent_queue_list_area = Rect::default();
             if let Some(a_area) = opt_agent_area {
                 agent_area = a_area;
                 let side_border = match app.settings.agent_panel_position {
@@ -4223,12 +7864,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "AGENT".to_string()
                 };
 
+                let editing_h: u16 = if app.agent_queue_editing.is_some() {
+                    1
+                } else {
+                    0
+                };
+                let list_h: u16 = if app.agent_queue.is_empty() {
+                    if app.agent_queue_editing.is_some() {
+                        0
+                    } else {
+                        1
+                    }
+                } else {
+                    (app.agent_queue.len() as u16).min(5)
+                };
+                let desired_queue_h = 2 + editing_h + list_h;
+                let max_queue_h = agent_inner.height.saturating_sub(4).max(3);
+                let queue_h = if agent_inner.height >= 5 {
+                    desired_queue_h.min(max_queue_h)
+                } else {
+                    0
+                };
+
+                let folder_diff = app.agent_folder_diff_label();
+                let diff_h: u16 = if folder_diff.is_some() && agent_inner.height >= 6 {
+                    1
+                } else {
+                    0
+                };
                 let agent_rows = Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Fill(1),
+                        Constraint::Length(diff_h),
+                        Constraint::Length(queue_h),
+                    ])
                     .split(agent_inner);
                 let header_row = agent_rows[0];
                 let agent_body = agent_rows[1];
+                let folder_diff_row = agent_rows[2];
+                let queue_area = agent_rows[3];
 
                 if agent_pty.is_some() {
                     let stop_label = "× Stop";
@@ -4363,6 +8039,172 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_stateful_widget(list, list_area, &mut state);
                     }
                 }
+
+                if diff_h > 0 {
+                    if let Some(ref diff_text) = folder_diff {
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                diff_text.as_str(),
+                                Style::default().fg(app.settings.theme.accent_color),
+                            )),
+                            folder_diff_row,
+                        );
+                    }
+                }
+
+                // 2c. Bottom Agent Message Queue panel
+                if queue_area.height > 0 {
+                    agent_queue_area = queue_area;
+                    let q_active = app.focus == Focus::AgentQueue;
+                    let q_border_color = if q_active {
+                        app.settings.theme.accent_color
+                    } else {
+                        app.settings.theme.divider_color
+                    };
+                    let q_block = Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(q_border_color));
+                    let q_inner = q_block.inner(queue_area);
+                    f.render_widget(q_block, queue_area);
+
+                    if q_inner.height > 0 {
+                        let q_rows = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints(if app.agent_queue_editing.is_some() {
+                                vec![
+                                    Constraint::Length(1),
+                                    Constraint::Length(1),
+                                    Constraint::Fill(1),
+                                ]
+                            } else {
+                                vec![
+                                    Constraint::Length(1),
+                                    Constraint::Length(0),
+                                    Constraint::Fill(1),
+                                ]
+                            })
+                            .split(q_inner);
+                        let q_header = q_rows[0];
+                        let q_input_area = q_rows[1];
+                        let q_list_area = q_rows[2];
+
+                        // Clean Queue header without extra info
+                        split_panel_with_header(
+                            f,
+                            q_header,
+                            "LOCAL QUEUE",
+                            None,
+                            q_active,
+                            &app.settings.theme,
+                        );
+
+                        // Inline input bar when adding or editing
+                        if let Some(edit_mode) = app.agent_queue_editing {
+                            let prefix = match edit_mode {
+                                AgentQueueEditMode::Adding => "+ ",
+                                AgentQueueEditMode::Editing(_) => "✎ ",
+                            };
+                            let prefix_w = prefix.chars().count();
+                            let avail_w =
+                                (q_input_area.width as usize).saturating_sub(prefix_w + 1);
+                            let cursor_byte =
+                                app.agent_queue_cursor.min(app.agent_queue_input.len());
+                            let before_chars: Vec<char> =
+                                app.agent_queue_input[..cursor_byte].chars().collect();
+                            let after_chars: Vec<char> =
+                                app.agent_queue_input[cursor_byte..].chars().collect();
+                            let scroll_chars = if avail_w == 0 {
+                                before_chars.len()
+                            } else {
+                                before_chars.len().saturating_sub(avail_w.saturating_sub(1))
+                            };
+                            let vis_before: String = before_chars[scroll_chars..].iter().collect();
+                            let (cursor_ch, rest_start) = if let Some(&ch) = after_chars.first() {
+                                (ch.to_string(), 1)
+                            } else {
+                                (" ".to_string(), 0)
+                            };
+                            let rem_w =
+                                avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
+                            let vis_after: String =
+                                after_chars[rest_start..].iter().take(rem_w).collect();
+
+                            let input_line = Line::from(vec![
+                                Span::styled(
+                                    prefix,
+                                    Style::default()
+                                        .fg(app.settings.theme.accent_color)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(vis_before),
+                                Span::styled(
+                                    cursor_ch,
+                                    if q_active {
+                                        Style::default().add_modifier(Modifier::REVERSED)
+                                    } else {
+                                        Style::default()
+                                    },
+                                ),
+                                Span::raw(vis_after),
+                            ]);
+                            f.render_widget(Paragraph::new(input_line), q_input_area);
+                        }
+
+                        // Queue items list or empty hint
+                        if q_list_area.height > 0 {
+                            agent_queue_list_area = q_list_area;
+                            if app.agent_queue.is_empty() {
+                                f.render_widget(
+                                    Paragraph::new(Span::styled(
+                                        "  (Empty — 'a' to add)",
+                                        Style::default().fg(app.settings.theme.muted_color),
+                                    )),
+                                    q_list_area,
+                                );
+                            } else {
+                                let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
+                                let q_items: Vec<ListItem> = app
+                                    .agent_queue
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, msg)| {
+                                        if i == sel && q_active {
+                                            ListItem::new(format!("{}. {}", i + 1, msg))
+                                        } else {
+                                            ListItem::new(Line::from(vec![
+                                                Span::styled(
+                                                    format!("{}. ", i + 1),
+                                                    Style::default().fg(if i == sel {
+                                                        app.settings.theme.accent_color
+                                                    } else {
+                                                        app.settings.theme.muted_color
+                                                    }),
+                                                ),
+                                                Span::raw(msg.as_str()),
+                                            ]))
+                                        }
+                                    })
+                                    .collect();
+                                let q_list = if q_active {
+                                    List::new(q_items)
+                                        .highlight_style(
+                                            Style::default()
+                                                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                                        )
+                                        .highlight_symbol("› ")
+                                } else {
+                                    List::new(q_items).highlight_symbol("  ")
+                                };
+                                app.agent_queue_list_state.select(Some(sel));
+                                f.render_stateful_widget(
+                                    q_list,
+                                    q_list_area,
+                                    &mut app.agent_queue_list_state,
+                                );
+                            }
+                        }
+                    }
+                }
             } else {
                 agent_area = Rect::default();
             }
@@ -4376,12 +8218,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ])
                 .split(root_rows[1]);
 
+            let status_blink = app.should_blink_agent_done(Instant::now());
+            let status_style = if status_blink {
+                Style::default()
+                    .fg(app.settings.theme.accent_color)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            } else if app.agent_done_notify {
+                Style::default()
+                    .fg(app.settings.theme.accent_color)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(app.settings.theme.status_color)
+            };
             let status_left = Paragraph::new(Line::from(vec![
                 Span::raw(" "),
-                Span::styled(
-                    app.status_msg.as_str(),
-                    Style::default().fg(app.settings.theme.status_color),
-                ),
+                Span::styled(app.status_msg.as_str(), status_style),
             ]));
             f.render_widget(status_left, status_cols[0]);
 
@@ -4395,6 +8246,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if app.editing_file.is_some()
                 || app.commit_popup
                 || app.confirm_revert.is_some()
+                || app.worktree_modal.is_some()
+                || app.project_modal.is_some()
                 || app.palette_open
             {
                 dim_background(f);
@@ -4611,7 +8464,391 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(confirm_box, area);
             }
 
-            // Command palette popup
+            // Worktrees modal popup
+            if let Some(ref modal) = app.worktree_modal {
+                match &modal.mode {
+                    WorktreeModalMode::List => {
+                        let area = centered_rect(72, 60, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let block = popup_block(
+                            "GIT WORKTREES",
+                            Some("Ctrl+O: new window | Ctrl+D / Del: delete | Ctrl+R: refresh"),
+                            app.settings.theme.accent_color,
+                            app.settings.theme.muted_color,
+                        );
+                        let inner = block.inner(area);
+                        f.render_widget(block, area);
+
+                        let has_err = modal.error.is_some();
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints(if has_err {
+                                vec![
+                                    Constraint::Length(2),
+                                    Constraint::Fill(1),
+                                    Constraint::Length(1),
+                                ]
+                            } else {
+                                vec![Constraint::Length(2), Constraint::Fill(1)]
+                            })
+                            .split(inner);
+
+                        let query_widget = Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                "› ",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(modal.query.as_str()),
+                        ]))
+                        .block(
+                            Block::default().borders(Borders::BOTTOM).border_style(
+                                Style::default().fg(app.settings.theme.divider_color),
+                            ),
+                        );
+                        f.render_widget(query_widget, chunks[0]);
+
+                        let filtered = modal.filtered_entries();
+                        let items: Vec<ListItem> = if filtered.is_empty() {
+                            vec![ListItem::new(Span::styled(
+                                "  (No matching worktrees)",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ))]
+                        } else {
+                            filtered
+                                .iter()
+                                .map(|entry| {
+                                    let mut spans = Vec::new();
+                                    if entry.is_current {
+                                        spans.push(Span::styled(
+                                            "[CURRENT] ",
+                                            Style::default()
+                                                .fg(app.settings.theme.accent_color)
+                                                .add_modifier(Modifier::BOLD),
+                                        ));
+                                    } else if entry.is_main {
+                                        spans.push(Span::styled(
+                                            "[MAIN] ",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    spans.push(Span::styled(
+                                        entry.branch.clone(),
+                                        Style::default().add_modifier(Modifier::BOLD),
+                                    ));
+                                    if entry.is_dirty {
+                                        spans.push(Span::styled(
+                                            " [dirty]",
+                                            Style::default().fg(app.settings.theme.stop_color),
+                                        ));
+                                    }
+                                    if entry.is_locked {
+                                        spans.push(Span::styled(
+                                            " [locked]",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    if entry.is_prunable {
+                                        spans.push(Span::styled(
+                                            " [prunable]",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    spans.push(Span::styled(
+                                        format!("  {}", entry.path.display()),
+                                        Style::default().fg(app.settings.theme.muted_color),
+                                    ));
+                                    ListItem::new(Line::from(spans))
+                                })
+                                .collect()
+                        };
+
+                        let list = List::new(items)
+                            .highlight_style(
+                                Style::default()
+                                    .bg(app.settings.theme.palette_select_bg)
+                                    .fg(app.settings.theme.palette_select_fg)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                            .highlight_symbol("› ");
+                        let mut state = ListState::default();
+                        if !filtered.is_empty() {
+                            state.select(Some(modal.selected.min(filtered.len() - 1)));
+                        }
+                        f.render_stateful_widget(list, chunks[1], &mut state);
+
+                        if let Some(ref err) = modal.error {
+                            let err_line = Paragraph::new(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            ));
+                            f.render_widget(err_line, chunks[2]);
+                        }
+                    }
+                    WorktreeModalMode::ConfirmUnsavedSwitch { target_path } => {
+                        let area = centered_rect(60, 22, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let file_name = app.editing_file.as_deref().unwrap_or("current file");
+                        let mut lines = vec![
+                            Line::from(format!(
+                                "Unsaved changes in \"{file_name}\" before switching to:"
+                            )),
+                            Line::from(Span::styled(
+                                target_path.display().to_string(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                        ];
+                        if let Some(ref err) = modal.error {
+                            lines.push(Line::from(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        let confirm_box =
+                            Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .block(popup_block(
+                                    "UNSAVED CHANGES",
+                                    Some("s: save & switch | d: discard & switch | Esc: cancel"),
+                                    app.settings.theme.accent_color,
+                                    app.settings.theme.muted_color,
+                                ));
+                        f.render_widget(confirm_box, area);
+                    }
+                    WorktreeModalMode::ConfirmDelete {
+                        target,
+                        force,
+                        delete_branch,
+                    } => {
+                        let area = centered_rect(64, 28, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let mut lines = vec![
+                            Line::from(format!("Remove worktree \"{}\"?", target.branch)),
+                            Line::from(Span::styled(
+                                target.path.display().to_string(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                        ];
+                        if target.is_dirty {
+                            lines.push(Line::from(Span::styled(
+                                "Warning: worktree has uncommitted changes!",
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        lines.push(Line::from(format!(
+                            "[f] Force remove (--force): {}",
+                            if *force { "ON" } else { "OFF" }
+                        )));
+                        if let Some(ref b) = target.branch_ref {
+                            lines.push(Line::from(format!(
+                                "[b] Also delete branch '{b}': {}",
+                                if *delete_branch { "ON" } else { "OFF" }
+                            )));
+                        }
+                        if let Some(ref err) = modal.error {
+                            lines.push(Line::from(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        let confirm_box =
+                            Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .block(popup_block(
+                                    "DELETE WORKTREE",
+                                    Some("y / Enter: confirm | n / Esc: cancel"),
+                                    app.settings.theme.stop_color,
+                                    app.settings.theme.muted_color,
+                                ));
+                        f.render_widget(confirm_box, area);
+                    }
+                }
+            }
+
+            // Projects modal popup
+            if let Some(ref modal) = app.project_modal {
+                match &modal.mode {
+                    ProjectModalMode::List => {
+                        let area = centered_rect(72, 60, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let block = popup_block(
+                            "PROJECTS",
+                            Some("Ctrl+A: add current | Del/Backspace/Ctrl+D: remove"),
+                            app.settings.theme.accent_color,
+                            app.settings.theme.muted_color,
+                        );
+                        let inner = block.inner(area);
+                        f.render_widget(block, area);
+
+                        let has_footer = modal.error.is_some() || modal.status.is_some();
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints(if has_footer {
+                                vec![
+                                    Constraint::Length(2),
+                                    Constraint::Fill(1),
+                                    Constraint::Length(1),
+                                ]
+                            } else {
+                                vec![Constraint::Length(2), Constraint::Fill(1)]
+                            })
+                            .split(inner);
+
+                        let query_widget = Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                "› ",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(modal.query.as_str()),
+                        ]))
+                        .block(
+                            Block::default().borders(Borders::BOTTOM).border_style(
+                                Style::default().fg(app.settings.theme.divider_color),
+                            ),
+                        );
+                        f.render_widget(query_widget, chunks[0]);
+
+                        let filtered = filtered_project_entries(modal);
+                        let items: Vec<ListItem> = if filtered.is_empty() {
+                            let empty_msg = if modal.entries.is_empty() {
+                                "  (No projects saved yet — press Ctrl+A to add current path)"
+                            } else {
+                                "  (No matching projects)"
+                            };
+                            vec![ListItem::new(Span::styled(
+                                empty_msg,
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ))]
+                        } else {
+                            filtered
+                                .iter()
+                                .map(|entry| {
+                                    let mut spans = Vec::new();
+                                    if entry.is_last {
+                                        spans.push(Span::styled(
+                                            "[LAST] ",
+                                            Style::default()
+                                                .fg(app.settings.theme.palette_color)
+                                                .add_modifier(Modifier::BOLD),
+                                        ));
+                                    }
+                                    if entry.is_current {
+                                        spans.push(Span::styled(
+                                            "[CURRENT] ",
+                                            Style::default()
+                                                .fg(app.settings.theme.accent_color)
+                                                .add_modifier(Modifier::BOLD),
+                                        ));
+                                    }
+                                    spans.push(Span::styled(
+                                        entry.name.clone(),
+                                        Style::default().add_modifier(Modifier::BOLD),
+                                    ));
+                                    if !entry.exists {
+                                        spans.push(Span::styled(
+                                            " [missing]",
+                                            Style::default().fg(app.settings.theme.stop_color),
+                                        ));
+                                    }
+                                    spans.push(Span::styled(
+                                        format!("  {}", entry.path.display()),
+                                        Style::default().fg(app.settings.theme.muted_color),
+                                    ));
+                                    ListItem::new(Line::from(spans))
+                                })
+                                .collect()
+                        };
+
+                        let list = List::new(items)
+                            .highlight_style(
+                                Style::default()
+                                    .bg(app.settings.theme.palette_select_bg)
+                                    .fg(app.settings.theme.palette_select_fg)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                            .highlight_symbol("› ");
+                        let mut state = ListState::default();
+                        if !filtered.is_empty() {
+                            state.select(Some(modal.selected.min(filtered.len() - 1)));
+                        }
+                        f.render_stateful_widget(list, chunks[1], &mut state);
+
+                        if let Some(ref err) = modal.error {
+                            let err_line = Paragraph::new(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            ));
+                            f.render_widget(err_line, chunks[2]);
+                        } else if let Some(ref status) = modal.status {
+                            let status_line = Paragraph::new(Span::styled(
+                                status.as_str(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ));
+                            f.render_widget(status_line, chunks[2]);
+                        }
+                    }
+                    ProjectModalMode::ConfirmUnsavedSwitch { target_path } => {
+                        let area = centered_rect(60, 22, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let file_name = app.editing_file.as_deref().unwrap_or("current file");
+                        let mut lines = vec![
+                            Line::from(format!(
+                                "Unsaved changes in \"{file_name}\" before switching to:"
+                            )),
+                            Line::from(Span::styled(
+                                target_path.display().to_string(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                        ];
+                        if let Some(ref err) = modal.error {
+                            lines.push(Line::from(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        let confirm_box =
+                            Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .block(popup_block(
+                                    "UNSAVED CHANGES",
+                                    Some("s: save & switch | d: discard & switch | Esc: cancel"),
+                                    app.settings.theme.accent_color,
+                                    app.settings.theme.muted_color,
+                                ));
+                        f.render_widget(confirm_box, area);
+                    }
+                }
+            }
+
+            // Command palette popup (rendered last so it overlays any open modal)
             if app.palette_open {
                 let area = centered_rect(
                     app.settings.palette_width_percent,
@@ -4656,7 +8893,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(query_widget, chunks[0]);
 
                 let item_width = usize::from(chunks[1].width.saturating_sub(2));
-                let matches = filtered_palette_items(&app.palette_query);
+                let matches = app.filtered_context_palette_entries();
                 let items: Vec<ListItem> = if matches.is_empty() {
                     vec![ListItem::new(Span::styled(
                         "  (No matching commands)",
@@ -4666,13 +8903,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matches
                         .iter()
                         .map(|item| {
-                            let shortcut = app
-                                .settings
-                                .shortcuts
-                                .palette_shortcut(item.action, item.shortcut);
                             ListItem::new(format_palette_item_line(
-                                item.label,
-                                &shortcut,
+                                &item.label,
+                                &item.shortcut,
                                 item_width,
                                 app.settings.theme.muted_color,
                             ))
@@ -4693,12 +8926,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 f.render_stateful_widget(list, chunks[1], &mut state);
             }
+            if !outer_supports_truecolor() {
+                quantize_buffer_rgb_to_256(f.buffer_mut());
+            }
         })?;
 
         if event::poll(Duration::from_millis(30))? {
             match event::read()? {
                 Event::Mouse(mouse) => {
-                    if app.editing_file.is_some() && !app.commit_popup && !app.palette_open {
+                    if app.editing_file.is_some()
+                        && !app.commit_popup
+                        && !app.palette_open
+                        && app.worktree_modal.is_none()
+                        && app.project_modal.is_none()
+                    {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
@@ -4731,11 +8972,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             _ => {}
                         }
-                    } else if app.editing_file.is_none() && !app.commit_popup && !app.palette_open {
+                    } else if app.editing_file.is_none()
+                        && !app.commit_popup
+                        && !app.palette_open
+                        && app.worktree_modal.is_none()
+                        && app.project_modal.is_none()
+                    {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
-                                if let Some((_, action)) =
+                                let prev_focus = app.focus;
+                                if agent_queue_area.contains(pos) {
+                                    app.focus = Focus::AgentQueue;
+                                    if agent_queue_list_area.contains(pos) {
+                                        let idx = app.agent_queue_list_state.offset()
+                                            + (mouse.row - agent_queue_list_area.y) as usize;
+                                        if idx < app.agent_queue.len() {
+                                            app.select_agent_queue(idx);
+                                        }
+                                    }
+                                } else if let Some((_, action)) =
                                     agent_quick_hits.iter().find(|(r, _)| r.contains(pos))
                                 {
                                     app.focus = Focus::Agent;
@@ -4773,9 +9029,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if diff_area.contains(pos) {
                                     app.focus = Focus::Diff;
+                                } else if minimized_term_tab_area.contains(pos) {
+                                    match app.terminal_maximized {
+                                        TerminalMaximized::Local => app.focus_remote_term(),
+                                        TerminalMaximized::Remote => app.focus_local_term(),
+                                        TerminalMaximized::None => {}
+                                    }
                                 } else if term_area.contains(pos) {
                                     app.focus = Focus::Term;
+                                } else if remote_term_area.contains(pos) {
+                                    app.focus = Focus::RemoteTerm;
+                                    if remote_pty.is_none()
+                                        && app.remote_term_state == RemoteTermState::Selecting
+                                    {
+                                        if let Some((_, hit)) =
+                                            remote_host_hits.iter().find(|(r, _)| r.contains(pos))
+                                        {
+                                            match hit {
+                                                Some(idx) => {
+                                                    app.remote_selected_host = *idx;
+                                                    if let Some(entry) = app.remote_hosts.get(*idx)
+                                                    {
+                                                        app.remote_pending_connect =
+                                                            Some(entry.alias.clone());
+                                                    }
+                                                }
+                                                None => {
+                                                    app.remote_selected_host =
+                                                        app.remote_hosts.len();
+                                                    app.remote_custom_host.clear();
+                                                    app.remote_term_state =
+                                                        RemoteTermState::EnteringHost;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
+                                app.on_focus_changed(prev_focus);
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
                                 #[cfg(target_os = "macos")]
@@ -4791,7 +9081,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::ScrollUp => {
-                                if diff_area.contains(pos) {
+                                if agent_queue_area.contains(pos) && !app.agent_queue.is_empty() {
+                                    app.select_agent_queue(
+                                        app.agent_queue_selected.saturating_sub(1),
+                                    );
+                                } else if diff_area.contains(pos) {
                                     app.diff_scroll = app.diff_scroll.saturating_sub(3);
                                 } else if history_area.contains(pos) && !app.history.is_empty() {
                                     app.select_history(app.selected_history.saturating_sub(1));
@@ -4800,7 +9094,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::ScrollDown => {
-                                if diff_area.contains(pos) {
+                                if agent_queue_area.contains(pos) && !app.agent_queue.is_empty() {
+                                    app.select_agent_queue(app.agent_queue_selected + 1);
+                                } else if diff_area.contains(pos) {
                                     app.scroll_diff_down(3);
                                 } else if history_area.contains(pos) && !app.history.is_empty() {
                                     app.select_history(app.selected_history + 1);
@@ -4814,6 +9110,346 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::Key(key) => {
                     if key.kind == KeyEventKind::Release {
+                        continue;
+                    }
+                    // 0a. If the command palette is open (works on top of any modal or panel)
+                    if app.palette_open {
+                        let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
+                        if is_palette_toggle || key.code == KeyCode::Esc {
+                            app.palette_open = false;
+                            app.palette_query.clear();
+                            app.palette_selected = 0;
+                            continue;
+                        }
+
+                        let matches = app.filtered_context_palette_entries();
+                        match key.code {
+                            KeyCode::Down => {
+                                app.palette_selected =
+                                    cycle_index(app.palette_selected, matches.len(), true);
+                            }
+                            KeyCode::Up => {
+                                app.palette_selected =
+                                    cycle_index(app.palette_selected, matches.len(), false);
+                            }
+                            KeyCode::Enter => {
+                                if let Some(item) = matches
+                                    .get(app.palette_selected.min(matches.len().saturating_sub(1)))
+                                {
+                                    let action = item.action;
+                                    app.palette_open = false;
+                                    app.palette_query.clear();
+                                    app.palette_selected = 0;
+                                    app.execute_palette_action_with_viewport(
+                                        action,
+                                        editor_inner_area,
+                                    );
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                app.palette_query.pop();
+                                app.palette_selected = 0;
+                            }
+                            KeyCode::Char(c @ '0'..='9')
+                                if app.palette_query.is_empty()
+                                    && app.worktree_modal.is_none()
+                                    && app.project_modal.is_none()
+                                    && app.editing_file.is_none()
+                                    && !app.commit_popup
+                                    && app.confirm_revert.is_none()
+                                    && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
+                                    && !key.modifiers.intersects(
+                                        KeyModifiers::CONTROL
+                                            | KeyModifiers::SUPER
+                                            | KeyModifiers::ALT,
+                                    )
+                                    && ((c as usize) - ('0' as usize))
+                                        < app.settings.terminal_commands.len().min(10) =>
+                            {
+                                let idx = (c as usize) - ('0' as usize);
+                                app.palette_open = false;
+                                app.palette_query.clear();
+                                app.palette_selected = 0;
+                                app.execute_palette_action_with_viewport(
+                                    PaletteAction::RunTerminalCommand(idx),
+                                    editor_inner_area,
+                                );
+                            }
+                            KeyCode::Char(c)
+                                if !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
+                                ) =>
+                            {
+                                app.palette_query.push(c);
+                                app.palette_selected = 0;
+                            }
+                            _ => {}
+                        }
+                        if app.should_quit {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.settings.shortcuts.palette.matches(&key) {
+                        app.palette_open = true;
+                        app.palette_query.clear();
+                        app.palette_selected = 0;
+                        continue;
+                    }
+                    // 0. If the worktree modal is open
+                    if let Some(mode) = app.worktree_modal.as_ref().map(|m| m.mode.clone()) {
+                        let is_worktree_toggle = app.settings.shortcuts.worktrees.matches(&key);
+                        match mode {
+                            WorktreeModalMode::List => {
+                                if is_worktree_toggle || key.code == KeyCode::Esc {
+                                    app.worktree_modal = None;
+                                    continue;
+                                }
+                                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                                match key.code {
+                                    KeyCode::Down => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            let len = modal.filtered_entries().len();
+                                            modal.selected = cycle_index(modal.selected, len, true);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Up => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            let len = modal.filtered_entries().len();
+                                            modal.selected =
+                                                cycle_index(modal.selected, len, false);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Enter => {
+                                        let target = app.worktree_modal.as_ref().and_then(|m| {
+                                            m.selected_entry().map(|e| e.path.clone())
+                                        });
+                                        if let Some(path) = target {
+                                            app.request_switch_worktree(path);
+                                        }
+                                    }
+                                    KeyCode::Char('o') | KeyCode::Char('O') if ctrl => {
+                                        let target = app.worktree_modal.as_ref().and_then(|m| {
+                                            m.selected_entry().map(|e| e.path.clone())
+                                        });
+                                        if let Some(path) = target {
+                                            app.worktree_modal = None;
+                                            app.launch_new_instance_at(&path);
+                                        }
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D') if ctrl => {
+                                        let target = app
+                                            .worktree_modal
+                                            .as_ref()
+                                            .and_then(|m| m.selected_entry().cloned());
+                                        if let Some(entry) = target {
+                                            app.request_delete_worktree(entry);
+                                        }
+                                    }
+                                    KeyCode::Delete => {
+                                        let target = app
+                                            .worktree_modal
+                                            .as_ref()
+                                            .and_then(|m| m.selected_entry().cloned());
+                                        if let Some(entry) = target {
+                                            app.request_delete_worktree(entry);
+                                        }
+                                    }
+                                    KeyCode::Char('r') | KeyCode::Char('R') if ctrl => {
+                                        app.refresh_worktree_modal();
+                                    }
+                                    KeyCode::Backspace => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.query.pop();
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Char(c)
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL
+                                                | KeyModifiers::SUPER
+                                                | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.query.push(c);
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            WorktreeModalMode::ConfirmUnsavedSwitch { target_path } => {
+                                match key.code {
+                                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                                        app.save_editor_and_switch_worktree(&target_path);
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                                        app.switch_to_worktree(&target_path);
+                                    }
+                                    KeyCode::Esc | KeyCode::Char('c') | KeyCode::Char('n') => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.mode = WorktreeModalMode::List;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            WorktreeModalMode::ConfirmDelete {
+                                target,
+                                force,
+                                delete_branch,
+                            } => match key.code {
+                                KeyCode::Char('f') | KeyCode::Char('F') => {
+                                    if let Some(ref mut modal) = app.worktree_modal {
+                                        modal.mode = WorktreeModalMode::ConfirmDelete {
+                                            target,
+                                            force: !force,
+                                            delete_branch,
+                                        };
+                                        modal.error = None;
+                                    }
+                                }
+                                KeyCode::Char('b') | KeyCode::Char('B') => {
+                                    if target.branch_ref.is_some() {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.mode = WorktreeModalMode::ConfirmDelete {
+                                                target,
+                                                force,
+                                                delete_branch: !delete_branch,
+                                            };
+                                            modal.error = None;
+                                        }
+                                    }
+                                }
+                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                    app.execute_delete_worktree(target, force, delete_branch);
+                                }
+                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                    if let Some(ref mut modal) = app.worktree_modal {
+                                        modal.mode = WorktreeModalMode::List;
+                                        modal.error = None;
+                                    }
+                                }
+                                _ => {}
+                            },
+                        }
+                        continue;
+                    }
+                    // 0b. If the project modal is open
+                    if let Some(mode) = app.project_modal.as_ref().map(|m| m.mode.clone()) {
+                        match mode {
+                            ProjectModalMode::List => {
+                                if key.code == KeyCode::Esc {
+                                    app.project_modal = None;
+                                    continue;
+                                }
+                                let filtered_len = app
+                                    .project_modal
+                                    .as_ref()
+                                    .map(|m| filtered_project_entries(m).len())
+                                    .unwrap_or(0);
+                                match key.code {
+                                    KeyCode::Down => {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.selected =
+                                                cycle_index(modal.selected, filtered_len, true);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Up => {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.selected =
+                                                cycle_index(modal.selected, filtered_len, false);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Enter => {
+                                        let target = app.project_modal.as_ref().and_then(|m| {
+                                            let filtered = filtered_project_entries(m);
+                                            filtered
+                                                .get(
+                                                    m.selected
+                                                        .min(filtered.len().saturating_sub(1)),
+                                                )
+                                                .map(|e| e.path.clone())
+                                        });
+                                        if let Some(path) = target {
+                                            app.request_switch_project(path);
+                                        }
+                                    }
+                                    KeyCode::Char('a') | KeyCode::Char('A')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.add_current_project();
+                                    }
+                                    KeyCode::Insert => {
+                                        app.add_current_project();
+                                    }
+                                    KeyCode::Delete => {
+                                        app.delete_selected_project();
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.delete_selected_project();
+                                    }
+                                    KeyCode::Backspace => {
+                                        let should_delete =
+                                            key.modifiers.contains(KeyModifiers::CONTROL)
+                                                || app
+                                                    .project_modal
+                                                    .as_ref()
+                                                    .is_some_and(|m| m.query.is_empty());
+                                        if should_delete {
+                                            app.delete_selected_project();
+                                        } else if let Some(ref mut modal) = app.project_modal {
+                                            modal.query.pop();
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                            modal.status = None;
+                                        }
+                                    }
+                                    KeyCode::Char(c)
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL
+                                                | KeyModifiers::SUPER
+                                                | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.query.push(c);
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                            modal.status = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            ProjectModalMode::ConfirmUnsavedSwitch { target_path } => {
+                                match key.code {
+                                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                                        app.save_editor_and_switch_project(&target_path);
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D') => {
+                                        app.switch_to_project(&target_path);
+                                    }
+                                    KeyCode::Esc => {
+                                        if let Some(ref mut modal) = app.project_modal {
+                                            modal.mode = ProjectModalMode::List;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
                         continue;
                     }
                     // 1. If the floating editor is open
@@ -5093,62 +9729,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    // 3. If the command palette is open
-                    if app.palette_open {
-                        let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
-                        if is_palette_toggle || key.code == KeyCode::Esc {
-                            app.palette_open = false;
-                            app.palette_query.clear();
-                            app.palette_selected = 0;
-                            continue;
-                        }
-
-                        let matches = filtered_palette_items(&app.palette_query);
-                        match key.code {
-                            KeyCode::Down => {
-                                app.palette_selected =
-                                    cycle_index(app.palette_selected, matches.len(), true);
-                            }
-                            KeyCode::Up => {
-                                app.palette_selected =
-                                    cycle_index(app.palette_selected, matches.len(), false);
-                            }
-                            KeyCode::Enter => {
-                                if let Some(item) = matches
-                                    .get(app.palette_selected.min(matches.len().saturating_sub(1)))
-                                {
-                                    let action = item.action;
-                                    app.palette_open = false;
-                                    app.palette_query.clear();
-                                    app.palette_selected = 0;
-                                    app.execute_palette_action(action);
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                app.palette_query.pop();
-                                app.palette_selected = 0;
-                            }
-                            KeyCode::Char(c)
-                                if !key.modifiers.intersects(
-                                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
-                                ) =>
-                            {
-                                app.palette_query.push(c);
-                                app.palette_selected = 0;
-                            }
-                            _ => {}
-                        }
-                        if app.should_quit {
-                            break;
-                        }
+                    if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
+                        app.handle_agent_queue_input_key(&key);
                         continue;
                     }
 
                     // 4. Global shortcuts
-                    if app.settings.shortcuts.palette.matches(&key) {
-                        app.palette_open = true;
-                        app.palette_query.clear();
-                        app.palette_selected = 0;
+                    if app.handle_global_focus_shortcut(&key) {
                         continue;
                     }
                     if app.settings.shortcuts.focus_prev.matches(&key) {
@@ -5184,6 +9771,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if app.settings.shortcuts.open_folder.matches(&key) {
                         app.open_repo_folder();
+                        continue;
+                    }
+                    if app.settings.shortcuts.worktrees.matches(&key) {
+                        app.open_worktree_modal();
+                        continue;
+                    }
+                    if app.settings.shortcuts.toggle_term_maximize.matches(&key) {
+                        app.toggle_term_maximize();
                         continue;
                     }
 
@@ -5227,9 +9822,103 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::Term => {
                             main_pty.write_key(&key);
                         }
+                        Focus::RemoteTerm => {
+                            if let Some(ref mut pty) = remote_pty {
+                                pty.write_key(&key);
+                            } else {
+                                match app.remote_term_state.clone() {
+                                    RemoteTermState::Exited { host, .. } => match key.code {
+                                        KeyCode::Enter => {
+                                            app.remote_pending_connect = Some(host);
+                                        }
+                                        KeyCode::Esc => {
+                                            app.remote_term_state = RemoteTermState::Selecting;
+                                            app.remote_error = None;
+                                        }
+                                        _ => {}
+                                    },
+                                    RemoteTermState::EnteringHost => match key.code {
+                                        KeyCode::Esc => {
+                                            app.remote_term_state = RemoteTermState::Selecting;
+                                        }
+                                        KeyCode::Enter => {
+                                            let target = app.remote_custom_host.trim().to_string();
+                                            if !target.is_empty() {
+                                                app.remote_pending_connect = Some(target);
+                                            }
+                                        }
+                                        KeyCode::Backspace => {
+                                            app.remote_custom_host.pop();
+                                        }
+                                        KeyCode::Char(c)
+                                            if !key.modifiers.intersects(
+                                                KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                            ) =>
+                                        {
+                                            app.remote_custom_host.push(c);
+                                        }
+                                        _ => {}
+                                    },
+                                    RemoteTermState::Selecting => {
+                                        if key.code == KeyCode::Esc && app.remote_error.is_some() {
+                                            app.remote_error = None;
+                                        } else {
+                                            let total = app.remote_hosts.len() + 1;
+                                            match key.code {
+                                                KeyCode::Down | KeyCode::Char('j') => {
+                                                    app.remote_selected_host = cycle_index(
+                                                        app.remote_selected_host,
+                                                        total,
+                                                        true,
+                                                    );
+                                                }
+                                                KeyCode::Up | KeyCode::Char('k') => {
+                                                    app.remote_selected_host = cycle_index(
+                                                        app.remote_selected_host,
+                                                        total,
+                                                        false,
+                                                    );
+                                                }
+                                                KeyCode::Char('r') => {
+                                                    app.remote_hosts = load_ssh_config_hosts();
+                                                    app.remote_selected_host = 0;
+                                                    app.status_msg = format!(
+                                                        "Reloaded ~/.ssh/config ({} hosts)",
+                                                        app.remote_hosts.len()
+                                                    );
+                                                }
+                                                KeyCode::Enter => {
+                                                    let idx = app
+                                                        .remote_selected_host
+                                                        .min(total.saturating_sub(1));
+                                                    if idx < app.remote_hosts.len() {
+                                                        if let Some(entry) =
+                                                            app.remote_hosts.get(idx)
+                                                        {
+                                                            app.remote_pending_connect =
+                                                                Some(entry.alias.clone());
+                                                        }
+                                                    } else {
+                                                        app.remote_custom_host.clear();
+                                                        app.remote_term_state =
+                                                            RemoteTermState::EnteringHost;
+                                                    }
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    RemoteTermState::Connected { .. } => {}
+                                }
+                            }
+                        }
                         Focus::Agent => {
                             if let Some(ref mut pty) = agent_pty {
                                 pty.write_key(&key);
+                                app.clear_agent_done_notify();
+                                if app.status_msg.ends_with(" finished") {
+                                    app.status_msg.clear();
+                                }
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
                             } else if !app.settings.agent_launchers.is_empty() {
@@ -5255,6 +9944,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
+                        Focus::AgentQueue => match key.code {
+                            KeyCode::Esc => {
+                                app.focus = Focus::Agent;
+                            }
+                            KeyCode::Char('a') | KeyCode::Char('+') | KeyCode::Char('n') => {
+                                app.start_agent_queue_add();
+                            }
+                            KeyCode::Char('e') => {
+                                app.start_agent_queue_edit();
+                            }
+                            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+                                app.remove_agent_queue_selected();
+                            }
+                            KeyCode::Char('C') => {
+                                app.clear_agent_queue();
+                            }
+                            KeyCode::Char('c') => {
+                                app.copy_agent_queue_selected();
+                            }
+                            KeyCode::Enter | KeyCode::Char('s') => {
+                                app.send_agent_queue_selected();
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.move_agent_queue_selected(true);
+                                } else {
+                                    app.select_agent_queue(
+                                        app.agent_queue_selected.saturating_sub(1),
+                                    );
+                                }
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.move_agent_queue_selected(false);
+                                } else {
+                                    app.select_agent_queue(app.agent_queue_selected + 1);
+                                }
+                            }
+                            KeyCode::Char('K') => {
+                                app.move_agent_queue_selected(true);
+                            }
+                            KeyCode::Char('J') => {
+                                app.move_agent_queue_selected(false);
+                            }
+                            _ => {}
+                        },
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.refresh_git(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
@@ -5282,12 +10017,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     }
                 }
+                Event::Paste(text) => {
+                    if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
+                        let sanitized: String = text
+                            .chars()
+                            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                            .collect();
+                        let cursor = app.agent_queue_cursor.min(app.agent_queue_input.len());
+                        app.agent_queue_input.insert_str(cursor, &sanitized);
+                        app.agent_queue_cursor = cursor + sanitized.len();
+                    } else if app.focus == Focus::Agent {
+                        if let Some(ref mut pty) = agent_pty {
+                            pty.write_paste(&text);
+                            app.clear_agent_done_notify();
+                        }
+                    } else if app.focus == Focus::Term {
+                        main_pty.write_paste(&text);
+                    } else if app.focus == Focus::RemoteTerm {
+                        if let Some(ref mut pty) = remote_pty {
+                            pty.write_paste(&text);
+                        }
+                    }
+                }
+                Event::FocusGained => {
+                    app.window_focused = true;
+                    app.clear_agent_done_notify();
+                }
+                Event::FocusLost => {
+                    app.window_focused = false;
+                }
                 _ => {}
             }
         }
     }
 
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableFocusChange,
+        DisableBracketedPaste
+    );
     ratatui::restore();
     Ok(())
 }
@@ -5301,12 +10070,13 @@ mod tests {
         files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
         format_diff_line, format_git_time, format_history_line, format_history_status,
         format_palette_item_line, format_status_shortcuts_line, get_git_history_from_repo,
-        highlight_editor_line, is_relevant_git_event, is_relevant_path, line_col_from_offset,
-        max_vertical_scroll, next_char_boundary, normalize_path, offset_from_line_col,
-        parent_summary_line, parse_color, prev_char_boundary, resolve_repo_root,
-        revert_all_in_repo, revert_file_in_repo, spawn_open_folder, AgentLauncher,
-        AgentPanelPosition, App, CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus,
-        Focus, FolderOpenSpec, PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme,
+        highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
+        line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
+        offset_from_line_col, parent_summary_line, parse_color, parse_worktree_list_porcelain,
+        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
+        spawn_open_folder, AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats,
+        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
+        Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode, WorktreeModalState,
         OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -5332,11 +10102,14 @@ mod tests {
             history_has_more: false,
             history_branch_only: false,
             history_branch_commit_count: 0,
-            focus: Focus::Files,
+            focus: Focus::Term,
             status_msg: String::new(),
             commit_popup: false,
             commit_msg: String::new(),
             confirm_revert: None,
+            worktree_modal: None,
+            project_modal: None,
+            pending_worktree_cd: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -5353,13 +10126,34 @@ mod tests {
             palette_query: String::new(),
             palette_selected: 0,
             mouse_enabled: true,
+            window_focused: true,
             should_quit: false,
             agent_panel_open: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
+            agent_launch_cwd: None,
+            local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
             agent_pending_stop: false,
             agent_error: None,
+            agent_done_notify: false,
+            agent_done_at: None,
+            agent_queue: Vec::new(),
+            agent_queue_selected: 0,
+            agent_queue_list_state: ratatui::widgets::ListState::default(),
+            agent_queue_editing: None,
+            agent_queue_input: String::new(),
+            agent_queue_cursor: 0,
+            agent_queue_pending_send: None,
+            terminal_maximized: super::TerminalMaximized::None,
+            remote_hosts: Vec::new(),
+            remote_selected_host: 0,
+            remote_custom_host: String::new(),
+            remote_term_state: super::RemoteTermState::Selecting,
+            remote_pending_connect: None,
+            remote_pending_disconnect: false,
+            remote_error: None,
+            terminal_pending_command: None,
             settings: Settings::default(),
             settings_path: PathBuf::new(),
         }
@@ -5551,15 +10345,29 @@ mod tests {
         assert_eq!(parsed.open_folder_command, None);
         assert_eq!(parsed.tab_size, defaults.tab_size);
         assert_eq!(parsed.insert_spaces, defaults.insert_spaces);
+        assert_eq!(
+            parsed.diff_ignore_whitespace,
+            defaults.diff_ignore_whitespace
+        );
+        assert_eq!(parsed.diff_context_lines, defaults.diff_context_lines);
 
         let clamped = Settings::from_json_str(r#"{ "tab_size": 0 }"#).unwrap();
         assert_eq!(clamped.tab_size, 1);
         let clamped_max = Settings::from_json_str(r#"{ "tab_size": 99 }"#).unwrap();
         assert_eq!(clamped_max.tab_size, 16);
 
+        let diff_opts = Settings::from_json_str(
+            r#"{ "diff_ignore_whitespace": false, "diff_context_lines": 250 }"#,
+        )
+        .unwrap();
+        assert!(!diff_opts.diff_ignore_whitespace);
+        assert_eq!(diff_opts.diff_context_lines, 100);
+
         assert!(Settings::from_json_str("[]").is_err());
         assert!(Settings::from_json_str(r#"{ "insert_spaces": "yes" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "tab_size": "two" }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "diff_ignore_whitespace": 1 }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "diff_context_lines": -1 }"#).is_err());
         assert!(Settings::from_json_str(r#"{ broken }"#).is_err());
     }
 
@@ -5590,6 +10398,10 @@ mod tests {
     #[test]
     fn app_focus_cycles_editor_normalizes_crlf_and_palette_actions_work() {
         let mut app = test_app();
+        assert!(app.focus == Focus::Term);
+        app.focus_next();
+        assert!(app.focus == Focus::RemoteTerm);
+        app.focus_next();
         assert!(app.focus == Focus::Files);
         app.focus_next();
         assert!(app.focus == Focus::History);
@@ -5597,10 +10409,10 @@ mod tests {
         assert!(app.focus == Focus::Diff);
         app.focus_next();
         assert!(app.focus == Focus::Term);
-        app.focus_next();
-        assert!(app.focus == Focus::Files);
         app.focus_prev();
-        assert!(app.focus == Focus::Term);
+        assert!(app.focus == Focus::Diff);
+        app.focus_prev();
+        assert!(app.focus == Focus::History);
 
         app.editor_cursor = 5;
         app.editor_scroll = (3, 4);
@@ -5726,9 +10538,15 @@ mod tests {
         assert!(app.focus == Focus::Agent);
 
         app.focus_next();
+        assert!(app.focus == Focus::AgentQueue);
+        app.focus_next();
         assert!(app.focus == Focus::Files);
         app.focus_prev();
+        assert!(app.focus == Focus::AgentQueue);
+        app.focus_prev();
         assert!(app.focus == Focus::Agent);
+        app.focus_prev();
+        assert!(app.focus == Focus::RemoteTerm);
         app.focus_prev();
         assert!(app.focus == Focus::Term);
 
@@ -5740,6 +10558,78 @@ mod tests {
         app.execute_palette_action(PaletteAction::ToggleAgentPanel);
         assert!(!app.agent_panel_open);
         assert!(app.focus == Focus::Files);
+    }
+
+    #[test]
+    fn agent_queue_add_edit_reorder_remove_and_send() {
+        let mut app = test_app();
+
+        // Add two messages via inline input
+        app.start_agent_queue_add();
+        assert_eq!(app.focus, Focus::AgentQueue);
+        for c in "first task".chars() {
+            app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        app.start_agent_queue_add();
+        for c in "second task".chars() {
+            app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task", "second task"]);
+        assert_eq!(app.agent_queue_selected, 1);
+
+        // Cancel add does not modify queue
+        app.start_agent_queue_add();
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task", "second task"]);
+
+        // Edit selected item
+        app.start_agent_queue_edit();
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
+
+        // Move up
+        app.move_agent_queue_selected(true);
+        assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        // Sending without active agent keeps queue intact
+        app.send_agent_queue_selected();
+        assert!(app.agent_queue_pending_send.is_none());
+
+        // Switching away from AgentQueue with empty input cancels editing
+        app.start_agent_queue_add();
+        assert!(app.agent_queue_editing.is_some());
+        app.set_focus(Focus::Files);
+        assert!(app.agent_queue_editing.is_none());
+
+        // Switching away with non-empty input preserves the draft
+        app.start_agent_queue_add();
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.set_focus(Focus::Files);
+        assert!(app.agent_queue_editing.is_some());
+        assert_eq!(app.agent_queue.len(), 2);
+
+        // Sending with active agent dequeues and queues pending send
+        app.agent_active_launcher = Some(0);
+        app.send_agent_queue_selected();
+        assert_eq!(app.agent_queue_pending_send.as_deref(), Some("second tass"));
+        assert_eq!(app.agent_queue, vec!["first task"]);
+
+        // Remove and clear
+        app.remove_agent_queue_selected();
+        assert!(app.agent_queue.is_empty());
+
+        app.agent_queue = vec!["a".into(), "b".into()];
+        app.clear_agent_queue();
+        assert!(app.agent_queue.is_empty());
     }
 
     #[test]
@@ -6350,23 +11240,23 @@ mod tests {
         let theme = Theme::default();
 
         assert_eq!(
-            format_diff_line('F', None, None, "diff --git a/f b/f", &theme),
+            format_diff_line('F', None, None, "diff --git a/f b/f", 2, &theme),
             None
         );
 
-        let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", &theme).unwrap();
+        let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", 2, &theme).unwrap();
         assert_eq!(ctx.spans.len(), 2);
         assert_eq!(ctx.spans[0].content.as_ref(), "  10   12 │ ");
         assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color));
         assert_eq!(ctx.spans[1].content.as_ref(), " unchanged");
         assert_eq!(ctx.spans[1].style.fg, Some(Color::Reset));
 
-        let add = format_diff_line('+', None, Some(13), "added", &theme).unwrap();
+        let add = format_diff_line('+', None, Some(13), "\tadded", 4, &theme).unwrap();
         assert_eq!(add.spans[0].content.as_ref(), "       13 │ ");
-        assert_eq!(add.spans[1].content.as_ref(), "+added");
+        assert_eq!(add.spans[1].content.as_ref(), "+    added");
         assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color));
 
-        let del = format_diff_line('-', Some(11), None, "removed", &theme).unwrap();
+        let del = format_diff_line('-', Some(11), None, "removed", 2, &theme).unwrap();
         assert_eq!(del.spans[0].content.as_ref(), "  11      │ ");
         assert_eq!(del.spans[1].content.as_ref(), "-removed");
         assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
@@ -6382,6 +11272,7 @@ enum RevertTarget {
 }
 
 struct App {",
+            2,
             &theme,
         )
         .unwrap();
@@ -6398,7 +11289,7 @@ struct App {"
         );
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
 
-        let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", &theme).unwrap();
+        let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
         assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
     }
 
@@ -6478,7 +11369,9 @@ struct App {"
 
         assert_eq!(cfg.palette.display, "Ctrl+P");
         assert_eq!(cfg.commit.display, "Ctrl+M");
-        assert_eq!(cfg.push.display, "F3");
+        assert_eq!(cfg.push.display, "Alt+P");
+        assert_eq!(cfg.pull.display, "Alt+L");
+        assert_eq!(cfg.focus_files.display, "F3");
         assert_eq!(cfg.quit.display, "");
 
         // Mod+P matches both Ctrl+P and Super+P.
@@ -6522,6 +11415,100 @@ struct App {"
             "mac",
         )
         .is_err());
+    }
+
+    #[test]
+    fn f1_to_f7_focus_each_panel_globally() {
+        let mut app = test_app();
+        assert_eq!(app.focus, Focus::Term);
+        assert!(!app.agent_panel_open);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::RemoteTerm);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Files);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::History);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Diff);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Agent);
+        assert!(app.agent_panel_open);
+
+        app.agent_panel_open = false;
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::AgentQueue);
+        assert!(app.agent_panel_open);
+
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)));
+        assert_eq!(app.focus, Focus::Term);
+    }
+
+    #[test]
+    fn directional_and_alt_jk_focus_navigation_and_palette_actions() {
+        let mut app = test_app();
+        assert_eq!(app.settings.shortcuts.focus_prev.display, "Alt+J");
+        assert_eq!(app.settings.shortcuts.focus_next.display, "Alt+K");
+        assert_eq!(app.settings.shortcuts.focus_left.display, "Alt+Left");
+        assert_eq!(app.settings.shortcuts.focus_down.display, "Alt+Down");
+        assert_eq!(app.settings.shortcuts.focus_up.display, "Alt+Up");
+        assert_eq!(app.settings.shortcuts.focus_right.display, "Alt+Right");
+        assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
+        let expected_mouse = if cfg!(target_os = "macos") {
+            "F10"
+        } else {
+            "Alt+M"
+        };
+        assert_eq!(app.settings.shortcuts.toggle_mouse.display, expected_mouse);
+
+        // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
+        app.agent_panel_open = false;
+        app.focus = Focus::Files;
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::Diff);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::RemoteTerm);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::Term);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::History);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::Files);
+        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        assert_eq!(app.focus, Focus::History);
+
+        // Agent panel open on Right: Diff -> Agent -> AgentQueue -> RemoteTerm
+        app.agent_panel_open = true;
+        app.settings.agent_panel_position = AgentPanelPosition::Right;
+        app.focus = Focus::Diff;
+        app.execute_palette_action(PaletteAction::FocusRight);
+        assert_eq!(app.focus, Focus::Agent);
+        app.execute_palette_action(PaletteAction::FocusDown);
+        assert_eq!(app.focus, Focus::AgentQueue);
+        app.execute_palette_action(PaletteAction::FocusLeft);
+        assert_eq!(app.focus, Focus::RemoteTerm);
+
+        // Agent panel open on Left: Files -> Agent -> AgentQueue -> Term
+        app.settings.agent_panel_position = AgentPanelPosition::Left;
+        app.focus = Focus::Files;
+        app.execute_palette_action(PaletteAction::FocusLeft);
+        assert_eq!(app.focus, Focus::Agent);
+        app.execute_palette_action(PaletteAction::FocusDown);
+        assert_eq!(app.focus, Focus::AgentQueue);
+        app.execute_palette_action(PaletteAction::FocusRight);
+        assert_eq!(app.focus, Focus::Term);
+
+        // Palette actions for FocusNext / FocusPrev / FocusAgentQueue
+        app.execute_palette_action(PaletteAction::FocusAgentQueue);
+        assert_eq!(app.focus, Focus::AgentQueue);
+        app.execute_palette_action(PaletteAction::FocusPrev);
+        assert_eq!(app.focus, Focus::Agent);
+        app.execute_palette_action(PaletteAction::FocusNext);
+        assert_eq!(app.focus, Focus::AgentQueue);
     }
 
     #[test]
@@ -6570,10 +11557,12 @@ struct App {"
 
         let bar = format_status_shortcuts_line(&settings.shortcuts, &settings.theme);
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(
-            rendered,
-            "Alt+Space Palette  ·  Ctrl+G Commit  ·  F3 Push  ·  F7 Mouse  ·  F8 Agent "
-        );
+        let expected_bar = if cfg!(target_os = "macos") {
+            "Alt+Space Palette  ·  F10 Mouse Capture "
+        } else {
+            "Alt+Space Palette  ·  Alt+M Mouse Capture "
+        };
+        assert_eq!(rendered, expected_bar);
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
         std::fs::write(&kb_path, r#"{ "commit": "InvalidMod+X" }"#).unwrap();
@@ -6796,5 +11785,940 @@ struct App {"
         assert!(!dir.join("d.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_git_worktree_list_porcelain() {
+        let porcelain = "\
+worktree /repo/main
+HEAD 1234567890abcdef1234567890abcdef12345678
+branch refs/heads/main
+
+worktree /repo/wt-feature
+HEAD abcdef1234567890abcdef1234567890abcdef12
+branch refs/heads/feature/test
+locked reason here
+
+worktree /repo/wt-detached
+HEAD 9999999000000000000000000000000000000000
+detached
+prunable gitdir file points to non-existent location
+";
+        let entries = parse_worktree_list_porcelain(porcelain, Path::new("/repo/wt-feature"));
+        assert_eq!(entries.len(), 3);
+
+        assert_eq!(entries[0].path, PathBuf::from("/repo/main"));
+        assert_eq!(entries[0].branch, "main");
+        assert_eq!(entries[0].branch_ref.as_deref(), Some("main"));
+        assert!(entries[0].is_main);
+        assert!(!entries[0].is_current);
+
+        assert_eq!(entries[1].path, PathBuf::from("/repo/wt-feature"));
+        assert_eq!(entries[1].branch, "feature/test");
+        assert_eq!(entries[1].branch_ref.as_deref(), Some("feature/test"));
+        assert!(!entries[1].is_main);
+        assert!(entries[1].is_current);
+        assert!(entries[1].is_locked);
+
+        assert_eq!(entries[2].path, PathBuf::from("/repo/wt-detached"));
+        assert_eq!(entries[2].branch, "detached (9999999)");
+        assert!(entries[2].branch_ref.is_none());
+        assert!(entries[2].is_prunable);
+    }
+
+    #[test]
+    fn worktree_delete_guards_main_and_current() {
+        let main_wt = WorktreeEntry {
+            path: PathBuf::from("/repo/main"),
+            branch: "main".into(),
+            branch_ref: Some("main".into()),
+            head_short: "1234567".into(),
+            is_main: true,
+            is_current: false,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+        let current_wt = WorktreeEntry {
+            path: PathBuf::from("/repo/wt-1"),
+            branch: "wt-1".into(),
+            branch_ref: Some("wt-1".into()),
+            head_short: "2345678".into(),
+            is_main: false,
+            is_current: true,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+        let other_wt = WorktreeEntry {
+            path: PathBuf::from("/repo/wt-2"),
+            branch: "wt-2".into(),
+            branch_ref: Some("wt-2".into()),
+            head_short: "3456789".into(),
+            is_main: false,
+            is_current: false,
+            is_dirty: true,
+            is_locked: false,
+            is_prunable: false,
+        };
+
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: vec![main_wt.clone(), current_wt.clone(), other_wt.clone()],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+
+        app.request_delete_worktree(main_wt);
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(modal.mode, WorktreeModalMode::List);
+        assert!(modal.error.as_deref().unwrap().contains("main"));
+
+        app.request_delete_worktree(current_wt);
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(modal.mode, WorktreeModalMode::List);
+        assert!(modal.error.as_deref().unwrap().contains("active"));
+
+        app.request_delete_worktree(other_wt.clone());
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(
+            modal.mode,
+            WorktreeModalMode::ConfirmDelete {
+                target: other_wt,
+                force: false,
+                delete_branch: false,
+            }
+        );
+        assert!(modal.error.is_none());
+    }
+
+    #[test]
+    fn worktree_switch_prompts_when_editor_has_unsaved_changes() {
+        let mut app = test_app();
+        app.open_editor("src/main.rs".into(), "original".into());
+        app.editor_buf = "modified".into();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+
+        let target = PathBuf::from("/tmp/some-other-worktree");
+        app.request_switch_worktree(target.clone());
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(
+            modal.mode,
+            WorktreeModalMode::ConfirmUnsavedSwitch {
+                target_path: target
+            }
+        );
+    }
+
+    #[test]
+    fn worktree_dirty_detection_in_real_git_repo() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_dir = std::env::temp_dir().join(format!("micro_ide_wt_test_{unique}"));
+        let main_dir = base_dir.join("main");
+        let wt_dir = base_dir.join("wt-feat");
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&main_dir).unwrap();
+
+        let repo = git2::Repository::init(&main_dir).unwrap();
+        let sig = git2::Signature::now("Test User", "test@example.com").unwrap();
+        std::fs::write(main_dir.join("file.txt"), "hello\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("file.txt")).unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+                .unwrap();
+        }
+
+        let out = std::process::Command::new("git")
+            .args(["worktree", "add", "-b", "feat-wt", wt_dir.to_str().unwrap()])
+            .current_dir(&main_dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git worktree add failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        assert!(!is_worktree_dirty(&main_dir));
+        assert!(!is_worktree_dirty(&wt_dir));
+
+        std::fs::write(wt_dir.join("file.txt"), "dirty\n").unwrap();
+        assert!(is_worktree_dirty(&wt_dir));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn palette_prioritizes_active_panel_actions_at_top() {
+        let mut app = test_app();
+
+        app.focus = Focus::Files;
+        let files_entries = app.context_palette_entries();
+        assert_eq!(files_entries[0].action, PaletteAction::EditSelected);
+        assert_eq!(files_entries[1].action, PaletteAction::OpenFolder);
+        assert_eq!(files_entries[2].action, PaletteAction::RevertSelectedFile);
+        assert_eq!(files_entries[3].action, PaletteAction::RevertAllChanges);
+        assert_eq!(files_entries.len(), PALETTE_ITEMS.len());
+
+        app.focus = Focus::History;
+        let history_entries = app.context_palette_entries();
+        assert_eq!(history_entries[0].action, PaletteAction::CopyCommitHash);
+        assert_eq!(
+            history_entries[1].action,
+            PaletteAction::OpenCommitInBrowser
+        );
+        assert_eq!(
+            history_entries[2].action,
+            PaletteAction::ToggleHistoryBranchOnly
+        );
+        assert_eq!(history_entries[3].action, PaletteAction::GitRefresh);
+
+        app.focus = Focus::Agent;
+        let agent_entries = app.context_palette_entries();
+        assert_eq!(agent_entries[0].action, PaletteAction::LaunchSelectedAgent);
+        assert_eq!(agent_entries[1].action, PaletteAction::StopAgent);
+    }
+
+    #[test]
+    fn palette_shows_only_modal_actions_when_modal_is_open() {
+        let mut app = test_app();
+
+        // Worktree modal
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+        let wt_entries = app.context_palette_entries();
+        assert_eq!(wt_entries.len(), 5);
+        assert!(wt_entries.iter().all(|e| e.label.starts_with("Worktree: ")));
+        app.worktree_modal = None;
+
+        // Floating editor modal
+        app.open_editor("src/main.rs".into(), "hello".into());
+        let ed_entries = app.context_palette_entries();
+        assert_eq!(ed_entries.len(), 5);
+        assert!(ed_entries.iter().all(|e| e.label.starts_with("Editor: ")));
+        app.editing_file = None;
+
+        // Commit popup modal
+        app.commit_popup = true;
+        let commit_entries = app.context_palette_entries();
+        assert_eq!(commit_entries.len(), 2);
+        assert!(commit_entries
+            .iter()
+            .all(|e| e.label.starts_with("Commit: ")));
+        app.commit_popup = false;
+    }
+
+    #[test]
+    fn parses_ssh_config_hosts_and_skips_wildcards() {
+        let cfg = r#"
+# Global defaults
+Host *
+    ServerAliveInterval 60
+
+Host prod-api
+    HostName 10.0.0.5
+    User deploy
+
+Host staging bastion
+    HostName bast.example.com
+
+Host *.internal !excluded
+    User nobody
+"#;
+        let hosts = super::parse_ssh_config_str(cfg);
+        assert_eq!(
+            hosts,
+            vec![
+                super::SshHostEntry {
+                    alias: "prod-api".into(),
+                    detail: Some("deploy@10.0.0.5".into()),
+                },
+                super::SshHostEntry {
+                    alias: "staging".into(),
+                    detail: Some("bast.example.com".into()),
+                },
+                super::SshHostEntry {
+                    alias: "bastion".into(),
+                    detail: Some("bast.example.com".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn terminal_maximize_toggles_and_restores_on_focus() {
+        let mut app = test_app();
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+
+        // Maximizing when focused on Term maximizes Local (minimizing Remote)
+        app.focus = Focus::Term;
+        app.toggle_term_maximize();
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+
+        // Alt+K / Alt+J (focus_next / focus_prev) skip minimized RemoteTerm
+        app.focus_next();
+        assert_eq!(app.focus, Focus::Files);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+        app.focus_prev();
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+
+        // With agent panel open, focus_next / focus_prev also skip minimized RemoteTerm
+        app.agent_panel_open = true;
+        app.focus_next();
+        assert_eq!(app.focus, Focus::Agent);
+        app.focus_prev();
+        assert_eq!(app.focus, Focus::Term);
+        app.agent_panel_open = false;
+
+        // Focusing RemoteTerm directly auto-restores split
+        app.focus_remote_term();
+        assert_eq!(app.focus, Focus::RemoteTerm);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+
+        // Maximizing when focused on RemoteTerm maximizes Remote
+        app.toggle_term_maximize();
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
+
+        // Toggling again restores 50/50 split
+        app.toggle_term_maximize();
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+    }
+
+    #[test]
+    fn persists_and_loads_terminal_maximized_and_agent_panel_position() {
+        assert_eq!(
+            Settings::from_json_str(Settings::default_json())
+                .unwrap()
+                .terminal_maximized,
+            super::TerminalMaximized::None
+        );
+        assert_eq!(
+            Settings::from_json_str(r#"{ "terminal_maximized": "local" }"#)
+                .unwrap()
+                .terminal_maximized,
+            super::TerminalMaximized::Local
+        );
+        assert_eq!(
+            Settings::from_json_str(r#"{ "terminal_maximized": "remote" }"#)
+                .unwrap()
+                .terminal_maximized,
+            super::TerminalMaximized::Remote
+        );
+        assert!(Settings::from_json_str(r#"{ "terminal_maximized": "both" }"#).is_err());
+
+        let tmp =
+            std::env::temp_dir().join(format!("micro_ide_layout_persist_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let settings_path = tmp.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+
+        app.focus = Focus::Term;
+        app.toggle_term_maximize();
+        app.toggle_agent_position();
+
+        let (reloaded, _) = Settings::load_from_file(&settings_path).unwrap();
+        assert_eq!(reloaded.terminal_maximized, super::TerminalMaximized::Local);
+        assert_eq!(reloaded.agent_panel_position, AgentPanelPosition::Left);
+
+        app.focus_remote_term();
+        let (reloaded_after_focus, _) = Settings::load_from_file(&settings_path).unwrap();
+        assert_eq!(
+            reloaded_after_focus.terminal_maximized,
+            super::TerminalMaximized::None
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parses_terminal_commands_and_caps_at_ten() {
+        let json = r#"{
+          "terminal_commands": [
+            { "name": "Status", "command": "git status" },
+            { "name": "Tests", "command": "cargo test" },
+            { "name": "C2", "command": "echo 2" },
+            { "name": "C3", "command": "echo 3" },
+            { "name": "C4", "command": "echo 4" },
+            { "name": "C5", "command": "echo 5" },
+            { "name": "C6", "command": "echo 6" },
+            { "name": "C7", "command": "echo 7" },
+            { "name": "C8", "command": "echo 8" },
+            { "name": "C9", "command": "echo 9" },
+            { "name": "Extra", "command": "echo 10" }
+          ]
+        }"#;
+        let s = Settings::from_json_str(json).unwrap();
+        assert_eq!(s.terminal_commands.len(), 10);
+        assert_eq!(s.terminal_commands[0].name, "Status");
+        assert_eq!(s.terminal_commands[0].command, "git status");
+        assert_eq!(s.terminal_commands[9].name, "C9");
+    }
+
+    #[test]
+    fn palette_shows_terminal_commands_only_when_focused_on_terminal() {
+        let mut app = test_app();
+        app.settings.terminal_commands = vec![
+            super::TerminalCommand {
+                name: "Status".into(),
+                command: "git status".into(),
+            },
+            super::TerminalCommand {
+                name: "Build".into(),
+                command: "cargo build".into(),
+            },
+        ];
+
+        // Hidden when focused on Files/History/Diff/Agent
+        app.focus = Focus::Files;
+        let files_items = app.filtered_context_palette_entries();
+        assert!(!files_items
+            .iter()
+            .any(|i| matches!(i.action, PaletteAction::RunTerminalCommand(_))));
+
+        // Visible with 0..9 shortcuts when focused on Local or Remote terminal
+        for term_focus in [Focus::Term, Focus::RemoteTerm] {
+            app.focus = term_focus;
+            let items = app.filtered_context_palette_entries();
+            assert_eq!(items[0].label, "Terminal: Status");
+            assert_eq!(items[0].shortcut, "0");
+            assert!(matches!(
+                items[0].action,
+                PaletteAction::RunTerminalCommand(0)
+            ));
+            assert_eq!(items[1].label, "Terminal: Build");
+            assert_eq!(items[1].shortcut, "1");
+            assert!(matches!(
+                items[1].action,
+                PaletteAction::RunTerminalCommand(1)
+            ));
+        }
+
+        // Executing queues the command
+        app.execute_palette_action(PaletteAction::RunTerminalCommand(1));
+        assert_eq!(app.terminal_pending_command.as_deref(), Some("cargo build"));
+    }
+
+    #[test]
+    fn parses_and_persists_projects_and_last_project_in_settings() {
+        let raw = r#"{
+  "projects": [
+    "/tmp/alpha",
+    "/tmp/beta",
+    "/tmp/alpha"
+  ],
+  "last_project": "/tmp/gamma"
+}"#;
+        let parsed = Settings::from_json_str(raw).unwrap();
+        assert_eq!(parsed.projects, vec!["/tmp/alpha", "/tmp/beta"]);
+        assert_eq!(parsed.last_project.as_deref(), Some("/tmp/gamma"));
+
+        let updated = super::upsert_json_value(
+            raw,
+            "projects",
+            "[\n    \"/tmp/alpha\",\n    \"/tmp/delta\"\n  ]",
+        )
+        .unwrap();
+        let reparsed = Settings::from_json_str(&updated).unwrap();
+        assert_eq!(reparsed.projects, vec!["/tmp/alpha", "/tmp/delta"]);
+        assert_eq!(reparsed.last_project.as_deref(), Some("/tmp/gamma"));
+
+        let updated_last = super::upsert_json_value(&updated, "last_project", "null").unwrap();
+        let reparsed2 = Settings::from_json_str(&updated_last).unwrap();
+        assert_eq!(reparsed2.last_project, None);
+    }
+
+    #[test]
+    fn projects_palette_entry_has_no_shortcut_and_opens_modal() {
+        let item = PALETTE_ITEMS
+            .iter()
+            .find(|i| i.action == PaletteAction::Projects)
+            .expect("Projects item should exist in PALETTE_ITEMS");
+        assert_eq!(item.shortcut, "");
+
+        let mut app = test_app();
+        assert!(app.project_modal.is_none());
+        app.execute_palette_action(PaletteAction::Projects);
+        assert!(app.project_modal.is_some());
+
+        // When project_modal is open, command palette shows modal actions
+        let modal_entries = app.filtered_context_palette_entries();
+        assert!(modal_entries
+            .iter()
+            .all(|e| e.label.starts_with("Project: ")));
+    }
+
+    #[test]
+    fn project_modal_sorts_by_mtime_filters_and_handles_last_project() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_proj_sort_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir_old = base.join("alpha-old");
+        let dir_new = base.join("zeta-new");
+        let dir_last = base.join("prev-last");
+        std::fs::create_dir_all(&dir_old).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::create_dir_all(&dir_new).unwrap();
+        std::fs::create_dir_all(&dir_last).unwrap();
+
+        let mut app = test_app();
+        app.settings.projects = vec![
+            dir_old.to_string_lossy().to_string(),
+            dir_new.to_string_lossy().to_string(),
+        ];
+        app.settings.last_project = Some(dir_last.to_string_lossy().to_string());
+
+        app.open_project_modal();
+        let modal = app.project_modal.as_ref().unwrap();
+        // Special last_project comes first, then newer mtime before older mtime
+        assert_eq!(modal.entries.len(), 3);
+        assert!(modal.entries[0].is_last);
+        assert_eq!(modal.entries[0].path, super::normalize_path(&dir_last));
+        assert_eq!(modal.entries[1].path, super::normalize_path(&dir_new));
+        assert_eq!(modal.entries[2].path, super::normalize_path(&dir_old));
+
+        // Text filtering matches name or path case-insensitively
+        let mut filtered_modal = modal.clone();
+        filtered_modal.query = "ZETA".to_string();
+        let filtered = super::filtered_project_entries(&filtered_modal);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].path, super::normalize_path(&dir_new));
+
+        // If last_project equals current root, it is NOT shown as special project
+        let current_root = resolve_repo_root();
+        app.settings.last_project = Some(current_root.to_string_lossy().to_string());
+        app.open_project_modal();
+        let modal2 = app.project_modal.as_ref().unwrap();
+        assert_eq!(modal2.entries.len(), 2);
+        assert!(modal2.entries.iter().all(|e| !e.is_last));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_modal_add_current_dedupes_and_delete_persists() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_proj_persist_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let settings_path = base.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        app.open_project_modal();
+
+        // Add current path
+        app.add_current_project();
+        assert_eq!(app.settings.projects.len(), 1);
+        let saved = Settings::load_from_file(&settings_path).unwrap().0;
+        assert_eq!(saved.projects.len(), 1);
+
+        // Adding again should not duplicate
+        app.add_current_project();
+        assert_eq!(app.settings.projects.len(), 1);
+        assert_eq!(
+            app.project_modal.as_ref().unwrap().status.as_deref(),
+            Some("Current path is already in projects")
+        );
+
+        // Delete selected project
+        app.delete_selected_project();
+        assert!(app.settings.projects.is_empty());
+        let saved_after = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(saved_after.projects.is_empty());
+
+        // When terminal cwd changes to another folder, add_current_project uses it
+        let term_dir = base.join("other_terminal_folder");
+        std::fs::create_dir_all(&term_dir).unwrap();
+        app.local_term_cwd = Some(term_dir.clone());
+        app.add_current_project();
+        assert_eq!(app.settings.projects.len(), 1);
+        assert!(super::paths_refer_to_same_dir(
+            Path::new(&app.settings.projects[0]),
+            &term_dir
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn worktree_modal_filters_by_branch_and_path() {
+        let make = |branch: &str, path: &str| WorktreeEntry {
+            path: PathBuf::from(path),
+            branch: branch.into(),
+            branch_ref: Some(branch.into()),
+            head_short: "1234567".into(),
+            is_main: false,
+            is_current: false,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+        let mut modal = WorktreeModalState {
+            entries: vec![
+                make("main", "/repos/app"),
+                make("feat/auth", "/repos/app-auth"),
+                make("fix/bug", "/tmp/hotfix"),
+            ],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        };
+
+        assert_eq!(modal.filtered_entries().len(), 3);
+
+        modal.query = "AUTH".into();
+        let filtered = modal.filtered_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].branch, "feat/auth");
+        assert_eq!(modal.selected_entry().unwrap().branch, "feat/auth");
+
+        modal.query = "hotfix".into();
+        let filtered = modal.filtered_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].branch, "fix/bug");
+    }
+
+    #[test]
+    fn format_git_spawn_error_distinguishes_missing_git_cli() {
+        let not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        assert_eq!(
+            super::format_git_spawn_error("Error", &not_found),
+            "git CLI is not installed"
+        );
+
+        let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(
+            super::format_git_spawn_error("Error", &perm),
+            "Error: denied"
+        );
+    }
+
+    #[test]
+    fn write_key_forwards_shift_tab_as_backtab_escape() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut buf = Vec::new();
+        super::write_key_to_writer(
+            &mut buf,
+            &KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        );
+        assert_eq!(buf, b"\x1b[Z");
+
+        buf.clear();
+        super::write_key_to_writer(&mut buf, &KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(buf, b"\x1b[Z");
+
+        buf.clear();
+        super::write_key_to_writer(&mut buf, &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(buf, b"\t");
+    }
+
+    #[test]
+    fn write_key_forwards_ctrl_alt_and_modified_navigation_keys() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let encode = |code, mods| {
+            let mut buf = Vec::new();
+            super::write_key_to_writer(&mut buf, &KeyEvent::new(code, mods));
+            buf
+        };
+
+        assert_eq!(encode(KeyCode::Char('c'), KeyModifiers::CONTROL), b"\x03");
+        assert_eq!(encode(KeyCode::Char('d'), KeyModifiers::CONTROL), b"\x04");
+        assert_eq!(encode(KeyCode::Char('l'), KeyModifiers::CONTROL), b"\x0c");
+        assert_eq!(encode(KeyCode::Char('w'), KeyModifiers::CONTROL), b"\x17");
+        assert_eq!(encode(KeyCode::Char(' '), KeyModifiers::CONTROL), b"\x00");
+        assert_eq!(encode(KeyCode::Char('b'), KeyModifiers::ALT), b"\x1bb");
+        assert_eq!(
+            encode(
+                KeyCode::Char('r'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
+            b"\x1b\x12"
+        );
+        assert_eq!(encode(KeyCode::Enter, KeyModifiers::ALT), b"\x1b\r");
+        assert_eq!(encode(KeyCode::Backspace, KeyModifiers::ALT), b"\x1b\x7f");
+        assert_eq!(encode(KeyCode::Backspace, KeyModifiers::CONTROL), b"\x08");
+        assert_eq!(encode(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(encode(KeyCode::Right, KeyModifiers::SHIFT), b"\x1b[1;2C");
+        assert_eq!(encode(KeyCode::Home, KeyModifiers::CONTROL), b"\x1b[1;5H");
+        assert_eq!(encode(KeyCode::Delete, KeyModifiers::CONTROL), b"\x1b[3;5~");
+        assert_eq!(encode(KeyCode::PageUp, KeyModifiers::NONE), b"\x1b[5~");
+        assert_eq!(encode(KeyCode::PageDown, KeyModifiers::SHIFT), b"\x1b[6;2~");
+        assert_eq!(encode(KeyCode::F(8), KeyModifiers::NONE), b"\x1b[19~");
+        assert_eq!(encode(KeyCode::F(1), KeyModifiers::SHIFT), b"\x1b[1;2P");
+    }
+
+    #[test]
+    fn agent_turn_completion_and_unfocused_blink() {
+        let mut app = test_app();
+
+        // No BEL -> does not trigger
+        assert!(!app.check_agent_turn_finished(false));
+        assert!(!app.agent_done_notify);
+
+        // BEL while focused -> does not notify or blink later when switching windows
+        assert!(!app.check_agent_turn_finished(true));
+        assert!(!app.agent_done_notify);
+        app.window_focused = false;
+        assert!(!app.should_blink_agent_done(std::time::Instant::now()));
+
+        // BEL while unfocused -> notifies and blinks every 500ms
+        assert!(app.check_agent_turn_finished(true));
+        assert!(app.agent_done_notify);
+        let done_at = app.agent_done_at.unwrap();
+        assert!(app.should_blink_agent_done(done_at + std::time::Duration::from_millis(100)));
+        assert!(!app.should_blink_agent_done(done_at + std::time::Duration::from_millis(600)));
+        assert!(app.should_blink_agent_done(done_at + std::time::Duration::from_millis(1100)));
+
+        // FocusGained / clear stops notification & blink
+        app.window_focused = true;
+        app.clear_agent_done_notify();
+        assert!(!app.agent_done_notify);
+        assert!(!app.should_blink_agent_done(done_at + std::time::Duration::from_millis(1100)));
+    }
+
+    #[test]
+    fn agent_folder_diff_label_detects_mismatch() {
+        let mut app = test_app();
+        let base =
+            std::env::temp_dir().join(format!("micro_ide_folder_diff_{}", std::process::id()));
+        let dir_a = base.join("folder_diff_a");
+        let dir_b = base.join("folder_diff_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        // No active agent -> no diff label
+        app.local_term_cwd = Some(dir_a.clone());
+        assert_eq!(app.agent_folder_diff_label(), None);
+
+        // Agent in same directory -> no diff label
+        app.agent_launch_cwd = Some(dir_a.clone());
+        assert_eq!(app.agent_folder_diff_label(), None);
+
+        // Local terminal / project changed -> shows folder diff
+        app.local_term_cwd = Some(dir_b.clone());
+        let label = app.agent_folder_diff_label().expect("expected folder diff");
+        assert!(label.starts_with("⚠ folder diff: "), "got: {label}");
+        assert!(label.contains("->"), "got: {label}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn pty_session_spawn_in_dir_and_current_cwd() {
+        let dir = std::env::temp_dir().join(format!("micro_ide_pty_cwd_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut pty = super::PtySession::spawn_in_dir(Some("sleep 5"), (24, 80), Some(&dir))
+            .expect("spawn_in_dir should succeed");
+        let observed = pty.current_cwd().expect("current_cwd should resolve");
+        assert!(
+            super::paths_refer_to_same_dir(&observed, &dir),
+            "expected {}, got {}",
+            dir.display(),
+            observed.display()
+        );
+        pty.kill();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_terminal_cwd_refreshes_panels_on_repo_change() {
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let orig_cwd = std::env::current_dir().unwrap();
+        let _restore = RestoreCwd(orig_cwd.clone());
+
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_sync_cwd_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        std::fs::create_dir_all(repo_a.join("sub")).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        git2::Repository::init(&repo_a).unwrap();
+        git2::Repository::init(&repo_b).unwrap();
+        std::fs::write(repo_b.join("new_file.txt"), "hello\n").unwrap();
+
+        std::env::set_current_dir(&repo_a).unwrap();
+        let mut app = test_app();
+        app.local_term_cwd = Some(repo_a.clone());
+        app.refresh_git();
+        assert!(app.files.is_empty());
+
+        // Moving to a subdir of the same repo updates local_term_cwd without changing root
+        assert!(!app.sync_terminal_cwd(repo_a.join("sub")));
+        assert!(super::paths_refer_to_same_dir(
+            app.local_term_cwd.as_deref().unwrap(),
+            &repo_a.join("sub")
+        ));
+
+        // Moving to a different repo updates cwd and refreshes files/panels
+        assert!(app.sync_terminal_cwd(repo_b.clone()));
+        assert!(super::paths_refer_to_same_dir(
+            &std::env::current_dir().unwrap(),
+            &repo_b
+        ));
+        assert_eq!(app.files.len(), 1);
+        assert_eq!(app.files[0].path, "new_file.txt");
+
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_output_buffer_batches_frames_across_split_chunks() {
+        let mut sync = super::SyncOutputBuffer::new();
+        let mut emitted: Vec<Vec<u8>> = Vec::new();
+
+        // Normal text followed by partial SYNC_BEGIN ("\x1b[?20")
+        sync.push(b"hello\x1b[?20", |c| emitted.push(c.to_vec()));
+        assert_eq!(emitted, vec![b"hello".to_vec()]);
+
+        // Rest of SYNC_BEGIN ("26h") + frame part 1 + partial SYNC_END ("\x1b[?202")
+        sync.push(b"26hframe1-\x1b[?202", |c| emitted.push(c.to_vec()));
+        assert_eq!(emitted.len(), 1);
+
+        // Rest of SYNC_END ("6l") + trailing normal output
+        sync.push(b"6l-after", |c| emitted.push(c.to_vec()));
+        assert_eq!(
+            emitted,
+            vec![b"hello".to_vec(), b"frame1-".to_vec(), b"-after".to_vec(),]
+        );
+    }
+
+    #[test]
+    fn normalize_vt100_sequences_maps_csi_save_restore_cursor() {
+        let mut parser = vt100::Parser::new(5, 20, 0);
+        let raw = b"> /\x1b[s\r\n  /help\r\n  /clear\x1b[uc";
+        let norm = super::normalize_vt100_sequences(raw);
+        parser.process(&norm);
+        assert_eq!(parser.screen().contents().lines().next(), Some("> /c"));
+        assert_eq!(parser.screen().cursor_position(), (0, 4));
+    }
+
+    #[test]
+    fn normalize_vt100_sequences_handles_colon_truecolor_underline_and_underline_color() {
+        let mut parser = vt100::Parser::new(3, 30, 0);
+        // Colon-separated truecolor fg+bg + curly underline, then underline color 58;2;0;128;255
+        // (which without normalization would trigger dim=2 and reset=0 in vt100 0.16), then 4:0.
+        let raw = b"\x1b[38:2::100:150:200;48:2::20:30:40;4:3mA\x1b[58;2;0;128;255mB\x1b[4:0;59mC";
+        let norm = super::normalize_vt100_sequences(raw);
+        parser.process(&norm);
+        let screen = parser.screen();
+
+        let cell_a = screen.cell(0, 0).unwrap();
+        assert_eq!(cell_a.fgcolor(), vt100::Color::Rgb(100, 150, 200));
+        assert_eq!(cell_a.bgcolor(), vt100::Color::Rgb(20, 30, 40));
+        assert!(cell_a.underline());
+
+        let cell_b = screen.cell(0, 1).unwrap();
+        assert_eq!(cell_b.fgcolor(), vt100::Color::Rgb(100, 150, 200));
+        assert_eq!(cell_b.bgcolor(), vt100::Color::Rgb(20, 30, 40));
+        assert!(!cell_b.dim());
+
+        let cell_c = screen.cell(0, 2).unwrap();
+        assert!(!cell_c.underline());
+
+        // Fast path borrows unchanged sequences.
+        let plain = b"\x1b[38;2;1;2;3mhello\x1b[0m";
+        assert!(matches!(
+            super::normalize_vt100_sequences(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+
+    #[test]
+    fn rgb_to_xterm256_quantizes_colors_and_buffer() {
+        assert_eq!(super::rgb_to_xterm256(0, 0, 0), 16);
+        assert_eq!(super::rgb_to_xterm256(255, 255, 255), 231);
+        assert_eq!(super::rgb_to_xterm256(255, 0, 0), 196);
+        assert_eq!(super::rgb_to_xterm256(128, 128, 128), 244);
+
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 2, 1));
+        buf[(0, 0)].fg = Color::Rgb(255, 0, 0);
+        buf[(0, 0)].bg = Color::Rgb(0, 0, 0);
+        buf[(1, 0)].fg = Color::Indexed(33);
+        super::quantize_buffer_rgb_to_256(&mut buf);
+        assert_eq!(buf[(0, 0)].fg, Color::Indexed(196));
+        assert_eq!(buf[(0, 0)].bg, Color::Indexed(16));
+        assert_eq!(buf[(1, 0)].fg, Color::Indexed(33));
+    }
+
+    #[test]
+    fn normalize_vt100_sequences_maps_ecma48_cursor_aliases() {
+        let mut parser = vt100::Parser::new(4, 30, 0);
+        // Write "auto mode", then use HPA (`) + EL (K) to replace the line, and HVP (f) to move.
+        let raw = b"auto mode\x1b[1`\x1b[2Kplan mode\x1b[2;3fhi\x1b[2e\x1b[1k\x1b[4a\x1b[2j!";
+        let norm = super::normalize_vt100_sequences(raw);
+        parser.process(&norm);
+        let contents = parser.screen().contents();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.first().copied(), Some("plan mode"));
+        assert_eq!(lines.get(1).copied(), Some("  hi"));
+        // Row 2 (1-based) + 2 down (e) - 1 up (k) = row 3 (2 in 0-based), col 4 + 4 right (a) - 2 left (j) = col 6.
+        assert_eq!(lines.get(2).copied(), Some("      !"));
+    }
+
+    #[test]
+    fn sync_output_buffer_holds_split_csi_sequences_for_normalization() {
+        let mut sync = super::SyncOutputBuffer::new();
+        let mut parser = vt100::Parser::new(4, 20, 0);
+
+        // Split "\x1b[s" and "\x1b[u" across read chunks.
+        for chunk in [
+            b"abc\x1b[".as_slice(),
+            b"s\r\nstream\x1b[".as_slice(),
+            b"ud".as_slice(),
+        ] {
+            sync.push(chunk, |c| {
+                let norm = super::normalize_vt100_sequences(c);
+                parser.process(&norm);
+            });
+        }
+        assert_eq!(parser.screen().contents().lines().next(), Some("abcd"));
+        assert_eq!(parser.screen().cursor_position(), (0, 4));
     }
 }

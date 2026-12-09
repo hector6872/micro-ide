@@ -4,35 +4,46 @@
 
 | Shortcut / Action | Description |
 | --- | --- |
-| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, or launch/stop an agent in `Agent` |
+| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, connect to an SSH host in `Remote Terminal`, click the minimized terminal tab at the bottom to restore the 50/50 split, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, or launch/stop an agent in `Agent` |
 | `Mouse Wheel` (in `Diff` / `Files` / `History`) | Scroll the Git Diff or move through `Files` / `History` (automatically paginating `History` at the bottom) |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
-| `Ctrl+K` or `F6` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Terminal` → `Agent` if open) |
-| `Ctrl+J` or `F5` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Terminal` ← `Agent` if open) |
+| `Alt+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` → `Agent Queue` if open) |
+| `Alt+J` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` ← `Agent Queue` if open) |
+| `Alt+←` / `Alt+↓` / `Alt+↑` / `Alt+→` | Move focus directionally (left / down / up / right) across visible panels |
+| `F1` | Focus the `Local Terminal` panel |
+| `F2` | Focus the `Remote Terminal` panel |
+| `F3` | Focus the `Files` panel |
+| `F4` | Focus the `History` panel |
+| `F5` | Focus the `Git Diff` panel |
+| `F6` | Focus the `Agent` panel (opens it if hidden) |
+| `F7` | Focus the `Agent Queue` panel (opens the Agent side panel if hidden) |
 | `Tab` (in Terminal / Agent) | Send `Tab` to the active PTY |
-| `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
+| `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Remote SSH`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
 | `c` or `Enter` (in `History`) | Copy the selected commit's full hash to the clipboard |
 | `o` (in `History`) | Open the selected commit in the web browser (when present on remote) |
 | `b` (in `History`) | Toggle between current branch commits only and all commits |
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running |
-| `Enter` | Open the floating quick editor (in `Files`), copy the commit hash (in `History`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
+| `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
+| `Enter` | Open the floating quick editor (in `Files`), copy the commit hash (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
-| `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent error |
-| `F2` | Open the `Commit All` message popup |
-| `F3` | Run `git push` |
-| `F4` | Run `git pull` |
-| `F7` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
+| `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, Worktrees modal, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent/Remote error |
+| `Alt+C` | Open the `Commit All` message popup |
+| `Alt+P` | Run `git push` |
+| `Alt+L` | Run `git pull` |
+| `F10` (macOS) / `Alt+M` (Linux/Windows) | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
+| *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
+| `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
 | `R` (`Shift+R` in `Files`) | Revert (discard) all working tree changes (with confirmation) |
-| `r` (in `History` / `Diff`) | Manually refresh status, diff, and history (resets diff scroll) |
-| `Ctrl+Q` (or `exit` in Terminal) | Quit `micro-ide` |
+| `r` (in `History` / `Diff` / `Remote SSH`) | Manually refresh status, diff, history, or reload `~/.ssh/config` hosts |
+| `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
-> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F7`** to temporarily turn mouse capture OFF.
+> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F10`** (macOS) / **`Alt+M`** (Linux/Windows) to temporarily turn mouse capture OFF.
 
 ---
 
@@ -43,15 +54,31 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
 ```json
 {
   "palette": "Mod+P",
-  "commit": "F2",
-  "push": "F3",
-  "pull": "F4",
-  "focus_prev": "Mod+J, F5",
-  "focus_next": "Mod+K, F6",
-  "toggle_mouse": "F7",
+  "focus_term": "F1",
+  "focus_remote_term": "F2",
+  "focus_files": "F3",
+  "focus_history": "F4",
+  "focus_diff": "F5",
+  "focus_agent": "F6",
+  "focus_agent_queue": "F7",
+  "commit": "Alt+C",
+  "push": "Alt+P",
+  "pull": "Alt+L",
+  "focus_prev": "Alt+J",
+  "focus_next": "Alt+K",
+  "focus_left": "Alt+Left",
+  "focus_down": "Alt+Down",
+  "focus_up": "Alt+Up",
+  "focus_right": "Alt+Right",
+  "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
   "open_folder": "F9",
-  "quit": "Mod+Q"
+  "worktrees": "none",
+  "toggle_term_maximize": "F12",
+  "quit": "Mod+Q",
+  "mac": {
+    "toggle_mouse": "F10"
+  }
 }
 ```
 
@@ -63,6 +90,6 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   {
     "commit": "F2",
     "mac": { "commit": "Ctrl+G" },
-    "linux": { "open_folder": "F10" }
+    "linux": { "open_folder": "F11" }
   }
   ```
