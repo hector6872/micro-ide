@@ -33,7 +33,7 @@
 | `Alt+C` | Open the `Commit All` message popup |
 | `Alt+P` | Run `git push` |
 | `Alt+L` | Run `git pull` |
-| `Alt+M` | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
+| `F10` (macOS) / `Alt+M` (Linux/Windows) | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
@@ -43,7 +43,7 @@
 | `r` (in `History` / `Diff` / `Remote SSH`) | Manually refresh status, diff, history, or reload `~/.ssh/config` hosts |
 | `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
-> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`Alt+M`** to temporarily turn mouse capture OFF.
+> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F10`** (macOS) / **`Alt+M`** (Linux/Windows) to temporarily turn mouse capture OFF.
 
 ---
 
@@ -75,7 +75,10 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",
-  "quit": "Mod+Q"
+  "quit": "Mod+Q",
+  "mac": {
+    "toggle_mouse": "F10"
+  }
 }
 ```
 

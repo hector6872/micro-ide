@@ -1114,7 +1114,12 @@ impl Default for ShortcutsConfig {
             focus_down: ShortcutBinding::parse("Alt+Down").expect("valid default"),
             focus_up: ShortcutBinding::parse("Alt+Up").expect("valid default"),
             focus_right: ShortcutBinding::parse("Alt+Right").expect("valid default"),
-            toggle_mouse: ShortcutBinding::parse("Alt+M").expect("valid default"),
+            toggle_mouse: ShortcutBinding::parse(if cfg!(target_os = "macos") {
+                "F10"
+            } else {
+                "Alt+M"
+            })
+            .expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
@@ -1149,7 +1154,10 @@ impl ShortcutsConfig {
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",
-  "quit": "Mod+Q"
+  "quit": "Mod+Q",
+  "mac": {
+    "toggle_mouse": "F10"
+  }
 }
 "#
     }
@@ -11444,7 +11452,12 @@ struct App {"
         assert_eq!(app.settings.shortcuts.focus_up.display, "Alt+Up");
         assert_eq!(app.settings.shortcuts.focus_right.display, "Alt+Right");
         assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
-        assert_eq!(app.settings.shortcuts.toggle_mouse.display, "Alt+M");
+        let expected_mouse = if cfg!(target_os = "macos") {
+            "F10"
+        } else {
+            "Alt+M"
+        };
+        assert_eq!(app.settings.shortcuts.toggle_mouse.display, expected_mouse);
 
         // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
         app.agent_panel_open = false;
@@ -11538,10 +11551,12 @@ struct App {"
 
         let bar = format_status_shortcuts_line(&settings.shortcuts, &settings.theme);
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(
-            rendered,
+        let expected_bar = if cfg!(target_os = "macos") {
+            "Alt+Space Palette  ·  F10 Mouse Capture "
+        } else {
             "Alt+Space Palette  ·  Alt+M Mouse Capture "
-        );
+        };
+        assert_eq!(rendered, expected_bar);
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
         std::fs::write(&kb_path, r#"{ "commit": "InvalidMod+X" }"#).unwrap();
