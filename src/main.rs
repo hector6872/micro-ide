@@ -1338,6 +1338,8 @@ struct Settings {
     last_project: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
+    diff_ignore_whitespace: bool,
+    diff_context_lines: u32,
     shortcuts: ShortcutsConfig,
 }
 
@@ -1380,6 +1382,8 @@ impl Default for Settings {
             last_project: None,
             tab_size: 2,
             insert_spaces: true,
+            diff_ignore_whitespace: true,
+            diff_context_lines: 3,
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -1413,7 +1417,9 @@ impl Settings {
   "projects": [],
   "last_project": null,
   "tab_size": 2,
-  "insert_spaces": true
+  "insert_spaces": true,
+  "diff_ignore_whitespace": true,
+  "diff_context_lines": 3
 }
 "#
     }
@@ -1545,6 +1551,23 @@ impl Settings {
                         "false" => false,
                         _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
                     };
+                }
+                "diff_ignore_whitespace" => {
+                    s.diff_ignore_whitespace = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Invalid boolean for diff_ignore_whitespace: {val}"
+                            ))
+                        }
+                    };
+                }
+                "diff_context_lines" => {
+                    let n: u32 = val
+                        .parse()
+                        .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
+                    s.diff_context_lines = n.min(100);
                 }
                 _ => {}
             }
@@ -5198,6 +5221,7 @@ fn format_diff_line(
     old_lineno: Option<u32>,
     new_lineno: Option<u32>,
     text: &str,
+    tab_size: usize,
     theme: &Theme,
 ) -> Option<Line<'static>> {
     match origin {
@@ -5222,7 +5246,8 @@ fn format_diff_line(
         '-' => theme.diff_del_color,
         _ => Color::Reset,
     };
-    let content_span = Span::styled(format!("{origin}{text}"), Style::default().fg(color));
+    let expanded = text.replace('\t', &" ".repeat(tab_size));
+    let content_span = Span::styled(format!("{origin}{expanded}"), Style::default().fg(color));
     if old_lineno.is_none() && new_lineno.is_none() {
         return Some(Line::from(content_span));
     }
@@ -5240,7 +5265,10 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
         return vec![Line::from("Not a Git repository")];
     };
     let mut opts = DiffOptions::new();
-    opts.include_untracked(true).show_untracked_content(true);
+    opts.include_untracked(true)
+        .show_untracked_content(true)
+        .context_lines(settings.diff_context_lines)
+        .ignore_whitespace(settings.diff_ignore_whitespace);
     if let Some(path) = selected_path {
         opts.pathspec(path);
     }
@@ -5257,6 +5285,7 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
             line.old_lineno(),
             line.new_lineno(),
             &text,
+            settings.tab_size,
             &settings.theme,
         ) {
             lines.push(formatted);
@@ -9577,15 +9606,29 @@ mod tests {
         assert_eq!(parsed.open_folder_command, None);
         assert_eq!(parsed.tab_size, defaults.tab_size);
         assert_eq!(parsed.insert_spaces, defaults.insert_spaces);
+        assert_eq!(
+            parsed.diff_ignore_whitespace,
+            defaults.diff_ignore_whitespace
+        );
+        assert_eq!(parsed.diff_context_lines, defaults.diff_context_lines);
 
         let clamped = Settings::from_json_str(r#"{ "tab_size": 0 }"#).unwrap();
         assert_eq!(clamped.tab_size, 1);
         let clamped_max = Settings::from_json_str(r#"{ "tab_size": 99 }"#).unwrap();
         assert_eq!(clamped_max.tab_size, 16);
 
+        let diff_opts = Settings::from_json_str(
+            r#"{ "diff_ignore_whitespace": false, "diff_context_lines": 250 }"#,
+        )
+        .unwrap();
+        assert!(!diff_opts.diff_ignore_whitespace);
+        assert_eq!(diff_opts.diff_context_lines, 100);
+
         assert!(Settings::from_json_str("[]").is_err());
         assert!(Settings::from_json_str(r#"{ "insert_spaces": "yes" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "tab_size": "two" }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "diff_ignore_whitespace": 1 }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "diff_context_lines": -1 }"#).is_err());
         assert!(Settings::from_json_str(r#"{ broken }"#).is_err());
     }
 
@@ -10446,23 +10489,23 @@ mod tests {
         let theme = Theme::default();
 
         assert_eq!(
-            format_diff_line('F', None, None, "diff --git a/f b/f", &theme),
+            format_diff_line('F', None, None, "diff --git a/f b/f", 2, &theme),
             None
         );
 
-        let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", &theme).unwrap();
+        let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", 2, &theme).unwrap();
         assert_eq!(ctx.spans.len(), 2);
         assert_eq!(ctx.spans[0].content.as_ref(), "  10   12 │ ");
         assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color));
         assert_eq!(ctx.spans[1].content.as_ref(), " unchanged");
         assert_eq!(ctx.spans[1].style.fg, Some(Color::Reset));
 
-        let add = format_diff_line('+', None, Some(13), "added", &theme).unwrap();
+        let add = format_diff_line('+', None, Some(13), "\tadded", 4, &theme).unwrap();
         assert_eq!(add.spans[0].content.as_ref(), "       13 │ ");
-        assert_eq!(add.spans[1].content.as_ref(), "+added");
+        assert_eq!(add.spans[1].content.as_ref(), "+    added");
         assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color));
 
-        let del = format_diff_line('-', Some(11), None, "removed", &theme).unwrap();
+        let del = format_diff_line('-', Some(11), None, "removed", 2, &theme).unwrap();
         assert_eq!(del.spans[0].content.as_ref(), "  11      │ ");
         assert_eq!(del.spans[1].content.as_ref(), "-removed");
         assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
@@ -10478,6 +10521,7 @@ enum RevertTarget {
 }
 
 struct App {",
+            2,
             &theme,
         )
         .unwrap();
@@ -10494,7 +10538,8 @@ struct App {"
         );
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
 
-        let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", &theme).unwrap();
+        let hdr_no_ctx =
+            format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
         assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
     }
 

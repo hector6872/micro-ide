@@ -35,7 +35,9 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
   "projects": [],
   "last_project": null,
   "tab_size": 2,
-  "insert_spaces": true
+  "insert_spaces": true,
+  "diff_ignore_whitespace": true,
+  "diff_context_lines": 3
 }
 ```
 
@@ -48,4 +50,5 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
 - **Open folder command**: `open_folder_command` (`null` by default) opens the repository root using the OS file manager (`open` on macOS, `explorer` on Windows, `xdg-open` on Linux). Set it to any custom shell command (e.g. `"code ."`, `"cursor ."`, or `"open -a \"Visual Studio Code\" {path}"`) to open the repository root in another app; it runs with the repository root as the working directory and optionally expands `{path}`.
 - **Projects**: `projects` (array of folder paths) stores predefined projects accessible via `Project: Switch / Manage` in the Command Palette (sorted by last modification time, with live text search, add current path, and remove). `last_project` automatically tracks the previous folder you switched from and appears as a `[LAST]` entry when different from the current directory.
 - **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
+- **Git diff viewer**: tabs in diff lines expand using `tab_size`; `diff_ignore_whitespace` (`true` by default) hides whitespace-only changes, and `diff_context_lines` (`3` by default, clamped to `0`–`100`) sets the number of unchanged context lines around each hunk.
 - **Keybindings**: set `"keybindings"` to a keybindings JSON file path (default `"keybindings.json"`, resolved relative to `settings.json`, `~/...`, or absolute) — see [Keyboard Shortcuts & `keybindings.json`](SHORTCUTS.md) for all actions, `Mod`, and per-OS overrides.
