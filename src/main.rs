@@ -1301,7 +1301,7 @@ impl ShortcutsConfig {
     fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
         [
             (&self.palette, "Palette"),
-            (&self.toggle_mouse, "Mouse"),
+            (&self.toggle_mouse, "Mouse Capture"),
             (&self.quit, "Quit"),
         ]
         .into_iter()
@@ -2901,7 +2901,7 @@ impl App {
             self.status_msg = "Agent panel opened (F8 to hide)".into();
         } else {
             if matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
-                self.focus = Focus::Files;
+                self.set_focus(Focus::Files);
             }
             self.status_msg = "Agent panel hidden (F8 to show)".into();
         }
@@ -3041,6 +3041,22 @@ impl App {
         self.agent_queue_editing = None;
         self.agent_queue_input.clear();
         self.agent_queue_cursor = 0;
+    }
+
+    fn set_focus(&mut self, focus: Focus) {
+        let prev = self.focus;
+        self.focus = focus;
+        self.on_focus_changed(prev);
+    }
+
+    fn on_focus_changed(&mut self, prev_focus: Focus) {
+        if prev_focus == Focus::AgentQueue
+            && self.focus != Focus::AgentQueue
+            && self.agent_queue_editing.is_some()
+            && self.agent_queue_input.trim().is_empty()
+        {
+            self.cancel_agent_queue_input();
+        }
     }
 
     fn select_agent_queue(&mut self, idx: usize) {
@@ -8115,7 +8131,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Span::raw(vis_before),
                                 Span::styled(
                                     cursor_ch,
-                                    Style::default().add_modifier(Modifier::REVERSED),
+                                    if q_active {
+                                        Style::default().add_modifier(Modifier::REVERSED)
+                                    } else {
+                                        Style::default()
+                                    },
                                 ),
                                 Span::raw(vis_after),
                             ]);
@@ -8952,6 +8972,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
+                                let prev_focus = app.focus;
                                 if agent_queue_area.contains(pos) {
                                     app.focus = Focus::AgentQueue;
                                     if agent_queue_list_area.contains(pos) {
@@ -9035,6 +9056,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                 }
+                                app.on_focus_changed(prev_focus);
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
                                 #[cfg(target_os = "macos")]
@@ -10566,6 +10588,18 @@ mod tests {
         // Sending without active agent keeps queue intact
         app.send_agent_queue_selected();
         assert!(app.agent_queue_pending_send.is_none());
+
+        // Switching away from AgentQueue with empty input cancels editing
+        app.start_agent_queue_add();
+        assert!(app.agent_queue_editing.is_some());
+        app.set_focus(Focus::Files);
+        assert!(app.agent_queue_editing.is_none());
+
+        // Switching away with non-empty input preserves the draft
+        app.start_agent_queue_add();
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        app.set_focus(Focus::Files);
+        assert!(app.agent_queue_editing.is_some());
         assert_eq!(app.agent_queue.len(), 2);
 
         // Sending with active agent dequeues and queues pending send
@@ -11506,7 +11540,7 @@ struct App {"
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(
             rendered,
-            "Alt+Space Palette  ·  Alt+M Mouse "
+            "Alt+Space Palette  ·  Alt+M Mouse Capture "
         );
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
