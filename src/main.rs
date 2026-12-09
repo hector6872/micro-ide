@@ -9417,6 +9417,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(ref mut pty) = agent_pty {
                                 pty.write_key(&key);
                                 app.clear_agent_done_notify();
+                                if app.status_msg.ends_with(" finished") {
+                                    app.status_msg.clear();
+                                }
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
                             } else if !app.settings.agent_launchers.is_empty() {
