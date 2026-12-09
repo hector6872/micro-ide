@@ -2918,9 +2918,9 @@ impl App {
         }
     }
 
-    /// Detect when an agent turn finishes via BEL `\x07`.
+    /// Detect when an agent turn finishes via BEL `\x07` while the window is unfocused.
     fn check_agent_turn_finished(&mut self, bel_seen: bool) -> bool {
-        if bel_seen {
+        if bel_seen && !self.window_focused {
             self.agent_done_notify = true;
             self.agent_done_at = Some(Instant::now());
             true
@@ -6658,17 +6658,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(ref pty) = agent_pty {
             let bel = pty.take_bel_seen();
-            if app.check_agent_turn_finished(bel) {
+            let notified = app.check_agent_turn_finished(bel);
+            if bel {
                 let agent_name = app
                     .agent_active_launcher
                     .and_then(|i| app.settings.agent_launchers.get(i))
                     .map(|l| l.name.as_str())
                     .unwrap_or("Agent");
                 app.status_msg = format!("{agent_name} finished");
-                if !app.window_focused {
-                    let _ = std::io::stdout().write_all(b"\x07");
-                    let _ = std::io::stdout().flush();
-                }
+            }
+            if notified {
+                let _ = std::io::stdout().write_all(b"\x07");
+                let _ = std::io::stdout().flush();
             }
         }
         if let Some(new_root) = app.pending_worktree_cd.take() {
@@ -11746,16 +11747,16 @@ Host *.internal !excluded
         assert!(!app.check_agent_turn_finished(false));
         assert!(!app.agent_done_notify);
 
-        // BEL triggers immediately
+        // BEL while focused -> does not notify or blink later when switching windows
+        assert!(!app.check_agent_turn_finished(true));
+        assert!(!app.agent_done_notify);
+        app.window_focused = false;
+        assert!(!app.should_blink_agent_done(std::time::Instant::now()));
+
+        // BEL while unfocused -> notifies and blinks every 500ms
         assert!(app.check_agent_turn_finished(true));
         assert!(app.agent_done_notify);
-
-        // Does not blink while window is focused
         let done_at = app.agent_done_at.unwrap();
-        assert!(!app.should_blink_agent_done(done_at));
-
-        // Blinks every 500ms when unfocused
-        app.window_focused = false;
         assert!(app.should_blink_agent_done(done_at + std::time::Duration::from_millis(100)));
         assert!(!app.should_blink_agent_done(done_at + std::time::Duration::from_millis(600)));
         assert!(app.should_blink_agent_done(done_at + std::time::Duration::from_millis(1100)));
