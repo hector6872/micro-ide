@@ -4,6 +4,8 @@
 - **macOS / Linux**: `~/.config/micro-ide/settings.json`
 - **Windows**: `%APPDATA%\micro-ide\settings.json`
 
+> **Tip:** Because `micro-ide` also persists per-project state inside `.micro-ide/` (such as `.micro-ide/queue.json` for the Agent Local Queue), it is recommended to add `.micro-ide/` to your `.gitignore`.
+
 Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editing `settings.json` from an external editor, run `Settings: Reload` in the Command Palette (`Ctrl+P`) when you're ready to apply them. Any new default keys introduced in updates are automatically added to existing `settings.json` files without overwriting your settings.
 
 ## Default Configuration
