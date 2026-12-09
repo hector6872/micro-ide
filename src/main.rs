@@ -4433,10 +4433,13 @@ impl App {
     }
 
     fn focus_prev(&mut self) {
+        let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
         self.focus = match self.focus {
             Focus::Files => {
                 if self.agent_panel_open {
                     Focus::AgentQueue
+                } else if remote_minimized {
+                    Focus::Term
                 } else {
                     Focus::RemoteTerm
                 }
@@ -4445,18 +4448,33 @@ impl App {
             Focus::Diff => Focus::History,
             Focus::Term => Focus::Diff,
             Focus::RemoteTerm => Focus::Term,
-            Focus::Agent => Focus::RemoteTerm,
+            Focus::Agent => {
+                if remote_minimized {
+                    Focus::Term
+                } else {
+                    Focus::RemoteTerm
+                }
+            }
             Focus::AgentQueue => Focus::Agent,
         };
         self.normalize_focus_side_effects();
     }
 
     fn focus_next(&mut self) {
+        let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
         self.focus = match self.focus {
             Focus::Files => Focus::History,
             Focus::History => Focus::Diff,
             Focus::Diff => Focus::Term,
-            Focus::Term => Focus::RemoteTerm,
+            Focus::Term => {
+                if !remote_minimized {
+                    Focus::RemoteTerm
+                } else if self.agent_panel_open {
+                    Focus::Agent
+                } else {
+                    Focus::Files
+                }
+            }
             Focus::RemoteTerm => {
                 if self.agent_panel_open {
                     Focus::Agent
@@ -11713,13 +11731,29 @@ Host *.internal !excluded
         let mut app = test_app();
         assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
 
-        // Maximizing when focused on Term maximizes Local
+        // Maximizing when focused on Term maximizes Local (minimizing Remote)
         app.focus = Focus::Term;
         app.toggle_term_maximize();
         assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
 
-        // Focusing RemoteTerm auto-restores split
+        // Alt+K / Alt+J (focus_next / focus_prev) skip minimized RemoteTerm
         app.focus_next();
+        assert_eq!(app.focus, Focus::Files);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+        app.focus_prev();
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+
+        // With agent panel open, focus_next / focus_prev also skip minimized RemoteTerm
+        app.agent_panel_open = true;
+        app.focus_next();
+        assert_eq!(app.focus, Focus::Agent);
+        app.focus_prev();
+        assert_eq!(app.focus, Focus::Term);
+        app.agent_panel_open = false;
+
+        // Focusing RemoteTerm directly auto-restores split
+        app.focus_remote_term();
         assert_eq!(app.focus, Focus::RemoteTerm);
         assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
 
