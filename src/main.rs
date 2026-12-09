@@ -303,6 +303,7 @@ enum Focus {
     Term,
     RemoteTerm,
     Agent,
+    AgentQueue,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug)]
@@ -353,6 +354,14 @@ enum PaletteAction {
     ToggleAgentPanel,
     ToggleAgentPosition,
     StopAgent,
+    AgentQueueAdd,
+    AgentQueueEdit,
+    AgentQueueSend,
+    AgentQueueCopy,
+    AgentQueueRemove,
+    AgentQueueClear,
+    AgentQueueMoveUp,
+    AgentQueueMoveDown,
     ToggleMouse,
     EditSettings,
     ReloadSettings,
@@ -538,6 +547,46 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::StopAgent,
     },
     PaletteItem {
+        label: "Agent Queue: Add Message",
+        shortcut: "a",
+        action: PaletteAction::AgentQueueAdd,
+    },
+    PaletteItem {
+        label: "Agent Queue: Edit Selected",
+        shortcut: "e",
+        action: PaletteAction::AgentQueueEdit,
+    },
+    PaletteItem {
+        label: "Agent Queue: Send Selected to Agent",
+        shortcut: "Enter, s",
+        action: PaletteAction::AgentQueueSend,
+    },
+    PaletteItem {
+        label: "Agent Queue: Copy Selected",
+        shortcut: "c",
+        action: PaletteAction::AgentQueueCopy,
+    },
+    PaletteItem {
+        label: "Agent Queue: Remove Selected",
+        shortcut: "d, Del",
+        action: PaletteAction::AgentQueueRemove,
+    },
+    PaletteItem {
+        label: "Agent Queue: Clear All",
+        shortcut: "C",
+        action: PaletteAction::AgentQueueClear,
+    },
+    PaletteItem {
+        label: "Agent Queue: Move Up",
+        shortcut: "K, Shift+↑",
+        action: PaletteAction::AgentQueueMoveUp,
+    },
+    PaletteItem {
+        label: "Agent Queue: Move Down",
+        shortcut: "J, Shift+↓",
+        action: PaletteAction::AgentQueueMoveDown,
+    },
+    PaletteItem {
         label: "View: Toggle Mouse Capture",
         shortcut: "",
         action: PaletteAction::ToggleMouse,
@@ -623,6 +672,12 @@ fn format_status_shortcuts_line(shortcuts: &ShortcutsConfig, theme: &Theme) -> L
 enum AgentPanelPosition {
     Left,
     Right,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AgentQueueEditMode {
+    Adding,
+    Editing(usize),
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2438,6 +2493,13 @@ struct App {
     agent_pending_launch: Option<usize>,
     agent_pending_stop: bool,
     agent_error: Option<String>,
+    agent_queue: Vec<String>,
+    agent_queue_selected: usize,
+    agent_queue_list_state: ListState,
+    agent_queue_editing: Option<AgentQueueEditMode>,
+    agent_queue_input: String,
+    agent_queue_cursor: usize,
+    agent_queue_pending_send: Option<String>,
     terminal_maximized: TerminalMaximized,
     remote_hosts: Vec<SshHostEntry>,
     remote_selected_host: usize,
@@ -2520,6 +2582,13 @@ impl App {
             agent_pending_launch: None,
             agent_pending_stop: false,
             agent_error: None,
+            agent_queue: Vec::new(),
+            agent_queue_selected: 0,
+            agent_queue_list_state: ListState::default(),
+            agent_queue_editing: None,
+            agent_queue_input: String::new(),
+            agent_queue_cursor: 0,
+            agent_queue_pending_send: None,
             terminal_maximized: TerminalMaximized::None,
             remote_hosts,
             remote_selected_host: 0,
@@ -2542,7 +2611,8 @@ impl App {
         match Settings::load_from_file(&self.settings_path) {
             Ok((s, theme_warn)) => {
                 self.agent_panel_open = s.agent_panel_open;
-                if !self.agent_panel_open && self.focus == Focus::Agent {
+                if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue)
+                {
                     self.focus = Focus::Files;
                 }
                 self.settings = s;
@@ -2676,7 +2746,7 @@ impl App {
             self.focus = Focus::Agent;
             self.status_msg = "Agent panel opened (F8 to hide)".into();
         } else {
-            if self.focus == Focus::Agent {
+            if matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
                 self.focus = Focus::Files;
             }
             self.status_msg = "Agent panel hidden (F8 to show)".into();
@@ -2711,6 +2781,189 @@ impl App {
             self.agent_selected_launcher = index;
             self.agent_pending_launch = Some(index);
             self.agent_error = None;
+        }
+    }
+
+    fn start_agent_queue_add(&mut self) {
+        self.focus = Focus::AgentQueue;
+        self.agent_queue_editing = Some(AgentQueueEditMode::Adding);
+        self.agent_queue_input.clear();
+        self.agent_queue_cursor = 0;
+    }
+
+    fn start_agent_queue_edit(&mut self) {
+        if self.agent_queue.is_empty() {
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        let msg = self.agent_queue[idx].clone();
+        self.focus = Focus::AgentQueue;
+        self.agent_queue_editing = Some(AgentQueueEditMode::Editing(idx));
+        self.agent_queue_cursor = msg.len();
+        self.agent_queue_input = msg;
+    }
+
+    fn commit_agent_queue_input(&mut self) {
+        let trimmed = self.agent_queue_input.trim().to_string();
+        if let Some(mode) = self.agent_queue_editing.take() {
+            if !trimmed.is_empty() {
+                match mode {
+                    AgentQueueEditMode::Adding => {
+                        self.agent_queue.push(trimmed);
+                        self.agent_queue_selected = self.agent_queue.len() - 1;
+                        self.status_msg = format!(
+                            "Queued message ({} in queue)",
+                            self.agent_queue.len()
+                        );
+                    }
+                    AgentQueueEditMode::Editing(idx) => {
+                        if idx < self.agent_queue.len() {
+                            self.agent_queue[idx] = trimmed;
+                            self.agent_queue_selected = idx;
+                            self.status_msg = "Updated queued message".into();
+                        }
+                    }
+                }
+            }
+        }
+        self.agent_queue_input.clear();
+        self.agent_queue_cursor = 0;
+    }
+
+    fn cancel_agent_queue_input(&mut self) {
+        self.agent_queue_editing = None;
+        self.agent_queue_input.clear();
+        self.agent_queue_cursor = 0;
+    }
+
+    fn select_agent_queue(&mut self, idx: usize) {
+        if self.agent_queue.is_empty() {
+            self.agent_queue_selected = 0;
+        } else {
+            self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
+        }
+    }
+
+    fn remove_agent_queue_selected(&mut self) {
+        if self.agent_queue.is_empty() {
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        self.agent_queue.remove(idx);
+        if self.agent_queue.is_empty() {
+            self.agent_queue_selected = 0;
+            self.agent_queue_list_state.select(None);
+        } else {
+            self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
+        }
+        self.status_msg = format!("Removed message ({} left)", self.agent_queue.len());
+    }
+
+    fn clear_agent_queue(&mut self) {
+        if self.agent_queue.is_empty() {
+            return;
+        }
+        self.agent_queue.clear();
+        self.agent_queue_selected = 0;
+        self.agent_queue_list_state.select(None);
+        self.status_msg = "Cleared agent queue".into();
+    }
+
+    fn move_agent_queue_selected(&mut self, up: bool) {
+        if self.agent_queue.len() < 2 {
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        if up && idx > 0 {
+            self.agent_queue.swap(idx, idx - 1);
+            self.agent_queue_selected = idx - 1;
+        } else if !up && idx + 1 < self.agent_queue.len() {
+            self.agent_queue.swap(idx, idx + 1);
+            self.agent_queue_selected = idx + 1;
+        }
+    }
+
+    fn copy_agent_queue_selected(&mut self) {
+        if self.agent_queue.is_empty() {
+            self.status_msg = "Agent queue is empty".into();
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        let msg = &self.agent_queue[idx];
+        match copy_to_clipboard(msg) {
+            Ok(()) => {
+                self.status_msg = format!("Copied queued message ({} chars)", msg.chars().count());
+            }
+            Err(err) => {
+                self.status_msg = format!("Copy failed: {err}");
+            }
+        }
+    }
+
+    fn send_agent_queue_selected(&mut self) {
+        if self.agent_queue.is_empty() {
+            self.status_msg = "Agent queue is empty".into();
+            return;
+        }
+        if self.agent_active_launcher.is_none() {
+            self.status_msg =
+                "No active agent running (start an agent or press 'c' to copy)".into();
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        let msg = self.agent_queue.remove(idx);
+        if self.agent_queue.is_empty() {
+            self.agent_queue_selected = 0;
+            self.agent_queue_list_state.select(None);
+        } else {
+            self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
+        }
+        self.agent_queue_pending_send = Some(msg);
+    }
+
+    fn handle_agent_queue_input_key(&mut self, key: &KeyEvent) {
+        match key.code {
+            KeyCode::Enter => self.commit_agent_queue_input(),
+            KeyCode::Esc => self.cancel_agent_queue_input(),
+            KeyCode::Left => {
+                if self.agent_queue_cursor > 0 {
+                    self.agent_queue_cursor =
+                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                }
+            }
+            KeyCode::Right => {
+                if self.agent_queue_cursor < self.agent_queue_input.len() {
+                    self.agent_queue_cursor =
+                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                }
+            }
+            KeyCode::Home => self.agent_queue_cursor = 0,
+            KeyCode::End => self.agent_queue_cursor = self.agent_queue_input.len(),
+            KeyCode::Backspace => {
+                if self.agent_queue_cursor > 0 {
+                    let prev =
+                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                    self.agent_queue_input.drain(prev..self.agent_queue_cursor);
+                    self.agent_queue_cursor = prev;
+                }
+            }
+            KeyCode::Delete => {
+                if self.agent_queue_cursor < self.agent_queue_input.len() {
+                    let next =
+                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                    self.agent_queue_input.drain(self.agent_queue_cursor..next);
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                self.agent_queue_input.insert(cursor, c);
+                self.agent_queue_cursor = cursor + c.len_utf8();
+            }
+            _ => {}
         }
     }
 
@@ -2925,6 +3178,21 @@ impl App {
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
                 PaletteAction::StopAgent,
+                PaletteAction::AgentQueueAdd,
+                PaletteAction::AgentQueueSend,
+                PaletteAction::AgentQueueCopy,
+                PaletteAction::ToggleAgentPanel,
+                PaletteAction::ToggleAgentPosition,
+            ],
+            Focus::AgentQueue => &[
+                PaletteAction::AgentQueueAdd,
+                PaletteAction::AgentQueueSend,
+                PaletteAction::AgentQueueCopy,
+                PaletteAction::AgentQueueEdit,
+                PaletteAction::AgentQueueRemove,
+                PaletteAction::AgentQueueMoveUp,
+                PaletteAction::AgentQueueMoveDown,
+                PaletteAction::AgentQueueClear,
                 PaletteAction::ToggleAgentPanel,
                 PaletteAction::ToggleAgentPosition,
             ],
@@ -3107,6 +3375,20 @@ impl App {
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
             PaletteAction::ToggleAgentPosition => self.toggle_agent_position(),
             PaletteAction::StopAgent => self.agent_pending_stop = true,
+            PaletteAction::AgentQueueAdd => {
+                if !self.agent_panel_open {
+                    self.agent_panel_open = true;
+                    self.persist_agent_panel_open();
+                }
+                self.start_agent_queue_add();
+            }
+            PaletteAction::AgentQueueEdit => self.start_agent_queue_edit(),
+            PaletteAction::AgentQueueSend => self.send_agent_queue_selected(),
+            PaletteAction::AgentQueueCopy => self.copy_agent_queue_selected(),
+            PaletteAction::AgentQueueRemove => self.remove_agent_queue_selected(),
+            PaletteAction::AgentQueueClear => self.clear_agent_queue(),
+            PaletteAction::AgentQueueMoveUp => self.move_agent_queue_selected(true),
+            PaletteAction::AgentQueueMoveDown => self.move_agent_queue_selected(false),
             PaletteAction::ToggleMouse => self.toggle_mouse(),
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
@@ -3892,7 +4174,7 @@ impl App {
         self.focus = match self.focus {
             Focus::Files => {
                 if self.agent_panel_open {
-                    Focus::Agent
+                    Focus::AgentQueue
                 } else {
                     Focus::RemoteTerm
                 }
@@ -3902,6 +4184,7 @@ impl App {
             Focus::Term => Focus::Diff,
             Focus::RemoteTerm => Focus::Term,
             Focus::Agent => Focus::RemoteTerm,
+            Focus::AgentQueue => Focus::Agent,
         };
         if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
             || (self.focus == Focus::RemoteTerm
@@ -3927,7 +4210,8 @@ impl App {
                     Focus::Files
                 }
             }
-            Focus::Agent => Focus::Files,
+            Focus::Agent => Focus::AgentQueue,
+            Focus::AgentQueue => Focus::Files,
         };
         if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
             || (self.focus == Focus::RemoteTerm
@@ -5760,6 +6044,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut remote_host_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_area = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
+    let mut agent_queue_area = Rect::default();
+    let mut agent_queue_list_area = Rect::default();
     let mut editor_inner_area = Rect::default();
     loop {
         if main_pty.has_exited() {
@@ -5891,6 +6177,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.status_msg = format!("Failed to launch {}: {err}", launcher.name);
                     }
                 }
+            }
+        }
+        if let Some(msg) = app.agent_queue_pending_send.take() {
+            if let Some(ref mut pty) = agent_pty {
+                pty.write_command(&msg);
+                let preview: String = msg.chars().take(40).collect();
+                let ellipsis = if msg.chars().count() > 40 { "…" } else { "" };
+                app.status_msg = format!("Sent to agent: {preview}{ellipsis}");
+            } else {
+                app.agent_queue.insert(0, msg);
+                app.agent_queue_selected = 0;
+                app.status_msg = "No active agent running (start an agent first)".into();
             }
         }
         if let Some(new_root) = app.pending_worktree_cd.take() {
@@ -6507,6 +6805,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 2b. Optional collapsible Agent side panel
             agent_quick_hits.clear();
+            agent_queue_area = Rect::default();
+            agent_queue_list_area = Rect::default();
             if let Some(a_area) = opt_agent_area {
                 agent_area = a_area;
                 let side_border = match app.settings.agent_panel_position {
@@ -6529,12 +6829,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "AGENT".to_string()
                 };
 
+                let editing_h: u16 = if app.agent_queue_editing.is_some() { 1 } else { 0 };
+                let list_h: u16 = if app.agent_queue.is_empty() {
+                    if app.agent_queue_editing.is_some() {
+                        0
+                    } else {
+                        1
+                    }
+                } else {
+                    (app.agent_queue.len() as u16).min(5)
+                };
+                let desired_queue_h = 2 + editing_h + list_h;
+                let max_queue_h = agent_inner.height.saturating_sub(4).max(3);
+                let queue_h = if agent_inner.height >= 5 {
+                    desired_queue_h.min(max_queue_h)
+                } else {
+                    0
+                };
+
                 let agent_rows = Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Fill(1),
+                        Constraint::Length(queue_h),
+                    ])
                     .split(agent_inner);
                 let header_row = agent_rows[0];
                 let agent_body = agent_rows[1];
+                let queue_area = agent_rows[2];
 
                 if agent_pty.is_some() {
                     let stop_label = "× Stop";
@@ -6667,6 +6990,154 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut state = ListState::default();
                         state.select(Some(selected));
                         f.render_stateful_widget(list, list_area, &mut state);
+                    }
+                }
+
+                // 2c. Bottom Agent Message Queue panel
+                if queue_area.height > 0 {
+                    agent_queue_area = queue_area;
+                    let q_active = app.focus == Focus::AgentQueue;
+                    let q_border_color = if q_active {
+                        app.settings.theme.accent_color
+                    } else {
+                        app.settings.theme.divider_color
+                    };
+                    let q_block = Block::default()
+                        .borders(Borders::TOP)
+                        .border_style(Style::default().fg(q_border_color));
+                    let q_inner = q_block.inner(queue_area);
+                    f.render_widget(q_block, queue_area);
+
+                    if q_inner.height > 0 {
+                        let q_rows = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints(if app.agent_queue_editing.is_some() {
+                                vec![
+                                    Constraint::Length(1),
+                                    Constraint::Length(1),
+                                    Constraint::Fill(1),
+                                ]
+                            } else {
+                                vec![
+                                    Constraint::Length(1),
+                                    Constraint::Length(0),
+                                    Constraint::Fill(1),
+                                ]
+                            })
+                            .split(q_inner);
+                        let q_header = q_rows[0];
+                        let q_input_area = q_rows[1];
+                        let q_list_area = q_rows[2];
+
+                        // Clean Queue header without extra info
+                        split_panel_with_header(
+                            f,
+                            q_header,
+                            "QUEUE",
+                            None,
+                            q_active,
+                            &app.settings.theme,
+                        );
+
+                        // Inline input bar when adding or editing
+                        if let Some(edit_mode) = app.agent_queue_editing {
+                            let prefix = match edit_mode {
+                                AgentQueueEditMode::Adding => "+ ",
+                                AgentQueueEditMode::Editing(_) => "✎ ",
+                            };
+                            let prefix_w = prefix.chars().count();
+                            let avail_w = (q_input_area.width as usize).saturating_sub(prefix_w + 1);
+                            let cursor_byte = app.agent_queue_cursor.min(app.agent_queue_input.len());
+                            let before_chars: Vec<char> =
+                                app.agent_queue_input[..cursor_byte].chars().collect();
+                            let after_chars: Vec<char> =
+                                app.agent_queue_input[cursor_byte..].chars().collect();
+                            let scroll_chars = if avail_w == 0 {
+                                before_chars.len()
+                            } else {
+                                before_chars.len().saturating_sub(avail_w.saturating_sub(1))
+                            };
+                            let vis_before: String =
+                                before_chars[scroll_chars..].iter().collect();
+                            let (cursor_ch, rest_start) = if let Some(&ch) = after_chars.first() {
+                                (ch.to_string(), 1)
+                            } else {
+                                (" ".to_string(), 0)
+                            };
+                            let rem_w = avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
+                            let vis_after: String =
+                                after_chars[rest_start..].iter().take(rem_w).collect();
+
+                            let input_line = Line::from(vec![
+                                Span::styled(
+                                    prefix,
+                                    Style::default()
+                                        .fg(app.settings.theme.accent_color)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(vis_before),
+                                Span::styled(
+                                    cursor_ch,
+                                    Style::default().add_modifier(Modifier::REVERSED),
+                                ),
+                                Span::raw(vis_after),
+                            ]);
+                            f.render_widget(Paragraph::new(input_line), q_input_area);
+                        }
+
+                        // Queue items list or empty hint
+                        if q_list_area.height > 0 {
+                            agent_queue_list_area = q_list_area;
+                            if app.agent_queue.is_empty() {
+                                f.render_widget(
+                                    Paragraph::new(Span::styled(
+                                        "  (Empty — 'a' to add)",
+                                        Style::default().fg(app.settings.theme.muted_color),
+                                    )),
+                                    q_list_area,
+                                );
+                            } else {
+                                let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
+                                let q_items: Vec<ListItem> = app
+                                    .agent_queue
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, msg)| {
+                                        if i == sel && q_active {
+                                            ListItem::new(format!("{}. {}", i + 1, msg))
+                                        } else {
+                                            ListItem::new(Line::from(vec![
+                                                Span::styled(
+                                                    format!("{}. ", i + 1),
+                                                    Style::default().fg(if i == sel {
+                                                        app.settings.theme.accent_color
+                                                    } else {
+                                                        app.settings.theme.muted_color
+                                                    }),
+                                                ),
+                                                Span::raw(msg.as_str()),
+                                            ]))
+                                        }
+                                    })
+                                    .collect();
+                                let q_list = if q_active {
+                                    List::new(q_items)
+                                        .highlight_style(
+                                            Style::default()
+                                                .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                                        )
+                                        .highlight_symbol("› ")
+                                } else {
+                                    List::new(q_items).highlight_symbol("  ")
+                                };
+                                app.agent_queue_list_state.select(Some(sel));
+                                f.render_stateful_widget(
+                                    q_list,
+                                    q_list_area,
+                                    &mut app.agent_queue_list_state,
+                                );
+                            }
+                        }
                     }
                 }
             } else {
@@ -7432,7 +7903,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
-                                if let Some((_, action)) =
+                                if agent_queue_area.contains(pos) {
+                                    app.focus = Focus::AgentQueue;
+                                    if agent_queue_list_area.contains(pos) {
+                                        let idx = app.agent_queue_list_state.offset()
+                                            + (mouse.row - agent_queue_list_area.y) as usize;
+                                        if idx < app.agent_queue.len() {
+                                            app.select_agent_queue(idx);
+                                        }
+                                    }
+                                } else if let Some((_, action)) =
                                     agent_quick_hits.iter().find(|(r, _)| r.contains(pos))
                                 {
                                     app.focus = Focus::Agent;
@@ -7521,7 +8001,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::ScrollUp => {
-                                if diff_area.contains(pos) {
+                                if agent_queue_area.contains(pos) && !app.agent_queue.is_empty() {
+                                    app.select_agent_queue(
+                                        app.agent_queue_selected.saturating_sub(1),
+                                    );
+                                } else if diff_area.contains(pos) {
                                     app.diff_scroll = app.diff_scroll.saturating_sub(3);
                                 } else if history_area.contains(pos) && !app.history.is_empty() {
                                     app.select_history(app.selected_history.saturating_sub(1));
@@ -7530,7 +8014,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::ScrollDown => {
-                                if diff_area.contains(pos) {
+                                if agent_queue_area.contains(pos) && !app.agent_queue.is_empty() {
+                                    app.select_agent_queue(app.agent_queue_selected + 1);
+                                } else if diff_area.contains(pos) {
                                     app.scroll_diff_down(3);
                                 } else if history_area.contains(pos) && !app.history.is_empty() {
                                     app.select_history(app.selected_history + 1);
@@ -8157,6 +8643,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
+                        app.handle_agent_queue_input_key(&key);
+                        continue;
+                    }
+
                     // 4. Global shortcuts
                     if app.handle_global_focus_shortcut(&key) {
                         continue;
@@ -8363,6 +8854,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
+                        Focus::AgentQueue => match key.code {
+                            KeyCode::Esc => {
+                                app.focus = Focus::Agent;
+                            }
+                            KeyCode::Char('a') | KeyCode::Char('+') | KeyCode::Char('n') => {
+                                app.start_agent_queue_add();
+                            }
+                            KeyCode::Char('e') => {
+                                app.start_agent_queue_edit();
+                            }
+                            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+                                app.remove_agent_queue_selected();
+                            }
+                            KeyCode::Char('C') => {
+                                app.clear_agent_queue();
+                            }
+                            KeyCode::Char('c') => {
+                                app.copy_agent_queue_selected();
+                            }
+                            KeyCode::Enter | KeyCode::Char('s') => {
+                                app.send_agent_queue_selected();
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.move_agent_queue_selected(true);
+                                } else {
+                                    app.select_agent_queue(
+                                        app.agent_queue_selected.saturating_sub(1),
+                                    );
+                                }
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                                    app.move_agent_queue_selected(false);
+                                } else {
+                                    app.select_agent_queue(app.agent_queue_selected + 1);
+                                }
+                            }
+                            KeyCode::Char('K') => {
+                                app.move_agent_queue_selected(true);
+                            }
+                            KeyCode::Char('J') => {
+                                app.move_agent_queue_selected(false);
+                            }
+                            _ => {}
+                        },
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.refresh_git(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
@@ -8472,6 +9009,13 @@ mod tests {
             agent_pending_launch: None,
             agent_pending_stop: false,
             agent_error: None,
+            agent_queue: Vec::new(),
+            agent_queue_selected: 0,
+            agent_queue_list_state: ratatui::widgets::ListState::default(),
+            agent_queue_editing: None,
+            agent_queue_input: String::new(),
+            agent_queue_cursor: 0,
+            agent_queue_pending_send: None,
             terminal_maximized: super::TerminalMaximized::None,
             remote_hosts: Vec::new(),
             remote_selected_host: 0,
@@ -8851,7 +9395,11 @@ mod tests {
         assert!(app.focus == Focus::Agent);
 
         app.focus_next();
+        assert!(app.focus == Focus::AgentQueue);
+        app.focus_next();
         assert!(app.focus == Focus::Files);
+        app.focus_prev();
+        assert!(app.focus == Focus::AgentQueue);
         app.focus_prev();
         assert!(app.focus == Focus::Agent);
         app.focus_prev();
@@ -8867,6 +9415,66 @@ mod tests {
         app.execute_palette_action(PaletteAction::ToggleAgentPanel);
         assert!(!app.agent_panel_open);
         assert!(app.focus == Focus::Files);
+    }
+
+    #[test]
+    fn agent_queue_add_edit_reorder_remove_and_send() {
+        let mut app = test_app();
+
+        // Add two messages via inline input
+        app.start_agent_queue_add();
+        assert_eq!(app.focus, Focus::AgentQueue);
+        for c in "first task".chars() {
+            app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        app.start_agent_queue_add();
+        for c in "second task".chars() {
+            app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task", "second task"]);
+        assert_eq!(app.agent_queue_selected, 1);
+
+        // Cancel add does not modify queue
+        app.start_agent_queue_add();
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task", "second task"]);
+
+        // Edit selected item
+        app.start_agent_queue_edit();
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
+
+        // Move up
+        app.move_agent_queue_selected(true);
+        assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        // Sending without active agent keeps queue intact
+        app.send_agent_queue_selected();
+        assert!(app.agent_queue_pending_send.is_none());
+        assert_eq!(app.agent_queue.len(), 2);
+
+        // Sending with active agent dequeues and queues pending send
+        app.agent_active_launcher = Some(0);
+        app.send_agent_queue_selected();
+        assert_eq!(app.agent_queue_pending_send.as_deref(), Some("second tass"));
+        assert_eq!(app.agent_queue, vec!["first task"]);
+
+        // Remove and clear
+        app.remove_agent_queue_selected();
+        assert!(app.agent_queue.is_empty());
+
+        app.agent_queue = vec!["a".into(), "b".into()];
+        app.clear_agent_queue();
+        assert!(app.agent_queue.is_empty());
     }
 
     #[test]
