@@ -2896,15 +2896,35 @@ impl App {
     }
 
     fn finish_panel_selection(&mut self, last_selected_text: &mut Option<String>) {
-        if let Some(sel) = self.panel_selection.take() {
-            if self.settings.auto_copy_selection && sel.anchor != sel.cursor {
-                if let Some(text) = last_selected_text.take() {
-                    self.status_msg = copy_panel_selection_status(&text);
-                }
-            } else {
-                *last_selected_text = None;
+        let Some(sel) = self.panel_selection.as_ref() else {
+            *last_selected_text = None;
+            return;
+        };
+        if sel.anchor == sel.cursor {
+            self.panel_selection = None;
+            *last_selected_text = None;
+            return;
+        }
+        if self.settings.auto_copy_selection {
+            self.panel_selection = None;
+            if let Some(text) = last_selected_text.take() {
+                self.status_msg = copy_panel_selection_status(&text);
             }
         }
+    }
+
+    fn copy_active_panel_selection(&mut self, last_selected_text: &mut Option<String>) -> bool {
+        if self.panel_selection.is_none() {
+            return false;
+        }
+        self.panel_selection = None;
+        if let Some(text) = last_selected_text.take() {
+            if !text.is_empty() {
+                self.status_msg = copy_panel_selection_status(&text);
+                return true;
+            }
+        }
+        false
     }
 
     fn persist_settings_value(&self, key: &str, value_json: &str) {
@@ -9838,6 +9858,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
+                    if !app.has_modal_open()
+                        && app.panel_selection.is_some()
+                        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                        && key.modifiers == KeyModifiers::ALT
+                    {
+                        app.copy_active_panel_selection(&mut last_selected_text);
+                        continue;
+                    }
                     // 1. If the floating editor is open
                     if let Some(path) = app.editing_file.clone() {
                         app.editor_cursor_blink = std::time::Instant::now();
@@ -13241,7 +13269,8 @@ Host *.internal !excluded
         let persisted = Settings::load_from_file(&settings_path).unwrap().0;
         assert!(!persisted.auto_copy_selection);
 
-        // When auto_copy_selection is OFF, releasing a selection clears it without copying.
+        // When auto_copy_selection is OFF, releasing a drag selection keeps it visible
+        // so the user can copy it manually with Option+C / Alt+C.
         app.panel_selection = Some(PanelSelection {
             panel_rect: Rect::new(0, 0, 20, 4),
             anchor: (0, 0),
@@ -13249,9 +13278,25 @@ Host *.internal !excluded
         });
         let mut selected = Some("hello".to_string());
         app.finish_panel_selection(&mut selected);
+        assert!(app.panel_selection.is_some());
+        assert_eq!(selected.as_deref(), Some("hello"));
+        assert_eq!(app.status_msg, "Auto-copy selection: OFF");
+
+        // Manual copy clears the kept selection and consumes the selected text.
+        assert!(app.copy_active_panel_selection(&mut selected));
         assert!(app.panel_selection.is_none());
         assert!(selected.is_none());
-        assert_eq!(app.status_msg, "Auto-copy selection: OFF");
+
+        // A single click (anchor == cursor) still clears the selection even when OFF.
+        app.panel_selection = Some(PanelSelection {
+            panel_rect: Rect::new(0, 0, 20, 4),
+            anchor: (2, 1),
+            cursor: (2, 1),
+        });
+        let mut empty_selected = Some(String::new());
+        app.finish_panel_selection(&mut empty_selected);
+        assert!(app.panel_selection.is_none());
+        assert!(empty_selected.is_none());
 
         app.execute_palette_action(PaletteAction::ToggleAutoCopySelection);
         assert!(app.settings.auto_copy_selection);
