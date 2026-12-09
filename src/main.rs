@@ -14,7 +14,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+        Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, ListState, Padding,
+        Paragraph, Wrap,
     },
 };
 use std::{
@@ -8412,20 +8413,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .constraints(if app.agent_queue_editing.is_some() {
                                 vec![
                                     Constraint::Length(1),
-                                    Constraint::Length(1),
                                     Constraint::Fill(1),
+                                    Constraint::Length(1),
                                 ]
                             } else {
                                 vec![
                                     Constraint::Length(1),
-                                    Constraint::Length(0),
                                     Constraint::Fill(1),
+                                    Constraint::Length(0),
                                 ]
                             })
                             .split(q_inner);
                         let q_header = q_rows[0];
-                        let q_input_area = q_rows[1];
-                        let q_list_area = q_rows[2];
+                        let q_list_area = q_rows[1];
+                        let q_input_area = q_rows[2];
 
                         // Clean Queue header without extra info
                         split_panel_with_header(
@@ -8436,58 +8437,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             q_active,
                             &app.settings.theme,
                         );
-
-                        // Inline input bar when adding or editing
-                        if let Some(edit_mode) = app.agent_queue_editing {
-                            let prefix = match edit_mode {
-                                AgentQueueEditMode::Adding => "+ ",
-                                AgentQueueEditMode::Editing(_) => "✎ ",
-                            };
-                            let prefix_w = prefix.chars().count();
-                            let avail_w =
-                                (q_input_area.width as usize).saturating_sub(prefix_w + 1);
-                            let cursor_byte =
-                                app.agent_queue_cursor.min(app.agent_queue_input.len());
-                            let before_chars: Vec<char> =
-                                app.agent_queue_input[..cursor_byte].chars().collect();
-                            let after_chars: Vec<char> =
-                                app.agent_queue_input[cursor_byte..].chars().collect();
-                            let scroll_chars = if avail_w == 0 {
-                                before_chars.len()
-                            } else {
-                                before_chars.len().saturating_sub(avail_w.saturating_sub(1))
-                            };
-                            let vis_before: String = before_chars[scroll_chars..].iter().collect();
-                            let (cursor_ch, rest_start) = if let Some(&ch) = after_chars.first() {
-                                (ch.to_string(), 1)
-                            } else {
-                                (" ".to_string(), 0)
-                            };
-                            let rem_w =
-                                avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
-                            let vis_after: String =
-                                after_chars[rest_start..].iter().take(rem_w).collect();
-
-                            let input_line = Line::from(vec![
-                                Span::styled(
-                                    prefix,
-                                    Style::default()
-                                        .fg(app.settings.theme.accent_color)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::raw(vis_before),
-                                Span::styled(
-                                    cursor_ch,
-                                    if q_active {
-                                        Style::default().add_modifier(Modifier::REVERSED)
-                                    } else {
-                                        Style::default()
-                                    },
-                                ),
-                                Span::raw(vis_after),
-                            ]);
-                            f.render_widget(Paragraph::new(input_line), q_input_area);
-                        }
 
                         // Queue items list or empty hint
                         if q_list_area.height > 0 {
@@ -8501,19 +8450,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     q_list_area,
                                 );
                             } else {
+                                let is_adding = matches!(
+                                    app.agent_queue_editing,
+                                    Some(AgentQueueEditMode::Adding)
+                                );
                                 let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
                                 let q_items: Vec<ListItem> = app
                                     .agent_queue
                                     .iter()
                                     .enumerate()
                                     .map(|(i, msg)| {
-                                        if i == sel && q_active {
+                                        if i == sel && q_active && !is_adding {
                                             ListItem::new(format!("{}. {}", i + 1, msg))
                                         } else {
                                             ListItem::new(Line::from(vec![
                                                 Span::styled(
                                                     format!("{}. ", i + 1),
-                                                    Style::default().fg(if i == sel {
+                                                    Style::default().fg(if i == sel && !is_adding {
                                                         app.settings.theme.accent_color
                                                     } else {
                                                         app.settings.theme.muted_color
@@ -8524,22 +8477,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     })
                                     .collect();
-                                let q_list = if q_active {
+                                let q_list = if q_active && !is_adding {
                                     List::new(q_items)
                                         .highlight_style(
                                             Style::default()
                                                 .add_modifier(Modifier::REVERSED | Modifier::BOLD),
                                         )
                                         .highlight_symbol("› ")
+                                        .highlight_spacing(HighlightSpacing::Always)
                                 } else {
-                                    List::new(q_items).highlight_symbol("  ")
+                                    List::new(q_items)
+                                        .highlight_symbol("  ")
+                                        .highlight_spacing(HighlightSpacing::Always)
                                 };
-                                app.agent_queue_list_state.select(Some(sel));
+                                if is_adding {
+                                    app.agent_queue_list_state.select(None);
+                                    *app.agent_queue_list_state.offset_mut() = app
+                                        .agent_queue
+                                        .len()
+                                        .saturating_sub(q_list_area.height as usize);
+                                } else {
+                                    app.agent_queue_list_state.select(Some(sel));
+                                }
                                 f.render_stateful_widget(
                                     q_list,
                                     q_list_area,
                                     &mut app.agent_queue_list_state,
                                 );
+                            }
+                        }
+
+                        // Inline input bar at the bottom when adding or editing
+                        if let Some(edit_mode) = app.agent_queue_editing {
+                            if q_input_area.height > 0 {
+                                let prefix = match edit_mode {
+                                    AgentQueueEditMode::Adding => "+ ",
+                                    AgentQueueEditMode::Editing(_) => "✎ ",
+                                };
+                                let prefix_w = prefix.chars().count();
+                                let avail_w =
+                                    (q_input_area.width as usize).saturating_sub(prefix_w + 1);
+                                let cursor_byte =
+                                    app.agent_queue_cursor.min(app.agent_queue_input.len());
+                                let before_chars: Vec<char> =
+                                    app.agent_queue_input[..cursor_byte].chars().collect();
+                                let after_chars: Vec<char> =
+                                    app.agent_queue_input[cursor_byte..].chars().collect();
+                                let scroll_chars = if avail_w == 0 {
+                                    before_chars.len()
+                                } else {
+                                    before_chars.len().saturating_sub(avail_w.saturating_sub(1))
+                                };
+                                let vis_before: String =
+                                    before_chars[scroll_chars..].iter().collect();
+                                let (cursor_ch, rest_start) =
+                                    if let Some(&ch) = after_chars.first() {
+                                        (ch.to_string(), 1)
+                                    } else {
+                                        (" ".to_string(), 0)
+                                    };
+                                let rem_w =
+                                    avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
+                                let vis_after: String =
+                                    after_chars[rest_start..].iter().take(rem_w).collect();
+
+                                let input_line = Line::from(vec![
+                                    Span::styled(
+                                        prefix,
+                                        Style::default()
+                                            .fg(app.settings.theme.accent_color)
+                                            .add_modifier(Modifier::BOLD),
+                                    ),
+                                    Span::raw(vis_before),
+                                    Span::styled(
+                                        cursor_ch,
+                                        if q_active {
+                                            Style::default().add_modifier(Modifier::REVERSED)
+                                        } else {
+                                            Style::default()
+                                        },
+                                    ),
+                                    Span::raw(vis_after),
+                                ]);
+                                f.render_widget(Paragraph::new(input_line), q_input_area);
                             }
                         }
                     }
