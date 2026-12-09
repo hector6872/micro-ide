@@ -374,6 +374,7 @@ enum PaletteAction {
     AgentQueueMoveUp,
     AgentQueueMoveDown,
     ToggleMouse,
+    ToggleAutoCopySelection,
     EditSettings,
     ReloadSettings,
     NewInstance,
@@ -636,6 +637,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "View: Toggle Mouse Capture",
         shortcut: "",
         action: PaletteAction::ToggleMouse,
+    },
+    PaletteItem {
+        label: "View: Toggle Auto-Copy Selection",
+        shortcut: "",
+        action: PaletteAction::ToggleAutoCopySelection,
     },
     PaletteItem {
         label: "Settings: Edit (settings.json)",
@@ -1344,6 +1350,7 @@ struct Settings {
     insert_spaces: bool,
     diff_ignore_whitespace: bool,
     diff_context_lines: u32,
+    auto_copy_selection: bool,
     shortcuts: ShortcutsConfig,
 }
 
@@ -1389,6 +1396,7 @@ impl Default for Settings {
             insert_spaces: true,
             diff_ignore_whitespace: true,
             diff_context_lines: 3,
+            auto_copy_selection: true,
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -1425,7 +1433,8 @@ impl Settings {
   "tab_size": 2,
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
-  "diff_context_lines": 3
+  "diff_context_lines": 3,
+  "auto_copy_selection": true
 }
 "#
     }
@@ -1586,6 +1595,17 @@ impl Settings {
                         .parse()
                         .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
                     s.diff_context_lines = n.min(100);
+                }
+                "auto_copy_selection" => {
+                    s.auto_copy_selection = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Invalid boolean for auto_copy_selection: {val}"
+                            ))
+                        }
+                    };
                 }
                 _ => {}
             }
@@ -2860,6 +2880,33 @@ impl App {
         }
     }
 
+    fn toggle_auto_copy_selection(&mut self) {
+        self.settings.auto_copy_selection = !self.settings.auto_copy_selection;
+        let val_json = if self.settings.auto_copy_selection {
+            "true"
+        } else {
+            "false"
+        };
+        self.persist_settings_value("auto_copy_selection", val_json);
+        self.status_msg = if self.settings.auto_copy_selection {
+            "Auto-copy selection: ON".to_string()
+        } else {
+            "Auto-copy selection: OFF".to_string()
+        };
+    }
+
+    fn finish_panel_selection(&mut self, last_selected_text: &mut Option<String>) {
+        if let Some(sel) = self.panel_selection.take() {
+            if self.settings.auto_copy_selection && sel.anchor != sel.cursor {
+                if let Some(text) = last_selected_text.take() {
+                    self.status_msg = copy_panel_selection_status(&text);
+                }
+            } else {
+                *last_selected_text = None;
+            }
+        }
+    }
+
     fn persist_settings_value(&self, key: &str, value_json: &str) {
         if self.settings_path.as_os_str().is_empty() {
             return;
@@ -3656,6 +3703,7 @@ impl App {
             PaletteAction::AgentQueueMoveUp => self.move_agent_queue_selected(true),
             PaletteAction::AgentQueueMoveDown => self.move_agent_queue_selected(false),
             PaletteAction::ToggleMouse => self.toggle_mouse(),
+            PaletteAction::ToggleAutoCopySelection => self.toggle_auto_copy_selection(),
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::NewInstance => self.launch_new_instance(),
@@ -9272,13 +9320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
-                                if let Some(sel) = app.panel_selection.take() {
-                                    if sel.anchor != sel.cursor {
-                                        if let Some(text) = last_selected_text.take() {
-                                            app.status_msg = copy_panel_selection_status(&text);
-                                        }
-                                    }
-                                }
+                                app.finish_panel_selection(&mut last_selected_text);
                             }
                             MouseEventKind::ScrollUp => {
                                 app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
@@ -9421,13 +9463,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
-                                if let Some(sel) = app.panel_selection.take() {
-                                    if sel.anchor != sel.cursor {
-                                        if let Some(text) = last_selected_text.take() {
-                                            app.status_msg = copy_panel_selection_status(&text);
-                                        }
-                                    }
-                                }
+                                app.finish_panel_selection(&mut last_selected_text);
                             }
                             MouseEventKind::ScrollUp => {
                                 if agent_queue_area.contains(pos) && !app.agent_queue.is_empty() {
@@ -10706,6 +10742,8 @@ mod tests {
             defaults.diff_ignore_whitespace
         );
         assert_eq!(parsed.diff_context_lines, defaults.diff_context_lines);
+        assert_eq!(parsed.auto_copy_selection, defaults.auto_copy_selection);
+        assert!(defaults.auto_copy_selection);
 
         let clamped = Settings::from_json_str(r#"{ "tab_size": 0 }"#).unwrap();
         assert_eq!(clamped.tab_size, 1);
@@ -10713,17 +10751,19 @@ mod tests {
         assert_eq!(clamped_max.tab_size, 16);
 
         let diff_opts = Settings::from_json_str(
-            r#"{ "diff_ignore_whitespace": false, "diff_context_lines": 250 }"#,
+            r#"{ "diff_ignore_whitespace": false, "diff_context_lines": 250, "auto_copy_selection": false }"#,
         )
         .unwrap();
         assert!(!diff_opts.diff_ignore_whitespace);
         assert_eq!(diff_opts.diff_context_lines, 100);
+        assert!(!diff_opts.auto_copy_selection);
 
         assert!(Settings::from_json_str("[]").is_err());
         assert!(Settings::from_json_str(r#"{ "insert_spaces": "yes" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "tab_size": "two" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "diff_ignore_whitespace": 1 }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "diff_context_lines": -1 }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "auto_copy_selection": "yes" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ broken }"#).is_err());
     }
 
@@ -13176,5 +13216,47 @@ Host *.internal !excluded
             cursor: (10, 0),
         };
         assert_eq!(extract_panel_selection_text(buf, &sel), "$ ls");
+    }
+
+    #[test]
+    fn auto_copy_selection_setting_toggles_persists_and_controls_mouse_up_copy() {
+        use super::PanelSelection;
+
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-autocopy-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        assert!(app.settings.auto_copy_selection);
+
+        app.execute_palette_action(PaletteAction::ToggleAutoCopySelection);
+        assert!(!app.settings.auto_copy_selection);
+        assert_eq!(app.status_msg, "Auto-copy selection: OFF");
+        let persisted = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(!persisted.auto_copy_selection);
+
+        // When auto_copy_selection is OFF, releasing a selection clears it without copying.
+        app.panel_selection = Some(PanelSelection {
+            panel_rect: Rect::new(0, 0, 20, 4),
+            anchor: (0, 0),
+            cursor: (5, 0),
+        });
+        let mut selected = Some("hello".to_string());
+        app.finish_panel_selection(&mut selected);
+        assert!(app.panel_selection.is_none());
+        assert!(selected.is_none());
+        assert_eq!(app.status_msg, "Auto-copy selection: OFF");
+
+        app.execute_palette_action(PaletteAction::ToggleAutoCopySelection);
+        assert!(app.settings.auto_copy_selection);
+        assert_eq!(app.status_msg, "Auto-copy selection: ON");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
