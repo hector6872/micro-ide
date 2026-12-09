@@ -2629,6 +2629,11 @@ struct App {
     agent_error: Option<String>,
     agent_done_notify: bool,
     agent_done_at: Option<Instant>,
+    agent_turn_pending: bool,
+    agent_turn_started_at: Option<Instant>,
+    agent_turn_last_output_at: Option<Instant>,
+    agent_turn_output_updates: u64,
+    agent_turn_last_seq: u64,
     agent_queue: Vec<String>,
     agent_queue_selected: usize,
     agent_queue_list_state: ListState,
@@ -2724,6 +2729,11 @@ impl App {
             agent_error: None,
             agent_done_notify: false,
             agent_done_at: None,
+            agent_turn_pending: false,
+            agent_turn_started_at: None,
+            agent_turn_last_output_at: None,
+            agent_turn_output_updates: 0,
+            agent_turn_last_seq: 0,
             agent_queue: Vec::new(),
             agent_queue_selected: 0,
             agent_queue_list_state: ListState::default(),
@@ -3053,6 +3063,69 @@ impl App {
     fn clear_agent_done_notify(&mut self) {
         self.agent_done_notify = false;
         self.agent_done_at = None;
+    }
+
+    /// Record that a prompt was submitted to the active agent PTY.
+    fn note_agent_turn_submitted(&mut self, now: Instant, output_seq: u64) {
+        self.agent_turn_pending = true;
+        self.agent_turn_started_at = Some(now);
+        self.agent_turn_last_output_at = None;
+        self.agent_turn_output_updates = 0;
+        self.agent_turn_last_seq = output_seq;
+    }
+
+    /// Clear any in-flight agent turn tracking state.
+    fn clear_agent_turn_pending(&mut self) {
+        self.agent_turn_pending = false;
+        self.agent_turn_started_at = None;
+        self.agent_turn_last_output_at = None;
+        self.agent_turn_output_updates = 0;
+    }
+
+    /// Detect when an agent turn finishes via BEL `\x07` or sustained output followed by quiescence.
+    /// Returns `(finished, notified_unfocused)`.
+    fn poll_agent_turn_finished(
+        &mut self,
+        bel_seen: bool,
+        output_seq: u64,
+        now: Instant,
+    ) -> (bool, bool) {
+        const IDLE_TIMEOUT: Duration = Duration::from_millis(2000);
+        const MIN_ACTIVE_DURATION: Duration = Duration::from_millis(600);
+        const MIN_OUTPUT_UPDATES: u64 = 2;
+
+        if bel_seen {
+            self.clear_agent_turn_pending();
+            let notified = self.check_agent_turn_finished(true);
+            return (true, notified);
+        }
+        if !self.agent_turn_pending {
+            return (false, false);
+        }
+        if output_seq != self.agent_turn_last_seq {
+            self.agent_turn_last_seq = output_seq;
+            self.agent_turn_last_output_at = Some(now);
+            self.agent_turn_output_updates = self.agent_turn_output_updates.saturating_add(1);
+            return (false, false);
+        }
+        let (Some(last_out), Some(started_at)) =
+            (self.agent_turn_last_output_at, self.agent_turn_started_at)
+        else {
+            return (false, false);
+        };
+        if now.saturating_duration_since(last_out) < IDLE_TIMEOUT {
+            return (false, false);
+        }
+        let active_span = last_out.saturating_duration_since(started_at);
+        let finished = self.agent_turn_output_updates >= MIN_OUTPUT_UPDATES
+            && active_span >= MIN_ACTIVE_DURATION;
+        self.clear_agent_turn_pending();
+        if finished {
+            let notified = self.check_agent_turn_finished(true);
+            (true, notified)
+        } else {
+            (false, false)
+        }
     }
 
     /// Return `true` on the 500ms "on" phase when an agent finished while the terminal window lacked focus.
@@ -7618,6 +7691,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent_pty = None;
                 app.agent_active_launcher = None;
                 app.agent_launch_cwd = None;
+                app.clear_agent_turn_pending();
                 if !app.window_focused {
                     app.agent_done_notify = true;
                     app.agent_done_at = Some(Instant::now());
@@ -7635,6 +7709,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.agent_launch_cwd = None;
                 app.agent_error = None;
                 app.clear_agent_done_notify();
+                app.clear_agent_turn_pending();
                 app.status_msg = "Agent command stopped".into();
             }
         }
@@ -7661,6 +7736,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.agent_launch_cwd = launch_cwd;
                         app.agent_error = None;
                         app.clear_agent_done_notify();
+                        app.clear_agent_turn_pending();
                         app.status_msg =
                             format!("Launched {} ({})", launcher.name, launcher.command);
                     }
@@ -7668,6 +7744,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.agent_active_launcher = None;
                         app.agent_launch_cwd = None;
                         app.clear_agent_done_notify();
+                        app.clear_agent_turn_pending();
                         app.agent_error = Some(format!(
                             "Failed to launch {} ({}):\n{err}",
                             launcher.name, launcher.command
@@ -7682,6 +7759,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref mut pty) = agent_pty {
                 pty.write_command(&msg);
                 app.clear_agent_done_notify();
+                app.note_agent_turn_submitted(Instant::now(), pty.output_seq());
                 let preview: String = msg.chars().take(40).collect();
                 let ellipsis = if msg.chars().count() > 40 { "…" } else { "" };
                 app.status_msg = format!("Sent to agent: {preview}{ellipsis}");
@@ -7693,8 +7771,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Some(ref pty) = agent_pty {
             let bel = pty.take_bel_seen();
-            let notified = app.check_agent_turn_finished(bel);
-            if bel {
+            let (finished, notified) =
+                app.poll_agent_turn_finished(bel, pty.output_seq(), Instant::now());
+            if finished {
                 let agent_name = app
                     .agent_active_launcher
                     .and_then(|i| app.settings.agent_launchers.get(i))
@@ -10538,6 +10617,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if app.status_msg.ends_with(" finished") {
                                     app.status_msg.clear();
                                 }
+                                if key.code == KeyCode::Enter
+                                    && key.modifiers == KeyModifiers::NONE
+                                {
+                                    app.note_agent_turn_submitted(
+                                        Instant::now(),
+                                        pty.output_seq(),
+                                    );
+                                } else {
+                                    app.clear_agent_turn_pending();
+                                }
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
                             } else if !app.settings.agent_launchers.is_empty() {
@@ -10763,6 +10852,11 @@ mod tests {
             agent_error: None,
             agent_done_notify: false,
             agent_done_at: None,
+            agent_turn_pending: false,
+            agent_turn_started_at: None,
+            agent_turn_last_output_at: None,
+            agent_turn_output_updates: 0,
+            agent_turn_last_seq: 0,
             agent_queue: Vec::new(),
             agent_queue_selected: 0,
             agent_queue_list_state: ratatui::widgets::ListState::default(),
@@ -13204,6 +13298,62 @@ Host *.internal !excluded
         app.clear_agent_done_notify();
         assert!(!app.agent_done_notify);
         assert!(!app.should_blink_agent_done(done_at + std::time::Duration::from_millis(1100)));
+    }
+
+    #[test]
+    fn agent_turn_completion_falls_back_to_output_quiescence_without_bel() {
+        let mut app = test_app();
+        let t0 = std::time::Instant::now();
+
+        // Without submitting a turn, output quiescence does not trigger finished.
+        assert_eq!(app.poll_agent_turn_finished(false, 1, t0), (false, false));
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 1, t0 + std::time::Duration::from_secs(5)),
+            (false, false)
+        );
+
+        // Brief output burst after Enter (< min active duration) does not false-trigger.
+        app.note_agent_turn_submitted(t0, 10);
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 11, t0 + std::time::Duration::from_millis(50)),
+            (false, false)
+        );
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 11, t0 + std::time::Duration::from_millis(2100)),
+            (false, false)
+        );
+        assert!(!app.agent_turn_pending);
+
+        // Sustained output followed by 2s of quiescence triggers finished (and notifies when unfocused).
+        app.window_focused = false;
+        let t1 = t0 + std::time::Duration::from_secs(10);
+        app.note_agent_turn_submitted(t1, 20);
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 21, t1 + std::time::Duration::from_millis(200)),
+            (false, false)
+        );
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 22, t1 + std::time::Duration::from_millis(900)),
+            (false, false)
+        );
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 22, t1 + std::time::Duration::from_millis(2500)),
+            (false, false)
+        );
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 22, t1 + std::time::Duration::from_millis(2950)),
+            (true, true)
+        );
+        assert!(!app.agent_turn_pending);
+
+        // BEL still triggers immediately and clears pending idle tracking.
+        let t2 = t1 + std::time::Duration::from_secs(10);
+        app.note_agent_turn_submitted(t2, 30);
+        assert_eq!(
+            app.poll_agent_turn_finished(true, 31, t2 + std::time::Duration::from_millis(100)),
+            (true, true)
+        );
+        assert!(!app.agent_turn_pending);
     }
 
     #[test]
