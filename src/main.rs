@@ -5782,33 +5782,39 @@ fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
 
-fn simplify_hunk_header(text: &str) -> String {
+fn simplify_hunk_header(text: &str, col_width: usize) -> String {
+    let bar = "─".repeat(col_width * 2 + 1);
     if let Some(rest) = text.strip_prefix("@@") {
         if let Some(end) = rest.find("@@") {
             let ctx = rest[end + 2..].trim();
             return if ctx.is_empty() {
-                "─────────".to_string()
+                bar
             } else {
-                format!("───────── │ {ctx}")
+                format!("{bar} │ {ctx}")
             };
         }
     }
     text.to_string()
 }
 
-fn format_diff_line(
+fn diff_lineno_col_width(max_lineno: u32) -> usize {
+    max_lineno.max(1).to_string().len().max(4)
+}
+
+fn format_diff_line_with_width(
     origin: char,
     old_lineno: Option<u32>,
     new_lineno: Option<u32>,
     text: &str,
     tab_size: usize,
     theme: &Theme,
+    col_width: usize,
 ) -> Option<Line<'static>> {
     match origin {
         'F' => return None,
         'H' | '@' => {
             return Some(Line::from(Span::styled(
-                simplify_hunk_header(text),
+                simplify_hunk_header(text, col_width),
                 Style::default().fg(theme.diff_hunk_color),
             )));
         }
@@ -5831,13 +5837,59 @@ fn format_diff_line(
     if old_lineno.is_none() && new_lineno.is_none() {
         return Some(Line::from(content_span));
     }
-    let old_col = old_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
-    let new_col = new_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
+    let old_col = old_lineno.map_or_else(
+        || " ".repeat(col_width),
+        |n| format!("{n:>width$}", width = col_width),
+    );
+    let new_col = new_lineno.map_or_else(
+        || " ".repeat(col_width),
+        |n| format!("{n:>width$}", width = col_width),
+    );
     let gutter_span = Span::styled(
         format!("{old_col} {new_col} │ "),
         Style::default().fg(theme.muted_color),
     );
     Some(Line::from(vec![gutter_span, content_span]))
+}
+
+#[cfg(test)]
+fn format_diff_line(
+    origin: char,
+    old_lineno: Option<u32>,
+    new_lineno: Option<u32>,
+    text: &str,
+    tab_size: usize,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let max_lineno = old_lineno.unwrap_or(0).max(new_lineno.unwrap_or(0));
+    format_diff_line_with_width(
+        origin,
+        old_lineno,
+        new_lineno,
+        text,
+        tab_size,
+        theme,
+        diff_lineno_col_width(max_lineno),
+    )
+}
+
+fn format_diff_lines(
+    raw_lines: &[(char, Option<u32>, Option<u32>, String)],
+    tab_size: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let max_lineno = raw_lines
+        .iter()
+        .filter_map(|(_, old_l, new_l, _)| (*old_l).max(*new_l))
+        .max()
+        .unwrap_or(0);
+    let col_width = diff_lineno_col_width(max_lineno);
+    raw_lines
+        .iter()
+        .filter_map(|(origin, old_l, new_l, text)| {
+            format_diff_line_with_width(*origin, *old_l, *new_l, text, tab_size, theme, col_width)
+        })
+        .collect()
 }
 
 fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
@@ -5855,23 +5907,15 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
     let Ok(diff) = repo.diff_index_to_workdir(None, Some(&mut opts)) else {
         return vec![Line::from("No changes")];
     };
-    let mut lines = Vec::new();
+    let mut raw_lines = Vec::new();
     let _ = diff.print(DiffFormat::Patch, |_, _, line| {
         let text = String::from_utf8_lossy(line.content())
             .trim_end()
             .to_string();
-        if let Some(formatted) = format_diff_line(
-            line.origin(),
-            line.old_lineno(),
-            line.new_lineno(),
-            &text,
-            settings.tab_size,
-            &settings.theme,
-        ) {
-            lines.push(formatted);
-        }
+        raw_lines.push((line.origin(), line.old_lineno(), line.new_lineno(), text));
         true
     });
+    let mut lines = format_diff_lines(&raw_lines, settings.tab_size, &settings.theme);
     if lines.is_empty() {
         if let Some(path) = selected_path {
             lines.push(Line::from(Span::styled(
@@ -10988,16 +11032,16 @@ mod tests {
         compute_parent_diff_stats, compute_repo_diff_stats, editor_gutter_width,
         ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
         files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
-        format_diff_line, format_git_time, format_history_line, format_history_status,
-        format_palette_item_line, format_status_shortcuts_line, get_git_history_from_repo,
-        highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
-        line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
-        offset_from_line_col, parent_summary_line, parse_color, parse_worktree_list_porcelain,
-        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
-        spawn_open_folder, AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats,
-        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
-        Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode, WorktreeModalState,
-        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        format_diff_line, format_diff_lines, format_git_time, format_history_line,
+        format_history_status, format_palette_item_line, format_status_shortcuts_line,
+        get_git_history_from_repo, highlight_editor_line, is_relevant_git_event, is_relevant_path,
+        is_worktree_dirty, line_col_from_offset, max_vertical_scroll, next_char_boundary,
+        normalize_path, offset_from_line_col, parent_summary_line, parse_color,
+        parse_worktree_list_porcelain, prev_char_boundary, resolve_repo_root, revert_all_in_repo,
+        revert_file_in_repo, spawn_open_folder, AgentLauncher, AgentPanelPosition, App,
+        CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
+        PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme, WorktreeEntry,
+        WorktreeModalMode, WorktreeModalState, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
@@ -12340,6 +12384,34 @@ struct App {"
 
         let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
         assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
+    }
+
+    #[test]
+    fn format_diff_lines_aligns_gutter_across_digit_boundaries() {
+        let theme = Theme::default();
+        let raw = vec![
+            (
+                'H',
+                None,
+                None,
+                "@@ -9998,4 +9998,5 @@ fn big_file()".to_string(),
+            ),
+            (' ', Some(9999), Some(9999), "ctx".to_string()),
+            ('-', Some(10000), None, "old".to_string()),
+            ('+', None, Some(10000), "new".to_string()),
+            ('+', None, Some(10001), "new2".to_string()),
+        ];
+
+        let lines = format_diff_lines(&raw, 2, &theme);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            lines[0].spans[0].content.as_ref(),
+            "─────────── │ fn big_file()"
+        );
+        assert_eq!(lines[1].spans[0].content.as_ref(), " 9999  9999 │ ");
+        assert_eq!(lines[2].spans[0].content.as_ref(), "10000       │ ");
+        assert_eq!(lines[3].spans[0].content.as_ref(), "      10000 │ ");
+        assert_eq!(lines[4].spans[0].content.as_ref(), "      10001 │ ");
     }
 
     #[test]
