@@ -1,8 +1,8 @@
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
-        EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent,
-        KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+        EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+        KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
 };
@@ -1528,8 +1528,8 @@ impl Settings {
                         "remote" => TerminalMaximized::Remote,
                         other => {
                             return Err(format!(
-                                "Invalid terminal_maximized: {other} (expected none, local or remote)"
-                            ))
+                            "Invalid terminal_maximized: {other} (expected none, local or remote)"
+                        ))
                         }
                     };
                 }
@@ -2436,9 +2436,7 @@ impl WorktreeModalState {
         if filtered.is_empty() {
             None
         } else {
-            filtered
-                .get(self.selected.min(filtered.len() - 1))
-                .copied()
+            filtered.get(self.selected.min(filtered.len() - 1)).copied()
         }
     }
 }
@@ -2746,7 +2744,8 @@ impl App {
                     self.focus = Focus::Files;
                 }
                 self.terminal_maximized = s.terminal_maximized;
-                if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
+                if (self.focus == Focus::Term
+                    && self.terminal_maximized == TerminalMaximized::Remote)
                     || (self.focus == Focus::RemoteTerm
                         && self.terminal_maximized == TerminalMaximized::Local)
                 {
@@ -2858,7 +2857,8 @@ impl App {
         let key_hint = if key.is_empty() { "palette" } else { key };
         if self.mouse_enabled {
             let _ = execute!(std::io::stdout(), EnableMouseCapture);
-            self.status_msg = format!("Mouse capture: ON ({key_hint} to disable for text selection)");
+            self.status_msg =
+                format!("Mouse capture: ON ({key_hint} to disable for text selection)");
         } else {
             let _ = execute!(std::io::stdout(), DisableMouseCapture);
             self.status_msg = format!(
@@ -2880,7 +2880,11 @@ impl App {
 
     fn persist_agent_panel_open(&mut self) {
         self.settings.agent_panel_open = self.agent_panel_open;
-        let val_json = if self.agent_panel_open { "true" } else { "false" };
+        let val_json = if self.agent_panel_open {
+            "true"
+        } else {
+            "false"
+        };
         self.persist_settings_value("agent_panel_open", val_json);
     }
 
@@ -3026,10 +3030,8 @@ impl App {
                     AgentQueueEditMode::Adding => {
                         self.agent_queue.push(trimmed);
                         self.agent_queue_selected = self.agent_queue.len() - 1;
-                        self.status_msg = format!(
-                            "Queued message ({} in queue)",
-                            self.agent_queue.len()
-                        );
+                        self.status_msg =
+                            format!("Queued message ({} in queue)", self.agent_queue.len());
                     }
                     AgentQueueEditMode::Editing(idx) => {
                         if idx < self.agent_queue.len() {
@@ -3172,16 +3174,14 @@ impl App {
             KeyCode::End => self.agent_queue_cursor = self.agent_queue_input.len(),
             KeyCode::Backspace => {
                 if self.agent_queue_cursor > 0 {
-                    let prev =
-                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                    let prev = prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
                     self.agent_queue_input.drain(prev..self.agent_queue_cursor);
                     self.agent_queue_cursor = prev;
                 }
             }
             KeyCode::Delete => {
                 if self.agent_queue_cursor < self.agent_queue_input.len() {
-                    let next =
-                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                    let next = next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
                     self.agent_queue_input.drain(self.agent_queue_cursor..next);
                 }
             }
@@ -3382,11 +3382,7 @@ impl App {
 
         if self.confirm_revert.is_some() {
             return vec![
-                make_entry(
-                    "Revert: Confirm",
-                    "y, Enter",
-                    PaletteAction::RevertConfirm,
-                ),
+                make_entry("Revert: Confirm", "y, Enter", PaletteAction::RevertConfirm),
                 make_entry("Revert: Cancel", "n, Esc", PaletteAction::RevertCancel),
             ];
         }
@@ -3447,9 +3443,8 @@ impl App {
             action: item.action,
         };
 
-        let mut entries = Vec::with_capacity(
-            PALETTE_ITEMS.len() + self.settings.terminal_commands.len().min(10),
-        );
+        let mut entries =
+            Vec::with_capacity(PALETTE_ITEMS.len() + self.settings.terminal_commands.len().min(10));
         if matches!(self.focus, Focus::Term | Focus::RemoteTerm) {
             for (idx, cmd) in self.settings.terminal_commands.iter().take(10).enumerate() {
                 entries.push(make_entry(
@@ -3665,15 +3660,12 @@ impl App {
             PaletteAction::Quit => self.should_quit = true,
             // Modal-specific actions
             PaletteAction::ProjectSwitchCurrent => {
-                let target = self
-                    .project_modal
-                    .as_ref()
-                    .and_then(|m| {
-                        let filtered = filtered_project_entries(m);
-                        filtered
-                            .get(m.selected.min(filtered.len().saturating_sub(1)))
-                            .map(|e| e.path.clone())
-                    });
+                let target = self.project_modal.as_ref().and_then(|m| {
+                    let filtered = filtered_project_entries(m);
+                    filtered
+                        .get(m.selected.min(filtered.len().saturating_sub(1)))
+                        .map(|e| e.path.clone())
+                });
                 if let Some(path) = target {
                     self.request_switch_project(path);
                 }
@@ -4394,12 +4386,7 @@ impl App {
         };
     }
 
-    fn execute_delete_worktree(
-        &mut self,
-        target: WorktreeEntry,
-        force: bool,
-        delete_branch: bool,
-    ) {
+    fn execute_delete_worktree(&mut self, target: WorktreeEntry, force: bool, delete_branch: bool) {
         let branch_to_delete = if delete_branch {
             target.branch_ref.as_deref()
         } else {
@@ -6238,7 +6225,9 @@ fn sgr_needs_normalization(params: &[u8]) -> bool {
     if params.contains(&b':') {
         return true;
     }
-    params.split(|&b| b == b';').any(|p| p == b"58" || p == b"59")
+    params
+        .split(|&b| b == b';')
+        .any(|p| p == b"58" || p == b"59")
 }
 
 fn csi_cursor_alias(final_byte: u8) -> Option<u8> {
@@ -6509,8 +6498,14 @@ fn outer_supports_truecolor() -> bool {
             }
             if matches!(
                 tp.as_str(),
-                "iTerm.app" | "WezTerm" | "ghostty" | "Alacritty" | "vscode" | "Hyper"
-                    | "Tabby" | "WarpTerminal"
+                "iTerm.app"
+                    | "WezTerm"
+                    | "ghostty"
+                    | "Alacritty"
+                    | "vscode"
+                    | "Hyper"
+                    | "Tabby"
+                    | "WarpTerminal"
             ) {
                 return true;
             }
@@ -6778,7 +6773,10 @@ impl PtySession {
 
     fn send_cd(&self, path: &Path) {
         #[cfg(windows)]
-        let cmd = format!("cd /d \"{}\"\r", path.to_string_lossy().replace('"', "\"\""));
+        let cmd = format!(
+            "cd /d \"{}\"\r",
+            path.to_string_lossy().replace('"', "\"\"")
+        );
         #[cfg(not(windows))]
         let cmd = format!(" cd {}\r", shell_quote_path(path));
         if let Ok(mut w) = self.writer.lock() {
@@ -7717,9 +7715,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                             let mut rows_render: Vec<(Line<'static>, Option<usize>)> = Vec::new();
                             let total_items = app.remote_hosts.len() + 1;
-                            let sel = app
-                                .remote_selected_host
-                                .min(total_items.saturating_sub(1));
+                            let sel = app.remote_selected_host.min(total_items.saturating_sub(1));
 
                             for (idx, entry) in app.remote_hosts.iter().enumerate() {
                                 let is_sel = app.focus == Focus::RemoteTerm && idx == sel;
@@ -7744,8 +7740,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
 
                             let custom_idx = app.remote_hosts.len();
-                            let is_custom_sel =
-                                app.focus == Focus::RemoteTerm && sel == custom_idx;
+                            let is_custom_sel = app.focus == Focus::RemoteTerm && sel == custom_idx;
                             let custom_prefix = if is_custom_sel { "› " } else { "  " };
                             rows_render.push((
                                 Line::from(Span::styled(
@@ -7870,7 +7865,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "AGENT".to_string()
                 };
 
-                let editing_h: u16 = if app.agent_queue_editing.is_some() { 1 } else { 0 };
+                let editing_h: u16 = if app.agent_queue_editing.is_some() {
+                    1
+                } else {
+                    0
+                };
                 let list_h: u16 = if app.agent_queue.is_empty() {
                     if app.agent_queue_editing.is_some() {
                         0
@@ -8107,8 +8106,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 AgentQueueEditMode::Editing(_) => "✎ ",
                             };
                             let prefix_w = prefix.chars().count();
-                            let avail_w = (q_input_area.width as usize).saturating_sub(prefix_w + 1);
-                            let cursor_byte = app.agent_queue_cursor.min(app.agent_queue_input.len());
+                            let avail_w =
+                                (q_input_area.width as usize).saturating_sub(prefix_w + 1);
+                            let cursor_byte =
+                                app.agent_queue_cursor.min(app.agent_queue_input.len());
                             let before_chars: Vec<char> =
                                 app.agent_queue_input[..cursor_byte].chars().collect();
                             let after_chars: Vec<char> =
@@ -8118,14 +8119,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 before_chars.len().saturating_sub(avail_w.saturating_sub(1))
                             };
-                            let vis_before: String =
-                                before_chars[scroll_chars..].iter().collect();
+                            let vis_before: String = before_chars[scroll_chars..].iter().collect();
                             let (cursor_ch, rest_start) = if let Some(&ch) = after_chars.first() {
                                 (ch.to_string(), 1)
                             } else {
                                 (" ".to_string(), 0)
                             };
-                            let rem_w = avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
+                            let rem_w =
+                                avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
                             let vis_after: String =
                                 after_chars[rest_start..].iter().take(rem_w).collect();
 
@@ -8508,11 +8509,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Span::raw(modal.query.as_str()),
                         ]))
                         .block(
-                            Block::default()
-                                .borders(Borders::BOTTOM)
-                                .border_style(
-                                    Style::default().fg(app.settings.theme.divider_color),
-                                ),
+                            Block::default().borders(Borders::BOTTOM).border_style(
+                                Style::default().fg(app.settings.theme.divider_color),
+                            ),
                         );
                         f.render_widget(query_widget, chunks[0]);
 
@@ -8617,14 +8616,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.stop_color),
                             )));
                         }
-                        let confirm_box = Paragraph::new(lines)
-                            .wrap(Wrap { trim: false })
-                            .block(popup_block(
-                                "UNSAVED CHANGES",
-                                Some("s: save & switch | d: discard & switch | Esc: cancel"),
-                                app.settings.theme.accent_color,
-                                app.settings.theme.muted_color,
-                            ));
+                        let confirm_box =
+                            Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .block(popup_block(
+                                    "UNSAVED CHANGES",
+                                    Some("s: save & switch | d: discard & switch | Esc: cancel"),
+                                    app.settings.theme.accent_color,
+                                    app.settings.theme.muted_color,
+                                ));
                         f.render_widget(confirm_box, area);
                     }
                     WorktreeModalMode::ConfirmDelete {
@@ -8668,14 +8668,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.stop_color),
                             )));
                         }
-                        let confirm_box = Paragraph::new(lines)
-                            .wrap(Wrap { trim: false })
-                            .block(popup_block(
-                                "DELETE WORKTREE",
-                                Some("y / Enter: confirm | n / Esc: cancel"),
-                                app.settings.theme.stop_color,
-                                app.settings.theme.muted_color,
-                            ));
+                        let confirm_box =
+                            Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .block(popup_block(
+                                    "DELETE WORKTREE",
+                                    Some("y / Enter: confirm | n / Esc: cancel"),
+                                    app.settings.theme.stop_color,
+                                    app.settings.theme.muted_color,
+                                ));
                         f.render_widget(confirm_box, area);
                     }
                 }
@@ -8725,9 +8726,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Span::raw(modal.query.as_str()),
                         ]))
                         .block(
-                            Block::default()
-                                .borders(Borders::BOTTOM)
-                                .border_style(Style::default().fg(app.settings.theme.divider_color)),
+                            Block::default().borders(Borders::BOTTOM).border_style(
+                                Style::default().fg(app.settings.theme.divider_color),
+                            ),
                         );
                         f.render_widget(query_widget, chunks[0]);
 
@@ -8834,14 +8835,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.stop_color),
                             )));
                         }
-                        let confirm_box = Paragraph::new(lines)
-                            .wrap(Wrap { trim: false })
-                            .block(popup_block(
-                                "UNSAVED CHANGES",
-                                Some("s: save & switch | d: discard & switch | Esc: cancel"),
-                                app.settings.theme.accent_color,
-                                app.settings.theme.muted_color,
-                            ));
+                        let confirm_box =
+                            Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .block(popup_block(
+                                    "UNSAVED CHANGES",
+                                    Some("s: save & switch | d: discard & switch | Esc: cancel"),
+                                    app.settings.theme.accent_color,
+                                    app.settings.theme.muted_color,
+                                ));
                         f.render_widget(confirm_box, area);
                     }
                 }
@@ -8937,7 +8939,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && !app.commit_popup
                         && !app.palette_open
                         && app.worktree_modal.is_none()
-&& app.project_modal.is_none()
+                        && app.project_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -8975,7 +8977,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && !app.commit_popup
                         && !app.palette_open
                         && app.worktree_modal.is_none()
-&& app.project_modal.is_none()
+                        && app.project_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -9041,14 +9043,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if remote_pty.is_none()
                                         && app.remote_term_state == RemoteTermState::Selecting
                                     {
-                                        if let Some((_, hit)) = remote_host_hits
-                                            .iter()
-                                            .find(|(r, _)| r.contains(pos))
+                                        if let Some((_, hit)) =
+                                            remote_host_hits.iter().find(|(r, _)| r.contains(pos))
                                         {
                                             match hit {
                                                 Some(idx) => {
                                                     app.remote_selected_host = *idx;
-                                                    if let Some(entry) = app.remote_hosts.get(*idx) {
+                                                    if let Some(entry) = app.remote_hosts.get(*idx)
+                                                    {
                                                         app.remote_pending_connect =
                                                             Some(entry.alias.clone());
                                                     }
@@ -9239,17 +9241,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                     KeyCode::Char('d') | KeyCode::Char('D') if ctrl => {
-                                        let target = app.worktree_modal.as_ref().and_then(|m| {
-                                            m.selected_entry().cloned()
-                                        });
+                                        let target = app
+                                            .worktree_modal
+                                            .as_ref()
+                                            .and_then(|m| m.selected_entry().cloned());
                                         if let Some(entry) = target {
                                             app.request_delete_worktree(entry);
                                         }
                                     }
                                     KeyCode::Delete => {
-                                        let target = app.worktree_modal.as_ref().and_then(|m| {
-                                            m.selected_entry().cloned()
-                                        });
+                                        let target = app
+                                            .worktree_modal
+                                            .as_ref()
+                                            .and_then(|m| m.selected_entry().cloned());
                                         if let Some(entry) = target {
                                             app.request_delete_worktree(entry);
                                         }
@@ -9370,7 +9374,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let target = app.project_modal.as_ref().and_then(|m| {
                                             let filtered = filtered_project_entries(m);
                                             filtered
-                                                .get(m.selected.min(filtered.len().saturating_sub(1)))
+                                                .get(
+                                                    m.selected
+                                                        .min(filtered.len().saturating_sub(1)),
+                                                )
                                                 .map(|e| e.path.clone())
                                         });
                                         if let Some(path) = target {
@@ -9394,11 +9401,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.delete_selected_project();
                                     }
                                     KeyCode::Backspace => {
-                                        let should_delete = key.modifiers.contains(KeyModifiers::CONTROL)
-                                            || app
-                                                .project_modal
-                                                .as_ref()
-                                                .is_some_and(|m| m.query.is_empty());
+                                        let should_delete =
+                                            key.modifiers.contains(KeyModifiers::CONTROL)
+                                                || app
+                                                    .project_modal
+                                                    .as_ref()
+                                                    .is_some_and(|m| m.query.is_empty());
                                         if should_delete {
                                             app.delete_selected_project();
                                         } else if let Some(ref mut modal) = app.project_modal {
@@ -11282,8 +11290,7 @@ struct App {"
         );
         assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
 
-        let hdr_no_ctx =
-            format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
+        let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
         assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
     }
 
@@ -11938,13 +11945,7 @@ prunable gitdir file points to non-existent location
         }
 
         let out = std::process::Command::new("git")
-            .args([
-                "worktree",
-                "add",
-                "-b",
-                "feat-wt",
-                wt_dir.to_str().unwrap(),
-            ])
+            .args(["worktree", "add", "-b", "feat-wt", wt_dir.to_str().unwrap()])
             .current_dir(&main_dir)
             .output()
             .unwrap();
@@ -11978,7 +11979,10 @@ prunable gitdir file points to non-existent location
         app.focus = Focus::History;
         let history_entries = app.context_palette_entries();
         assert_eq!(history_entries[0].action, PaletteAction::CopyCommitHash);
-        assert_eq!(history_entries[1].action, PaletteAction::OpenCommitInBrowser);
+        assert_eq!(
+            history_entries[1].action,
+            PaletteAction::OpenCommitInBrowser
+        );
         assert_eq!(
             history_entries[2].action,
             PaletteAction::ToggleHistoryBranchOnly
@@ -12005,9 +12009,7 @@ prunable gitdir file points to non-existent location
         });
         let wt_entries = app.context_palette_entries();
         assert_eq!(wt_entries.len(), 5);
-        assert!(wt_entries
-            .iter()
-            .all(|e| e.label.starts_with("Worktree: ")));
+        assert!(wt_entries.iter().all(|e| e.label.starts_with("Worktree: ")));
         app.worktree_modal = None;
 
         // Floating editor modal
@@ -12126,10 +12128,8 @@ Host *.internal !excluded
         );
         assert!(Settings::from_json_str(r#"{ "terminal_maximized": "both" }"#).is_err());
 
-        let tmp = std::env::temp_dir().join(format!(
-            "micro_ide_layout_persist_{}",
-            std::process::id()
-        ));
+        let tmp =
+            std::env::temp_dir().join(format!("micro_ide_layout_persist_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
         let settings_path = tmp.join("settings.json");
         std::fs::write(&settings_path, Settings::default_json()).unwrap();
@@ -12206,10 +12206,16 @@ Host *.internal !excluded
             let items = app.filtered_context_palette_entries();
             assert_eq!(items[0].label, "Terminal: Status");
             assert_eq!(items[0].shortcut, "0");
-            assert!(matches!(items[0].action, PaletteAction::RunTerminalCommand(0)));
+            assert!(matches!(
+                items[0].action,
+                PaletteAction::RunTerminalCommand(0)
+            ));
             assert_eq!(items[1].label, "Terminal: Build");
             assert_eq!(items[1].shortcut, "1");
-            assert!(matches!(items[1].action, PaletteAction::RunTerminalCommand(1)));
+            assert!(matches!(
+                items[1].action,
+                PaletteAction::RunTerminalCommand(1)
+            ));
         }
 
         // Executing queues the command
@@ -12241,8 +12247,7 @@ Host *.internal !excluded
         assert_eq!(reparsed.projects, vec!["/tmp/alpha", "/tmp/delta"]);
         assert_eq!(reparsed.last_project.as_deref(), Some("/tmp/gamma"));
 
-        let updated_last =
-            super::upsert_json_value(&updated, "last_project", "null").unwrap();
+        let updated_last = super::upsert_json_value(&updated, "last_project", "null").unwrap();
         let reparsed2 = Settings::from_json_str(&updated_last).unwrap();
         assert_eq!(reparsed2.last_project, None);
     }
@@ -12427,7 +12432,10 @@ Host *.internal !excluded
     fn write_key_forwards_shift_tab_as_backtab_escape() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut buf = Vec::new();
-        super::write_key_to_writer(&mut buf, &KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        super::write_key_to_writer(
+            &mut buf,
+            &KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        );
         assert_eq!(buf, b"\x1b[Z");
 
         buf.clear();
@@ -12455,7 +12463,10 @@ Host *.internal !excluded
         assert_eq!(encode(KeyCode::Char(' '), KeyModifiers::CONTROL), b"\x00");
         assert_eq!(encode(KeyCode::Char('b'), KeyModifiers::ALT), b"\x1bb");
         assert_eq!(
-            encode(KeyCode::Char('r'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            encode(
+                KeyCode::Char('r'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT
+            ),
             b"\x1b\x12"
         );
         assert_eq!(encode(KeyCode::Enter, KeyModifiers::ALT), b"\x1b\r");
@@ -12503,7 +12514,8 @@ Host *.internal !excluded
     #[test]
     fn agent_folder_diff_label_detects_mismatch() {
         let mut app = test_app();
-        let base = std::env::temp_dir().join(format!("micro_ide_folder_diff_{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("micro_ide_folder_diff_{}", std::process::id()));
         let dir_a = base.join("folder_diff_a");
         let dir_b = base.join("folder_diff_b");
         std::fs::create_dir_all(&dir_a).unwrap();
@@ -12614,11 +12626,7 @@ Host *.internal !excluded
         sync.push(b"6l-after", |c| emitted.push(c.to_vec()));
         assert_eq!(
             emitted,
-            vec![
-                b"hello".to_vec(),
-                b"frame1-".to_vec(),
-                b"-after".to_vec(),
-            ]
+            vec![b"hello".to_vec(), b"frame1-".to_vec(), b"-after".to_vec(),]
         );
     }
 
