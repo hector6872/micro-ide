@@ -6354,45 +6354,121 @@ impl PtySession {
     }
 }
 
-fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        let _ = write!(writer, "\x03");
-        return;
+fn xterm_modifier(mods: KeyModifiers) -> u8 {
+    let mut m = 1u8;
+    if mods.contains(KeyModifiers::SHIFT) {
+        m += 1;
     }
+    if mods.contains(KeyModifiers::ALT) {
+        m += 2;
+    }
+    if mods.contains(KeyModifiers::CONTROL) {
+        m += 4;
+    }
+    m
+}
+
+fn write_csi_letter(writer: &mut dyn Write, m: u8, final_byte: char) {
+    if m > 1 {
+        let _ = write!(writer, "\x1b[1;{m}{final_byte}");
+    } else {
+        let _ = write!(writer, "\x1b[{final_byte}");
+    }
+}
+
+fn write_csi_tilde(writer: &mut dyn Write, code: u8, m: u8) {
+    if m > 1 {
+        let _ = write!(writer, "\x1b[{code};{m}~");
+    } else {
+        let _ = write!(writer, "\x1b[{code}~");
+    }
+}
+
+fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
+    let m = xterm_modifier(key.modifiers);
     match key.code {
         KeyCode::Char(c) => {
-            let _ = write!(writer, "{c}");
+            if key.modifiers.contains(KeyModifiers::CONTROL) {
+                let ctrl = match c {
+                    ' ' | '@' => Some(0x00u8),
+                    'a'..='z' => Some(c as u8 - b'a' + 1),
+                    'A'..='Z' => Some(c as u8 - b'A' + 1),
+                    '[' => Some(0x1bu8),
+                    '\\' => Some(0x1cu8),
+                    ']' => Some(0x1du8),
+                    '^' | '6' => Some(0x1eu8),
+                    '_' | '/' => Some(0x1fu8),
+                    _ => None,
+                };
+                if let Some(byte) = ctrl {
+                    if key.modifiers.contains(KeyModifiers::ALT) {
+                        let _ = writer.write_all(&[0x1b, byte]);
+                    } else {
+                        let _ = writer.write_all(&[byte]);
+                    }
+                    return;
+                }
+            }
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                let _ = write!(writer, "\x1b{c}");
+            } else {
+                let _ = write!(writer, "{c}");
+            }
         }
         KeyCode::Enter => {
-            let _ = write!(writer, "\r");
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                let _ = write!(writer, "\x1b\r");
+            } else {
+                let _ = write!(writer, "\r");
+            }
+        }
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
+            let _ = write!(writer, "\x1b[Z");
         }
         KeyCode::Tab => {
-            let _ = write!(writer, "\t");
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                let _ = write!(writer, "\x1b\t");
+            } else {
+                let _ = write!(writer, "\t");
+            }
+        }
+        KeyCode::BackTab => {
+            let _ = write!(writer, "\x1b[Z");
         }
         KeyCode::Backspace => {
-            let _ = write!(writer, "\x7f");
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                let _ = write!(writer, "\x1b\x7f");
+            } else if key.modifiers.contains(KeyModifiers::CONTROL) {
+                let _ = write!(writer, "\x08");
+            } else {
+                let _ = write!(writer, "\x7f");
+            }
         }
-        KeyCode::Up => {
-            let _ = write!(writer, "\x1b[A");
-        }
-        KeyCode::Down => {
-            let _ = write!(writer, "\x1b[B");
-        }
-        KeyCode::Right => {
-            let _ = write!(writer, "\x1b[C");
-        }
-        KeyCode::Left => {
-            let _ = write!(writer, "\x1b[D");
-        }
-        KeyCode::Home => {
-            let _ = write!(writer, "\x1b[H");
-        }
-        KeyCode::End => {
-            let _ = write!(writer, "\x1b[F");
-        }
-        KeyCode::Delete => {
-            let _ = write!(writer, "\x1b[3~");
-        }
+        KeyCode::Up => write_csi_letter(writer, m, 'A'),
+        KeyCode::Down => write_csi_letter(writer, m, 'B'),
+        KeyCode::Right => write_csi_letter(writer, m, 'C'),
+        KeyCode::Left => write_csi_letter(writer, m, 'D'),
+        KeyCode::Home => write_csi_letter(writer, m, 'H'),
+        KeyCode::End => write_csi_letter(writer, m, 'F'),
+        KeyCode::Insert => write_csi_tilde(writer, 2, m),
+        KeyCode::Delete => write_csi_tilde(writer, 3, m),
+        KeyCode::PageUp => write_csi_tilde(writer, 5, m),
+        KeyCode::PageDown => write_csi_tilde(writer, 6, m),
+        KeyCode::F(n) => match n {
+            1..=4 => {
+                let ch = (b'P' + (n - 1)) as char;
+                if m > 1 {
+                    let _ = write!(writer, "\x1b[1;{m}{ch}");
+                } else {
+                    let _ = write!(writer, "\x1bO{ch}");
+                }
+            }
+            5..=12 => {
+                const F_CODES: [u8; 8] = [15, 17, 18, 19, 20, 21, 23, 24];
+                write_csi_tilde(writer, F_CODES[(n - 5) as usize], m);
+            }
+            _ => {}
+        },
         KeyCode::Esc => {
             let _ = write!(writer, "\x1b");
         }
@@ -11737,6 +11813,54 @@ Host *.internal !excluded
             super::format_git_spawn_error("Error", &perm),
             "Error: denied"
         );
+    }
+
+    #[test]
+    fn write_key_forwards_shift_tab_as_backtab_escape() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut buf = Vec::new();
+        super::write_key_to_writer(&mut buf, &KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+        assert_eq!(buf, b"\x1b[Z");
+
+        buf.clear();
+        super::write_key_to_writer(&mut buf, &KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        assert_eq!(buf, b"\x1b[Z");
+
+        buf.clear();
+        super::write_key_to_writer(&mut buf, &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(buf, b"\t");
+    }
+
+    #[test]
+    fn write_key_forwards_ctrl_alt_and_modified_navigation_keys() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let encode = |code, mods| {
+            let mut buf = Vec::new();
+            super::write_key_to_writer(&mut buf, &KeyEvent::new(code, mods));
+            buf
+        };
+
+        assert_eq!(encode(KeyCode::Char('c'), KeyModifiers::CONTROL), b"\x03");
+        assert_eq!(encode(KeyCode::Char('d'), KeyModifiers::CONTROL), b"\x04");
+        assert_eq!(encode(KeyCode::Char('l'), KeyModifiers::CONTROL), b"\x0c");
+        assert_eq!(encode(KeyCode::Char('w'), KeyModifiers::CONTROL), b"\x17");
+        assert_eq!(encode(KeyCode::Char(' '), KeyModifiers::CONTROL), b"\x00");
+        assert_eq!(encode(KeyCode::Char('b'), KeyModifiers::ALT), b"\x1bb");
+        assert_eq!(
+            encode(KeyCode::Char('r'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            b"\x1b\x12"
+        );
+        assert_eq!(encode(KeyCode::Enter, KeyModifiers::ALT), b"\x1b\r");
+        assert_eq!(encode(KeyCode::Backspace, KeyModifiers::ALT), b"\x1b\x7f");
+        assert_eq!(encode(KeyCode::Backspace, KeyModifiers::CONTROL), b"\x08");
+        assert_eq!(encode(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(encode(KeyCode::Right, KeyModifiers::SHIFT), b"\x1b[1;2C");
+        assert_eq!(encode(KeyCode::Home, KeyModifiers::CONTROL), b"\x1b[1;5H");
+        assert_eq!(encode(KeyCode::Delete, KeyModifiers::CONTROL), b"\x1b[3;5~");
+        assert_eq!(encode(KeyCode::PageUp, KeyModifiers::NONE), b"\x1b[5~");
+        assert_eq!(encode(KeyCode::PageDown, KeyModifiers::SHIFT), b"\x1b[6;2~");
+        assert_eq!(encode(KeyCode::F(8), KeyModifiers::NONE), b"\x1b[19~");
+        assert_eq!(encode(KeyCode::F(1), KeyModifiers::SHIFT), b"\x1b[1;2P");
     }
 
     #[test]
