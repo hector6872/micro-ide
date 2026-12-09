@@ -18,6 +18,7 @@
   "focus_right": "none",
   "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
+  "toggle_agent_passthrough": "Alt+A",
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",

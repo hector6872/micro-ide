@@ -364,6 +364,7 @@ enum PaletteAction {
     FocusRight,
     LaunchSelectedAgent,
     ToggleAgentPanel,
+    ToggleAgentPassthrough,
     ToggleAgentPosition,
     StopAgent,
     AgentQueueAdd,
@@ -585,6 +586,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::ToggleAgentPanel,
     },
     PaletteItem {
+        label: "Agent: Toggle Passthrough Mode",
+        shortcut: "",
+        action: PaletteAction::ToggleAgentPassthrough,
+    },
+    PaletteItem {
         label: "Agent: Toggle Position (Left/Right)",
         shortcut: "",
         action: PaletteAction::ToggleAgentPosition,
@@ -719,6 +725,33 @@ fn format_status_shortcuts_line(shortcuts: &ShortcutsConfig, theme: &Theme) -> L
         spans.push(Span::styled(suffix, Style::default().fg(theme.muted_color)));
     }
     Line::from(spans)
+}
+
+fn format_status_bar_right(
+    shortcuts: &ShortcutsConfig,
+    theme: &Theme,
+    agent_passthrough: bool,
+) -> Line<'static> {
+    if !agent_passthrough {
+        return format_status_shortcuts_line(shortcuts, theme);
+    }
+    let key = shortcuts.toggle_agent_passthrough.primary_display();
+    let exit_hint = if key.is_empty() {
+        "Click Pass to exit".to_string()
+    } else {
+        format!("{key} Exit")
+    };
+    Line::from(vec![
+        Span::styled(
+            " PASSTHROUGH ON ",
+            Style::default()
+                .fg(theme.accent_color)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        ),
+        Span::styled("  ·  ", Style::default().fg(theme.muted_color)),
+        Span::styled(exit_hint, Style::default().fg(theme.status_color)),
+        Span::raw(" "),
+    ])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1095,6 +1128,7 @@ struct ShortcutsConfig {
     focus_right: ShortcutBinding,
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
+    toggle_agent_passthrough: ShortcutBinding,
     open_folder: ShortcutBinding,
     worktrees: ShortcutBinding,
     toggle_term_maximize: ShortcutBinding,
@@ -1123,6 +1157,7 @@ impl Default for ShortcutsConfig {
             focus_right: ShortcutBinding::parse("none").expect("valid default"),
             toggle_mouse: ShortcutBinding::parse("none").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
+            toggle_agent_passthrough: ShortcutBinding::parse("Alt+A").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
             toggle_term_maximize: ShortcutBinding::parse("F12").expect("valid default"),
@@ -1153,6 +1188,7 @@ impl ShortcutsConfig {
   "focus_right": "none",
   "toggle_mouse": "none",
   "toggle_agent": "F8",
+  "toggle_agent_passthrough": "Alt+A",
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",
@@ -1199,6 +1235,7 @@ impl ShortcutsConfig {
             "focus_right" => self.focus_right = binding,
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
+            "toggle_agent_passthrough" => self.toggle_agent_passthrough = binding,
             "open_folder" => self.open_folder = binding,
             "worktrees" => self.worktrees = binding,
             "toggle_term_maximize" => self.toggle_term_maximize = binding,
@@ -1298,6 +1335,7 @@ impl ShortcutsConfig {
             PaletteAction::FocusRight => self.focus_right.display.clone(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
+            PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
             PaletteAction::Worktrees => self.worktrees.display.clone(),
             PaletteAction::Quit => self.quit.display.clone(),
@@ -2620,6 +2658,7 @@ struct App {
     window_focused: bool,
     should_quit: bool,
     agent_panel_open: bool,
+    agent_passthrough: bool,
     agent_selected_launcher: usize,
     agent_active_launcher: Option<usize>,
     agent_launch_cwd: Option<PathBuf>,
@@ -2720,6 +2759,7 @@ impl App {
             window_focused: true,
             should_quit: false,
             agent_panel_open: settings.agent_panel_open,
+            agent_passthrough: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
             agent_launch_cwd: None,
@@ -2983,12 +3023,41 @@ impl App {
             self.focus = Focus::Agent;
             self.status_msg = "Agent panel opened (F8 to hide)".into();
         } else {
+            self.agent_passthrough = false;
             if matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
                 self.set_focus(Focus::Files);
             }
             self.status_msg = "Agent panel hidden (F8 to show)".into();
         }
         self.persist_agent_panel_open();
+    }
+
+    fn toggle_agent_passthrough(&mut self) {
+        self.agent_passthrough = !self.agent_passthrough;
+        let key_hint = {
+            let key = self
+                .settings
+                .shortcuts
+                .toggle_agent_passthrough
+                .primary_display();
+            if key.is_empty() {
+                "header".to_string()
+            } else {
+                key.to_string()
+            }
+        };
+        if self.agent_passthrough {
+            if !self.agent_panel_open {
+                self.agent_panel_open = true;
+                self.persist_agent_panel_open();
+            }
+            self.set_focus(Focus::Agent);
+            self.status_msg = format!(
+                "Agent passthrough: ON (IDE shortcuts disabled, {key_hint} to exit)"
+            );
+        } else {
+            self.status_msg = "Agent passthrough: OFF (IDE shortcuts restored)".into();
+        }
     }
 
     fn toggle_agent_position(&mut self) {
@@ -3649,6 +3718,7 @@ impl App {
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
                 PaletteAction::StopAgent,
+                PaletteAction::ToggleAgentPassthrough,
                 PaletteAction::AgentQueueAdd,
                 PaletteAction::AgentQueueSend,
                 PaletteAction::AgentQueueCopy,
@@ -3890,6 +3960,7 @@ impl App {
                 }
             }
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
+            PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough(),
             PaletteAction::ToggleAgentPosition => self.toggle_agent_position(),
             PaletteAction::StopAgent => self.agent_pending_stop = true,
             PaletteAction::AgentQueueAdd => {
@@ -7553,6 +7624,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut remote_host_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_area = Rect::default();
     let mut agent_body_area = Rect::default();
+    let mut agent_passthrough_hit = Rect::default();
+    let mut status_passthrough_hit = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
@@ -7691,6 +7764,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent_pty = None;
                 app.agent_active_launcher = None;
                 app.agent_launch_cwd = None;
+                app.agent_passthrough = false;
                 app.clear_agent_turn_pending();
                 if !app.window_focused {
                     app.agent_done_notify = true;
@@ -7707,6 +7781,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pty.kill();
                 app.agent_active_launcher = None;
                 app.agent_launch_cwd = None;
+                app.agent_passthrough = false;
                 app.agent_error = None;
                 app.clear_agent_done_notify();
                 app.clear_agent_turn_pending();
@@ -8454,6 +8529,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 2b. Optional collapsible Agent side panel
             agent_quick_hits.clear();
+            agent_passthrough_hit = Rect::default();
+            status_passthrough_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
             if let Some(a_area) = opt_agent_area {
@@ -8523,11 +8600,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let queue_area = agent_rows[3];
 
                 if agent_pty.is_some() {
+                    let pass_label = if app.agent_passthrough {
+                        " Pass:ON "
+                    } else {
+                        " Pass "
+                    };
+                    let pass_w = pass_label.chars().count() as u16;
                     let stop_label = "× Stop";
                     let stop_w = stop_label.chars().count() as u16;
                     let header_cols = Layout::default()
                         .direction(Direction::Horizontal)
-                        .constraints([Constraint::Fill(1), Constraint::Length(stop_w)])
+                        .constraints([
+                            Constraint::Fill(1),
+                            Constraint::Length(pass_w),
+                            Constraint::Length(1),
+                            Constraint::Length(stop_w),
+                        ])
                         .split(header_row);
                     split_panel_with_header(
                         f,
@@ -8537,14 +8625,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.focus == Focus::Agent,
                         &app.settings.theme,
                     );
+                    let pass_style = if app.agent_passthrough {
+                        Style::default()
+                            .fg(app.settings.theme.accent_color)
+                            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    } else {
+                        Style::default().fg(app.settings.theme.muted_color)
+                    };
+                    f.render_widget(
+                        Paragraph::new(Span::styled(pass_label, pass_style)),
+                        header_cols[1],
+                    );
+                    agent_passthrough_hit = header_cols[1];
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             stop_label,
                             Style::default().fg(app.settings.theme.stop_color),
                         )),
-                        header_cols[1],
+                        header_cols[3],
                     );
-                    agent_quick_hits.push((header_cols[1], None));
+                    agent_quick_hits.push((header_cols[3], None));
 
                     agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
                     if let Some(ref mut pty) = agent_pty {
@@ -8860,12 +8960,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]));
             f.render_widget(status_left, status_cols[0]);
 
-            let shortcuts = Paragraph::new(format_status_shortcuts_line(
+            let shortcuts = Paragraph::new(format_status_bar_right(
                 &app.settings.shortcuts,
                 &app.settings.theme,
+                app.agent_passthrough,
             ))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
+            if app.agent_passthrough {
+                status_passthrough_hit = status_cols[1];
+            }
 
             if app.editing_file.is_some()
                 || app.commit_popup
@@ -9646,7 +9750,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.panel_selection = None;
                                 let mut selection_rect: Option<Rect> = None;
                                 let prev_focus = app.focus;
-                                if agent_queue_area.contains(pos) {
+                                if agent_passthrough_hit.contains(pos)
+                                    || status_passthrough_hit.contains(pos)
+                                {
+                                    app.toggle_agent_passthrough();
+                                } else if agent_queue_area.contains(pos) {
                                     app.focus = Focus::AgentQueue;
                                     if agent_queue_list_area.contains(pos) {
                                         selection_rect = Some(agent_queue_list_area);
@@ -9880,7 +9988,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
-                    if app.settings.shortcuts.palette.matches(&key) {
+                    if !app.agent_passthrough && app.settings.shortcuts.palette.matches(&key) {
                         app.palette_open = true;
                         app.palette_query.clear();
                         app.palette_selected = 0;
@@ -10432,52 +10540,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    // 4. Global shortcuts
-                    if app.handle_global_focus_shortcut(&key) {
+                    if app.settings.shortcuts.toggle_agent_passthrough.matches(&key) {
+                        app.toggle_agent_passthrough();
                         continue;
                     }
-                    if app.settings.shortcuts.focus_prev.matches(&key) {
-                        app.focus_prev();
-                        continue;
-                    }
-                    if app.settings.shortcuts.focus_next.matches(&key) {
-                        app.focus_next();
-                        continue;
-                    }
-                    if app.settings.shortcuts.quit.matches(&key) {
-                        break;
-                    }
-                    if app.settings.shortcuts.commit.matches(&key) {
-                        app.commit_popup = true;
-                        continue;
-                    }
-                    if app.settings.shortcuts.push.matches(&key) {
-                        app.run_git_cmd(&["push"]);
-                        continue;
-                    }
-                    if app.settings.shortcuts.pull.matches(&key) {
-                        app.run_git_cmd(&["pull"]);
-                        continue;
-                    }
-                    if app.settings.shortcuts.toggle_mouse.matches(&key) {
-                        app.toggle_mouse();
-                        continue;
-                    }
-                    if app.settings.shortcuts.toggle_agent.matches(&key) {
-                        app.toggle_agent_panel();
-                        continue;
-                    }
-                    if app.settings.shortcuts.open_folder.matches(&key) {
-                        app.open_repo_folder();
-                        continue;
-                    }
-                    if app.settings.shortcuts.worktrees.matches(&key) {
-                        app.open_worktree_modal();
-                        continue;
-                    }
-                    if app.settings.shortcuts.toggle_term_maximize.matches(&key) {
-                        app.toggle_term_maximize();
-                        continue;
+
+                    // 4. Global shortcuts (disabled while agent passthrough is active)
+                    if !app.agent_passthrough {
+                        if app.handle_global_focus_shortcut(&key) {
+                            continue;
+                        }
+                        if app.settings.shortcuts.focus_prev.matches(&key) {
+                            app.focus_prev();
+                            continue;
+                        }
+                        if app.settings.shortcuts.focus_next.matches(&key) {
+                            app.focus_next();
+                            continue;
+                        }
+                        if app.settings.shortcuts.quit.matches(&key) {
+                            break;
+                        }
+                        if app.settings.shortcuts.commit.matches(&key) {
+                            app.commit_popup = true;
+                            continue;
+                        }
+                        if app.settings.shortcuts.push.matches(&key) {
+                            app.run_git_cmd(&["push"]);
+                            continue;
+                        }
+                        if app.settings.shortcuts.pull.matches(&key) {
+                            app.run_git_cmd(&["pull"]);
+                            continue;
+                        }
+                        if app.settings.shortcuts.toggle_mouse.matches(&key) {
+                            app.toggle_mouse();
+                            continue;
+                        }
+                        if app.settings.shortcuts.toggle_agent.matches(&key) {
+                            app.toggle_agent_panel();
+                            continue;
+                        }
+                        if app.settings.shortcuts.open_folder.matches(&key) {
+                            app.open_repo_folder();
+                            continue;
+                        }
+                        if app.settings.shortcuts.worktrees.matches(&key) {
+                            app.open_worktree_modal();
+                            continue;
+                        }
+                        if app.settings.shortcuts.toggle_term_maximize.matches(&key) {
+                            app.toggle_term_maximize();
+                            continue;
+                        }
                     }
 
                     // 4. Controls for the active panel
@@ -10843,6 +10958,7 @@ mod tests {
             window_focused: true,
             should_quit: false,
             agent_panel_open: false,
+            agent_passthrough: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
             agent_launch_cwd: None,
@@ -13709,5 +13825,56 @@ Host *.internal !excluded
         assert_eq!(app.status_msg, "Auto-copy selection: ON");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_passthrough_toggles_focuses_agent_and_resets_when_panel_hidden() {
+        let mut app = test_app();
+        app.agent_panel_open = false;
+        app.focus = Focus::Files;
+        assert!(!app.agent_passthrough);
+
+        // Toggling ON opens the Agent panel if hidden and focuses Focus::Agent.
+        app.execute_palette_action(PaletteAction::ToggleAgentPassthrough);
+        assert!(app.agent_passthrough);
+        assert!(app.agent_panel_open);
+        assert_eq!(app.focus, Focus::Agent);
+        assert!(app.status_msg.contains("Agent passthrough: ON"));
+
+        // Toggling OFF restores IDE shortcuts.
+        app.execute_palette_action(PaletteAction::ToggleAgentPassthrough);
+        assert!(!app.agent_passthrough);
+        assert!(app.status_msg.contains("Agent passthrough: OFF"));
+
+        // Hiding the Agent panel while passthrough is ON disables passthrough.
+        app.toggle_agent_passthrough();
+        assert!(app.agent_passthrough);
+        app.toggle_agent_panel();
+        assert!(!app.agent_panel_open);
+        assert!(!app.agent_passthrough);
+    }
+
+    #[test]
+    fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
+        let defaults = ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
+        assert_eq!(defaults.toggle_agent_passthrough.primary_display(), "Alt+A");
+        assert!(defaults
+            .toggle_agent_passthrough
+            .matches(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)));
+
+        let custom =
+            ShortcutsConfig::from_json_val(r#"{"toggle_agent_passthrough": "F11"}"#).unwrap();
+        assert_eq!(custom.toggle_agent_passthrough.primary_display(), "F11");
+
+        let theme = Theme::default();
+        let normal_line = super::format_status_bar_right(&defaults, &theme, false);
+        let normal_text: String = normal_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(normal_text.contains("Palette"));
+        assert!(!normal_text.contains("PASSTHROUGH ON"));
+
+        let pass_line = super::format_status_bar_right(&defaults, &theme, true);
+        let pass_text: String = pass_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(pass_text.contains("PASSTHROUGH ON"));
+        assert!(pass_text.contains("Alt+A Exit"));
     }
 }

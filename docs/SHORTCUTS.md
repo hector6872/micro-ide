@@ -36,6 +36,7 @@
 | `Alt+L` | Run `git pull` |
 | `F10` (macOS) / `Alt+M` (Linux/Windows) | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
+| `Alt+A` | Toggle **Agent Passthrough Mode** ON/OFF (disables all other `micro-ide` global shortcuts so keys pass straight to the agent; also clickable via `Pass` in the Agent header or `PASSTHROUGH ON` in the status bar) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
 | `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
@@ -73,6 +74,7 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "focus_right": "none",
   "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
+  "toggle_agent_passthrough": "Alt+A",
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",
