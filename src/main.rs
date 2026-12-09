@@ -1344,20 +1344,17 @@ impl ShortcutsConfig {
     }
 
     fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
-        [
-            (&self.palette, "Palette"),
-            (&self.quit, "Quit"),
-        ]
-        .into_iter()
-        .filter_map(|(binding, label)| {
-            let key = binding.primary_display();
-            if key.is_empty() {
-                None
-            } else {
-                Some((key, label))
-            }
-        })
-        .collect()
+        [(&self.palette, "Palette"), (&self.quit, "Quit")]
+            .into_iter()
+            .filter_map(|(binding, label)| {
+                let key = binding.primary_display();
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key, label))
+                }
+            })
+            .collect()
     }
 }
 
@@ -1639,11 +1636,7 @@ impl Settings {
                     s.auto_copy_selection = match val {
                         "true" => true,
                         "false" => false,
-                        _ => {
-                            return Err(format!(
-                                "Invalid boolean for auto_copy_selection: {val}"
-                            ))
-                        }
+                        _ => return Err(format!("Invalid boolean for auto_copy_selection: {val}")),
                     };
                 }
                 _ => {}
@@ -3101,9 +3094,8 @@ impl App {
                 self.persist_agent_panel_open();
             }
             self.set_focus(Focus::Agent);
-            self.status_msg = format!(
-                "Agent passthrough: ON (IDE shortcuts disabled, {key_hint} to exit)"
-            );
+            self.status_msg =
+                format!("Agent passthrough: ON (IDE shortcuts disabled, {key_hint} to exit)");
         } else {
             self.status_msg = "Agent passthrough: OFF (IDE shortcuts restored)".into();
         }
@@ -3270,7 +3262,10 @@ impl App {
                 return;
             }
         }
-        let _ = fs::write(&self.agent_queue_path, format_agent_queue_json(&self.agent_queue));
+        let _ = fs::write(
+            &self.agent_queue_path,
+            format_agent_queue_json(&self.agent_queue),
+        );
     }
 
     fn switch_agent_queue_project(&mut self, new_root: &Path) {
@@ -3463,11 +3458,19 @@ impl App {
             KeyCode::Right if key.modifiers.contains(KeyModifiers::SUPER) => {
                 self.agent_queue_cursor = self.agent_queue_input.len();
             }
-            KeyCode::Left if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+            KeyCode::Left
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
                 self.agent_queue_cursor =
                     prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
             }
-            KeyCode::Right if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+            KeyCode::Right
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
                 self.agent_queue_cursor =
                     next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
             }
@@ -3535,7 +3538,9 @@ impl App {
                 self.agent_queue_cursor = 0;
             }
             KeyCode::Backspace
-                if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
             {
                 let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
                 let prev = prev_word_boundary(&self.agent_queue_input, cursor);
@@ -3552,7 +3557,9 @@ impl App {
                 self.agent_queue_cursor = prev;
             }
             KeyCode::Delete
-                if key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
             {
                 let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
                 let next = next_word_boundary(&self.agent_queue_input, cursor);
@@ -6139,9 +6146,7 @@ fn highlight_panel_selection(buf: &mut ratatui::buffer::Buffer, sel: &PanelSelec
     let y_start = start.1.max(buf_area.top());
     let y_end = end.1.min(buf_area.bottom().saturating_sub(1));
     for y in y_start..=y_end {
-        if let Some((c_start, c_end)) =
-            selection_col_range_for_row(sel.panel_rect, start, end, y)
-        {
+        if let Some((c_start, c_end)) = selection_col_range_for_row(sel.panel_rect, start, end, y) {
             let x_start = c_start.max(buf_area.left());
             let x_end = c_end.min(buf_area.right().saturating_sub(1));
             for x in x_start..=x_end {
@@ -6161,9 +6166,7 @@ fn extract_panel_selection_text(buf: &ratatui::buffer::Buffer, sel: &PanelSelect
     let y_end = end.1.min(buf_area.bottom().saturating_sub(1));
     let mut lines = Vec::new();
     for y in y_start..=y_end {
-        if let Some((c_start, c_end)) =
-            selection_col_range_for_row(sel.panel_rect, start, end, y)
-        {
+        if let Some((c_start, c_end)) = selection_col_range_for_row(sel.panel_rect, start, end, y) {
             let x_start = c_start.max(buf_area.left());
             let x_end = c_end.min(buf_area.right().saturating_sub(1));
             let mut line = String::new();
@@ -6406,8 +6409,8 @@ fn render_pty_screen(
     // selecting/copying from the terminal would copy that glyph instead of the
     // underlying character or space. Highlight the unfocused cursor cell with
     // REVERSED instead.
-    let widget = PseudoTerminal::new(screen)
-        .cursor(tui_term::widget::Cursor::default().visibility(false));
+    let widget =
+        PseudoTerminal::new(screen).cursor(tui_term::widget::Cursor::default().visibility(false));
     f.render_widget(widget, area);
     if !use_real_cursor {
         if let Some(pos) = cursor_pos {
@@ -7530,12 +7533,7 @@ fn write_csi_tilde(writer: &mut dyn Write, code: u8, m: u8) {
     }
 }
 
-fn write_csi_or_ss3(
-    writer: &mut dyn Write,
-    m: u8,
-    final_byte: char,
-    application_cursor: bool,
-) {
+fn write_csi_or_ss3(writer: &mut dyn Write, m: u8, final_byte: char, application_cursor: bool) {
     if application_cursor && m == 1 {
         let _ = write!(writer, "\x1bO{final_byte}");
     } else {
@@ -9820,11 +9818,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
                                 if let Some(ref mut sel) = app.panel_selection {
-                                    sel.cursor = clamp_pos_to_rect(
-                                        mouse.column,
-                                        mouse.row,
-                                        sel.panel_rect,
-                                    );
+                                    sel.cursor =
+                                        clamp_pos_to_rect(mouse.column, mouse.row, sel.panel_rect);
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
@@ -9955,8 +9950,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 if let Some(rect) = selection_rect {
-                                    let clamped =
-                                        clamp_pos_to_rect(mouse.column, mouse.row, rect);
+                                    let clamped = clamp_pos_to_rect(mouse.column, mouse.row, rect);
                                     app.panel_selection = Some(PanelSelection {
                                         panel_rect: rect,
                                         anchor: clamped,
@@ -9967,11 +9961,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
                                 if let Some(ref mut sel) = app.panel_selection {
-                                    sel.cursor = clamp_pos_to_rect(
-                                        mouse.column,
-                                        mouse.row,
-                                        sel.panel_rect,
-                                    );
+                                    sel.cursor =
+                                        clamp_pos_to_rect(mouse.column, mouse.row, sel.panel_rect);
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
@@ -10640,7 +10631,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    if app.settings.shortcuts.toggle_agent_passthrough.matches(&key) {
+                    if app
+                        .settings
+                        .shortcuts
+                        .toggle_agent_passthrough
+                        .matches(&key)
+                    {
                         app.toggle_agent_passthrough();
                         continue;
                     }
@@ -10832,13 +10828,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if app.status_msg.ends_with(" finished") {
                                     app.status_msg.clear();
                                 }
-                                if key.code == KeyCode::Enter
-                                    && key.modifiers == KeyModifiers::NONE
+                                if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE
                                 {
-                                    app.note_agent_turn_submitted(
-                                        Instant::now(),
-                                        pty.output_seq(),
-                                    );
+                                    app.note_agent_turn_submitted(Instant::now(), pty.output_seq());
                                 } else {
                                     app.clear_agent_turn_pending();
                                 }
@@ -12519,7 +12511,9 @@ struct App {"
 
         // Alt+arrow keys are unbound by default so PTY apps receive Option/Alt+arrow word motions.
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
-        assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+        assert!(
+            !app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT))
+        );
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
 
@@ -13550,7 +13544,10 @@ Host *.internal !excluded
         assert_eq!(encode_app(KeyCode::Home, KeyModifiers::NONE), b"\x1bOH");
         assert_eq!(encode_app(KeyCode::End, KeyModifiers::NONE), b"\x1bOF");
         // Modified keys still use CSI format even in application cursor mode.
-        assert_eq!(encode_app(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(
+            encode_app(KeyCode::Left, KeyModifiers::CONTROL),
+            b"\x1b[1;5D"
+        );
         assert_eq!(encode_app(KeyCode::Left, KeyModifiers::ALT), b"\x1b[1;3D");
     }
 
@@ -13853,11 +13850,11 @@ Host *.internal !excluded
 
     #[test]
     fn panel_selection_clamps_to_panel_and_extracts_only_panel_text() {
-        use ratatui::style::{Modifier, Style};
         use super::{
             clamp_pos_to_rect, extract_panel_selection_text, highlight_panel_selection,
             PanelSelection,
         };
+        use ratatui::style::{Modifier, Style};
 
         let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 20, 4));
         buf.set_string(0, 0, "LEFT_0   |AGENT_0   ", Style::default());
@@ -13939,10 +13936,8 @@ Host *.internal !excluded
     fn auto_copy_selection_setting_toggles_persists_and_controls_mouse_up_copy() {
         use super::PanelSelection;
 
-        let dir = std::env::temp_dir().join(format!(
-            "micro-ide-autocopy-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-autocopy-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let settings_path = dir.join("settings.json");
@@ -14035,7 +14030,11 @@ Host *.internal !excluded
 
         let theme = Theme::default();
         let normal_line = super::format_status_bar_right(&defaults, &theme, false);
-        let normal_text: String = normal_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let normal_text: String = normal_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
         assert!(normal_text.contains("Palette"));
         assert!(!normal_text.contains("PASSTHROUGH ON"));
 
