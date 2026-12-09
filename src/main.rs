@@ -2998,9 +2998,9 @@ impl App {
     fn should_blink_agent_done(&self, now: Instant) -> bool {
         self.agent_done_notify
             && !self.window_focused
-            && self
-                .agent_done_at
-                .is_some_and(|t| (now.saturating_duration_since(t).as_millis() / 500) % 2 == 0)
+            && self.agent_done_at.is_some_and(|t| {
+                (now.saturating_duration_since(t).as_millis() / 500).is_multiple_of(2)
+            })
     }
 
     fn start_agent_queue_add(&mut self) {
@@ -6210,13 +6210,12 @@ fn trailing_incomplete_escape_len(data: &[u8]) -> usize {
     if esc_pos + 1 == data.len() {
         return 1;
     }
-    if data[esc_pos + 1] == b'[' {
-        if data[esc_pos + 2..]
+    if data[esc_pos + 1] == b'['
+        && data[esc_pos + 2..]
             .iter()
             .all(|&b| matches!(b, 0x20..=0x3f))
-        {
-            return data.len() - esc_pos;
-        }
+    {
+        return data.len() - esc_pos;
     }
     0
 }
