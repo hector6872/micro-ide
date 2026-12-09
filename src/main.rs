@@ -1110,10 +1110,10 @@ impl Default for ShortcutsConfig {
             pull: ShortcutBinding::parse("Alt+L").expect("valid default"),
             focus_prev: ShortcutBinding::parse("Alt+J").expect("valid default"),
             focus_next: ShortcutBinding::parse("Alt+K").expect("valid default"),
-            focus_left: ShortcutBinding::parse("Alt+Left").expect("valid default"),
-            focus_down: ShortcutBinding::parse("Alt+Down").expect("valid default"),
-            focus_up: ShortcutBinding::parse("Alt+Up").expect("valid default"),
-            focus_right: ShortcutBinding::parse("Alt+Right").expect("valid default"),
+            focus_left: ShortcutBinding::parse("none").expect("valid default"),
+            focus_down: ShortcutBinding::parse("none").expect("valid default"),
+            focus_up: ShortcutBinding::parse("none").expect("valid default"),
+            focus_right: ShortcutBinding::parse("none").expect("valid default"),
             toggle_mouse: ShortcutBinding::parse(if cfg!(target_os = "macos") {
                 "F10"
             } else {
@@ -1145,10 +1145,10 @@ impl ShortcutsConfig {
   "pull": "Alt+L",
   "focus_prev": "Alt+J",
   "focus_next": "Alt+K",
-  "focus_left": "Alt+Left",
-  "focus_down": "Alt+Down",
-  "focus_up": "Alt+Up",
-  "focus_right": "Alt+Right",
+  "focus_left": "none",
+  "focus_down": "none",
+  "focus_up": "none",
+  "focus_right": "none",
   "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
   "open_folder": "F9",
@@ -3580,6 +3580,15 @@ impl App {
         false
     }
 
+    fn has_modal_open(&self) -> bool {
+        self.palette_open
+            || self.worktree_modal.is_some()
+            || self.project_modal.is_some()
+            || self.editing_file.is_some()
+            || self.commit_popup
+            || self.confirm_revert.is_some()
+    }
+
     #[cfg(test)]
     fn execute_palette_action(&mut self, action: PaletteAction) {
         self.execute_palette_action_with_viewport(action, Rect::new(0, 0, 80, 24));
@@ -5849,6 +5858,31 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     ])
 }
 
+fn render_pty_widget(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    pty: &mut PtySession,
+    is_focused: bool,
+    allow_real_cursor: bool,
+) {
+    pty.resize_if_needed(area.height, area.width);
+    let parser = pty.parser.lock().unwrap();
+    let screen = parser.screen();
+    let mut use_real_cursor = false;
+    if is_focused && allow_real_cursor && !screen.hide_cursor() {
+        let (c_row, c_col) = screen.cursor_position();
+        if c_row < area.height && c_col < area.width {
+            f.set_cursor_position(Position::new(area.x + c_col, area.y + c_row));
+            use_real_cursor = true;
+        }
+    }
+    let mut widget = PseudoTerminal::new(screen);
+    if use_real_cursor {
+        widget = widget.cursor(tui_term::widget::Cursor::default().visibility(false));
+    }
+    f.render_widget(widget, area);
+}
+
 fn split_panel_with_header(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -6808,8 +6842,9 @@ impl PtySession {
     }
 
     fn write_key(&mut self, key: &crossterm::event::KeyEvent) {
+        let app_cursor = self.parser.lock().unwrap().screen().application_cursor();
         if let Ok(mut w) = self.writer.lock() {
-            write_key_to_writer(&mut **w, key);
+            write_key_to_writer_with_mode(&mut **w, key, app_cursor);
             let _ = w.flush();
         }
     }
@@ -6859,7 +6894,29 @@ fn write_csi_tilde(writer: &mut dyn Write, code: u8, m: u8) {
     }
 }
 
+fn write_csi_or_ss3(
+    writer: &mut dyn Write,
+    m: u8,
+    final_byte: char,
+    application_cursor: bool,
+) {
+    if application_cursor && m == 1 {
+        let _ = write!(writer, "\x1bO{final_byte}");
+    } else {
+        write_csi_letter(writer, m, final_byte);
+    }
+}
+
+#[cfg(test)]
 fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
+    write_key_to_writer_with_mode(writer, key, false);
+}
+
+fn write_key_to_writer_with_mode(
+    writer: &mut dyn Write,
+    key: &crossterm::event::KeyEvent,
+    application_cursor: bool,
+) {
     let m = xterm_modifier(key.modifiers);
     match key.code {
         KeyCode::Char(c) => {
@@ -6919,12 +6976,12 @@ fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent)
                 let _ = write!(writer, "\x7f");
             }
         }
-        KeyCode::Up => write_csi_letter(writer, m, 'A'),
-        KeyCode::Down => write_csi_letter(writer, m, 'B'),
-        KeyCode::Right => write_csi_letter(writer, m, 'C'),
-        KeyCode::Left => write_csi_letter(writer, m, 'D'),
-        KeyCode::Home => write_csi_letter(writer, m, 'H'),
-        KeyCode::End => write_csi_letter(writer, m, 'F'),
+        KeyCode::Up => write_csi_or_ss3(writer, m, 'A', application_cursor),
+        KeyCode::Down => write_csi_or_ss3(writer, m, 'B', application_cursor),
+        KeyCode::Right => write_csi_or_ss3(writer, m, 'C', application_cursor),
+        KeyCode::Left => write_csi_or_ss3(writer, m, 'D', application_cursor),
+        KeyCode::Home => write_csi_or_ss3(writer, m, 'H', application_cursor),
+        KeyCode::End => write_csi_or_ss3(writer, m, 'F', application_cursor),
         KeyCode::Insert => write_csi_tilde(writer, 2, m),
         KeyCode::Delete => write_csi_tilde(writer, 3, m),
         KeyCode::PageUp => write_csi_tilde(writer, 5, m),
@@ -7602,10 +7659,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.focus == Focus::Term,
                     &app.settings.theme,
                 );
-                main_pty.resize_if_needed(term_body.height, term_body.width);
-                let screen = main_pty.parser.lock().unwrap();
-                let term_widget = PseudoTerminal::new(screen.screen());
-                f.render_widget(term_widget, term_body);
+                render_pty_widget(
+                    f,
+                    term_body,
+                    &mut main_pty,
+                    app.focus == Focus::Term,
+                    !app.has_modal_open(),
+                );
             }
 
             if let Some(remote_rect) = opt_remote_rect {
@@ -7641,10 +7701,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 remote_last_size = (remote_body.height.max(1), remote_body.width.max(1));
 
                 if let Some(ref mut pty) = remote_pty {
-                    pty.resize_if_needed(remote_body.height, remote_body.width);
-                    let screen = pty.parser.lock().unwrap();
-                    let widget = PseudoTerminal::new(screen.screen());
-                    f.render_widget(widget, remote_body);
+                    render_pty_widget(
+                        f,
+                        remote_body,
+                        pty,
+                        app.focus == Focus::RemoteTerm,
+                        !app.has_modal_open(),
+                    );
                 } else {
                     match &app.remote_term_state {
                         RemoteTermState::Exited { host, code } => {
@@ -7932,10 +7995,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
                     if let Some(ref mut pty) = agent_pty {
-                        pty.resize_if_needed(agent_body.height, agent_body.width);
-                        let screen = pty.parser.lock().unwrap();
-                        let widget = PseudoTerminal::new(screen.screen());
-                        f.render_widget(widget, agent_body);
+                        render_pty_widget(
+                            f,
+                            agent_body,
+                            pty,
+                            app.focus == Focus::Agent,
+                            !app.has_modal_open(),
+                        );
                     }
                 } else {
                     split_panel_with_header(
@@ -11453,10 +11519,10 @@ struct App {"
         let mut app = test_app();
         assert_eq!(app.settings.shortcuts.focus_prev.display, "Alt+J");
         assert_eq!(app.settings.shortcuts.focus_next.display, "Alt+K");
-        assert_eq!(app.settings.shortcuts.focus_left.display, "Alt+Left");
-        assert_eq!(app.settings.shortcuts.focus_down.display, "Alt+Down");
-        assert_eq!(app.settings.shortcuts.focus_up.display, "Alt+Up");
-        assert_eq!(app.settings.shortcuts.focus_right.display, "Alt+Right");
+        assert_eq!(app.settings.shortcuts.focus_left.display, "");
+        assert_eq!(app.settings.shortcuts.focus_down.display, "");
+        assert_eq!(app.settings.shortcuts.focus_up.display, "");
+        assert_eq!(app.settings.shortcuts.focus_right.display, "");
         assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
         let expected_mouse = if cfg!(target_os = "macos") {
             "F10"
@@ -11465,20 +11531,26 @@ struct App {"
         };
         assert_eq!(app.settings.shortcuts.toggle_mouse.display, expected_mouse);
 
+        // Alt+arrow keys are unbound by default so PTY apps receive Option/Alt+arrow word motions.
+        assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+        assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+        assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+
         // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
         app.agent_panel_open = false;
         app.focus = Focus::Files;
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusRight);
         assert_eq!(app.focus, Focus::Diff);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusDown);
         assert_eq!(app.focus, Focus::RemoteTerm);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusLeft);
         assert_eq!(app.focus, Focus::Term);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusUp);
         assert_eq!(app.focus, Focus::History);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusUp);
         assert_eq!(app.focus, Focus::Files);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusDown);
         assert_eq!(app.focus, Focus::History);
 
         // Agent panel open on Right: Diff -> Agent -> AgentQueue -> RemoteTerm
@@ -12479,6 +12551,26 @@ Host *.internal !excluded
         assert_eq!(encode(KeyCode::PageDown, KeyModifiers::SHIFT), b"\x1b[6;2~");
         assert_eq!(encode(KeyCode::F(8), KeyModifiers::NONE), b"\x1b[19~");
         assert_eq!(encode(KeyCode::F(1), KeyModifiers::SHIFT), b"\x1b[1;2P");
+    }
+
+    #[test]
+    fn write_key_respects_application_cursor_mode() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let encode_app = |code, mods| {
+            let mut buf = Vec::new();
+            super::write_key_to_writer_with_mode(&mut buf, &KeyEvent::new(code, mods), true);
+            buf
+        };
+
+        assert_eq!(encode_app(KeyCode::Up, KeyModifiers::NONE), b"\x1bOA");
+        assert_eq!(encode_app(KeyCode::Down, KeyModifiers::NONE), b"\x1bOB");
+        assert_eq!(encode_app(KeyCode::Right, KeyModifiers::NONE), b"\x1bOC");
+        assert_eq!(encode_app(KeyCode::Left, KeyModifiers::NONE), b"\x1bOD");
+        assert_eq!(encode_app(KeyCode::Home, KeyModifiers::NONE), b"\x1bOH");
+        assert_eq!(encode_app(KeyCode::End, KeyModifiers::NONE), b"\x1bOF");
+        // Modified keys still use CSI format even in application cursor mode.
+        assert_eq!(encode_app(KeyCode::Left, KeyModifiers::CONTROL), b"\x1b[1;5D");
+        assert_eq!(encode_app(KeyCode::Left, KeyModifiers::ALT), b"\x1b[1;3D");
     }
 
     #[test]

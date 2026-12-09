@@ -9,7 +9,7 @@
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Alt+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` → `Agent Queue` if open) |
 | `Alt+J` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` ← `Agent Queue` if open) |
-| `Alt+←` / `Alt+↓` / `Alt+↑` / `Alt+→` | Move focus directionally (left / down / up / right) across visible panels |
+| *(unbound — via Command Palette)* | Move focus directionally (left / down / up / right) across visible panels *(unbound by default so `Alt`/`Option+←`/`→`/`↑`/`↓` pass through to the active terminal or agent)* |
 | `F1` | Focus the `Local Terminal` panel |
 | `F2` | Focus the `Remote Terminal` panel |
 | `F3` | Focus the `Files` panel |
@@ -67,10 +67,10 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "pull": "Alt+L",
   "focus_prev": "Alt+J",
   "focus_next": "Alt+K",
-  "focus_left": "Alt+Left",
-  "focus_down": "Alt+Down",
-  "focus_up": "Alt+Up",
-  "focus_right": "Alt+Right",
+  "focus_left": "none",
+  "focus_down": "none",
+  "focus_up": "none",
+  "focus_right": "none",
   "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
   "open_folder": "F9",
