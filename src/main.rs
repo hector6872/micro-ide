@@ -6121,6 +6121,34 @@ fn trailing_prefix_len(data: &[u8], needle: &[u8]) -> usize {
     0
 }
 
+fn normalize_vt100_sequences(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if find_subslice(data, b"\x1b[s").is_none() && find_subslice(data, b"\x1b[u").is_none() {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        if i + 2 < data.len() && data[i] == 0x1b && data[i + 1] == b'[' {
+            match data[i + 2] {
+                b's' => {
+                    out.extend_from_slice(b"\x1b7");
+                    i += 3;
+                    continue;
+                }
+                b'u' => {
+                    out.extend_from_slice(b"\x1b8");
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(data[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Buffers PTY output between synchronized-update markers (`CSI ? 2026 h` / `l`)
 /// so `vt100` processes complete TUI redraws atomically without mid-frame tearing.
 struct SyncOutputBuffer {
@@ -6352,7 +6380,8 @@ impl PtySession {
                 let mut emitted = false;
                 sync_buf.push(&buf[..n], |chunk| {
                     if !chunk.is_empty() {
-                        parser_clone.lock().unwrap().process(chunk);
+                        let normalized = normalize_vt100_sequences(chunk);
+                        parser_clone.lock().unwrap().process(&normalized);
                         emitted = true;
                     }
                 });
@@ -12168,5 +12197,15 @@ Host *.internal !excluded
                 b"-after".to_vec(),
             ]
         );
+    }
+
+    #[test]
+    fn normalize_vt100_sequences_maps_csi_save_restore_cursor() {
+        let mut parser = vt100::Parser::new(5, 20, 0);
+        let raw = b"> /\x1b[s\r\n  /help\r\n  /clear\x1b[uc";
+        let norm = super::normalize_vt100_sequences(raw);
+        parser.process(&norm);
+        assert_eq!(parser.screen().contents().lines().next(), Some("> /c"));
+        assert_eq!(parser.screen().cursor_position(), (0, 4));
     }
 }
