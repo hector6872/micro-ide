@@ -94,15 +94,18 @@ fn normalize_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn resolve_repo_root() -> PathBuf {
-    if let Ok(repo) = Repository::discover(".") {
+fn resolve_repo_root_from(dir: &Path) -> PathBuf {
+    if let Ok(repo) = Repository::discover(dir) {
         if let Some(workdir) = repo.workdir() {
             return normalize_path(workdir);
         }
     }
-    std::env::current_dir()
-        .map(|p| normalize_path(&p))
-        .unwrap_or_else(|_| PathBuf::from("."))
+    normalize_path(dir)
+}
+
+fn resolve_repo_root() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    resolve_repo_root_from(&cwd)
 }
 
 fn expand_project_path(raw: &str) -> PathBuf {
@@ -3952,7 +3955,11 @@ impl App {
     }
 
     fn add_current_project(&mut self) {
-        let current_root = resolve_repo_root();
+        let current_root = self
+            .local_term_cwd
+            .as_deref()
+            .map(resolve_repo_root_from)
+            .unwrap_or_else(resolve_repo_root);
         let already_exists = self
             .settings
             .projects
@@ -4111,6 +4118,56 @@ impl App {
         self.pending_worktree_cd = Some(target_path.to_path_buf());
         self.refresh_git();
         self.status_msg = format!("Switched project to {}", target_path.display());
+    }
+
+    fn sync_terminal_cwd(&mut self, new_cwd: PathBuf) -> bool {
+        let term_changed = self
+            .local_term_cwd
+            .as_ref()
+            .is_none_or(|prev| !paths_refer_to_same_dir(prev, &new_cwd));
+        self.local_term_cwd = Some(new_cwd.clone());
+        if !term_changed {
+            return false;
+        }
+
+        let old_root = resolve_repo_root();
+        let new_root = resolve_repo_root_from(&new_cwd);
+        if paths_refer_to_same_dir(&old_root, &new_root) {
+            return false;
+        }
+
+        if std::env::set_current_dir(&new_root).is_err() {
+            return false;
+        }
+
+        let has_unsaved = self.has_unsaved_editor_changes();
+        if let Some(ref mut path) = self.editing_file {
+            if has_unsaved {
+                let p = Path::new(path.as_str());
+                if p.is_relative() {
+                    *path = old_root.join(p).to_string_lossy().to_string();
+                }
+            } else if Path::new(path.as_str()) != self.settings_path {
+                self.editing_file = None;
+                self.editor_buf.clear();
+                self.editor_orig_buf.clear();
+                self.editor_prompt = EditorPrompt::None;
+                self.editor_prompt_input.clear();
+            }
+        }
+
+        self.selected_file = 0;
+        self.selected_history = 0;
+        self.diff_scroll = 0;
+        self.history_limit = 25;
+        self.refresh_git();
+        if self.project_modal.is_some() {
+            let new_entries = self.build_project_entries();
+            if let Some(ref mut modal) = self.project_modal {
+                modal.entries = new_entries;
+            }
+        }
+        true
     }
 
     fn open_worktree_modal(&mut self) {
@@ -6428,7 +6485,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_main_seq = main_seq;
             last_cwd_check = Instant::now();
             if let Some(cwd) = main_pty.current_cwd() {
-                app.local_term_cwd = Some(cwd);
+                if app.sync_terminal_cwd(cwd) {
+                    drop(git_watcher.take());
+                    git_watcher = start_git_watcher();
+                    pending_git_refresh = None;
+                }
             }
         }
         if let Some(ref mut pty) = remote_pty {
@@ -11609,6 +11670,17 @@ Host *.internal !excluded
         let saved_after = Settings::load_from_file(&settings_path).unwrap().0;
         assert!(saved_after.projects.is_empty());
 
+        // When terminal cwd changes to another folder, add_current_project uses it
+        let term_dir = base.join("other_terminal_folder");
+        std::fs::create_dir_all(&term_dir).unwrap();
+        app.local_term_cwd = Some(term_dir.clone());
+        app.add_current_project();
+        assert_eq!(app.settings.projects.len(), 1);
+        assert!(super::paths_refer_to_same_dir(
+            Path::new(&app.settings.projects[0]),
+            &term_dir
+        ));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -11737,5 +11809,58 @@ Host *.internal !excluded
         );
         pty.kill();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_terminal_cwd_refreshes_panels_on_repo_change() {
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let orig_cwd = std::env::current_dir().unwrap();
+        let _restore = RestoreCwd(orig_cwd.clone());
+
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_sync_cwd_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        std::fs::create_dir_all(repo_a.join("sub")).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        git2::Repository::init(&repo_a).unwrap();
+        git2::Repository::init(&repo_b).unwrap();
+        std::fs::write(repo_b.join("new_file.txt"), "hello\n").unwrap();
+
+        std::env::set_current_dir(&repo_a).unwrap();
+        let mut app = test_app();
+        app.local_term_cwd = Some(repo_a.clone());
+        app.refresh_git();
+        assert!(app.files.is_empty());
+
+        // Moving to a subdir of the same repo updates local_term_cwd without changing root
+        assert!(!app.sync_terminal_cwd(repo_a.join("sub")));
+        assert!(super::paths_refer_to_same_dir(
+            app.local_term_cwd.as_deref().unwrap(),
+            &repo_a.join("sub")
+        ));
+
+        // Moving to a different repo updates cwd and refreshes files/panels
+        assert!(app.sync_terminal_cwd(repo_b.clone()));
+        assert!(super::paths_refer_to_same_dir(
+            &std::env::current_dir().unwrap(),
+            &repo_b
+        ));
+        assert_eq!(app.files.len(), 1);
+        assert_eq!(app.files[0].path, "new_file.txt");
+
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
