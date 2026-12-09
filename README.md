@@ -101,6 +101,8 @@ Navigate to any Git repository in your terminal and run:
 micro-ide
 ```
 
+> **Tip:** `micro-ide` stores per-project state (such as the Agent Local Queue in `.micro-ide/queue.json`, and optional local overrides in `.micro-ide/settings.json`) inside `.micro-ide/`. Adding `.micro-ide/` to your repository's `.gitignore` (or global gitignore) is recommended so these files are not tracked by Git.
+
 - [Keyboard Shortcuts & Mouse](docs/SHORTCUTS.md) — panel navigation, Git actions, Command Palette, editor, and Agent panel controls.
 
 ---

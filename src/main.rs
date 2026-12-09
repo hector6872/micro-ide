@@ -14,7 +14,8 @@ use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+        Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, ListState, Padding,
+        Paragraph, Wrap,
     },
 };
 use std::{
@@ -363,6 +364,7 @@ enum PaletteAction {
     FocusRight,
     LaunchSelectedAgent,
     ToggleAgentPanel,
+    ToggleAgentPassthrough,
     ToggleAgentPosition,
     StopAgent,
     AgentQueueAdd,
@@ -374,6 +376,7 @@ enum PaletteAction {
     AgentQueueMoveUp,
     AgentQueueMoveDown,
     ToggleMouse,
+    ToggleAutoCopySelection,
     EditSettings,
     ReloadSettings,
     NewInstance,
@@ -583,6 +586,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::ToggleAgentPanel,
     },
     PaletteItem {
+        label: "Agent: Toggle Passthrough Mode",
+        shortcut: "",
+        action: PaletteAction::ToggleAgentPassthrough,
+    },
+    PaletteItem {
         label: "Agent: Toggle Position (Left/Right)",
         shortcut: "",
         action: PaletteAction::ToggleAgentPosition,
@@ -636,6 +644,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "View: Toggle Mouse Capture",
         shortcut: "",
         action: PaletteAction::ToggleMouse,
+    },
+    PaletteItem {
+        label: "View: Toggle Auto-Copy Selection",
+        shortcut: "",
+        action: PaletteAction::ToggleAutoCopySelection,
     },
     PaletteItem {
         label: "Settings: Edit (settings.json)",
@@ -712,6 +725,33 @@ fn format_status_shortcuts_line(shortcuts: &ShortcutsConfig, theme: &Theme) -> L
         spans.push(Span::styled(suffix, Style::default().fg(theme.muted_color)));
     }
     Line::from(spans)
+}
+
+fn format_status_bar_right(
+    shortcuts: &ShortcutsConfig,
+    theme: &Theme,
+    agent_passthrough: bool,
+) -> Line<'static> {
+    if !agent_passthrough {
+        return format_status_shortcuts_line(shortcuts, theme);
+    }
+    let key = shortcuts.toggle_agent_passthrough.primary_display();
+    let exit_hint = if key.is_empty() {
+        "Click Pass to exit".to_string()
+    } else {
+        format!("{key} Exit")
+    };
+    Line::from(vec![
+        Span::styled(
+            " PASSTHROUGH ON ",
+            Style::default()
+                .fg(theme.accent_color)
+                .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+        ),
+        Span::styled("  ·  ", Style::default().fg(theme.muted_color)),
+        Span::styled(exit_hint, Style::default().fg(theme.status_color)),
+        Span::raw(" "),
+    ])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1088,6 +1128,7 @@ struct ShortcutsConfig {
     focus_right: ShortcutBinding,
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
+    toggle_agent_passthrough: ShortcutBinding,
     open_folder: ShortcutBinding,
     worktrees: ShortcutBinding,
     toggle_term_maximize: ShortcutBinding,
@@ -1110,17 +1151,13 @@ impl Default for ShortcutsConfig {
             pull: ShortcutBinding::parse("Alt+L").expect("valid default"),
             focus_prev: ShortcutBinding::parse("Alt+J").expect("valid default"),
             focus_next: ShortcutBinding::parse("Alt+K").expect("valid default"),
-            focus_left: ShortcutBinding::parse("Alt+Left").expect("valid default"),
-            focus_down: ShortcutBinding::parse("Alt+Down").expect("valid default"),
-            focus_up: ShortcutBinding::parse("Alt+Up").expect("valid default"),
-            focus_right: ShortcutBinding::parse("Alt+Right").expect("valid default"),
-            toggle_mouse: ShortcutBinding::parse(if cfg!(target_os = "macos") {
-                "F10"
-            } else {
-                "Alt+M"
-            })
-            .expect("valid default"),
+            focus_left: ShortcutBinding::parse("none").expect("valid default"),
+            focus_down: ShortcutBinding::parse("none").expect("valid default"),
+            focus_up: ShortcutBinding::parse("none").expect("valid default"),
+            focus_right: ShortcutBinding::parse("none").expect("valid default"),
+            toggle_mouse: ShortcutBinding::parse("none").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
+            toggle_agent_passthrough: ShortcutBinding::parse("Alt+A").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
             toggle_term_maximize: ShortcutBinding::parse("F12").expect("valid default"),
@@ -1145,19 +1182,17 @@ impl ShortcutsConfig {
   "pull": "Alt+L",
   "focus_prev": "Alt+J",
   "focus_next": "Alt+K",
-  "focus_left": "Alt+Left",
-  "focus_down": "Alt+Down",
-  "focus_up": "Alt+Up",
-  "focus_right": "Alt+Right",
-  "toggle_mouse": "Alt+M",
+  "focus_left": "none",
+  "focus_down": "none",
+  "focus_up": "none",
+  "focus_right": "none",
+  "toggle_mouse": "none",
   "toggle_agent": "F8",
+  "toggle_agent_passthrough": "Alt+A",
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",
-  "quit": "Mod+Q",
-  "mac": {
-    "toggle_mouse": "F10"
-  }
+  "quit": "Mod+Q"
 }
 "#
     }
@@ -1200,6 +1235,7 @@ impl ShortcutsConfig {
             "focus_right" => self.focus_right = binding,
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
+            "toggle_agent_passthrough" => self.toggle_agent_passthrough = binding,
             "open_folder" => self.open_folder = binding,
             "worktrees" => self.worktrees = binding,
             "toggle_term_maximize" => self.toggle_term_maximize = binding,
@@ -1299,6 +1335,7 @@ impl ShortcutsConfig {
             PaletteAction::FocusRight => self.focus_right.display.clone(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
+            PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
             PaletteAction::Worktrees => self.worktrees.display.clone(),
             PaletteAction::Quit => self.quit.display.clone(),
@@ -1307,21 +1344,17 @@ impl ShortcutsConfig {
     }
 
     fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
-        [
-            (&self.palette, "Palette"),
-            (&self.toggle_mouse, "Mouse Capture"),
-            (&self.quit, "Quit"),
-        ]
-        .into_iter()
-        .filter_map(|(binding, label)| {
-            let key = binding.primary_display();
-            if key.is_empty() {
-                None
-            } else {
-                Some((key, label))
-            }
-        })
-        .collect()
+        [(&self.palette, "Palette"), (&self.quit, "Quit")]
+            .into_iter()
+            .filter_map(|(binding, label)| {
+                let key = binding.primary_display();
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key, label))
+                }
+            })
+            .collect()
     }
 }
 
@@ -1353,6 +1386,7 @@ struct Settings {
     insert_spaces: bool,
     diff_ignore_whitespace: bool,
     diff_context_lines: u32,
+    auto_copy_selection: bool,
     shortcuts: ShortcutsConfig,
 }
 
@@ -1398,6 +1432,7 @@ impl Default for Settings {
             insert_spaces: true,
             diff_ignore_whitespace: true,
             diff_context_lines: 3,
+            auto_copy_selection: true,
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -1434,7 +1469,8 @@ impl Settings {
   "tab_size": 2,
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
-  "diff_context_lines": 3
+  "diff_context_lines": 3,
+  "auto_copy_selection": true
 }
 "#
     }
@@ -1595,6 +1631,13 @@ impl Settings {
                         .parse()
                         .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
                     s.diff_context_lines = n.min(100);
+                }
+                "auto_copy_selection" => {
+                    s.auto_copy_selection = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("Invalid boolean for auto_copy_selection: {val}")),
+                    };
                 }
                 _ => {}
             }
@@ -1852,6 +1895,51 @@ fn parse_string_array(val: &str, key_name: &str) -> Result<Vec<String>, String> 
         }
     }
     Ok(items)
+}
+
+fn parse_agent_queue_json(raw: &str) -> Result<Vec<String>, String> {
+    let inner = raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| "Expected JSON array for agent queue".to_string())?;
+    let mut items = Vec::new();
+    for item in split_json_top_level(inner, ',')? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let s = parse_json_string(item)?;
+        if !s.trim().is_empty() {
+            items.push(s);
+        }
+    }
+    Ok(items)
+}
+
+fn format_agent_queue_json(queue: &[String]) -> String {
+    if queue.is_empty() {
+        return "[]\n".to_string();
+    }
+    let items: Vec<String> = queue
+        .iter()
+        .map(|s| format!("  {}", escape_json_string(s)))
+        .collect();
+    format!("[\n{}\n]\n", items.join(",\n"))
+}
+
+fn project_agent_queue_path(project_root: &Path) -> PathBuf {
+    project_root.join(".micro-ide/queue.json")
+}
+
+fn load_agent_queue_from_file(path: &Path) -> Vec<String> {
+    if path.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_agent_queue_json(&raw).unwrap_or_default()
 }
 
 fn escape_json_string(s: &str) -> String {
@@ -2604,9 +2692,11 @@ struct App {
     palette_query: String,
     palette_selected: usize,
     mouse_enabled: bool,
+    panel_selection: Option<PanelSelection>,
     window_focused: bool,
     should_quit: bool,
     agent_panel_open: bool,
+    agent_passthrough: bool,
     agent_selected_launcher: usize,
     agent_active_launcher: Option<usize>,
     agent_launch_cwd: Option<PathBuf>,
@@ -2616,7 +2706,13 @@ struct App {
     agent_error: Option<String>,
     agent_done_notify: bool,
     agent_done_at: Option<Instant>,
+    agent_turn_pending: bool,
+    agent_turn_started_at: Option<Instant>,
+    agent_turn_last_output_at: Option<Instant>,
+    agent_turn_output_updates: u64,
+    agent_turn_last_seq: u64,
     agent_queue: Vec<String>,
+    agent_queue_path: PathBuf,
     agent_queue_selected: usize,
     agent_queue_list_state: ListState,
     agent_queue_editing: Option<AgentQueueEditMode>,
@@ -2659,6 +2755,8 @@ impl App {
             init_status = format!("Warning: {GIT_CLI_MISSING_MSG}");
         }
         let remote_hosts = load_ssh_config_hosts();
+        let agent_queue_path = project_agent_queue_path(&resolve_repo_root());
+        let agent_queue = load_agent_queue_from_file(&agent_queue_path);
 
         let mut app = Self {
             files: Vec::new(),
@@ -2698,9 +2796,11 @@ impl App {
             palette_query: String::new(),
             palette_selected: 0,
             mouse_enabled: true,
+            panel_selection: None,
             window_focused: true,
             should_quit: false,
             agent_panel_open: settings.agent_panel_open,
+            agent_passthrough: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
             agent_launch_cwd: None,
@@ -2710,7 +2810,13 @@ impl App {
             agent_error: None,
             agent_done_notify: false,
             agent_done_at: None,
-            agent_queue: Vec::new(),
+            agent_turn_pending: false,
+            agent_turn_started_at: None,
+            agent_turn_last_output_at: None,
+            agent_turn_output_updates: 0,
+            agent_turn_last_seq: 0,
+            agent_queue,
+            agent_queue_path,
             agent_queue_selected: 0,
             agent_queue_list_state: ListState::default(),
             agent_queue_editing: None,
@@ -2867,6 +2973,53 @@ impl App {
         }
     }
 
+    fn toggle_auto_copy_selection(&mut self) {
+        self.settings.auto_copy_selection = !self.settings.auto_copy_selection;
+        let val_json = if self.settings.auto_copy_selection {
+            "true"
+        } else {
+            "false"
+        };
+        self.persist_settings_value("auto_copy_selection", val_json);
+        self.status_msg = if self.settings.auto_copy_selection {
+            "Auto-copy selection: ON".to_string()
+        } else {
+            "Auto-copy selection: OFF".to_string()
+        };
+    }
+
+    fn finish_panel_selection(&mut self, last_selected_text: &mut Option<String>) {
+        let Some(sel) = self.panel_selection.as_ref() else {
+            *last_selected_text = None;
+            return;
+        };
+        if sel.anchor == sel.cursor {
+            self.panel_selection = None;
+            *last_selected_text = None;
+            return;
+        }
+        if self.settings.auto_copy_selection {
+            self.panel_selection = None;
+            if let Some(text) = last_selected_text.take() {
+                self.status_msg = copy_panel_selection_status(&text);
+            }
+        }
+    }
+
+    fn copy_active_panel_selection(&mut self, last_selected_text: &mut Option<String>) -> bool {
+        if self.panel_selection.is_none() {
+            return false;
+        }
+        self.panel_selection = None;
+        if let Some(text) = last_selected_text.take() {
+            if !text.is_empty() {
+                self.status_msg = copy_panel_selection_status(&text);
+                return true;
+            }
+        }
+        false
+    }
+
     fn persist_settings_value(&self, key: &str, value_json: &str) {
         if self.settings_path.as_os_str().is_empty() {
             return;
@@ -2912,12 +3065,40 @@ impl App {
             self.focus = Focus::Agent;
             self.status_msg = "Agent panel opened (F8 to hide)".into();
         } else {
+            self.agent_passthrough = false;
             if matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
                 self.set_focus(Focus::Files);
             }
             self.status_msg = "Agent panel hidden (F8 to show)".into();
         }
         self.persist_agent_panel_open();
+    }
+
+    fn toggle_agent_passthrough(&mut self) {
+        self.agent_passthrough = !self.agent_passthrough;
+        let key_hint = {
+            let key = self
+                .settings
+                .shortcuts
+                .toggle_agent_passthrough
+                .primary_display();
+            if key.is_empty() {
+                "header".to_string()
+            } else {
+                key.to_string()
+            }
+        };
+        if self.agent_passthrough {
+            if !self.agent_panel_open {
+                self.agent_panel_open = true;
+                self.persist_agent_panel_open();
+            }
+            self.set_focus(Focus::Agent);
+            self.status_msg =
+                format!("Agent passthrough: ON (IDE shortcuts disabled, {key_hint} to exit)");
+        } else {
+            self.status_msg = "Agent passthrough: OFF (IDE shortcuts restored)".into();
+        }
     }
 
     fn toggle_agent_position(&mut self) {
@@ -2994,6 +3175,69 @@ impl App {
         self.agent_done_at = None;
     }
 
+    /// Record that a prompt was submitted to the active agent PTY.
+    fn note_agent_turn_submitted(&mut self, now: Instant, output_seq: u64) {
+        self.agent_turn_pending = true;
+        self.agent_turn_started_at = Some(now);
+        self.agent_turn_last_output_at = None;
+        self.agent_turn_output_updates = 0;
+        self.agent_turn_last_seq = output_seq;
+    }
+
+    /// Clear any in-flight agent turn tracking state.
+    fn clear_agent_turn_pending(&mut self) {
+        self.agent_turn_pending = false;
+        self.agent_turn_started_at = None;
+        self.agent_turn_last_output_at = None;
+        self.agent_turn_output_updates = 0;
+    }
+
+    /// Detect when an agent turn finishes via BEL `\x07` or sustained output followed by quiescence.
+    /// Returns `(finished, notified_unfocused)`.
+    fn poll_agent_turn_finished(
+        &mut self,
+        bel_seen: bool,
+        output_seq: u64,
+        now: Instant,
+    ) -> (bool, bool) {
+        const IDLE_TIMEOUT: Duration = Duration::from_millis(2000);
+        const MIN_ACTIVE_DURATION: Duration = Duration::from_millis(600);
+        const MIN_OUTPUT_UPDATES: u64 = 2;
+
+        if bel_seen {
+            self.clear_agent_turn_pending();
+            let notified = self.check_agent_turn_finished(true);
+            return (true, notified);
+        }
+        if !self.agent_turn_pending {
+            return (false, false);
+        }
+        if output_seq != self.agent_turn_last_seq {
+            self.agent_turn_last_seq = output_seq;
+            self.agent_turn_last_output_at = Some(now);
+            self.agent_turn_output_updates = self.agent_turn_output_updates.saturating_add(1);
+            return (false, false);
+        }
+        let (Some(last_out), Some(started_at)) =
+            (self.agent_turn_last_output_at, self.agent_turn_started_at)
+        else {
+            return (false, false);
+        };
+        if now.saturating_duration_since(last_out) < IDLE_TIMEOUT {
+            return (false, false);
+        }
+        let active_span = last_out.saturating_duration_since(started_at);
+        let finished = self.agent_turn_output_updates >= MIN_OUTPUT_UPDATES
+            && active_span >= MIN_ACTIVE_DURATION;
+        self.clear_agent_turn_pending();
+        if finished {
+            let notified = self.check_agent_turn_finished(true);
+            (true, notified)
+        } else {
+            (false, false)
+        }
+    }
+
     /// Return `true` on the 500ms "on" phase when an agent finished while the terminal window lacked focus.
     fn should_blink_agent_done(&self, now: Instant) -> bool {
         self.agent_done_notify
@@ -3001,6 +3245,41 @@ impl App {
             && self.agent_done_at.is_some_and(|t| {
                 (now.saturating_duration_since(t).as_millis() / 500).is_multiple_of(2)
             })
+    }
+
+    fn persist_agent_queue(&self) {
+        if self.agent_queue_path.as_os_str().is_empty() {
+            return;
+        }
+        if self.agent_queue.is_empty() {
+            if self.agent_queue_path.exists() {
+                let _ = fs::remove_file(&self.agent_queue_path);
+            }
+            return;
+        }
+        if let Some(parent) = self.agent_queue_path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let _ = fs::write(
+            &self.agent_queue_path,
+            format_agent_queue_json(&self.agent_queue),
+        );
+    }
+
+    fn switch_agent_queue_project(&mut self, new_root: &Path) {
+        if self.agent_queue_path.as_os_str().is_empty() {
+            return;
+        }
+        self.persist_agent_queue();
+        self.agent_queue_path = project_agent_queue_path(new_root);
+        self.agent_queue = load_agent_queue_from_file(&self.agent_queue_path);
+        self.agent_queue_selected = 0;
+        self.agent_queue_list_state.select(None);
+        self.agent_queue_editing = None;
+        self.agent_queue_input.clear();
+        self.agent_queue_cursor = 0;
     }
 
     fn start_agent_queue_add(&mut self) {
@@ -3024,6 +3303,7 @@ impl App {
 
     fn commit_agent_queue_input(&mut self) {
         let trimmed = self.agent_queue_input.trim().to_string();
+        let mut changed = false;
         if let Some(mode) = self.agent_queue_editing.take() {
             if !trimmed.is_empty() {
                 match mode {
@@ -3032,12 +3312,14 @@ impl App {
                         self.agent_queue_selected = self.agent_queue.len() - 1;
                         self.status_msg =
                             format!("Queued message ({} in queue)", self.agent_queue.len());
+                        changed = true;
                     }
                     AgentQueueEditMode::Editing(idx) => {
                         if idx < self.agent_queue.len() {
                             self.agent_queue[idx] = trimmed;
                             self.agent_queue_selected = idx;
                             self.status_msg = "Updated queued message".into();
+                            changed = true;
                         }
                     }
                 }
@@ -3045,6 +3327,9 @@ impl App {
         }
         self.agent_queue_input.clear();
         self.agent_queue_cursor = 0;
+        if changed {
+            self.persist_agent_queue();
+        }
     }
 
     fn cancel_agent_queue_input(&mut self) {
@@ -3090,6 +3375,7 @@ impl App {
             self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
         }
         self.status_msg = format!("Removed message ({} left)", self.agent_queue.len());
+        self.persist_agent_queue();
     }
 
     fn clear_agent_queue(&mut self) {
@@ -3100,6 +3386,7 @@ impl App {
         self.agent_queue_selected = 0;
         self.agent_queue_list_state.select(None);
         self.status_msg = "Cleared agent queue".into();
+        self.persist_agent_queue();
     }
 
     fn move_agent_queue_selected(&mut self, up: bool) {
@@ -3107,12 +3394,18 @@ impl App {
             return;
         }
         let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        let mut moved = false;
         if up && idx > 0 {
             self.agent_queue.swap(idx, idx - 1);
             self.agent_queue_selected = idx - 1;
+            moved = true;
         } else if !up && idx + 1 < self.agent_queue.len() {
             self.agent_queue.swap(idx, idx + 1);
             self.agent_queue_selected = idx + 1;
+            moved = true;
+        }
+        if moved {
+            self.persist_agent_queue();
         }
     }
 
@@ -3152,12 +3445,79 @@ impl App {
             self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
         }
         self.agent_queue_pending_send = Some(msg);
+        self.persist_agent_queue();
     }
 
     fn handle_agent_queue_input_key(&mut self, key: &KeyEvent) {
         match key.code {
             KeyCode::Enter => self.commit_agent_queue_input(),
             KeyCode::Esc => self.cancel_agent_queue_input(),
+            KeyCode::Left if key.modifiers.contains(KeyModifiers::SUPER) => {
+                self.agent_queue_cursor = 0;
+            }
+            KeyCode::Right if key.modifiers.contains(KeyModifiers::SUPER) => {
+                self.agent_queue_cursor = self.agent_queue_input.len();
+            }
+            KeyCode::Left
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                self.agent_queue_cursor =
+                    prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            }
+            KeyCode::Right
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                self.agent_queue_cursor =
+                    next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            }
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.agent_queue_cursor = 0;
+            }
+            KeyCode::Char('e') | KeyCode::Char('E')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                self.agent_queue_cursor = self.agent_queue_input.len();
+            }
+            KeyCode::Char('b') | KeyCode::Char('B')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.agent_queue_cursor =
+                    prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            }
+            KeyCode::Char('f') | KeyCode::Char('F')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.agent_queue_cursor =
+                    next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            }
+            KeyCode::Char('b') | KeyCode::Char('B')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if self.agent_queue_cursor > 0 {
+                    self.agent_queue_cursor =
+                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                }
+            }
+            KeyCode::Char('f') | KeyCode::Char('F')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                if self.agent_queue_cursor < self.agent_queue_input.len() {
+                    self.agent_queue_cursor =
+                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+                }
+            }
             KeyCode::Left => {
                 if self.agent_queue_cursor > 0 {
                     self.agent_queue_cursor =
@@ -3172,6 +3532,62 @@ impl App {
             }
             KeyCode::Home => self.agent_queue_cursor = 0,
             KeyCode::End => self.agent_queue_cursor = self.agent_queue_input.len(),
+            KeyCode::Backspace if key.modifiers.contains(KeyModifiers::SUPER) => {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                self.agent_queue_input.drain(..cursor);
+                self.agent_queue_cursor = 0;
+            }
+            KeyCode::Backspace
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                let prev = prev_word_boundary(&self.agent_queue_input, cursor);
+                self.agent_queue_input.drain(prev..cursor);
+                self.agent_queue_cursor = prev;
+            }
+            KeyCode::Char('w') | KeyCode::Char('W')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                let prev = prev_word_boundary(&self.agent_queue_input, cursor);
+                self.agent_queue_input.drain(prev..cursor);
+                self.agent_queue_cursor = prev;
+            }
+            KeyCode::Delete
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                let next = next_word_boundary(&self.agent_queue_input, cursor);
+                self.agent_queue_input.drain(cursor..next);
+            }
+            KeyCode::Char('d') | KeyCode::Char('D')
+                if key.modifiers.contains(KeyModifiers::ALT)
+                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                let next = next_word_boundary(&self.agent_queue_input, cursor);
+                self.agent_queue_input.drain(cursor..next);
+            }
+            KeyCode::Char('u') | KeyCode::Char('U')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                self.agent_queue_input.drain(..cursor);
+                self.agent_queue_cursor = 0;
+            }
+            KeyCode::Char('k') | KeyCode::Char('K')
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                self.agent_queue_input.drain(cursor..);
+            }
             KeyCode::Backspace => {
                 if self.agent_queue_cursor > 0 {
                     let prev = prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
@@ -3405,6 +3821,7 @@ impl App {
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
                 PaletteAction::StopAgent,
+                PaletteAction::ToggleAgentPassthrough,
                 PaletteAction::AgentQueueAdd,
                 PaletteAction::AgentQueueSend,
                 PaletteAction::AgentQueueCopy,
@@ -3580,6 +3997,15 @@ impl App {
         false
     }
 
+    fn has_modal_open(&self) -> bool {
+        self.palette_open
+            || self.worktree_modal.is_some()
+            || self.project_modal.is_some()
+            || self.editing_file.is_some()
+            || self.commit_popup
+            || self.confirm_revert.is_some()
+    }
+
     #[cfg(test)]
     fn execute_palette_action(&mut self, action: PaletteAction) {
         self.execute_palette_action_with_viewport(action, Rect::new(0, 0, 80, 24));
@@ -3637,6 +4063,7 @@ impl App {
                 }
             }
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
+            PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough(),
             PaletteAction::ToggleAgentPosition => self.toggle_agent_position(),
             PaletteAction::StopAgent => self.agent_pending_stop = true,
             PaletteAction::AgentQueueAdd => {
@@ -3654,6 +4081,7 @@ impl App {
             PaletteAction::AgentQueueMoveUp => self.move_agent_queue_selected(true),
             PaletteAction::AgentQueueMoveDown => self.move_agent_queue_selected(false),
             PaletteAction::ToggleMouse => self.toggle_mouse(),
+            PaletteAction::ToggleAutoCopySelection => self.toggle_auto_copy_selection(),
             PaletteAction::EditSettings => self.open_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::NewInstance => self.launch_new_instance(),
@@ -4182,6 +4610,7 @@ impl App {
         self.history_limit = 25;
         self.project_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.switch_agent_queue_project(&resolve_repo_root());
         self.refresh_git();
         self.status_msg = format!("Switched project to {}", target_path.display());
     }
@@ -4226,6 +4655,7 @@ impl App {
         self.selected_history = 0;
         self.diff_scroll = 0;
         self.history_limit = 25;
+        self.switch_agent_queue_project(&new_root);
         self.refresh_git();
         if self.project_modal.is_some() {
             let new_entries = self.build_project_entries();
@@ -4361,6 +4791,7 @@ impl App {
         self.history_limit = 25;
         self.worktree_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.switch_agent_queue_project(&resolve_repo_root());
         self.refresh_git();
         self.status_msg = format!("Switched worktree to {}", target_path.display());
     }
@@ -5351,33 +5782,39 @@ fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
 
-fn simplify_hunk_header(text: &str) -> String {
+fn simplify_hunk_header(text: &str, col_width: usize) -> String {
+    let bar = "─".repeat(col_width * 2 + 1);
     if let Some(rest) = text.strip_prefix("@@") {
         if let Some(end) = rest.find("@@") {
             let ctx = rest[end + 2..].trim();
             return if ctx.is_empty() {
-                "─────────".to_string()
+                bar
             } else {
-                format!("───────── │ {ctx}")
+                format!("{bar} │ {ctx}")
             };
         }
     }
     text.to_string()
 }
 
-fn format_diff_line(
+fn diff_lineno_col_width(max_lineno: u32) -> usize {
+    max_lineno.max(1).to_string().len().max(4)
+}
+
+fn format_diff_line_with_width(
     origin: char,
     old_lineno: Option<u32>,
     new_lineno: Option<u32>,
     text: &str,
     tab_size: usize,
     theme: &Theme,
+    col_width: usize,
 ) -> Option<Line<'static>> {
     match origin {
         'F' => return None,
         'H' | '@' => {
             return Some(Line::from(Span::styled(
-                simplify_hunk_header(text),
+                simplify_hunk_header(text, col_width),
                 Style::default().fg(theme.diff_hunk_color),
             )));
         }
@@ -5400,13 +5837,59 @@ fn format_diff_line(
     if old_lineno.is_none() && new_lineno.is_none() {
         return Some(Line::from(content_span));
     }
-    let old_col = old_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
-    let new_col = new_lineno.map_or_else(|| "    ".to_string(), |n| format!("{n:>4}"));
+    let old_col = old_lineno.map_or_else(
+        || " ".repeat(col_width),
+        |n| format!("{n:>width$}", width = col_width),
+    );
+    let new_col = new_lineno.map_or_else(
+        || " ".repeat(col_width),
+        |n| format!("{n:>width$}", width = col_width),
+    );
     let gutter_span = Span::styled(
         format!("{old_col} {new_col} │ "),
         Style::default().fg(theme.muted_color),
     );
     Some(Line::from(vec![gutter_span, content_span]))
+}
+
+#[cfg(test)]
+fn format_diff_line(
+    origin: char,
+    old_lineno: Option<u32>,
+    new_lineno: Option<u32>,
+    text: &str,
+    tab_size: usize,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let max_lineno = old_lineno.unwrap_or(0).max(new_lineno.unwrap_or(0));
+    format_diff_line_with_width(
+        origin,
+        old_lineno,
+        new_lineno,
+        text,
+        tab_size,
+        theme,
+        diff_lineno_col_width(max_lineno),
+    )
+}
+
+fn format_diff_lines(
+    raw_lines: &[(char, Option<u32>, Option<u32>, String)],
+    tab_size: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let max_lineno = raw_lines
+        .iter()
+        .filter_map(|(_, old_l, new_l, _)| (*old_l).max(*new_l))
+        .max()
+        .unwrap_or(0);
+    let col_width = diff_lineno_col_width(max_lineno);
+    raw_lines
+        .iter()
+        .filter_map(|(origin, old_l, new_l, text)| {
+            format_diff_line_with_width(*origin, *old_l, *new_l, text, tab_size, theme, col_width)
+        })
+        .collect()
 }
 
 fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
@@ -5424,23 +5907,15 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
     let Ok(diff) = repo.diff_index_to_workdir(None, Some(&mut opts)) else {
         return vec![Line::from("No changes")];
     };
-    let mut lines = Vec::new();
+    let mut raw_lines = Vec::new();
     let _ = diff.print(DiffFormat::Patch, |_, _, line| {
         let text = String::from_utf8_lossy(line.content())
             .trim_end()
             .to_string();
-        if let Some(formatted) = format_diff_line(
-            line.origin(),
-            line.old_lineno(),
-            line.new_lineno(),
-            &text,
-            settings.tab_size,
-            &settings.theme,
-        ) {
-            lines.push(formatted);
-        }
+        raw_lines.push((line.origin(), line.old_lineno(), line.new_lineno(), text));
         true
     });
+    let mut lines = format_diff_lines(&raw_lines, settings.tab_size, &settings.theme);
     if lines.is_empty() {
         if let Some(path) = selected_path {
             lines.push(Line::from(Span::styled(
@@ -5661,6 +6136,107 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Err(last_err)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PanelSelection {
+    panel_rect: Rect,
+    anchor: (u16, u16),
+    cursor: (u16, u16),
+}
+
+fn clamp_pos_to_rect(col: u16, row: u16, rect: Rect) -> (u16, u16) {
+    if rect.width == 0 || rect.height == 0 {
+        return (rect.x, rect.y);
+    }
+    let max_x = rect.right().saturating_sub(1);
+    let max_y = rect.bottom().saturating_sub(1);
+    (col.clamp(rect.x, max_x), row.clamp(rect.y, max_y))
+}
+
+fn normalized_selection_bounds(sel: &PanelSelection) -> ((u16, u16), (u16, u16)) {
+    let a = clamp_pos_to_rect(sel.anchor.0, sel.anchor.1, sel.panel_rect);
+    let b = clamp_pos_to_rect(sel.cursor.0, sel.cursor.1, sel.panel_rect);
+    if (a.1, a.0) <= (b.1, b.0) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn selection_col_range_for_row(
+    rect: Rect,
+    start: (u16, u16),
+    end: (u16, u16),
+    row: u16,
+) -> Option<(u16, u16)> {
+    if rect.width == 0 || rect.height == 0 || row < start.1 || row > end.1 {
+        return None;
+    }
+    let max_x = rect.right().saturating_sub(1);
+    let c_start = if row == start.1 { start.0 } else { rect.x };
+    let c_end = if row == end.1 { end.0 } else { max_x };
+    if c_start <= c_end {
+        Some((c_start, c_end))
+    } else {
+        None
+    }
+}
+
+fn highlight_panel_selection(buf: &mut ratatui::buffer::Buffer, sel: &PanelSelection) {
+    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return;
+    }
+    let (start, end) = normalized_selection_bounds(sel);
+    let buf_area = buf.area;
+    let y_start = start.1.max(buf_area.top());
+    let y_end = end.1.min(buf_area.bottom().saturating_sub(1));
+    for y in y_start..=y_end {
+        if let Some((c_start, c_end)) = selection_col_range_for_row(sel.panel_rect, start, end, y) {
+            let x_start = c_start.max(buf_area.left());
+            let x_end = c_end.min(buf_area.right().saturating_sub(1));
+            for x in x_start..=x_end {
+                buf[(x, y)].modifier.insert(Modifier::REVERSED);
+            }
+        }
+    }
+}
+
+fn extract_panel_selection_text(buf: &ratatui::buffer::Buffer, sel: &PanelSelection) -> String {
+    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_selection_bounds(sel);
+    let buf_area = buf.area;
+    let y_start = start.1.max(buf_area.top());
+    let y_end = end.1.min(buf_area.bottom().saturating_sub(1));
+    let mut lines = Vec::new();
+    for y in y_start..=y_end {
+        if let Some((c_start, c_end)) = selection_col_range_for_row(sel.panel_rect, start, end, y) {
+            let x_start = c_start.max(buf_area.left());
+            let x_end = c_end.min(buf_area.right().saturating_sub(1));
+            let mut line = String::new();
+            for x in x_start..=x_end {
+                line.push_str(buf[(x, y)].symbol());
+            }
+            lines.push(line.trim_end_matches(' ').to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+fn copy_panel_selection_status(text: &str) -> String {
+    if text.is_empty() {
+        return "Nothing selected to copy".to_string();
+    }
+    match copy_to_clipboard(text) {
+        Ok(()) => {
+            let line_count = text.lines().count().max(1);
+            let noun = if line_count == 1 { "line" } else { "lines" };
+            format!("Copied {line_count} {noun} from panel")
+        }
+        Err(err) => format!("Copy failed: {err}"),
+    }
+}
+
 fn get_git_history(limit: usize, branch_only: bool) -> (Vec<HistoryEntry>, bool, usize) {
     let Ok(repo) = Repository::open(".") else {
         return (vec![], false, 0);
@@ -5849,6 +6425,58 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     ])
 }
 
+fn render_pty_screen(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    screen: &vt100::Screen,
+    is_focused: bool,
+    allow_real_cursor: bool,
+) {
+    let mut use_real_cursor = false;
+    let cursor_pos = if !screen.hide_cursor() {
+        let (c_row, c_col) = screen.cursor_position();
+        if c_row < area.height && c_col < area.width {
+            Some(Position::new(area.x + c_col, area.y + c_row))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if is_focused && allow_real_cursor {
+        if let Some(pos) = cursor_pos {
+            f.set_cursor_position(pos);
+            use_real_cursor = true;
+        }
+    }
+    // Never let tui-term write a block glyph ('█', '▁', '▏') into the buffer:
+    // selecting/copying from the terminal would copy that glyph instead of the
+    // underlying character or space. Highlight the unfocused cursor cell with
+    // REVERSED instead.
+    let widget =
+        PseudoTerminal::new(screen).cursor(tui_term::widget::Cursor::default().visibility(false));
+    f.render_widget(widget, area);
+    if !use_real_cursor {
+        if let Some(pos) = cursor_pos {
+            if let Some(cell) = f.buffer_mut().cell_mut(pos) {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+        }
+    }
+}
+
+fn render_pty_widget(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    pty: &mut PtySession,
+    is_focused: bool,
+    allow_real_cursor: bool,
+) {
+    pty.resize_if_needed(area.height, area.width);
+    let parser = pty.parser.lock().unwrap();
+    render_pty_screen(f, area, parser.screen(), is_focused, allow_real_cursor);
+}
+
 fn split_panel_with_header(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -6023,6 +6651,95 @@ fn next_char_boundary(buf: &str, offset: usize) -> usize {
         pos += 1;
     }
     pos
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn prev_word_boundary(buf: &str, offset: usize) -> usize {
+    let mut pos = offset.min(buf.len());
+    while pos > 0 {
+        let ch = buf[..pos].chars().next_back().unwrap();
+        if is_word_char(ch) {
+            break;
+        }
+        pos -= ch.len_utf8();
+    }
+    while pos > 0 {
+        let ch = buf[..pos].chars().next_back().unwrap();
+        if !is_word_char(ch) {
+            break;
+        }
+        pos -= ch.len_utf8();
+    }
+    pos
+}
+
+fn next_word_boundary(buf: &str, offset: usize) -> usize {
+    let mut pos = offset.min(buf.len());
+    while pos < buf.len() {
+        let ch = buf[pos..].chars().next().unwrap();
+        if is_word_char(ch) {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    while pos < buf.len() {
+        let ch = buf[pos..].chars().next().unwrap();
+        if !is_word_char(ch) {
+            break;
+        }
+        pos += ch.len_utf8();
+    }
+    pos
+}
+
+fn build_queue_input_line(
+    prefix: &str,
+    input: &str,
+    cursor: usize,
+    width: u16,
+    active: bool,
+    accent_color: Color,
+) -> Line<'static> {
+    let prefix_w = prefix.chars().count();
+    let avail_w = (width as usize).saturating_sub(prefix_w + 1);
+    let cursor_byte = cursor.min(input.len());
+    let before_chars: Vec<char> = input[..cursor_byte].chars().collect();
+    let after_chars: Vec<char> = input[cursor_byte..].chars().collect();
+    let scroll_chars = if avail_w == 0 {
+        before_chars.len()
+    } else {
+        before_chars.len().saturating_sub(avail_w.saturating_sub(1))
+    };
+    let vis_before: String = before_chars[scroll_chars..].iter().collect();
+    let (cursor_ch, rest_start) = if let Some(&ch) = after_chars.first() {
+        (ch.to_string(), 1)
+    } else {
+        (" ".to_string(), 0)
+    };
+    let rem_w = avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
+    let vis_after: String = after_chars[rest_start..].iter().take(rem_w).collect();
+
+    Line::from(vec![
+        Span::styled(
+            prefix.to_string(),
+            Style::default()
+                .fg(accent_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(vis_before),
+        Span::styled(
+            cursor_ch,
+            if active {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            },
+        ),
+        Span::raw(vis_after),
+    ])
 }
 
 fn editor_gutter_width(total_lines: usize) -> u16 {
@@ -6808,8 +7525,9 @@ impl PtySession {
     }
 
     fn write_key(&mut self, key: &crossterm::event::KeyEvent) {
+        let app_cursor = self.parser.lock().unwrap().screen().application_cursor();
         if let Ok(mut w) = self.writer.lock() {
-            write_key_to_writer(&mut **w, key);
+            write_key_to_writer_with_mode(&mut **w, key, app_cursor);
             let _ = w.flush();
         }
     }
@@ -6859,7 +7577,24 @@ fn write_csi_tilde(writer: &mut dyn Write, code: u8, m: u8) {
     }
 }
 
+fn write_csi_or_ss3(writer: &mut dyn Write, m: u8, final_byte: char, application_cursor: bool) {
+    if application_cursor && m == 1 {
+        let _ = write!(writer, "\x1bO{final_byte}");
+    } else {
+        write_csi_letter(writer, m, final_byte);
+    }
+}
+
+#[cfg(test)]
 fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
+    write_key_to_writer_with_mode(writer, key, false);
+}
+
+fn write_key_to_writer_with_mode(
+    writer: &mut dyn Write,
+    key: &crossterm::event::KeyEvent,
+    application_cursor: bool,
+) {
     let m = xterm_modifier(key.modifiers);
     match key.code {
         KeyCode::Char(c) => {
@@ -6919,12 +7654,12 @@ fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent)
                 let _ = write!(writer, "\x7f");
             }
         }
-        KeyCode::Up => write_csi_letter(writer, m, 'A'),
-        KeyCode::Down => write_csi_letter(writer, m, 'B'),
-        KeyCode::Right => write_csi_letter(writer, m, 'C'),
-        KeyCode::Left => write_csi_letter(writer, m, 'D'),
-        KeyCode::Home => write_csi_letter(writer, m, 'H'),
-        KeyCode::End => write_csi_letter(writer, m, 'F'),
+        KeyCode::Up => write_csi_or_ss3(writer, m, 'A', application_cursor),
+        KeyCode::Down => write_csi_or_ss3(writer, m, 'B', application_cursor),
+        KeyCode::Right => write_csi_or_ss3(writer, m, 'C', application_cursor),
+        KeyCode::Left => write_csi_or_ss3(writer, m, 'D', application_cursor),
+        KeyCode::Home => write_csi_or_ss3(writer, m, 'H', application_cursor),
+        KeyCode::End => write_csi_or_ss3(writer, m, 'F', application_cursor),
         KeyCode::Insert => write_csi_tilde(writer, 2, m),
         KeyCode::Delete => write_csi_tilde(writer, 3, m),
         KeyCode::PageUp => write_csi_tilde(writer, 5, m),
@@ -7021,22 +7756,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut history_list_area = Rect::default();
     let mut history_open_hit = Rect::default();
     let mut diff_area = Rect::default();
+    let mut diff_body_area = Rect::default();
     let mut term_area = Rect::default();
+    let mut term_body_area = Rect::default();
     let mut remote_term_area = Rect::default();
+    let mut remote_body_area = Rect::default();
     let mut minimized_term_tab_area = Rect::default();
     let mut remote_host_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_area = Rect::default();
+    let mut agent_body_area = Rect::default();
+    let mut agent_passthrough_hit = Rect::default();
+    let mut status_passthrough_hit = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
     let mut editor_inner_area = Rect::default();
+    let mut last_selected_text: Option<String> = None;
     let mut last_main_seq = main_pty.output_seq();
     let mut last_cwd_check = Instant::now();
+    let mut needs_redraw = true;
+    let mut last_draw_main_seq = last_main_seq;
+    let mut last_draw_remote_seq = 0u64;
+    let mut last_draw_agent_seq = 0u64;
+    let mut last_editor_cursor_visible: Option<bool> = None;
+    let mut last_agent_done_blink = false;
     loop {
         if main_pty.has_exited() {
             break;
         }
         let main_seq = main_pty.output_seq();
+        if main_seq != last_draw_main_seq {
+            needs_redraw = true;
+        }
         if main_seq != last_main_seq && last_cwd_check.elapsed() >= Duration::from_millis(400) {
             last_main_seq = main_seq;
             last_cwd_check = Instant::now();
@@ -7045,10 +7796,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     drop(git_watcher.take());
                     git_watcher = start_git_watcher();
                     pending_git_refresh = None;
+                    needs_redraw = true;
                 }
             }
         }
         if let Some(ref mut pty) = remote_pty {
+            if pty.output_seq() != last_draw_remote_seq {
+                needs_redraw = true;
+            }
             if let Some(status) = pty.try_wait_exit() {
                 let host = match &app.remote_term_state {
                     RemoteTermState::Connected { host } => host.clone(),
@@ -7061,6 +7816,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 app.status_msg = format!("SSH {host} disconnected (exit {code})");
                 remote_pty = None;
+                needs_redraw = true;
             }
         }
         if app.remote_pending_disconnect {
@@ -7071,8 +7827,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             app.remote_term_state = RemoteTermState::Selecting;
             app.remote_error = None;
+            needs_redraw = true;
         }
         if let Some(host) = app.remote_pending_connect.take() {
+            needs_redraw = true;
             if let Some(mut old) = remote_pty.take() {
                 old.kill();
             }
@@ -7091,6 +7849,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some(cmd) = app.terminal_pending_command.take() {
+            needs_redraw = true;
             match app.focus {
                 Focus::Term => {
                     main_pty.write_command(&cmd);
@@ -7110,7 +7869,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some(ref mut pty) = agent_pty {
+            if pty.output_seq() != last_draw_agent_seq {
+                needs_redraw = true;
+            }
             if let Some(status) = pty.try_wait_exit() {
+                needs_redraw = true;
                 let launcher_label = app
                     .agent_active_launcher
                     .and_then(|i| app.settings.agent_launchers.get(i))
@@ -7142,6 +7905,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent_pty = None;
                 app.agent_active_launcher = None;
                 app.agent_launch_cwd = None;
+                app.agent_passthrough = false;
+                app.clear_agent_turn_pending();
                 if !app.window_focused {
                     app.agent_done_notify = true;
                     app.agent_done_at = Some(Instant::now());
@@ -7152,16 +7917,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if app.agent_pending_stop {
             app.agent_pending_stop = false;
+            needs_redraw = true;
             if let Some(mut pty) = agent_pty.take() {
                 pty.kill();
                 app.agent_active_launcher = None;
                 app.agent_launch_cwd = None;
+                app.agent_passthrough = false;
                 app.agent_error = None;
                 app.clear_agent_done_notify();
+                app.clear_agent_turn_pending();
                 app.status_msg = "Agent command stopped".into();
             }
         }
         if let Some(idx) = app.agent_pending_launch.take() {
+            needs_redraw = true;
             if let Some(launcher) = app.settings.agent_launchers.get(idx).cloned() {
                 if let Some(mut old) = agent_pty.take() {
                     old.kill();
@@ -7183,6 +7952,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.agent_launch_cwd = launch_cwd;
                         app.agent_error = None;
                         app.clear_agent_done_notify();
+                        app.clear_agent_turn_pending();
                         app.status_msg =
                             format!("Launched {} ({})", launcher.name, launcher.command);
                     }
@@ -7190,6 +7960,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.agent_active_launcher = None;
                         app.agent_launch_cwd = None;
                         app.clear_agent_done_notify();
+                        app.clear_agent_turn_pending();
                         app.agent_error = Some(format!(
                             "Failed to launch {} ({}):\n{err}",
                             launcher.name, launcher.command
@@ -7200,32 +7971,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some(msg) = app.agent_queue_pending_send.take() {
+            needs_redraw = true;
             if let Some(ref mut pty) = agent_pty {
                 pty.write_command(&msg);
                 app.clear_agent_done_notify();
+                app.note_agent_turn_submitted(Instant::now(), pty.output_seq());
                 let preview: String = msg.chars().take(40).collect();
                 let ellipsis = if msg.chars().count() > 40 { "…" } else { "" };
                 app.status_msg = format!("Sent to agent: {preview}{ellipsis}");
             } else {
                 app.agent_queue.insert(0, msg);
                 app.agent_queue_selected = 0;
+                app.persist_agent_queue();
                 app.status_msg = "No active agent running (start an agent first)".into();
             }
         }
         if let Some(ref pty) = agent_pty {
             let bel = pty.take_bel_seen();
-            let notified = app.check_agent_turn_finished(bel);
-            if bel {
+            let (finished, notified) =
+                app.poll_agent_turn_finished(bel, pty.output_seq(), Instant::now());
+            if finished {
                 let agent_name = app
                     .agent_active_launcher
                     .and_then(|i| app.settings.agent_launchers.get(i))
                     .map(|l| l.name.as_str())
                     .unwrap_or("Agent");
                 app.status_msg = format!("{agent_name} finished");
+                needs_redraw = true;
             }
             if notified {
                 let _ = std::io::stdout().write_all(b"\x07");
                 let _ = std::io::stdout().flush();
+                needs_redraw = true;
             }
         }
         if let Some(new_root) = app.pending_worktree_cd.take() {
@@ -7234,6 +8011,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drop(git_watcher.take());
             git_watcher = start_git_watcher();
             pending_git_refresh = None;
+            needs_redraw = true;
         }
         if let Some((_, ref dirty)) = git_watcher {
             if dirty.swap(false, Ordering::Relaxed) {
@@ -7243,11 +8021,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if since.elapsed() >= Duration::from_millis(200) {
                     pending_git_refresh = None;
                     app.refresh_git_auto();
+                    needs_redraw = true;
                 }
             }
         }
 
-        terminal.draw(|f| {
+        let editor_cursor_visible = if app.editing_file.is_some() {
+            Some(app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530)
+        } else {
+            None
+        };
+        if editor_cursor_visible != last_editor_cursor_visible {
+            needs_redraw = true;
+        }
+        let agent_done_blink = app.should_blink_agent_done(Instant::now());
+        if agent_done_blink != last_agent_done_blink {
+            needs_redraw = true;
+        }
+
+        if needs_redraw {
+            needs_redraw = false;
+            last_draw_main_seq = main_pty.output_seq();
+            last_draw_remote_seq = remote_pty.as_ref().map(|p| p.output_seq()).unwrap_or(0);
+            last_draw_agent_seq = agent_pty.as_ref().map(|p| p.output_seq()).unwrap_or(0);
+            last_editor_cursor_visible = editor_cursor_visible;
+            last_agent_done_blink = agent_done_blink;
+            terminal.draw(|f| {
             let base_style = Style::default()
                 .bg(app.settings.theme.bg_color)
                 .fg(app.settings.theme.fg_color);
@@ -7543,6 +8342,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.focus == Focus::Diff,
                 &app.settings.theme,
             );
+            diff_body_area = diff_body;
             app.diff_viewport_height = diff_body.height;
             app.diff_scroll = app
                 .diff_scroll
@@ -7602,12 +8402,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.focus == Focus::Term,
                     &app.settings.theme,
                 );
-                main_pty.resize_if_needed(term_body.height, term_body.width);
-                let screen = main_pty.parser.lock().unwrap();
-                let term_widget = PseudoTerminal::new(screen.screen());
-                f.render_widget(term_widget, term_body);
+                term_body_area = term_body;
+                render_pty_widget(
+                    f,
+                    term_body,
+                    &mut main_pty,
+                    app.focus == Focus::Term,
+                    !app.has_modal_open(),
+                );
+            } else {
+                term_body_area = Rect::default();
             }
 
+            remote_body_area = Rect::default();
             if let Some(remote_rect) = opt_remote_rect {
                 let remote_inner = if app.terminal_maximized == TerminalMaximized::None {
                     let r_block = Block::default()
@@ -7638,13 +8445,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.focus == Focus::RemoteTerm,
                     &app.settings.theme,
                 );
+                remote_body_area = remote_body;
                 remote_last_size = (remote_body.height.max(1), remote_body.width.max(1));
 
                 if let Some(ref mut pty) = remote_pty {
-                    pty.resize_if_needed(remote_body.height, remote_body.width);
-                    let screen = pty.parser.lock().unwrap();
-                    let widget = PseudoTerminal::new(screen.screen());
-                    f.render_widget(widget, remote_body);
+                    render_pty_widget(
+                        f,
+                        remote_body,
+                        pty,
+                        app.focus == Focus::RemoteTerm,
+                        !app.has_modal_open(),
+                    );
                 } else {
                     match &app.remote_term_state {
                         RemoteTermState::Exited { host, code } => {
@@ -7666,17 +8477,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                         RemoteTermState::EnteringHost => {
+                            let host_focused =
+                                app.focus == Focus::RemoteTerm && !app.has_modal_open();
+                            let prefix = "SSH host (user@host): ";
+                            let mut host_spans = vec![
+                                Span::styled(
+                                    prefix,
+                                    Style::default().fg(app.settings.theme.accent_color),
+                                ),
+                                Span::styled(
+                                    app.remote_custom_host.as_str(),
+                                    Style::default().add_modifier(Modifier::BOLD),
+                                ),
+                            ];
+                            if !host_focused {
+                                host_spans.push(Span::styled(
+                                    " ",
+                                    Style::default().add_modifier(Modifier::REVERSED),
+                                ));
+                            }
                             let lines = vec![
-                                Line::from(vec![
-                                    Span::styled(
-                                        "SSH host (user@host): ",
-                                        Style::default().fg(app.settings.theme.accent_color),
-                                    ),
-                                    Span::styled(
-                                        format!("{}_", app.remote_custom_host),
-                                        Style::default().add_modifier(Modifier::BOLD),
-                                    ),
-                                ]),
+                                Line::from(host_spans),
                                 Line::from(Span::styled(
                                     "Enter to connect · Esc to go back",
                                     Style::default().fg(app.settings.theme.muted_color),
@@ -7686,6 +8507,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Paragraph::new(lines).wrap(Wrap { trim: false }),
                                 remote_body,
                             );
+                            if host_focused && remote_body.width > 0 {
+                                let total_chars = prefix.chars().count()
+                                    + app.remote_custom_host.chars().count();
+                                let w = remote_body.width as usize;
+                                let cx = remote_body.x + (total_chars % w) as u16;
+                                let cy = remote_body.y + (total_chars / w) as u16;
+                                if cy < remote_body.bottom() {
+                                    f.set_cursor_position(Position::new(cx, cy));
+                                }
+                            }
                         }
                         RemoteTermState::Selecting => {
                             let list_area = if let Some(ref err) = app.remote_error {
@@ -7840,6 +8671,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // 2b. Optional collapsible Agent side panel
             agent_quick_hits.clear();
+            agent_passthrough_hit = Rect::default();
+            status_passthrough_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
             if let Some(a_area) = opt_agent_area {
@@ -7864,13 +8697,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "AGENT".to_string()
                 };
 
-                let editing_h: u16 = if app.agent_queue_editing.is_some() {
-                    1
-                } else {
-                    0
-                };
+                let editing_h: u16 =
+                    if matches!(app.agent_queue_editing, Some(AgentQueueEditMode::Adding)) {
+                        1
+                    } else {
+                        0
+                    };
                 let list_h: u16 = if app.agent_queue.is_empty() {
-                    if app.agent_queue_editing.is_some() {
+                    if editing_h > 0 {
                         0
                     } else {
                         1
@@ -7903,15 +8737,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .split(agent_inner);
                 let header_row = agent_rows[0];
                 let agent_body = agent_rows[1];
+                agent_body_area = agent_body;
                 let folder_diff_row = agent_rows[2];
                 let queue_area = agent_rows[3];
 
                 if agent_pty.is_some() {
+                    let pass_label = if app.agent_passthrough {
+                        " Pass:ON "
+                    } else {
+                        " Pass "
+                    };
+                    let pass_w = pass_label.chars().count() as u16;
                     let stop_label = "× Stop";
                     let stop_w = stop_label.chars().count() as u16;
                     let header_cols = Layout::default()
                         .direction(Direction::Horizontal)
-                        .constraints([Constraint::Fill(1), Constraint::Length(stop_w)])
+                        .constraints([
+                            Constraint::Fill(1),
+                            Constraint::Length(pass_w),
+                            Constraint::Length(1),
+                            Constraint::Length(stop_w),
+                        ])
                         .split(header_row);
                     split_panel_with_header(
                         f,
@@ -7921,21 +8767,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.focus == Focus::Agent,
                         &app.settings.theme,
                     );
+                    let pass_style = if app.agent_passthrough {
+                        Style::default()
+                            .fg(app.settings.theme.accent_color)
+                            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                    } else {
+                        Style::default().fg(app.settings.theme.muted_color)
+                    };
+                    f.render_widget(
+                        Paragraph::new(Span::styled(pass_label, pass_style)),
+                        header_cols[1],
+                    );
+                    agent_passthrough_hit = header_cols[1];
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             stop_label,
                             Style::default().fg(app.settings.theme.stop_color),
                         )),
-                        header_cols[1],
+                        header_cols[3],
                     );
-                    agent_quick_hits.push((header_cols[1], None));
+                    agent_quick_hits.push((header_cols[3], None));
 
                     agent_last_size = (agent_body.height.max(1), agent_body.width.max(1));
                     if let Some(ref mut pty) = agent_pty {
-                        pty.resize_if_needed(agent_body.height, agent_body.width);
-                        let screen = pty.parser.lock().unwrap();
-                        let widget = PseudoTerminal::new(screen.screen());
-                        f.render_widget(widget, agent_body);
+                        render_pty_widget(
+                            f,
+                            agent_body,
+                            pty,
+                            app.focus == Focus::Agent,
+                            !app.has_modal_open(),
+                        );
                     }
                 } else {
                     split_panel_with_header(
@@ -8068,25 +8929,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.render_widget(q_block, queue_area);
 
                     if q_inner.height > 0 {
+                        let show_bottom_input =
+                            matches!(app.agent_queue_editing, Some(AgentQueueEditMode::Adding));
                         let q_rows = Layout::default()
                             .direction(Direction::Vertical)
-                            .constraints(if app.agent_queue_editing.is_some() {
+                            .constraints(if show_bottom_input {
                                 vec![
                                     Constraint::Length(1),
-                                    Constraint::Length(1),
                                     Constraint::Fill(1),
+                                    Constraint::Length(1),
                                 ]
                             } else {
                                 vec![
                                     Constraint::Length(1),
-                                    Constraint::Length(0),
                                     Constraint::Fill(1),
+                                    Constraint::Length(0),
                                 ]
                             })
                             .split(q_inner);
                         let q_header = q_rows[0];
-                        let q_input_area = q_rows[1];
-                        let q_list_area = q_rows[2];
+                        let q_list_area = q_rows[1];
+                        let q_input_area = q_rows[2];
 
                         // Clean Queue header without extra info
                         split_panel_with_header(
@@ -8097,58 +8960,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             q_active,
                             &app.settings.theme,
                         );
-
-                        // Inline input bar when adding or editing
-                        if let Some(edit_mode) = app.agent_queue_editing {
-                            let prefix = match edit_mode {
-                                AgentQueueEditMode::Adding => "+ ",
-                                AgentQueueEditMode::Editing(_) => "✎ ",
-                            };
-                            let prefix_w = prefix.chars().count();
-                            let avail_w =
-                                (q_input_area.width as usize).saturating_sub(prefix_w + 1);
-                            let cursor_byte =
-                                app.agent_queue_cursor.min(app.agent_queue_input.len());
-                            let before_chars: Vec<char> =
-                                app.agent_queue_input[..cursor_byte].chars().collect();
-                            let after_chars: Vec<char> =
-                                app.agent_queue_input[cursor_byte..].chars().collect();
-                            let scroll_chars = if avail_w == 0 {
-                                before_chars.len()
-                            } else {
-                                before_chars.len().saturating_sub(avail_w.saturating_sub(1))
-                            };
-                            let vis_before: String = before_chars[scroll_chars..].iter().collect();
-                            let (cursor_ch, rest_start) = if let Some(&ch) = after_chars.first() {
-                                (ch.to_string(), 1)
-                            } else {
-                                (" ".to_string(), 0)
-                            };
-                            let rem_w =
-                                avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
-                            let vis_after: String =
-                                after_chars[rest_start..].iter().take(rem_w).collect();
-
-                            let input_line = Line::from(vec![
-                                Span::styled(
-                                    prefix,
-                                    Style::default()
-                                        .fg(app.settings.theme.accent_color)
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::raw(vis_before),
-                                Span::styled(
-                                    cursor_ch,
-                                    if q_active {
-                                        Style::default().add_modifier(Modifier::REVERSED)
-                                    } else {
-                                        Style::default()
-                                    },
-                                ),
-                                Span::raw(vis_after),
-                            ]);
-                            f.render_widget(Paragraph::new(input_line), q_input_area);
-                        }
 
                         // Queue items list or empty hint
                         if q_list_area.height > 0 {
@@ -8162,40 +8973,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     q_list_area,
                                 );
                             } else {
+                                let is_adding = show_bottom_input;
+                                let editing_idx = match app.agent_queue_editing {
+                                    Some(AgentQueueEditMode::Editing(idx)) => Some(idx),
+                                    _ => None,
+                                };
                                 let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
                                 let q_items: Vec<ListItem> = app
                                     .agent_queue
                                     .iter()
                                     .enumerate()
                                     .map(|(i, msg)| {
-                                        if i == sel && q_active {
+                                        if editing_idx == Some(i) {
+                                            ListItem::new(build_queue_input_line(
+                                                &format!("{}. ✎ ", i + 1),
+                                                &app.agent_queue_input,
+                                                app.agent_queue_cursor,
+                                                q_list_area.width.saturating_sub(2),
+                                                q_active,
+                                                app.settings.theme.accent_color,
+                                            ))
+                                        } else if i == sel
+                                            && q_active
+                                            && !is_adding
+                                            && editing_idx.is_none()
+                                        {
                                             ListItem::new(format!("{}. {}", i + 1, msg))
                                         } else {
                                             ListItem::new(Line::from(vec![
                                                 Span::styled(
                                                     format!("{}. ", i + 1),
-                                                    Style::default().fg(if i == sel {
-                                                        app.settings.theme.accent_color
-                                                    } else {
-                                                        app.settings.theme.muted_color
-                                                    }),
+                                                    Style::default().fg(
+                                                        if i == sel
+                                                            && !is_adding
+                                                            && editing_idx.is_none()
+                                                        {
+                                                            app.settings.theme.accent_color
+                                                        } else {
+                                                            app.settings.theme.muted_color
+                                                        },
+                                                    ),
                                                 ),
                                                 Span::raw(msg.as_str()),
                                             ]))
                                         }
                                     })
                                     .collect();
-                                let q_list = if q_active {
+                                let q_list = if q_active && !is_adding && editing_idx.is_none() {
                                     List::new(q_items)
                                         .highlight_style(
                                             Style::default()
                                                 .add_modifier(Modifier::REVERSED | Modifier::BOLD),
                                         )
                                         .highlight_symbol("› ")
+                                        .highlight_spacing(HighlightSpacing::Always)
+                                } else if q_active && editing_idx.is_some() {
+                                    List::new(q_items)
+                                        .highlight_symbol("› ")
+                                        .highlight_spacing(HighlightSpacing::Always)
                                 } else {
-                                    List::new(q_items).highlight_symbol("  ")
+                                    List::new(q_items)
+                                        .highlight_symbol("  ")
+                                        .highlight_spacing(HighlightSpacing::Always)
                                 };
-                                app.agent_queue_list_state.select(Some(sel));
+                                if is_adding {
+                                    app.agent_queue_list_state.select(None);
+                                    *app.agent_queue_list_state.offset_mut() = app
+                                        .agent_queue
+                                        .len()
+                                        .saturating_sub(q_list_area.height as usize);
+                                } else if let Some(idx) = editing_idx {
+                                    app.agent_queue_list_state
+                                        .select(Some(idx.min(app.agent_queue.len() - 1)));
+                                } else {
+                                    app.agent_queue_list_state.select(Some(sel));
+                                }
                                 f.render_stateful_widget(
                                     q_list,
                                     q_list_area,
@@ -8203,10 +9055,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                         }
+
+                        // Inline input bar at the bottom when adding
+                        if show_bottom_input && q_input_area.height > 0 {
+                            let input_line = build_queue_input_line(
+                                "+ ",
+                                &app.agent_queue_input,
+                                app.agent_queue_cursor,
+                                q_input_area.width,
+                                q_active,
+                                app.settings.theme.accent_color,
+                            );
+                            f.render_widget(Paragraph::new(input_line), q_input_area);
+                        }
                     }
                 }
             } else {
                 agent_area = Rect::default();
+                agent_body_area = Rect::default();
             }
 
             // 3. Borderless bottom status & shortcuts bar
@@ -8236,12 +9102,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ]));
             f.render_widget(status_left, status_cols[0]);
 
-            let shortcuts = Paragraph::new(format_status_shortcuts_line(
+            let shortcuts = Paragraph::new(format_status_bar_right(
                 &app.settings.shortcuts,
                 &app.settings.theme,
+                app.agent_passthrough,
             ))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
+            if app.agent_passthrough {
+                status_passthrough_hit = status_cols[1];
+            }
 
             if app.editing_file.is_some()
                 || app.commit_popup
@@ -8926,14 +9796,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 f.render_stateful_widget(list, chunks[1], &mut state);
             }
-            if !outer_supports_truecolor() {
-                quantize_buffer_rgb_to_256(f.buffer_mut());
+            if !app.has_modal_open() {
+                if let Some(ref sel) = app.panel_selection {
+                    last_selected_text =
+                        Some(extract_panel_selection_text(f.buffer_mut(), sel));
+                    highlight_panel_selection(f.buffer_mut(), sel);
+                } else {
+                    last_selected_text = None;
+                }
+            } else {
+                last_selected_text = None;
             }
-        })?;
+                if !outer_supports_truecolor() {
+                    quantize_buffer_rgb_to_256(f.buffer_mut());
+                }
+            })?;
+        }
 
         if event::poll(Duration::from_millis(30))? {
             match event::read()? {
                 Event::Mouse(mouse) => {
+                    if !matches!(mouse.kind, MouseEventKind::Moved) {
+                        needs_redraw = true;
+                    }
                     if app.editing_file.is_some()
                         && !app.commit_popup
                         && !app.palette_open
@@ -8943,7 +9828,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
+                                app.panel_selection = None;
                                 if editor_inner_area.contains(pos) {
+                                    let clamped = clamp_pos_to_rect(
+                                        mouse.column,
+                                        mouse.row,
+                                        editor_inner_area,
+                                    );
+                                    app.panel_selection = Some(PanelSelection {
+                                        panel_rect: editor_inner_area,
+                                        anchor: clamped,
+                                        cursor: clamped,
+                                    });
                                     let clicked_row = app.editor_scroll.0 as usize
                                         + (mouse.row - editor_inner_area.y) as usize;
                                     let clicked_col = app.editor_scroll.1 as usize
@@ -8964,6 +9860,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     );
                                 }
                             }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                if let Some(ref mut sel) = app.panel_selection {
+                                    sel.cursor =
+                                        clamp_pos_to_rect(mouse.column, mouse.row, sel.panel_rect);
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                app.finish_panel_selection(&mut last_selected_text);
+                            }
                             MouseEventKind::ScrollUp => {
                                 app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
                             }
@@ -8981,10 +9886,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
+                                app.panel_selection = None;
+                                let mut selection_rect: Option<Rect> = None;
                                 let prev_focus = app.focus;
-                                if agent_queue_area.contains(pos) {
+                                if agent_passthrough_hit.contains(pos)
+                                    || status_passthrough_hit.contains(pos)
+                                {
+                                    app.toggle_agent_passthrough();
+                                } else if agent_queue_area.contains(pos) {
                                     app.focus = Focus::AgentQueue;
                                     if agent_queue_list_area.contains(pos) {
+                                        selection_rect = Some(agent_queue_list_area);
                                         let idx = app.agent_queue_list_state.offset()
                                             + (mouse.row - agent_queue_list_area.y) as usize;
                                         if idx < app.agent_queue.len() {
@@ -9001,12 +9913,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if agent_area.contains(pos) {
                                     app.focus = Focus::Agent;
+                                    if agent_body_area.contains(pos) {
+                                        selection_rect = Some(agent_body_area);
+                                    }
                                 } else if files_open_hit.contains(pos) {
                                     app.focus = Focus::Files;
                                     app.open_repo_folder();
                                 } else if files_area.contains(pos) {
                                     app.focus = Focus::Files;
                                     if files_list_area.contains(pos) {
+                                        selection_rect = Some(files_list_area);
                                         let idx = app.files_list_state.offset()
                                             + (mouse.row - files_list_area.y) as usize;
                                         if idx < app.files.len() {
@@ -9019,6 +9935,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if history_area.contains(pos) {
                                     app.focus = Focus::History;
                                     if history_list_area.contains(pos) {
+                                        selection_rect = Some(history_list_area);
                                         let idx = app.history_list_state.offset()
                                             + (mouse.row - history_list_area.y) as usize;
                                         if idx < app.history.len() {
@@ -9029,6 +9946,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if diff_area.contains(pos) {
                                     app.focus = Focus::Diff;
+                                    if diff_body_area.contains(pos) {
+                                        selection_rect = Some(diff_body_area);
+                                    }
                                 } else if minimized_term_tab_area.contains(pos) {
                                     match app.terminal_maximized {
                                         TerminalMaximized::Local => app.focus_remote_term(),
@@ -9037,14 +9957,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if term_area.contains(pos) {
                                     app.focus = Focus::Term;
+                                    if term_body_area.contains(pos) {
+                                        selection_rect = Some(term_body_area);
+                                    }
                                 } else if remote_term_area.contains(pos) {
                                     app.focus = Focus::RemoteTerm;
+                                    let mut triggered_hit = false;
                                     if remote_pty.is_none()
                                         && app.remote_term_state == RemoteTermState::Selecting
                                     {
                                         if let Some((_, hit)) =
                                             remote_host_hits.iter().find(|(r, _)| r.contains(pos))
                                         {
+                                            triggered_hit = true;
                                             match hit {
                                                 Some(idx) => {
                                                     app.remote_selected_host = *idx;
@@ -9064,21 +9989,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                     }
+                                    if !triggered_hit && remote_body_area.contains(pos) {
+                                        selection_rect = Some(remote_body_area);
+                                    }
+                                }
+                                if let Some(rect) = selection_rect {
+                                    let clamped = clamp_pos_to_rect(mouse.column, mouse.row, rect);
+                                    app.panel_selection = Some(PanelSelection {
+                                        panel_rect: rect,
+                                        anchor: clamped,
+                                        cursor: clamped,
+                                    });
                                 }
                                 app.on_focus_changed(prev_focus);
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                #[cfg(target_os = "macos")]
-                                {
-                                    app.status_msg =
-                                        "Tip: hold Fn (or Option/Shift) + drag to select/copy text"
-                                            .into();
+                                if let Some(ref mut sel) = app.panel_selection {
+                                    sel.cursor =
+                                        clamp_pos_to_rect(mouse.column, mouse.row, sel.panel_rect);
                                 }
-                                #[cfg(not(target_os = "macos"))]
-                                {
-                                    app.status_msg =
-                                        "Tip: hold Shift + drag to select/copy text".into();
-                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                app.finish_panel_selection(&mut last_selected_text);
                             }
                             MouseEventKind::ScrollUp => {
                                 if agent_queue_area.contains(pos) && !app.agent_queue.is_empty() {
@@ -9112,6 +10044,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
+                    needs_redraw = true;
                     // 0a. If the command palette is open (works on top of any modal or panel)
                     if app.palette_open {
                         let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
@@ -9190,7 +10123,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
-                    if app.settings.shortcuts.palette.matches(&key) {
+                    if !app.agent_passthrough && app.settings.shortcuts.palette.matches(&key) {
                         app.palette_open = true;
                         app.palette_query.clear();
                         app.palette_selected = 0;
@@ -9450,6 +10383,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
+                        continue;
+                    }
+                    if !app.has_modal_open()
+                        && app.panel_selection.is_some()
+                        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                        && key.modifiers == KeyModifiers::ALT
+                    {
+                        app.copy_active_panel_selection(&mut last_selected_text);
                         continue;
                     }
                     // 1. If the floating editor is open
@@ -9734,52 +10675,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    // 4. Global shortcuts
-                    if app.handle_global_focus_shortcut(&key) {
+                    if app
+                        .settings
+                        .shortcuts
+                        .toggle_agent_passthrough
+                        .matches(&key)
+                    {
+                        app.toggle_agent_passthrough();
                         continue;
                     }
-                    if app.settings.shortcuts.focus_prev.matches(&key) {
-                        app.focus_prev();
-                        continue;
-                    }
-                    if app.settings.shortcuts.focus_next.matches(&key) {
-                        app.focus_next();
-                        continue;
-                    }
-                    if app.settings.shortcuts.quit.matches(&key) {
-                        break;
-                    }
-                    if app.settings.shortcuts.commit.matches(&key) {
-                        app.commit_popup = true;
-                        continue;
-                    }
-                    if app.settings.shortcuts.push.matches(&key) {
-                        app.run_git_cmd(&["push"]);
-                        continue;
-                    }
-                    if app.settings.shortcuts.pull.matches(&key) {
-                        app.run_git_cmd(&["pull"]);
-                        continue;
-                    }
-                    if app.settings.shortcuts.toggle_mouse.matches(&key) {
-                        app.toggle_mouse();
-                        continue;
-                    }
-                    if app.settings.shortcuts.toggle_agent.matches(&key) {
-                        app.toggle_agent_panel();
-                        continue;
-                    }
-                    if app.settings.shortcuts.open_folder.matches(&key) {
-                        app.open_repo_folder();
-                        continue;
-                    }
-                    if app.settings.shortcuts.worktrees.matches(&key) {
-                        app.open_worktree_modal();
-                        continue;
-                    }
-                    if app.settings.shortcuts.toggle_term_maximize.matches(&key) {
-                        app.toggle_term_maximize();
-                        continue;
+
+                    // 4. Global shortcuts (disabled while agent passthrough is active)
+                    if !app.agent_passthrough {
+                        if app.handle_global_focus_shortcut(&key) {
+                            continue;
+                        }
+                        if app.settings.shortcuts.focus_prev.matches(&key) {
+                            app.focus_prev();
+                            continue;
+                        }
+                        if app.settings.shortcuts.focus_next.matches(&key) {
+                            app.focus_next();
+                            continue;
+                        }
+                        if app.settings.shortcuts.quit.matches(&key) {
+                            break;
+                        }
+                        if app.settings.shortcuts.commit.matches(&key) {
+                            app.commit_popup = true;
+                            continue;
+                        }
+                        if app.settings.shortcuts.push.matches(&key) {
+                            app.run_git_cmd(&["push"]);
+                            continue;
+                        }
+                        if app.settings.shortcuts.pull.matches(&key) {
+                            app.run_git_cmd(&["pull"]);
+                            continue;
+                        }
+                        if app.settings.shortcuts.toggle_mouse.matches(&key) {
+                            app.toggle_mouse();
+                            continue;
+                        }
+                        if app.settings.shortcuts.toggle_agent.matches(&key) {
+                            app.toggle_agent_panel();
+                            continue;
+                        }
+                        if app.settings.shortcuts.open_folder.matches(&key) {
+                            app.open_repo_folder();
+                            continue;
+                        }
+                        if app.settings.shortcuts.worktrees.matches(&key) {
+                            app.open_worktree_modal();
+                            continue;
+                        }
+                        if app.settings.shortcuts.toggle_term_maximize.matches(&key) {
+                            app.toggle_term_maximize();
+                            continue;
+                        }
                     }
 
                     // 4. Controls for the active panel
@@ -9919,6 +10872,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if app.status_msg.ends_with(" finished") {
                                     app.status_msg.clear();
                                 }
+                                if key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE
+                                {
+                                    app.note_agent_turn_submitted(Instant::now(), pty.output_seq());
+                                } else {
+                                    app.clear_agent_turn_pending();
+                                }
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
                             } else if !app.settings.agent_launchers.is_empty() {
@@ -10018,6 +10977,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Event::Paste(text) => {
+                    needs_redraw = true;
                     if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
                         let sanitized: String = text
                             .chars()
@@ -10042,11 +11002,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::FocusGained => {
                     app.window_focused = true;
                     app.clear_agent_done_notify();
+                    needs_redraw = true;
                 }
                 Event::FocusLost => {
                     app.window_focused = false;
+                    needs_redraw = true;
                 }
-                _ => {}
+                Event::Resize(_, _) => {
+                    needs_redraw = true;
+                }
             }
         }
     }
@@ -10068,16 +11032,16 @@ mod tests {
         compute_parent_diff_stats, compute_repo_diff_stats, editor_gutter_width,
         ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
         files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
-        format_diff_line, format_git_time, format_history_line, format_history_status,
-        format_palette_item_line, format_status_shortcuts_line, get_git_history_from_repo,
-        highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
-        line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
-        offset_from_line_col, parent_summary_line, parse_color, parse_worktree_list_porcelain,
-        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
-        spawn_open_folder, AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats,
-        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
-        Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode, WorktreeModalState,
-        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        format_diff_line, format_diff_lines, format_git_time, format_history_line,
+        format_history_status, format_palette_item_line, format_status_shortcuts_line,
+        get_git_history_from_repo, highlight_editor_line, is_relevant_git_event, is_relevant_path,
+        is_worktree_dirty, line_col_from_offset, max_vertical_scroll, next_char_boundary,
+        normalize_path, offset_from_line_col, parent_summary_line, parse_color,
+        parse_worktree_list_porcelain, prev_char_boundary, resolve_repo_root, revert_all_in_repo,
+        revert_file_in_repo, spawn_open_folder, AgentLauncher, AgentPanelPosition, App,
+        CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
+        PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme, WorktreeEntry,
+        WorktreeModalMode, WorktreeModalState, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
@@ -10126,9 +11090,11 @@ mod tests {
             palette_query: String::new(),
             palette_selected: 0,
             mouse_enabled: true,
+            panel_selection: None,
             window_focused: true,
             should_quit: false,
             agent_panel_open: false,
+            agent_passthrough: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
             agent_launch_cwd: None,
@@ -10138,7 +11104,13 @@ mod tests {
             agent_error: None,
             agent_done_notify: false,
             agent_done_at: None,
+            agent_turn_pending: false,
+            agent_turn_started_at: None,
+            agent_turn_last_output_at: None,
+            agent_turn_output_updates: 0,
+            agent_turn_last_seq: 0,
             agent_queue: Vec::new(),
+            agent_queue_path: PathBuf::new(),
             agent_queue_selected: 0,
             agent_queue_list_state: ratatui::widgets::ListState::default(),
             agent_queue_editing: None,
@@ -10350,6 +11322,8 @@ mod tests {
             defaults.diff_ignore_whitespace
         );
         assert_eq!(parsed.diff_context_lines, defaults.diff_context_lines);
+        assert_eq!(parsed.auto_copy_selection, defaults.auto_copy_selection);
+        assert!(defaults.auto_copy_selection);
 
         let clamped = Settings::from_json_str(r#"{ "tab_size": 0 }"#).unwrap();
         assert_eq!(clamped.tab_size, 1);
@@ -10357,17 +11331,19 @@ mod tests {
         assert_eq!(clamped_max.tab_size, 16);
 
         let diff_opts = Settings::from_json_str(
-            r#"{ "diff_ignore_whitespace": false, "diff_context_lines": 250 }"#,
+            r#"{ "diff_ignore_whitespace": false, "diff_context_lines": 250, "auto_copy_selection": false }"#,
         )
         .unwrap();
         assert!(!diff_opts.diff_ignore_whitespace);
         assert_eq!(diff_opts.diff_context_lines, 100);
+        assert!(!diff_opts.auto_copy_selection);
 
         assert!(Settings::from_json_str("[]").is_err());
         assert!(Settings::from_json_str(r#"{ "insert_spaces": "yes" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "tab_size": "two" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "diff_ignore_whitespace": 1 }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "diff_context_lines": -1 }"#).is_err());
+        assert!(Settings::from_json_str(r#"{ "auto_copy_selection": "yes" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ broken }"#).is_err());
     }
 
@@ -10630,6 +11606,123 @@ mod tests {
         app.agent_queue = vec!["a".into(), "b".into()];
         app.clear_agent_queue();
         assert!(app.agent_queue.is_empty());
+    }
+
+    #[test]
+    fn agent_queue_persists_per_project_and_switches_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "micro-ide-queue-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_a = base.join("proj_a");
+        let proj_b = base.join("proj_b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let mut app = test_app();
+        app.agent_queue_path = super::project_agent_queue_path(&proj_a);
+
+        // Add items including special characters & duplicates
+        app.start_agent_queue_add();
+        app.agent_queue_input = "fix \"quoted\" \\ path\nnext line".into();
+        app.commit_agent_queue_input();
+
+        app.start_agent_queue_add();
+        app.agent_queue_input = "second item".into();
+        app.commit_agent_queue_input();
+
+        let queue_a_file = proj_a.join(".micro-ide/queue.json");
+        assert!(queue_a_file.exists());
+        assert_eq!(
+            super::load_agent_queue_from_file(&queue_a_file),
+            vec!["fix \"quoted\" \\ path\nnext line", "second item"]
+        );
+
+        // Reorder persists
+        app.move_agent_queue_selected(true);
+        assert_eq!(
+            super::load_agent_queue_from_file(&queue_a_file),
+            vec!["second item", "fix \"quoted\" \\ path\nnext line"]
+        );
+
+        // Switch to proj_b (starts empty, does not create queue.json until items are added)
+        app.switch_agent_queue_project(&proj_b);
+        assert!(app.agent_queue.is_empty());
+        assert!(!proj_b.join(".micro-ide/queue.json").exists());
+
+        app.start_agent_queue_add();
+        app.agent_queue_input = "project b task".into();
+        app.commit_agent_queue_input();
+        assert!(proj_b.join(".micro-ide/queue.json").exists());
+
+        // Switch back to proj_a -> restores proj_a's queue
+        app.switch_agent_queue_project(&proj_a);
+        assert_eq!(
+            app.agent_queue,
+            vec!["second item", "fix \"quoted\" \\ path\nnext line"]
+        );
+
+        // Clearing removes the queue file
+        app.clear_agent_queue();
+        assert!(!queue_a_file.exists());
+
+        // Invalid JSON falls back to empty cleanly
+        std::fs::write(&queue_a_file, "not json").unwrap();
+        assert!(super::load_agent_queue_from_file(&queue_a_file).is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn agent_queue_word_navigation() {
+        let mut app = test_app();
+        app.start_agent_queue_add();
+        app.agent_queue_input = "fix src/main.rs now".to_string();
+        app.agent_queue_cursor = app.agent_queue_input.len();
+
+        // Alt+Left moves backward by word
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 16); // "now"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 13); // "rs"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_cursor, 8); // "main"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 4); // "src"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 0); // "fix"
+
+        // Alt+Right / Ctrl+Right / Alt+f moves forward by word
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 3); // after "fix"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_cursor, 7); // after "src"
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_cursor, 12); // after "main"
+
+        // Ctrl+E / End / Super+Right go to end; Ctrl+A / Home / Super+Left go to start
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_cursor, app.agent_queue_input.len());
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_cursor, 0);
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::SUPER));
+        assert_eq!(app.agent_queue_cursor, app.agent_queue_input.len());
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::SUPER));
+        assert_eq!(app.agent_queue_cursor, 0);
+
+        // Word and line deletions (Alt+d, Ctrl+w, Ctrl+k, Ctrl+u)
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_input, " src/main.rs now");
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_input, " src/main.rs ");
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_input, " src");
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(app.agent_queue_input, "");
     }
 
     #[test]
@@ -11294,6 +12387,34 @@ struct App {"
     }
 
     #[test]
+    fn format_diff_lines_aligns_gutter_across_digit_boundaries() {
+        let theme = Theme::default();
+        let raw = vec![
+            (
+                'H',
+                None,
+                None,
+                "@@ -9998,4 +9998,5 @@ fn big_file()".to_string(),
+            ),
+            (' ', Some(9999), Some(9999), "ctx".to_string()),
+            ('-', Some(10000), None, "old".to_string()),
+            ('+', None, Some(10000), "new".to_string()),
+            ('+', None, Some(10001), "new2".to_string()),
+        ];
+
+        let lines = format_diff_lines(&raw, 2, &theme);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            lines[0].spans[0].content.as_ref(),
+            "─────────── │ fn big_file()"
+        );
+        assert_eq!(lines[1].spans[0].content.as_ref(), " 9999  9999 │ ");
+        assert_eq!(lines[2].spans[0].content.as_ref(), "10000       │ ");
+        assert_eq!(lines[3].spans[0].content.as_ref(), "      10000 │ ");
+        assert_eq!(lines[4].spans[0].content.as_ref(), "      10001 │ ");
+    }
+
+    #[test]
     fn diff_scroll_clamps_to_last_visible_line() {
         assert_eq!(max_vertical_scroll(0, 10), 0);
         assert_eq!(max_vertical_scroll(8, 10), 0);
@@ -11453,32 +12574,35 @@ struct App {"
         let mut app = test_app();
         assert_eq!(app.settings.shortcuts.focus_prev.display, "Alt+J");
         assert_eq!(app.settings.shortcuts.focus_next.display, "Alt+K");
-        assert_eq!(app.settings.shortcuts.focus_left.display, "Alt+Left");
-        assert_eq!(app.settings.shortcuts.focus_down.display, "Alt+Down");
-        assert_eq!(app.settings.shortcuts.focus_up.display, "Alt+Up");
-        assert_eq!(app.settings.shortcuts.focus_right.display, "Alt+Right");
+        assert_eq!(app.settings.shortcuts.focus_left.display, "");
+        assert_eq!(app.settings.shortcuts.focus_down.display, "");
+        assert_eq!(app.settings.shortcuts.focus_up.display, "");
+        assert_eq!(app.settings.shortcuts.focus_right.display, "");
         assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
-        let expected_mouse = if cfg!(target_os = "macos") {
-            "F10"
-        } else {
-            "Alt+M"
-        };
-        assert_eq!(app.settings.shortcuts.toggle_mouse.display, expected_mouse);
+        assert_eq!(app.settings.shortcuts.toggle_mouse.display, "");
+
+        // Alt+arrow keys are unbound by default so PTY apps receive Option/Alt+arrow word motions.
+        assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+        assert!(
+            !app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT))
+        );
+        assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
 
         // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
         app.agent_panel_open = false;
         app.focus = Focus::Files;
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusRight);
         assert_eq!(app.focus, Focus::Diff);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusDown);
         assert_eq!(app.focus, Focus::RemoteTerm);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusLeft);
         assert_eq!(app.focus, Focus::Term);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusUp);
         assert_eq!(app.focus, Focus::History);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusUp);
         assert_eq!(app.focus, Focus::Files);
-        assert!(app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
+        app.execute_palette_action(PaletteAction::FocusDown);
         assert_eq!(app.focus, Focus::History);
 
         // Agent panel open on Right: Diff -> Agent -> AgentQueue -> RemoteTerm
@@ -11557,12 +12681,7 @@ struct App {"
 
         let bar = format_status_shortcuts_line(&settings.shortcuts, &settings.theme);
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
-        let expected_bar = if cfg!(target_os = "macos") {
-            "Alt+Space Palette  ·  F10 Mouse Capture "
-        } else {
-            "Alt+Space Palette  ·  Alt+M Mouse Capture "
-        };
-        assert_eq!(rendered, expected_bar);
+        assert_eq!(rendered, "Alt+Space Palette ");
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
         std::fs::write(&kb_path, r#"{ "commit": "InvalidMod+X" }"#).unwrap();
@@ -12482,6 +13601,29 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn write_key_respects_application_cursor_mode() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let encode_app = |code, mods| {
+            let mut buf = Vec::new();
+            super::write_key_to_writer_with_mode(&mut buf, &KeyEvent::new(code, mods), true);
+            buf
+        };
+
+        assert_eq!(encode_app(KeyCode::Up, KeyModifiers::NONE), b"\x1bOA");
+        assert_eq!(encode_app(KeyCode::Down, KeyModifiers::NONE), b"\x1bOB");
+        assert_eq!(encode_app(KeyCode::Right, KeyModifiers::NONE), b"\x1bOC");
+        assert_eq!(encode_app(KeyCode::Left, KeyModifiers::NONE), b"\x1bOD");
+        assert_eq!(encode_app(KeyCode::Home, KeyModifiers::NONE), b"\x1bOH");
+        assert_eq!(encode_app(KeyCode::End, KeyModifiers::NONE), b"\x1bOF");
+        // Modified keys still use CSI format even in application cursor mode.
+        assert_eq!(
+            encode_app(KeyCode::Left, KeyModifiers::CONTROL),
+            b"\x1b[1;5D"
+        );
+        assert_eq!(encode_app(KeyCode::Left, KeyModifiers::ALT), b"\x1b[1;3D");
+    }
+
+    #[test]
     fn agent_turn_completion_and_unfocused_blink() {
         let mut app = test_app();
 
@@ -12508,6 +13650,62 @@ Host *.internal !excluded
         app.clear_agent_done_notify();
         assert!(!app.agent_done_notify);
         assert!(!app.should_blink_agent_done(done_at + std::time::Duration::from_millis(1100)));
+    }
+
+    #[test]
+    fn agent_turn_completion_falls_back_to_output_quiescence_without_bel() {
+        let mut app = test_app();
+        let t0 = std::time::Instant::now();
+
+        // Without submitting a turn, output quiescence does not trigger finished.
+        assert_eq!(app.poll_agent_turn_finished(false, 1, t0), (false, false));
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 1, t0 + std::time::Duration::from_secs(5)),
+            (false, false)
+        );
+
+        // Brief output burst after Enter (< min active duration) does not false-trigger.
+        app.note_agent_turn_submitted(t0, 10);
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 11, t0 + std::time::Duration::from_millis(50)),
+            (false, false)
+        );
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 11, t0 + std::time::Duration::from_millis(2100)),
+            (false, false)
+        );
+        assert!(!app.agent_turn_pending);
+
+        // Sustained output followed by 2s of quiescence triggers finished (and notifies when unfocused).
+        app.window_focused = false;
+        let t1 = t0 + std::time::Duration::from_secs(10);
+        app.note_agent_turn_submitted(t1, 20);
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 21, t1 + std::time::Duration::from_millis(200)),
+            (false, false)
+        );
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 22, t1 + std::time::Duration::from_millis(900)),
+            (false, false)
+        );
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 22, t1 + std::time::Duration::from_millis(2500)),
+            (false, false)
+        );
+        assert_eq!(
+            app.poll_agent_turn_finished(false, 22, t1 + std::time::Duration::from_millis(2950)),
+            (true, true)
+        );
+        assert!(!app.agent_turn_pending);
+
+        // BEL still triggers immediately and clears pending idle tracking.
+        let t2 = t1 + std::time::Duration::from_secs(10);
+        app.note_agent_turn_submitted(t2, 30);
+        assert_eq!(
+            app.poll_agent_turn_finished(true, 31, t2 + std::time::Duration::from_millis(100)),
+            (true, true)
+        );
+        assert!(!app.agent_turn_pending);
     }
 
     #[test]
@@ -12720,5 +13918,201 @@ Host *.internal !excluded
         }
         assert_eq!(parser.screen().contents().lines().next(), Some("abcd"));
         assert_eq!(parser.screen().cursor_position(), (0, 4));
+    }
+
+    #[test]
+    fn panel_selection_clamps_to_panel_and_extracts_only_panel_text() {
+        use super::{
+            clamp_pos_to_rect, extract_panel_selection_text, highlight_panel_selection,
+            PanelSelection,
+        };
+        use ratatui::style::{Modifier, Style};
+
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 20, 4));
+        buf.set_string(0, 0, "LEFT_0   |AGENT_0   ", Style::default());
+        buf.set_string(0, 1, "LEFT_1   |AGENT_1   ", Style::default());
+        buf.set_string(0, 2, "LEFT_2   |AGENT_2   ", Style::default());
+        buf.set_string(0, 3, "LEFT_3   |AGENT_3   ", Style::default());
+
+        let agent_rect = Rect::new(10, 0, 10, 4);
+        // Drag starts inside agent_rect at (12, 0) and goes outside to the left (2, 2).
+        let clamped_end = clamp_pos_to_rect(2, 2, agent_rect);
+        assert_eq!(clamped_end, (10, 2));
+
+        let sel = PanelSelection {
+            panel_rect: agent_rect,
+            anchor: (12, 0),
+            cursor: clamped_end,
+        };
+        assert_eq!(
+            extract_panel_selection_text(&buf, &sel),
+            "ENT_0\nAGENT_1\nA"
+        );
+
+        highlight_panel_selection(&mut buf, &sel);
+        // Neighboring left panel must never be highlighted.
+        assert!(!buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+        // Inside agent panel selection is highlighted.
+        assert!(buf[(12, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(15, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(10, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(11, 2)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn panel_selection_single_click_produces_empty_text() {
+        use super::{clamp_pos_to_rect, extract_panel_selection_text, PanelSelection};
+
+        let buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 2));
+        let sel = PanelSelection {
+            panel_rect: Rect::new(0, 0, 10, 2),
+            anchor: (3, 1),
+            cursor: (3, 1),
+        };
+        assert_eq!(extract_panel_selection_text(&buf, &sel), "");
+        assert_eq!(clamp_pos_to_rect(5, 5, Rect::default()), (0, 0));
+    }
+
+    #[test]
+    fn unfocused_pty_render_uses_reversed_style_without_cursor_glyph() {
+        use super::{extract_panel_selection_text, render_pty_screen, PanelSelection};
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+        use ratatui::Terminal;
+
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process(b"$ ls");
+        let backend = TestBackend::new(20, 4);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                render_pty_screen(f, f.area(), parser.screen(), false, true);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        // Cursor is at col 4, row 0 (right after "$ ls"): it must stay a space
+        // with REVERSED style rather than writing a block cursor glyph like '█'.
+        assert_eq!(buf[(4, 0)].symbol(), " ");
+        assert!(buf[(4, 0)].modifier.contains(Modifier::REVERSED));
+
+        let sel = PanelSelection {
+            panel_rect: Rect::new(0, 0, 20, 4),
+            anchor: (0, 0),
+            cursor: (10, 0),
+        };
+        assert_eq!(extract_panel_selection_text(buf, &sel), "$ ls");
+    }
+
+    #[test]
+    fn auto_copy_selection_setting_toggles_persists_and_controls_mouse_up_copy() {
+        use super::PanelSelection;
+
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-autocopy-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        assert!(app.settings.auto_copy_selection);
+
+        app.execute_palette_action(PaletteAction::ToggleAutoCopySelection);
+        assert!(!app.settings.auto_copy_selection);
+        assert_eq!(app.status_msg, "Auto-copy selection: OFF");
+        let persisted = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(!persisted.auto_copy_selection);
+
+        // When auto_copy_selection is OFF, releasing a drag selection keeps it visible
+        // so the user can copy it manually with Option+C / Alt+C.
+        app.panel_selection = Some(PanelSelection {
+            panel_rect: Rect::new(0, 0, 20, 4),
+            anchor: (0, 0),
+            cursor: (5, 0),
+        });
+        let mut selected = Some("hello".to_string());
+        app.finish_panel_selection(&mut selected);
+        assert!(app.panel_selection.is_some());
+        assert_eq!(selected.as_deref(), Some("hello"));
+        assert_eq!(app.status_msg, "Auto-copy selection: OFF");
+
+        // Manual copy clears the kept selection and consumes the selected text.
+        assert!(app.copy_active_panel_selection(&mut selected));
+        assert!(app.panel_selection.is_none());
+        assert!(selected.is_none());
+
+        // A single click (anchor == cursor) still clears the selection even when OFF.
+        app.panel_selection = Some(PanelSelection {
+            panel_rect: Rect::new(0, 0, 20, 4),
+            anchor: (2, 1),
+            cursor: (2, 1),
+        });
+        let mut empty_selected = Some(String::new());
+        app.finish_panel_selection(&mut empty_selected);
+        assert!(app.panel_selection.is_none());
+        assert!(empty_selected.is_none());
+
+        app.execute_palette_action(PaletteAction::ToggleAutoCopySelection);
+        assert!(app.settings.auto_copy_selection);
+        assert_eq!(app.status_msg, "Auto-copy selection: ON");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_passthrough_toggles_focuses_agent_and_resets_when_panel_hidden() {
+        let mut app = test_app();
+        app.agent_panel_open = false;
+        app.focus = Focus::Files;
+        assert!(!app.agent_passthrough);
+
+        // Toggling ON opens the Agent panel if hidden and focuses Focus::Agent.
+        app.execute_palette_action(PaletteAction::ToggleAgentPassthrough);
+        assert!(app.agent_passthrough);
+        assert!(app.agent_panel_open);
+        assert_eq!(app.focus, Focus::Agent);
+        assert!(app.status_msg.contains("Agent passthrough: ON"));
+
+        // Toggling OFF restores IDE shortcuts.
+        app.execute_palette_action(PaletteAction::ToggleAgentPassthrough);
+        assert!(!app.agent_passthrough);
+        assert!(app.status_msg.contains("Agent passthrough: OFF"));
+
+        // Hiding the Agent panel while passthrough is ON disables passthrough.
+        app.toggle_agent_passthrough();
+        assert!(app.agent_passthrough);
+        app.toggle_agent_panel();
+        assert!(!app.agent_panel_open);
+        assert!(!app.agent_passthrough);
+    }
+
+    #[test]
+    fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
+        let defaults = ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
+        assert_eq!(defaults.toggle_agent_passthrough.primary_display(), "Alt+A");
+        assert!(defaults
+            .toggle_agent_passthrough
+            .matches(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)));
+
+        let custom =
+            ShortcutsConfig::from_json_val(r#"{"toggle_agent_passthrough": "F11"}"#).unwrap();
+        assert_eq!(custom.toggle_agent_passthrough.primary_display(), "F11");
+
+        let theme = Theme::default();
+        let normal_line = super::format_status_bar_right(&defaults, &theme, false);
+        let normal_text: String = normal_line
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert!(normal_text.contains("Palette"));
+        assert!(!normal_text.contains("PASSTHROUGH ON"));
+
+        let pass_line = super::format_status_bar_right(&defaults, &theme, true);
+        let pass_text: String = pass_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(pass_text.contains("PASSTHROUGH ON"));
+        assert!(pass_text.contains("Alt+A Exit"));
     }
 }

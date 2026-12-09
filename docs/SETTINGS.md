@@ -4,6 +4,8 @@
 - **macOS / Linux**: `~/.config/micro-ide/settings.json`
 - **Windows**: `%APPDATA%\micro-ide\settings.json`
 
+> **Tip:** Because `micro-ide` also persists per-project state inside `.micro-ide/` (such as `.micro-ide/queue.json` for the Agent Local Queue), it is recommended to add `.micro-ide/` to your `.gitignore`.
+
 Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editing `settings.json` from an external editor, run `Settings: Reload` in the Command Palette (`Ctrl+P`) when you're ready to apply them. Any new default keys introduced in updates are automatically added to existing `settings.json` files without overwriting your settings.
 
 ## Default Configuration
@@ -38,7 +40,8 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
   "tab_size": 2,
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
-  "diff_context_lines": 3
+  "diff_context_lines": 3,
+  "auto_copy_selection": true
 }
 ```
 
@@ -53,4 +56,5 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
 - **Projects**: `projects` (array of folder paths) stores predefined projects accessible via `Project: Switch / Manage` in the Command Palette (sorted by last modification time, with live text search, add current path, and remove). `last_project` automatically tracks the previous folder you switched from and appears as a `[LAST]` entry when different from the current directory.
 - **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
 - **Git diff viewer**: tabs in diff lines expand using `tab_size`; `diff_ignore_whitespace` (`true` by default) hides whitespace-only changes, and `diff_context_lines` (`3` by default, clamped to `0`–`100`) sets the number of unchanged context lines around each hunk.
+- **Auto-copy selection**: `auto_copy_selection` (`true` by default) automatically copies mouse-dragged text inside a panel when you release the mouse button; set to `false` to keep the highlight until you press `Alt+C` manually (also toggleable via `View: Toggle Auto-Copy Selection` in the Command Palette).
 - **Keybindings**: set `"keybindings"` to a keybindings JSON file path (default `"keybindings.json"`, resolved relative to `settings.json`, `~/...`, or absolute) — see [Keyboard Shortcuts & `keybindings.json`](SHORTCUTS.md) for all actions, `Mod`, and per-OS overrides.
