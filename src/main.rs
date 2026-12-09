@@ -6418,6 +6418,94 @@ fn process_cwd(pid: u32) -> Option<PathBuf> {
     }
 }
 
+fn outer_supports_truecolor() -> bool {
+    static SUPPORTS_TRUECOLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTS_TRUECOLOR.get_or_init(|| {
+        if let Ok(ct) = std::env::var("COLORTERM") {
+            let ct = ct.trim().to_ascii_lowercase();
+            if ct == "truecolor" || ct == "24bit" {
+                return true;
+            }
+        }
+        if let Ok(term) = std::env::var("TERM") {
+            if term.contains("direct") || term.contains("truecolor") {
+                return true;
+            }
+        }
+        if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+            if tp == "Apple_Terminal" {
+                return false;
+            }
+            if matches!(
+                tp.as_str(),
+                "iTerm.app" | "WezTerm" | "ghostty" | "Alacritty" | "vscode" | "Hyper"
+                    | "Tabby" | "WarpTerminal"
+            ) {
+                return true;
+            }
+        }
+        std::env::var_os("KITTY_WINDOW_ID").is_some()
+            || std::env::var_os("WT_SESSION").is_some()
+            || std::env::var_os("KONSOLE_VERSION").is_some()
+    })
+}
+
+fn rgb_to_xterm256(r: u8, g: u8, b: u8) -> u8 {
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    let nearest_cube_axis = |v: u8| -> u8 {
+        let mut best_i = 0u8;
+        let mut best_d = u16::MAX;
+        for (i, &c) in CUBE.iter().enumerate() {
+            let d = v.abs_diff(c) as u16;
+            if d < best_d {
+                best_d = d;
+                best_i = i as u8;
+            }
+        }
+        best_i
+    };
+    let ri = nearest_cube_axis(r);
+    let gi = nearest_cube_axis(g);
+    let bi = nearest_cube_axis(b);
+    let cube_idx = 16 + 36 * ri + 6 * gi + bi;
+    let sq = |a: u8, b: u8| -> u32 {
+        let d = a.abs_diff(b) as u32;
+        d * d
+    };
+    let cube_dist = sq(r, CUBE[ri as usize]) + sq(g, CUBE[gi as usize]) + sq(b, CUBE[bi as usize]);
+
+    let avg = ((r as u16 + g as u16 + b as u16) / 3) as u8;
+    let gray_step = avg.saturating_sub(8).saturating_add(5) / 10;
+    let gray_step = gray_step.min(23);
+    let gv = 8 + 10 * gray_step;
+    let gray_idx = 232 + gray_step;
+    let gray_dist = sq(r, gv) + sq(g, gv) + sq(b, gv);
+
+    if gray_dist < cube_dist {
+        gray_idx
+    } else {
+        cube_idx
+    }
+}
+
+fn quantize_color_to_256(c: Color) -> Color {
+    match c {
+        Color::Rgb(r, g, b) => Color::Indexed(rgb_to_xterm256(r, g, b)),
+        other => other,
+    }
+}
+
+fn quantize_buffer_rgb_to_256(buf: &mut ratatui::buffer::Buffer) {
+    let area = buf.area;
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buf[(x, y)];
+            cell.fg = quantize_color_to_256(cell.fg);
+            cell.bg = quantize_color_to_256(cell.bg);
+        }
+    }
+}
+
 impl PtySession {
     fn spawn(command: Option<&str>, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
         Self::spawn_in_dir(command, size, None)
@@ -6472,7 +6560,11 @@ impl PtySession {
         // enable outer-terminal protocols (Kitty keyboard, proprietary queries, etc.)
         // that vt100::Parser does not support.
         cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
+        if outer_supports_truecolor() {
+            cmd.env("COLORTERM", "truecolor");
+        } else {
+            cmd.env_remove("COLORTERM");
+        }
         for var in [
             "TERM_PROGRAM",
             "TERM_PROGRAM_VERSION",
@@ -8757,6 +8849,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     state.select(Some(app.palette_selected.min(matches.len() - 1)));
                 }
                 f.render_stateful_widget(list, chunks[1], &mut state);
+            }
+            if !outer_supports_truecolor() {
+                quantize_buffer_rgb_to_256(f.buffer_mut());
             }
         })?;
 
@@ -12470,5 +12565,22 @@ Host *.internal !excluded
             super::normalize_vt100_sequences(plain),
             std::borrow::Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn rgb_to_xterm256_quantizes_colors_and_buffer() {
+        assert_eq!(super::rgb_to_xterm256(0, 0, 0), 16);
+        assert_eq!(super::rgb_to_xterm256(255, 255, 255), 231);
+        assert_eq!(super::rgb_to_xterm256(255, 0, 0), 196);
+        assert_eq!(super::rgb_to_xterm256(128, 128, 128), 244);
+
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 2, 1));
+        buf[(0, 0)].fg = Color::Rgb(255, 0, 0);
+        buf[(0, 0)].bg = Color::Rgb(0, 0, 0);
+        buf[(1, 0)].fg = Color::Indexed(33);
+        super::quantize_buffer_rgb_to_256(&mut buf);
+        assert_eq!(buf[(0, 0)].fg, Color::Indexed(196));
+        assert_eq!(buf[(0, 0)].bg, Color::Indexed(16));
+        assert_eq!(buf[(1, 0)].fg, Color::Indexed(33));
     }
 }
