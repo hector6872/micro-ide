@@ -6188,26 +6188,123 @@ fn trailing_prefix_len(data: &[u8], needle: &[u8]) -> usize {
     0
 }
 
+fn sgr_needs_normalization(params: &[u8]) -> bool {
+    if params.contains(&b':') {
+        return true;
+    }
+    params.split(|&b| b == b';').any(|p| p == b"58" || p == b"59")
+}
+
+fn needs_vt100_normalization(data: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 1 < data.len() {
+        if data[i] == 0x1b && data[i + 1] == b'[' {
+            if i + 2 < data.len() && (data[i + 2] == b's' || data[i + 2] == b'u') {
+                return true;
+            }
+            let mut j = i + 2;
+            while j < data.len() && matches!(data[j], b'0'..=b'9' | b';' | b':') {
+                j += 1;
+            }
+            if j < data.len() && data[j] == b'm' && sgr_needs_normalization(&data[i + 2..j]) {
+                return true;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_rgb_sgr(out: &mut Vec<String>, code: &str, r: &str, g: &str, b: &str) {
+    out.push(code.to_string());
+    out.push("2".to_string());
+    out.push(if r.is_empty() { "0" } else { r }.to_string());
+    out.push(if g.is_empty() { "0" } else { g }.to_string());
+    out.push(if b.is_empty() { "0" } else { b }.to_string());
+}
+
+fn normalize_sgr_params(params: &[u8], out: &mut Vec<u8>) {
+    let s = std::str::from_utf8(params).unwrap_or("");
+    let parts: Vec<&str> = s.split(';').collect();
+    let mut normalized: Vec<String> = Vec::with_capacity(parts.len());
+    let mut idx = 0;
+    while idx < parts.len() {
+        let p = parts[idx];
+        if p.contains(':') {
+            let sub: Vec<&str> = p.split(':').collect();
+            match sub.as_slice() {
+                ["38", "2", _, r, g, b] | ["38", "2", r, g, b] => {
+                    push_rgb_sgr(&mut normalized, "38", r, g, b);
+                }
+                ["48", "2", _, r, g, b] | ["48", "2", r, g, b] => {
+                    push_rgb_sgr(&mut normalized, "48", r, g, b);
+                }
+                ["38", "5", n] => {
+                    normalized.push("38".to_string());
+                    normalized.push("5".to_string());
+                    normalized.push(if n.is_empty() { "0" } else { n }.to_string());
+                }
+                ["48", "5", n] => {
+                    normalized.push("48".to_string());
+                    normalized.push("5".to_string());
+                    normalized.push(if n.is_empty() { "0" } else { n }.to_string());
+                }
+                ["4", "0"] => normalized.push("24".to_string()),
+                ["4", "1" | "2" | "3" | "4" | "5"] => normalized.push("4".to_string()),
+                ["58", ..] => {}
+                _ => normalized.push(p.to_string()),
+            }
+            idx += 1;
+        } else if p == "58" {
+            if idx + 4 < parts.len() && parts[idx + 1] == "2" {
+                idx += 5;
+            } else if idx + 2 < parts.len() && parts[idx + 1] == "5" {
+                idx += 3;
+            } else {
+                idx += 1;
+            }
+        } else if p == "59" {
+            idx += 1;
+        } else {
+            normalized.push(p.to_string());
+            idx += 1;
+        }
+    }
+    if !normalized.is_empty() {
+        out.extend_from_slice(b"\x1b[");
+        out.extend_from_slice(normalized.join(";").as_bytes());
+        out.push(b'm');
+    }
+}
+
 fn normalize_vt100_sequences(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if find_subslice(data, b"\x1b[s").is_none() && find_subslice(data, b"\x1b[u").is_none() {
+    if !needs_vt100_normalization(data) {
         return std::borrow::Cow::Borrowed(data);
     }
     let mut out = Vec::with_capacity(data.len());
     let mut i = 0;
     while i < data.len() {
-        if i + 2 < data.len() && data[i] == 0x1b && data[i + 1] == b'[' {
-            match data[i + 2] {
-                b's' => {
-                    out.extend_from_slice(b"\x1b7");
-                    i += 3;
-                    continue;
-                }
-                b'u' => {
-                    out.extend_from_slice(b"\x1b8");
-                    i += 3;
-                    continue;
-                }
-                _ => {}
+        if i + 1 < data.len() && data[i] == 0x1b && data[i + 1] == b'[' {
+            if i + 2 < data.len() && data[i + 2] == b's' {
+                out.extend_from_slice(b"\x1b7");
+                i += 3;
+                continue;
+            }
+            if i + 2 < data.len() && data[i + 2] == b'u' {
+                out.extend_from_slice(b"\x1b8");
+                i += 3;
+                continue;
+            }
+            let mut j = i + 2;
+            while j < data.len() && matches!(data[j], b'0'..=b'9' | b';' | b':') {
+                j += 1;
+            }
+            if j < data.len() && data[j] == b'm' && sgr_needs_normalization(&data[i + 2..j]) {
+                normalize_sgr_params(&data[i + 2..j], &mut out);
+                i = j + 1;
+                continue;
             }
         }
         out.push(data[i]);
@@ -12341,5 +12438,36 @@ Host *.internal !excluded
         parser.process(&norm);
         assert_eq!(parser.screen().contents().lines().next(), Some("> /c"));
         assert_eq!(parser.screen().cursor_position(), (0, 4));
+    }
+
+    #[test]
+    fn normalize_vt100_sequences_handles_colon_truecolor_underline_and_underline_color() {
+        let mut parser = vt100::Parser::new(3, 30, 0);
+        // Colon-separated truecolor fg+bg + curly underline, then underline color 58;2;0;128;255
+        // (which without normalization would trigger dim=2 and reset=0 in vt100 0.16), then 4:0.
+        let raw = b"\x1b[38:2::100:150:200;48:2::20:30:40;4:3mA\x1b[58;2;0;128;255mB\x1b[4:0;59mC";
+        let norm = super::normalize_vt100_sequences(raw);
+        parser.process(&norm);
+        let screen = parser.screen();
+
+        let cell_a = screen.cell(0, 0).unwrap();
+        assert_eq!(cell_a.fgcolor(), vt100::Color::Rgb(100, 150, 200));
+        assert_eq!(cell_a.bgcolor(), vt100::Color::Rgb(20, 30, 40));
+        assert!(cell_a.underline());
+
+        let cell_b = screen.cell(0, 1).unwrap();
+        assert_eq!(cell_b.fgcolor(), vt100::Color::Rgb(100, 150, 200));
+        assert_eq!(cell_b.bgcolor(), vt100::Color::Rgb(20, 30, 40));
+        assert!(!cell_b.dim());
+
+        let cell_c = screen.cell(0, 2).unwrap();
+        assert!(!cell_c.underline());
+
+        // Fast path borrows unchanged sequences.
+        let plain = b"\x1b[38;2;1;2;3mhello\x1b[0m";
+        assert!(matches!(
+            super::normalize_vt100_sequences(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }
