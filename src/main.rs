@@ -1904,6 +1904,51 @@ fn parse_string_array(val: &str, key_name: &str) -> Result<Vec<String>, String> 
     Ok(items)
 }
 
+fn parse_agent_queue_json(raw: &str) -> Result<Vec<String>, String> {
+    let inner = raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .ok_or_else(|| "Expected JSON array for agent queue".to_string())?;
+    let mut items = Vec::new();
+    for item in split_json_top_level(inner, ',')? {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let s = parse_json_string(item)?;
+        if !s.trim().is_empty() {
+            items.push(s);
+        }
+    }
+    Ok(items)
+}
+
+fn format_agent_queue_json(queue: &[String]) -> String {
+    if queue.is_empty() {
+        return "[]\n".to_string();
+    }
+    let items: Vec<String> = queue
+        .iter()
+        .map(|s| format!("  {}", escape_json_string(s)))
+        .collect();
+    format!("[\n{}\n]\n", items.join(",\n"))
+}
+
+fn project_agent_queue_path(project_root: &Path) -> PathBuf {
+    project_root.join(".micro-ide/queue.json")
+}
+
+fn load_agent_queue_from_file(path: &Path) -> Vec<String> {
+    if path.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_agent_queue_json(&raw).unwrap_or_default()
+}
+
 fn escape_json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -2674,6 +2719,7 @@ struct App {
     agent_turn_output_updates: u64,
     agent_turn_last_seq: u64,
     agent_queue: Vec<String>,
+    agent_queue_path: PathBuf,
     agent_queue_selected: usize,
     agent_queue_list_state: ListState,
     agent_queue_editing: Option<AgentQueueEditMode>,
@@ -2716,6 +2762,8 @@ impl App {
             init_status = format!("Warning: {GIT_CLI_MISSING_MSG}");
         }
         let remote_hosts = load_ssh_config_hosts();
+        let agent_queue_path = project_agent_queue_path(&resolve_repo_root());
+        let agent_queue = load_agent_queue_from_file(&agent_queue_path);
 
         let mut app = Self {
             files: Vec::new(),
@@ -2774,7 +2822,8 @@ impl App {
             agent_turn_last_output_at: None,
             agent_turn_output_updates: 0,
             agent_turn_last_seq: 0,
-            agent_queue: Vec::new(),
+            agent_queue,
+            agent_queue_path,
             agent_queue_selected: 0,
             agent_queue_list_state: ListState::default(),
             agent_queue_editing: None,
@@ -3206,6 +3255,38 @@ impl App {
             })
     }
 
+    fn persist_agent_queue(&self) {
+        if self.agent_queue_path.as_os_str().is_empty() {
+            return;
+        }
+        if self.agent_queue.is_empty() {
+            if self.agent_queue_path.exists() {
+                let _ = fs::remove_file(&self.agent_queue_path);
+            }
+            return;
+        }
+        if let Some(parent) = self.agent_queue_path.parent() {
+            if fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let _ = fs::write(&self.agent_queue_path, format_agent_queue_json(&self.agent_queue));
+    }
+
+    fn switch_agent_queue_project(&mut self, new_root: &Path) {
+        if self.agent_queue_path.as_os_str().is_empty() {
+            return;
+        }
+        self.persist_agent_queue();
+        self.agent_queue_path = project_agent_queue_path(new_root);
+        self.agent_queue = load_agent_queue_from_file(&self.agent_queue_path);
+        self.agent_queue_selected = 0;
+        self.agent_queue_list_state.select(None);
+        self.agent_queue_editing = None;
+        self.agent_queue_input.clear();
+        self.agent_queue_cursor = 0;
+    }
+
     fn start_agent_queue_add(&mut self) {
         self.focus = Focus::AgentQueue;
         self.agent_queue_editing = Some(AgentQueueEditMode::Adding);
@@ -3227,6 +3308,7 @@ impl App {
 
     fn commit_agent_queue_input(&mut self) {
         let trimmed = self.agent_queue_input.trim().to_string();
+        let mut changed = false;
         if let Some(mode) = self.agent_queue_editing.take() {
             if !trimmed.is_empty() {
                 match mode {
@@ -3235,12 +3317,14 @@ impl App {
                         self.agent_queue_selected = self.agent_queue.len() - 1;
                         self.status_msg =
                             format!("Queued message ({} in queue)", self.agent_queue.len());
+                        changed = true;
                     }
                     AgentQueueEditMode::Editing(idx) => {
                         if idx < self.agent_queue.len() {
                             self.agent_queue[idx] = trimmed;
                             self.agent_queue_selected = idx;
                             self.status_msg = "Updated queued message".into();
+                            changed = true;
                         }
                     }
                 }
@@ -3248,6 +3332,9 @@ impl App {
         }
         self.agent_queue_input.clear();
         self.agent_queue_cursor = 0;
+        if changed {
+            self.persist_agent_queue();
+        }
     }
 
     fn cancel_agent_queue_input(&mut self) {
@@ -3293,6 +3380,7 @@ impl App {
             self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
         }
         self.status_msg = format!("Removed message ({} left)", self.agent_queue.len());
+        self.persist_agent_queue();
     }
 
     fn clear_agent_queue(&mut self) {
@@ -3303,6 +3391,7 @@ impl App {
         self.agent_queue_selected = 0;
         self.agent_queue_list_state.select(None);
         self.status_msg = "Cleared agent queue".into();
+        self.persist_agent_queue();
     }
 
     fn move_agent_queue_selected(&mut self, up: bool) {
@@ -3310,12 +3399,18 @@ impl App {
             return;
         }
         let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        let mut moved = false;
         if up && idx > 0 {
             self.agent_queue.swap(idx, idx - 1);
             self.agent_queue_selected = idx - 1;
+            moved = true;
         } else if !up && idx + 1 < self.agent_queue.len() {
             self.agent_queue.swap(idx, idx + 1);
             self.agent_queue_selected = idx + 1;
+            moved = true;
+        }
+        if moved {
+            self.persist_agent_queue();
         }
     }
 
@@ -3355,6 +3450,7 @@ impl App {
             self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
         }
         self.agent_queue_pending_send = Some(msg);
+        self.persist_agent_queue();
     }
 
     fn handle_agent_queue_input_key(&mut self, key: &KeyEvent) {
@@ -4507,6 +4603,7 @@ impl App {
         self.history_limit = 25;
         self.project_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.switch_agent_queue_project(&resolve_repo_root());
         self.refresh_git();
         self.status_msg = format!("Switched project to {}", target_path.display());
     }
@@ -4551,6 +4648,7 @@ impl App {
         self.selected_history = 0;
         self.diff_scroll = 0;
         self.history_limit = 25;
+        self.switch_agent_queue_project(&new_root);
         self.refresh_git();
         if self.project_modal.is_some() {
             let new_entries = self.build_project_entries();
@@ -4686,6 +4784,7 @@ impl App {
         self.history_limit = 25;
         self.worktree_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.switch_agent_queue_project(&resolve_repo_root());
         self.refresh_git();
         self.status_msg = format!("Switched worktree to {}", target_path.display());
     }
@@ -7841,6 +7940,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app.agent_queue.insert(0, msg);
                 app.agent_queue_selected = 0;
+                app.persist_agent_queue();
                 app.status_msg = "No active agent running (start an agent first)".into();
             }
         }
@@ -10974,6 +11074,7 @@ mod tests {
             agent_turn_output_updates: 0,
             agent_turn_last_seq: 0,
             agent_queue: Vec::new(),
+            agent_queue_path: PathBuf::new(),
             agent_queue_selected: 0,
             agent_queue_list_state: ratatui::widgets::ListState::default(),
             agent_queue_editing: None,
@@ -11469,6 +11570,72 @@ mod tests {
         app.agent_queue = vec!["a".into(), "b".into()];
         app.clear_agent_queue();
         assert!(app.agent_queue.is_empty());
+    }
+
+    #[test]
+    fn agent_queue_persists_per_project_and_switches_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "micro-ide-queue-persist-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let proj_a = base.join("proj_a");
+        let proj_b = base.join("proj_b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        let mut app = test_app();
+        app.agent_queue_path = super::project_agent_queue_path(&proj_a);
+
+        // Add items including special characters & duplicates
+        app.start_agent_queue_add();
+        app.agent_queue_input = "fix \"quoted\" \\ path\nnext line".into();
+        app.commit_agent_queue_input();
+
+        app.start_agent_queue_add();
+        app.agent_queue_input = "second item".into();
+        app.commit_agent_queue_input();
+
+        let queue_a_file = proj_a.join(".micro-ide/queue.json");
+        assert!(queue_a_file.exists());
+        assert_eq!(
+            super::load_agent_queue_from_file(&queue_a_file),
+            vec!["fix \"quoted\" \\ path\nnext line", "second item"]
+        );
+
+        // Reorder persists
+        app.move_agent_queue_selected(true);
+        assert_eq!(
+            super::load_agent_queue_from_file(&queue_a_file),
+            vec!["second item", "fix \"quoted\" \\ path\nnext line"]
+        );
+
+        // Switch to proj_b (starts empty, does not create queue.json until items are added)
+        app.switch_agent_queue_project(&proj_b);
+        assert!(app.agent_queue.is_empty());
+        assert!(!proj_b.join(".micro-ide/queue.json").exists());
+
+        app.start_agent_queue_add();
+        app.agent_queue_input = "project b task".into();
+        app.commit_agent_queue_input();
+        assert!(proj_b.join(".micro-ide/queue.json").exists());
+
+        // Switch back to proj_a -> restores proj_a's queue
+        app.switch_agent_queue_project(&proj_a);
+        assert_eq!(
+            app.agent_queue,
+            vec!["second item", "fix \"quoted\" \\ path\nnext line"]
+        );
+
+        // Clearing removes the queue file
+        app.clear_agent_queue();
+        assert!(!queue_a_file.exists());
+
+        // Invalid JSON falls back to empty cleanly
+        std::fs::write(&queue_a_file, "not json").unwrap();
+        assert!(super::load_agent_queue_from_file(&queue_a_file).is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
