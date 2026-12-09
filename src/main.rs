@@ -1,7 +1,8 @@
 use crossterm::{
     event::{
-        self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
-        Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+        self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
+        EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEvent,
+        KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
 };
@@ -1113,10 +1114,10 @@ impl Default for ShortcutsConfig {
             focus_down: ShortcutBinding::parse("Alt+Down").expect("valid default"),
             focus_up: ShortcutBinding::parse("Alt+Up").expect("valid default"),
             focus_right: ShortcutBinding::parse("Alt+Right").expect("valid default"),
-            toggle_mouse: ShortcutBinding::parse("F11").expect("valid default"),
+            toggle_mouse: ShortcutBinding::parse("Alt+M").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
-            worktrees: ShortcutBinding::parse("F10").expect("valid default"),
+            worktrees: ShortcutBinding::parse("none").expect("valid default"),
             toggle_term_maximize: ShortcutBinding::parse("F12").expect("valid default"),
             quit: ShortcutBinding::parse("Mod+Q").expect("valid default"),
         }
@@ -1143,10 +1144,10 @@ impl ShortcutsConfig {
   "focus_down": "Alt+Down",
   "focus_up": "Alt+Up",
   "focus_right": "Alt+Right",
-  "toggle_mouse": "F11",
+  "toggle_mouse": "Alt+M",
   "toggle_agent": "F8",
   "open_folder": "F9",
-  "worktrees": "F10",
+  "worktrees": "none",
   "toggle_term_maximize": "F12",
   "quit": "Mod+Q"
 }
@@ -6101,6 +6102,84 @@ fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
     Some((watcher, dirty))
 }
 
+const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
+const SYNC_END: &[u8] = b"\x1b[?2026l";
+const SYNC_MAX_BYTES: usize = 256 * 1024;
+const SYNC_MAX_DURATION: Duration = Duration::from_millis(50);
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn trailing_prefix_len(data: &[u8], needle: &[u8]) -> usize {
+    let max_len = data.len().min(needle.len().saturating_sub(1));
+    for len in (1..=max_len).rev() {
+        if data[data.len() - len..] == needle[..len] {
+            return len;
+        }
+    }
+    0
+}
+
+/// Buffers PTY output between synchronized-update markers (`CSI ? 2026 h` / `l`)
+/// so `vt100` processes complete TUI redraws atomically without mid-frame tearing.
+struct SyncOutputBuffer {
+    buf: Vec<u8>,
+    in_sync: bool,
+    sync_started: Instant,
+}
+
+impl SyncOutputBuffer {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            in_sync: false,
+            sync_started: Instant::now(),
+        }
+    }
+
+    fn push(&mut self, data: &[u8], mut emit: impl FnMut(&[u8])) {
+        self.buf.extend_from_slice(data);
+        loop {
+            if !self.in_sync {
+                if let Some(pos) = find_subslice(&self.buf, SYNC_BEGIN) {
+                    if pos > 0 {
+                        emit(&self.buf[..pos]);
+                    }
+                    self.buf.drain(..pos + SYNC_BEGIN.len());
+                    self.in_sync = true;
+                    self.sync_started = Instant::now();
+                } else {
+                    let keep = trailing_prefix_len(&self.buf, SYNC_BEGIN);
+                    let emit_len = self.buf.len() - keep;
+                    if emit_len > 0 {
+                        emit(&self.buf[..emit_len]);
+                        self.buf.drain(..emit_len);
+                    }
+                    break;
+                }
+            } else if let Some(pos) = find_subslice(&self.buf, SYNC_END) {
+                if pos > 0 {
+                    emit(&self.buf[..pos]);
+                }
+                self.buf.drain(..pos + SYNC_END.len());
+                self.in_sync = false;
+            } else {
+                if self.buf.len() >= SYNC_MAX_BYTES
+                    || self.sync_started.elapsed() >= SYNC_MAX_DURATION
+                {
+                    if !self.buf.is_empty() {
+                        emit(&self.buf);
+                        self.buf.clear();
+                    }
+                    self.in_sync = false;
+                }
+                break;
+            }
+        }
+    }
+}
+
 struct PtySession {
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -6193,9 +6272,34 @@ impl PtySession {
     }
 
     fn spawn_builder(
-        cmd: CommandBuilder,
+        mut cmd: CommandBuilder,
         size: (u16, u16),
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Emulate a standard xterm-256color environment so child TUI agents do not
+        // enable outer-terminal protocols (Kitty keyboard, proprietary queries, etc.)
+        // that vt100::Parser does not support.
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        for var in [
+            "TERM_PROGRAM",
+            "TERM_PROGRAM_VERSION",
+            "KITTY_WINDOW_ID",
+            "KITTY_PID",
+            "KITTY_PUBLIC_KEY",
+            "WEZTERM_PANE",
+            "WEZTERM_EXECUTABLE",
+            "GHOSTTY_RESOURCES_DIR",
+            "GHOSTTY_BIN_DIR",
+            "ITERM_SESSION_ID",
+            "ITERM_PROFILE",
+            "KONSOLE_VERSION",
+            "ALACRITTY_SOCKET",
+            "ALACRITTY_LOG",
+            "WT_SESSION",
+        ] {
+            cmd.env_remove(var);
+        }
+
         let pty_system = native_pty_system();
         let rows = size.0.max(1);
         let cols = size.1.max(1);
@@ -6224,6 +6328,7 @@ impl PtySession {
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut dsr_state: u8 = 0;
+            let mut sync_buf = SyncOutputBuffer::new();
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
@@ -6244,8 +6349,16 @@ impl PtySession {
                         _ => 0,
                     };
                 }
-                parser_clone.lock().unwrap().process(&buf[..n]);
-                output_seq_clone.fetch_add(1, Ordering::Release);
+                let mut emitted = false;
+                sync_buf.push(&buf[..n], |chunk| {
+                    if !chunk.is_empty() {
+                        parser_clone.lock().unwrap().process(chunk);
+                        emitted = true;
+                    }
+                });
+                if emitted {
+                    output_seq_clone.fetch_add(1, Ordering::Release);
+                }
                 if dsr_requests > 0 {
                     let (row, col) = parser_clone.lock().unwrap().screen().cursor_position();
                     if let Ok(mut w) = writer_clone.lock() {
@@ -6343,6 +6456,14 @@ impl PtySession {
     fn write_key(&mut self, key: &crossterm::event::KeyEvent) {
         if let Ok(mut w) = self.writer.lock() {
             write_key_to_writer(&mut **w, key);
+            let _ = w.flush();
+        }
+    }
+
+    fn write_paste(&mut self, text: &str) {
+        if let Ok(mut w) = self.writer.lock() {
+            let _ = write!(w, "\x1b[200~{text}\x1b[201~");
+            let _ = w.flush();
         }
     }
 
@@ -6533,7 +6654,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_git_refresh: Option<Instant> = None;
 
     let mut terminal = ratatui::init();
-    execute!(std::io::stdout(), EnableMouseCapture, EnableFocusChange)?;
+    execute!(
+        std::io::stdout(),
+        EnableMouseCapture,
+        EnableFocusChange,
+        EnableBracketedPaste
+    )?;
     let mut files_area = Rect::default();
     let mut files_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
@@ -9518,6 +9644,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         },
                     }
                 }
+                Event::Paste(text) => {
+                    if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
+                        let sanitized: String = text
+                            .chars()
+                            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+                            .collect();
+                        let cursor = app.agent_queue_cursor.min(app.agent_queue_input.len());
+                        app.agent_queue_input.insert_str(cursor, &sanitized);
+                        app.agent_queue_cursor = cursor + sanitized.len();
+                    } else if app.focus == Focus::Agent {
+                        if let Some(ref mut pty) = agent_pty {
+                            pty.write_paste(&text);
+                            app.clear_agent_done_notify();
+                        }
+                    } else if app.focus == Focus::Term {
+                        main_pty.write_paste(&text);
+                    } else if app.focus == Focus::RemoteTerm {
+                        if let Some(ref mut pty) = remote_pty {
+                            pty.write_paste(&text);
+                        }
+                    }
+                }
                 Event::FocusGained => {
                     app.window_focused = true;
                     app.clear_agent_done_notify();
@@ -9530,7 +9678,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableFocusChange);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableFocusChange,
+        DisableBracketedPaste
+    );
     ratatui::restore();
     Ok(())
 }
@@ -10921,7 +11074,7 @@ struct App {"
         assert_eq!(app.settings.shortcuts.focus_up.display, "Alt+Up");
         assert_eq!(app.settings.shortcuts.focus_right.display, "Alt+Right");
         assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
-        assert_eq!(app.settings.shortcuts.toggle_mouse.display, "F11");
+        assert_eq!(app.settings.shortcuts.toggle_mouse.display, "Alt+M");
 
         // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
         app.agent_panel_open = false;
@@ -11017,7 +11170,7 @@ struct App {"
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(
             rendered,
-            "Alt+Space Palette  ·  F11 Mouse "
+            "Alt+Space Palette  ·  Alt+M Mouse "
         );
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
@@ -11990,5 +12143,30 @@ Host *.internal !excluded
 
         drop(_restore);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sync_output_buffer_batches_frames_across_split_chunks() {
+        let mut sync = super::SyncOutputBuffer::new();
+        let mut emitted: Vec<Vec<u8>> = Vec::new();
+
+        // Normal text followed by partial SYNC_BEGIN ("\x1b[?20")
+        sync.push(b"hello\x1b[?20", |c| emitted.push(c.to_vec()));
+        assert_eq!(emitted, vec![b"hello".to_vec()]);
+
+        // Rest of SYNC_BEGIN ("26h") + frame part 1 + partial SYNC_END ("\x1b[?202")
+        sync.push(b"26hframe1-\x1b[?202", |c| emitted.push(c.to_vec()));
+        assert_eq!(emitted.len(), 1);
+
+        // Rest of SYNC_END ("6l") + trailing normal output
+        sync.push(b"6l-after", |c| emitted.push(c.to_vec()));
+        assert_eq!(
+            emitted,
+            vec![
+                b"hello".to_vec(),
+                b"frame1-".to_vec(),
+                b"-after".to_vec(),
+            ]
+        );
     }
 }
