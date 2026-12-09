@@ -7228,11 +7228,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_selected_text: Option<String> = None;
     let mut last_main_seq = main_pty.output_seq();
     let mut last_cwd_check = Instant::now();
+    let mut needs_redraw = true;
+    let mut last_draw_main_seq = last_main_seq;
+    let mut last_draw_remote_seq = 0u64;
+    let mut last_draw_agent_seq = 0u64;
+    let mut last_editor_cursor_visible: Option<bool> = None;
+    let mut last_agent_done_blink = false;
     loop {
         if main_pty.has_exited() {
             break;
         }
         let main_seq = main_pty.output_seq();
+        if main_seq != last_draw_main_seq {
+            needs_redraw = true;
+        }
         if main_seq != last_main_seq && last_cwd_check.elapsed() >= Duration::from_millis(400) {
             last_main_seq = main_seq;
             last_cwd_check = Instant::now();
@@ -7241,10 +7250,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     drop(git_watcher.take());
                     git_watcher = start_git_watcher();
                     pending_git_refresh = None;
+                    needs_redraw = true;
                 }
             }
         }
         if let Some(ref mut pty) = remote_pty {
+            if pty.output_seq() != last_draw_remote_seq {
+                needs_redraw = true;
+            }
             if let Some(status) = pty.try_wait_exit() {
                 let host = match &app.remote_term_state {
                     RemoteTermState::Connected { host } => host.clone(),
@@ -7257,6 +7270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 app.status_msg = format!("SSH {host} disconnected (exit {code})");
                 remote_pty = None;
+                needs_redraw = true;
             }
         }
         if app.remote_pending_disconnect {
@@ -7267,8 +7281,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             app.remote_term_state = RemoteTermState::Selecting;
             app.remote_error = None;
+            needs_redraw = true;
         }
         if let Some(host) = app.remote_pending_connect.take() {
+            needs_redraw = true;
             if let Some(mut old) = remote_pty.take() {
                 old.kill();
             }
@@ -7287,6 +7303,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some(cmd) = app.terminal_pending_command.take() {
+            needs_redraw = true;
             match app.focus {
                 Focus::Term => {
                     main_pty.write_command(&cmd);
@@ -7306,7 +7323,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some(ref mut pty) = agent_pty {
+            if pty.output_seq() != last_draw_agent_seq {
+                needs_redraw = true;
+            }
             if let Some(status) = pty.try_wait_exit() {
+                needs_redraw = true;
                 let launcher_label = app
                     .agent_active_launcher
                     .and_then(|i| app.settings.agent_launchers.get(i))
@@ -7348,6 +7369,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if app.agent_pending_stop {
             app.agent_pending_stop = false;
+            needs_redraw = true;
             if let Some(mut pty) = agent_pty.take() {
                 pty.kill();
                 app.agent_active_launcher = None;
@@ -7358,6 +7380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some(idx) = app.agent_pending_launch.take() {
+            needs_redraw = true;
             if let Some(launcher) = app.settings.agent_launchers.get(idx).cloned() {
                 if let Some(mut old) = agent_pty.take() {
                     old.kill();
@@ -7396,6 +7419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         if let Some(msg) = app.agent_queue_pending_send.take() {
+            needs_redraw = true;
             if let Some(ref mut pty) = agent_pty {
                 pty.write_command(&msg);
                 app.clear_agent_done_notify();
@@ -7418,10 +7442,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|l| l.name.as_str())
                     .unwrap_or("Agent");
                 app.status_msg = format!("{agent_name} finished");
+                needs_redraw = true;
             }
             if notified {
                 let _ = std::io::stdout().write_all(b"\x07");
                 let _ = std::io::stdout().flush();
+                needs_redraw = true;
             }
         }
         if let Some(new_root) = app.pending_worktree_cd.take() {
@@ -7430,6 +7456,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             drop(git_watcher.take());
             git_watcher = start_git_watcher();
             pending_git_refresh = None;
+            needs_redraw = true;
         }
         if let Some((_, ref dirty)) = git_watcher {
             if dirty.swap(false, Ordering::Relaxed) {
@@ -7439,11 +7466,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if since.elapsed() >= Duration::from_millis(200) {
                     pending_git_refresh = None;
                     app.refresh_git_auto();
+                    needs_redraw = true;
                 }
             }
         }
 
-        terminal.draw(|f| {
+        let editor_cursor_visible = if app.editing_file.is_some() {
+            Some(app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530)
+        } else {
+            None
+        };
+        if editor_cursor_visible != last_editor_cursor_visible {
+            needs_redraw = true;
+        }
+        let agent_done_blink = app.should_blink_agent_done(Instant::now());
+        if agent_done_blink != last_agent_done_blink {
+            needs_redraw = true;
+        }
+
+        if needs_redraw {
+            needs_redraw = false;
+            last_draw_main_seq = main_pty.output_seq();
+            last_draw_remote_seq = remote_pty.as_ref().map(|p| p.output_seq()).unwrap_or(0);
+            last_draw_agent_seq = agent_pty.as_ref().map(|p| p.output_seq()).unwrap_or(0);
+            last_editor_cursor_visible = editor_cursor_visible;
+            last_agent_done_blink = agent_done_blink;
+            terminal.draw(|f| {
             let base_style = Style::default()
                 .bg(app.settings.theme.bg_color)
                 .fg(app.settings.theme.fg_color);
@@ -9170,14 +9218,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 last_selected_text = None;
             }
-            if !outer_supports_truecolor() {
-                quantize_buffer_rgb_to_256(f.buffer_mut());
-            }
-        })?;
+                if !outer_supports_truecolor() {
+                    quantize_buffer_rgb_to_256(f.buffer_mut());
+                }
+            })?;
+        }
 
         if event::poll(Duration::from_millis(30))? {
             match event::read()? {
                 Event::Mouse(mouse) => {
+                    if !matches!(mouse.kind, MouseEventKind::Moved) {
+                        needs_redraw = true;
+                    }
                     if app.editing_file.is_some()
                         && !app.commit_popup
                         && !app.palette_open
@@ -9418,6 +9470,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if key.kind == KeyEventKind::Release {
                         continue;
                     }
+                    needs_redraw = true;
                     // 0a. If the command palette is open (works on top of any modal or panel)
                     if app.palette_open {
                         let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
@@ -10324,6 +10377,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Event::Paste(text) => {
+                    needs_redraw = true;
                     if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
                         let sanitized: String = text
                             .chars()
@@ -10348,11 +10402,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::FocusGained => {
                     app.window_focused = true;
                     app.clear_agent_done_notify();
+                    needs_redraw = true;
                 }
                 Event::FocusLost => {
                     app.window_focused = false;
+                    needs_redraw = true;
                 }
-                _ => {}
+                Event::Resize(_, _) => {
+                    needs_redraw = true;
+                }
             }
         }
     }
