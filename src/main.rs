@@ -5965,6 +5965,46 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     ])
 }
 
+fn render_pty_screen(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    screen: &vt100::Screen,
+    is_focused: bool,
+    allow_real_cursor: bool,
+) {
+    let mut use_real_cursor = false;
+    let cursor_pos = if !screen.hide_cursor() {
+        let (c_row, c_col) = screen.cursor_position();
+        if c_row < area.height && c_col < area.width {
+            Some(Position::new(area.x + c_col, area.y + c_row))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if is_focused && allow_real_cursor {
+        if let Some(pos) = cursor_pos {
+            f.set_cursor_position(pos);
+            use_real_cursor = true;
+        }
+    }
+    // Never let tui-term write a block glyph ('█', '▁', '▏') into the buffer:
+    // selecting/copying from the terminal would copy that glyph instead of the
+    // underlying character or space. Highlight the unfocused cursor cell with
+    // REVERSED instead.
+    let widget = PseudoTerminal::new(screen)
+        .cursor(tui_term::widget::Cursor::default().visibility(false));
+    f.render_widget(widget, area);
+    if !use_real_cursor {
+        if let Some(pos) = cursor_pos {
+            if let Some(cell) = f.buffer_mut().cell_mut(pos) {
+                cell.modifier.insert(Modifier::REVERSED);
+            }
+        }
+    }
+}
+
 fn render_pty_widget(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -5974,20 +6014,7 @@ fn render_pty_widget(
 ) {
     pty.resize_if_needed(area.height, area.width);
     let parser = pty.parser.lock().unwrap();
-    let screen = parser.screen();
-    let mut use_real_cursor = false;
-    if is_focused && allow_real_cursor && !screen.hide_cursor() {
-        let (c_row, c_col) = screen.cursor_position();
-        if c_row < area.height && c_col < area.width {
-            f.set_cursor_position(Position::new(area.x + c_col, area.y + c_row));
-            use_real_cursor = true;
-        }
-    }
-    let mut widget = PseudoTerminal::new(screen);
-    if use_real_cursor {
-        widget = widget.cursor(tui_term::widget::Cursor::default().visibility(false));
-    }
-    f.render_widget(widget, area);
+    render_pty_screen(f, area, parser.screen(), is_focused, allow_real_cursor);
 }
 
 fn split_panel_with_header(
@@ -7847,17 +7874,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             );
                         }
                         RemoteTermState::EnteringHost => {
+                            let host_focused =
+                                app.focus == Focus::RemoteTerm && !app.has_modal_open();
+                            let prefix = "SSH host (user@host): ";
+                            let mut host_spans = vec![
+                                Span::styled(
+                                    prefix,
+                                    Style::default().fg(app.settings.theme.accent_color),
+                                ),
+                                Span::styled(
+                                    app.remote_custom_host.as_str(),
+                                    Style::default().add_modifier(Modifier::BOLD),
+                                ),
+                            ];
+                            if !host_focused {
+                                host_spans.push(Span::styled(
+                                    " ",
+                                    Style::default().add_modifier(Modifier::REVERSED),
+                                ));
+                            }
                             let lines = vec![
-                                Line::from(vec![
-                                    Span::styled(
-                                        "SSH host (user@host): ",
-                                        Style::default().fg(app.settings.theme.accent_color),
-                                    ),
-                                    Span::styled(
-                                        format!("{}_", app.remote_custom_host),
-                                        Style::default().add_modifier(Modifier::BOLD),
-                                    ),
-                                ]),
+                                Line::from(host_spans),
                                 Line::from(Span::styled(
                                     "Enter to connect · Esc to go back",
                                     Style::default().fg(app.settings.theme.muted_color),
@@ -7867,6 +7904,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Paragraph::new(lines).wrap(Wrap { trim: false }),
                                 remote_body,
                             );
+                            if host_focused && remote_body.width > 0 {
+                                let total_chars = prefix.chars().count()
+                                    + app.remote_custom_host.chars().count();
+                                let w = remote_body.width as usize;
+                                let cx = remote_body.x + (total_chars % w) as u16;
+                                let cy = remote_body.y + (total_chars / w) as u16;
+                                if cy < remote_body.bottom() {
+                                    f.set_cursor_position(Position::new(cx, cy));
+                                }
+                            }
                         }
                         RemoteTermState::Selecting => {
                             let list_area = if let Some(ref err) = app.remote_error {
@@ -13059,5 +13106,36 @@ Host *.internal !excluded
         };
         assert_eq!(extract_panel_selection_text(&buf, &sel), "");
         assert_eq!(clamp_pos_to_rect(5, 5, Rect::default()), (0, 0));
+    }
+
+    #[test]
+    fn unfocused_pty_render_uses_reversed_style_without_cursor_glyph() {
+        use super::{extract_panel_selection_text, render_pty_screen, PanelSelection};
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+        use ratatui::Terminal;
+
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process(b"$ ls");
+        let backend = TestBackend::new(20, 4);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                render_pty_screen(f, f.area(), parser.screen(), false, true);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        // Cursor is at col 4, row 0 (right after "$ ls"): it must stay a space
+        // with REVERSED style rather than writing a block cursor glyph like '█'.
+        assert_eq!(buf[(4, 0)].symbol(), " ");
+        assert!(buf[(4, 0)].modifier.contains(Modifier::REVERSED));
+
+        let sel = PanelSelection {
+            panel_rect: Rect::new(0, 0, 20, 4),
+            anchor: (0, 0),
+            cursor: (10, 0),
+        };
+        assert_eq!(extract_panel_selection_text(buf, &sel), "$ ls");
     }
 }
