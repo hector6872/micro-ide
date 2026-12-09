@@ -16,14 +16,11 @@
   "focus_down": "none",
   "focus_up": "none",
   "focus_right": "none",
-  "toggle_mouse": "Alt+M",
+  "toggle_mouse": "none",
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",
-  "quit": "Mod+Q",
-  "mac": {
-    "toggle_mouse": "F10"
-  }
+  "quit": "Mod+Q"
 }

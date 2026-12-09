@@ -5,6 +5,7 @@
 | Shortcut / Action | Description |
 | --- | --- |
 | `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, connect to an SSH host in `Remote Terminal`, click the minimized terminal tab at the bottom to restore the 50/50 split, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, or launch/stop an agent in `Agent` |
+| `Left Drag` (in any panel or Editor) / `Alt+C` | Select text scoped to that panel. Copies automatically on release when `auto_copy_selection` is `true` (default); when `false`, keeps the selection highlighted until you press `Alt+C` (toggle via `View: Toggle Auto-Copy Selection` in the Command Palette) |
 | `Mouse Wheel` (in `Diff` / `Files` / `History`) | Scroll the Git Diff or move through `Files` / `History` (automatically paginating `History` at the bottom) |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Alt+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` → `Agent Queue` if open) |
@@ -34,7 +35,7 @@
 | `Alt+C` | Open the `Commit All` message popup |
 | `Alt+P` | Run `git push` |
 | `Alt+L` | Run `git pull` |
-| `F10` (macOS) / `Alt+M` (Linux/Windows) | Toggle mouse capture ON/OFF (disable to select/copy text freely without holding `Fn`/`Option`/`Shift`) |
+| *(unbound — via Command Palette)* | Toggle mouse capture ON/OFF (`View: Toggle Mouse Capture` — disable to select/copy text natively without holding `Fn`/`Option`/`Shift`, or bind `"toggle_mouse"` in `keybindings.json`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
 | `Alt+A` | Toggle **Agent Passthrough Mode** ON/OFF (disables all other `micro-ide` global shortcuts so keys pass straight to the agent; also clickable via `Pass` in the Agent header or `PASSTHROUGH ON` in the status bar) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
@@ -45,7 +46,7 @@
 | `r` (in `History` / `Diff` / `Remote SSH`) | Manually refresh status, diff, history, or reload `~/.ssh/config` hosts |
 | `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
-> **Tip (selecting text with the mouse):** While mouse capture is ON, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging to select and copy text, or press **`F10`** (macOS) / **`Alt+M`** (Linux/Windows) to temporarily turn mouse capture OFF.
+> **Tip (native terminal selection):** While mouse capture is ON, dragging selects text inside the active panel (`micro-ide` copies on release by default, or on `Alt+C` if `auto_copy_selection` is `false`). To use your terminal's native selection instead, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging, or run `View: Toggle Mouse Capture` from the Command Palette (`Ctrl+P`).
 
 ---
 
@@ -72,16 +73,13 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "focus_down": "none",
   "focus_up": "none",
   "focus_right": "none",
-  "toggle_mouse": "Alt+M",
+  "toggle_mouse": "none",
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
   "open_folder": "F9",
   "worktrees": "none",
   "toggle_term_maximize": "F12",
-  "quit": "Mod+Q",
-  "mac": {
-    "toggle_mouse": "F10"
-  }
+  "quit": "Mod+Q"
 }
 ```
 
