@@ -362,6 +362,7 @@ enum PaletteAction {
     ToggleTermMaximize,
     DisconnectRemoteTerm,
     BackToRemoteList,
+    ReloadSshHosts,
     RunTerminalCommand(usize),
     FocusAgent,
     FocusAgentQueue,
@@ -573,6 +574,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Terminal: Back to Remote List",
         shortcut: "",
         action: PaletteAction::BackToRemoteList,
+    },
+    PaletteItem {
+        label: "Terminal: Reload SSH Hosts",
+        shortcut: "r",
+        action: PaletteAction::ReloadSshHosts,
     },
     PaletteItem {
         label: "View: Focus Agent Panel",
@@ -4254,6 +4260,11 @@ impl App {
                     PaletteAction::ToggleTermMaximize,
                     PaletteAction::FocusTerm,
                 ],
+                RemoteTermState::Selecting => &[
+                    PaletteAction::ReloadSshHosts,
+                    PaletteAction::ToggleTermMaximize,
+                    PaletteAction::FocusTerm,
+                ],
                 _ => &[
                     PaletteAction::ToggleTermMaximize,
                     PaletteAction::DisconnectRemoteTerm,
@@ -4484,6 +4495,14 @@ impl App {
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize(),
             PaletteAction::DisconnectRemoteTerm | PaletteAction::BackToRemoteList => {
                 self.remote_pending_disconnect = true;
+            }
+            PaletteAction::ReloadSshHosts => {
+                self.remote_hosts = load_ssh_config_hosts();
+                self.remote_selected_host = 0;
+                self.status_msg = format!(
+                    "Reloaded ~/.ssh/config ({} hosts)",
+                    self.remote_hosts.len()
+                );
             }
             PaletteAction::RunTerminalCommand(idx) => {
                 if let Some(cmd) = self.settings.terminal_commands.get(idx) {
@@ -8640,6 +8659,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut remote_term_area = Rect::default();
     let mut remote_body_area = Rect::default();
     let mut minimized_term_tab_area = Rect::default();
+    let mut remote_exit_hit = Rect::default();
     let mut remote_host_hits: Vec<(Rect, RemoteHostHit)> = Vec::new();
     let mut agent_area = Rect::default();
     let mut agent_body_area = Rect::default();
@@ -9288,6 +9308,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             f.render_widget(term_block, main_rows[1]);
 
             remote_host_hits.clear();
+            remote_exit_hit = Rect::default();
             let (opt_local_rect, opt_remote_rect, opt_min_tab_rect) = match app.terminal_maximized {
                 TerminalMaximized::None => {
                     let cols = Layout::default()
@@ -9367,14 +9388,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "REMOTE · SSH".to_string()
                     }
                 };
-                let remote_body = split_panel_with_header(
-                    f,
-                    remote_inner,
-                    &remote_title,
-                    None,
-                    app.focus == Focus::RemoteTerm,
-                    &app.settings.theme,
-                );
+                let remote_body = if app.remote_term_state == RemoteTermState::Local {
+                    let v_chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                        .split(remote_inner);
+                    let hint_label = "exit to return";
+                    let hint_w = hint_label.chars().count() as u16;
+                    if v_chunks[0].width > remote_title.chars().count() as u16 + hint_w + 5 {
+                        let h_chunks = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Fill(1), Constraint::Length(hint_w)])
+                            .split(v_chunks[0]);
+                        split_panel_with_header(
+                            f,
+                            h_chunks[0],
+                            &remote_title,
+                            None,
+                            app.focus == Focus::RemoteTerm,
+                            &app.settings.theme,
+                        );
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                hint_label,
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                            h_chunks[1],
+                        );
+                        remote_exit_hit = h_chunks[1];
+                    } else {
+                        split_panel_with_header(
+                            f,
+                            v_chunks[0],
+                            &remote_title,
+                            None,
+                            app.focus == Focus::RemoteTerm,
+                            &app.settings.theme,
+                        );
+                    }
+                    v_chunks[1]
+                } else {
+                    split_panel_with_header(
+                        f,
+                        remote_inner,
+                        &remote_title,
+                        None,
+                        app.focus == Focus::RemoteTerm,
+                        &app.settings.theme,
+                    )
+                };
                 remote_body_area = remote_body;
                 remote_last_size = (remote_body.height.max(1), remote_body.width.max(1));
 
@@ -9477,17 +9539,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let sel = app.remote_selected_host.min(total_items.saturating_sub(1));
                             let focused = app.focus == Focus::RemoteTerm;
 
-                            let footer_h = if list_area.height >= 3 { 1 } else { 0 };
-                            let (items_rect, footer_rect) = if footer_h == 1 {
-                                let parts = Layout::default()
-                                    .direction(Direction::Vertical)
-                                    .constraints([Constraint::Fill(1), Constraint::Length(1)])
-                                    .split(list_area);
-                                (parts[0], Some(parts[1]))
-                            } else {
-                                (list_area, None)
-                            };
-
+                            let items_rect = list_area;
                             let visible_h = items_rect.height as usize;
                             let scroll = if sel >= visible_h && visible_h > 0 {
                                 sel + 1 - visible_h
@@ -9569,20 +9621,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             *state.offset_mut() = scroll;
                             state.select(Some(sel));
                             f.render_stateful_widget(list, items_rect, &mut state);
-                            if let Some(fr) = footer_rect {
-                                let hint = if app.remote_hosts.is_empty() {
-                                    "No hosts in ~/.ssh/config · Enter for custom host · r reload"
-                                } else {
-                                    "↑/↓ select · Enter connect · r reload ~/.ssh/config"
-                                };
-                                f.render_widget(
-                                    Paragraph::new(Span::styled(
-                                        hint,
-                                        Style::default().fg(app.settings.theme.muted_color),
-                                    )),
-                                    fr,
-                                );
-                            }
                         }
                         RemoteTermState::Connected { .. } | RemoteTermState::Local => {}
                     }
@@ -11215,7 +11253,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if remote_term_area.contains(pos) {
                                     app.focus = Focus::RemoteTerm;
                                     let mut triggered_hit = false;
-                                    if remote_pty.is_none()
+                                    if app.remote_term_state == RemoteTermState::Local
+                                        && remote_exit_hit.contains(pos)
+                                    {
+                                        app.remote_pending_disconnect = true;
+                                        triggered_hit = true;
+                                    } else if remote_pty.is_none()
                                         && app.remote_term_state == RemoteTermState::Selecting
                                     {
                                         if let Some((_, hit)) =
@@ -16182,8 +16225,16 @@ Host *.internal !excluded
         app.remote_term_state = super::RemoteTermState::Selecting;
 
         let selecting_entries = app.context_palette_entries();
-        assert_eq!(selecting_entries[0].action, PaletteAction::ToggleTermMaximize);
-        assert_eq!(selecting_entries[1].action, PaletteAction::DisconnectRemoteTerm);
+        assert_eq!(selecting_entries[0].action, PaletteAction::ReloadSshHosts);
+        assert_eq!(selecting_entries[0].shortcut, "r");
+        assert_eq!(selecting_entries[1].action, PaletteAction::ToggleTermMaximize);
+
+        app.remote_term_state = super::RemoteTermState::Connected {
+            host: "prod".into(),
+        };
+        let connected_entries = app.context_palette_entries();
+        assert_eq!(connected_entries[0].action, PaletteAction::ToggleTermMaximize);
+        assert_eq!(connected_entries[1].action, PaletteAction::DisconnectRemoteTerm);
 
         app.remote_term_state = super::RemoteTermState::Local;
         let local_entries = app.context_palette_entries();
