@@ -556,26 +556,6 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::FocusNext,
     },
     PaletteItem {
-        label: "View: Focus Panel Left",
-        shortcut: "",
-        action: PaletteAction::FocusLeft,
-    },
-    PaletteItem {
-        label: "View: Focus Panel Down",
-        shortcut: "",
-        action: PaletteAction::FocusDown,
-    },
-    PaletteItem {
-        label: "View: Focus Panel Up",
-        shortcut: "",
-        action: PaletteAction::FocusUp,
-    },
-    PaletteItem {
-        label: "View: Focus Panel Right",
-        shortcut: "",
-        action: PaletteAction::FocusRight,
-    },
-    PaletteItem {
         label: "Agent: Launch Selected",
         shortcut: "Enter",
         action: PaletteAction::LaunchSelectedAgent,
@@ -10588,6 +10568,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 _ => {}
                             }
+                        } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+                        {
+                            app.save_and_close_editor(&path);
                         } else if key.modifiers.contains(KeyModifiers::CONTROL)
                             && key.code == KeyCode::Char('g')
                         {

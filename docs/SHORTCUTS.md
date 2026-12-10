@@ -10,7 +10,7 @@
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Alt+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` → `Agent Queue` if open) |
 | `Alt+J` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` ← `Agent Queue` if open) |
-| *(unbound — via Command Palette)* | Move focus directionally (left / down / up / right) across visible panels *(unbound by default so `Alt`/`Option+←`/`→`/`↑`/`↓` pass through to the active terminal or agent)* |
+| *(unbound)* | Move focus directionally (left / down / up / right) across visible panels *(unbound by default so `Alt`/`Option+←`/`→`/`↑`/`↓` pass through to the active terminal or agent; bind `focus_left`, `focus_down`, `focus_up`, `focus_right` in `keybindings.json`)* |
 | `F1` | Focus the `Local Terminal` panel |
 | `F2` | Focus the `Remote Terminal` panel |
 | `F3` | Focus the `Files` panel |
@@ -28,6 +28,7 @@
 | `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
 | `a`/`+`/`n`, `e`, `d`/`Del`, `Enter`/`s`, `c`, `C`, `Shift+↑`/`↓` (`J`/`K`) (in `Agent Queue`) | Add, edit, remove, send to agent, copy, clear, or reorder queued messages in `LOCAL QUEUE` |
 | `Enter` | Open the floating quick editor (in `Files`), copy the commit hash (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
+| `Ctrl+S` (in Editor) | Save changes and close the floating editor |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
