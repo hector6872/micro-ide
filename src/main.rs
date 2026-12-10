@@ -379,6 +379,12 @@ enum PaletteAction {
     NewInstance,
     Quit,
     // Modal-specific actions
+    TerminalCommands,
+    TerminalCommandRunSelected,
+    TerminalCommandAdd,
+    TerminalCommandEditSelected,
+    TerminalCommandDeleteSelected,
+    TerminalCommandClose,
     Projects,
     ProjectSwitchCurrent,
     ProjectAddCurrent,
@@ -521,6 +527,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "View: Focus Remote Terminal",
         shortcut: "",
         action: PaletteAction::FocusRemoteTerm,
+    },
+    PaletteItem {
+        label: "Terminal: Favorite Commands",
+        shortcut: "",
+        action: PaletteAction::TerminalCommands,
     },
     PaletteItem {
         label: "Terminal: Maximize / Restore Active",
@@ -1113,6 +1124,7 @@ struct ShortcutsConfig {
     toggle_agent_passthrough: ShortcutBinding,
     open_folder: ShortcutBinding,
     worktrees: ShortcutBinding,
+    terminal_commands: ShortcutBinding,
     toggle_term_maximize: ShortcutBinding,
     quit: ShortcutBinding,
 }
@@ -1142,6 +1154,7 @@ impl Default for ShortcutsConfig {
             toggle_agent_passthrough: ShortcutBinding::parse("Alt+A").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
+            terminal_commands: ShortcutBinding::parse("none").expect("valid default"),
             toggle_term_maximize: ShortcutBinding::parse("F12").expect("valid default"),
             quit: ShortcutBinding::parse("Mod+Q").expect("valid default"),
         }
@@ -1173,6 +1186,7 @@ impl ShortcutsConfig {
   "toggle_agent_passthrough": "Alt+A",
   "open_folder": "F9",
   "worktrees": "none",
+  "terminal_commands": "none",
   "toggle_term_maximize": "F12",
   "quit": "Mod+Q"
 }
@@ -1220,6 +1234,7 @@ impl ShortcutsConfig {
             "toggle_agent_passthrough" => self.toggle_agent_passthrough = binding,
             "open_folder" => self.open_folder = binding,
             "worktrees" => self.worktrees = binding,
+            "terminal_commands" => self.terminal_commands = binding,
             "toggle_term_maximize" => self.toggle_term_maximize = binding,
             "quit" => self.quit = binding,
             _ => {}
@@ -1316,6 +1331,7 @@ impl ShortcutsConfig {
             PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
             PaletteAction::Worktrees => self.worktrees.display.clone(),
+            PaletteAction::TerminalCommands => self.terminal_commands.display.clone(),
             PaletteAction::Quit => self.quit.display.clone(),
             _ => fallback.to_string(),
         }
@@ -2588,6 +2604,42 @@ struct ProjectModalState {
     status: Option<String>,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum TerminalCommandsModalMode {
+    List,
+    Form {
+        editing_index: Option<usize>,
+        command: String,
+        alias: String,
+        focus_alias: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct TerminalCommandsModalState {
+    query: String,
+    selected: usize,
+    mode: TerminalCommandsModalMode,
+    error: Option<String>,
+    status: Option<String>,
+}
+
+fn filtered_terminal_commands<'a>(
+    commands: &'a [TerminalCommand],
+    query: &str,
+) -> Vec<(usize, &'a TerminalCommand)> {
+    let q = query.trim().to_lowercase();
+    commands
+        .iter()
+        .enumerate()
+        .filter(|(_, cmd)| {
+            q.is_empty()
+                || cmd.name.to_lowercase().contains(&q)
+                || cmd.command.to_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 fn parse_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
     let mut entries: Vec<SshHostEntry> = Vec::new();
     let mut current_aliases: Vec<String> = Vec::new();
@@ -2712,6 +2764,7 @@ struct App {
     confirm_revert: Option<RevertTarget>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
+    terminal_commands_modal: Option<TerminalCommandsModalState>,
     pending_worktree_cd: Option<PathBuf>,
     editing_file: Option<String>,
     editor_buf: String,
@@ -2816,6 +2869,7 @@ impl App {
             confirm_revert: None,
             worktree_modal: None,
             project_modal: None,
+            terminal_commands_modal: None,
             pending_worktree_cd: None,
             editing_file: None,
             editor_buf: String::new(),
@@ -3750,6 +3804,43 @@ impl App {
             };
         }
 
+        if let Some(ref modal) = self.terminal_commands_modal {
+            return match &modal.mode {
+                TerminalCommandsModalMode::List => vec![
+                    make_entry(
+                        "Terminal Command: Run in Local Terminal",
+                        "Enter",
+                        PaletteAction::TerminalCommandRunSelected,
+                    ),
+                    make_entry(
+                        "Terminal Command: Add Favorite",
+                        "Ctrl+A",
+                        PaletteAction::TerminalCommandAdd,
+                    ),
+                    make_entry(
+                        "Terminal Command: Edit Selected",
+                        "Ctrl+E",
+                        PaletteAction::TerminalCommandEditSelected,
+                    ),
+                    make_entry(
+                        "Terminal Command: Delete Selected",
+                        "Del, Ctrl+D",
+                        PaletteAction::TerminalCommandDeleteSelected,
+                    ),
+                    make_entry(
+                        "Terminal Command: Close",
+                        "Esc",
+                        PaletteAction::TerminalCommandClose,
+                    ),
+                ],
+                TerminalCommandsModalMode::Form { .. } => vec![make_entry(
+                    "Terminal Command: Cancel Form",
+                    "Esc",
+                    PaletteAction::TerminalCommandClose,
+                )],
+            };
+        }
+
         if let Some(ref modal) = self.project_modal {
             return match &modal.mode {
                 ProjectModalMode::List => vec![
@@ -3889,6 +3980,7 @@ impl App {
                 PaletteAction::ToggleAgentPosition,
             ],
             Focus::Term => &[
+                PaletteAction::TerminalCommands,
                 PaletteAction::ToggleTermMaximize,
                 PaletteAction::FocusRemoteTerm,
             ],
@@ -4049,6 +4141,7 @@ impl App {
         self.palette_open
             || self.worktree_modal.is_some()
             || self.project_modal.is_some()
+            || self.terminal_commands_modal.is_some()
             || self.editing_file.is_some()
             || self.commit_popup
             || self.confirm_revert.is_some()
@@ -4077,6 +4170,16 @@ impl App {
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
+            PaletteAction::TerminalCommands => self.open_terminal_commands_modal(),
+            PaletteAction::TerminalCommandRunSelected => self.run_selected_terminal_command(),
+            PaletteAction::TerminalCommandAdd => self.start_add_terminal_command(),
+            PaletteAction::TerminalCommandEditSelected => {
+                self.start_edit_selected_terminal_command()
+            }
+            PaletteAction::TerminalCommandDeleteSelected => {
+                self.delete_selected_terminal_command()
+            }
+            PaletteAction::TerminalCommandClose => self.terminal_commands_modal = None,
             PaletteAction::Projects => self.open_project_modal(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
             PaletteAction::FocusHistory => {
@@ -4491,6 +4594,180 @@ impl App {
             error: None,
             status: None,
         });
+    }
+
+    fn persist_terminal_commands(&self) {
+        if self.settings_path.as_os_str().is_empty() {
+            return;
+        }
+        let val_json = if self.settings.terminal_commands.is_empty() {
+            "[]".to_string()
+        } else {
+            let items: Vec<String> = self
+                .settings
+                .terminal_commands
+                .iter()
+                .map(|c| {
+                    format!(
+                        "    {{ \"name\": {}, \"command\": {} }}",
+                        escape_json_string(&c.name),
+                        escape_json_string(&c.command)
+                    )
+                })
+                .collect();
+            format!("[\n{}\n  ]", items.join(",\n"))
+        };
+        self.persist_settings_value("terminal_commands", &val_json);
+    }
+
+    fn open_terminal_commands_modal(&mut self) {
+        self.terminal_commands_modal = Some(TerminalCommandsModalState {
+            query: String::new(),
+            selected: 0,
+            mode: TerminalCommandsModalMode::List,
+            error: None,
+            status: None,
+        });
+    }
+
+    fn selected_terminal_command_index(&self) -> Option<usize> {
+        let modal = self.terminal_commands_modal.as_ref()?;
+        let filtered = filtered_terminal_commands(&self.settings.terminal_commands, &modal.query);
+        filtered
+            .get(modal.selected.min(filtered.len().saturating_sub(1)))
+            .map(|(idx, _)| *idx)
+    }
+
+    fn run_selected_terminal_command(&mut self) {
+        let Some(idx) = self.selected_terminal_command_index() else {
+            return;
+        };
+        if let Some(cmd) = self.settings.terminal_commands.get(idx).cloned() {
+            self.terminal_commands_modal = None;
+            self.focus_local_term();
+            self.terminal_pending_command = Some(cmd.command);
+        }
+    }
+
+    fn start_add_terminal_command(&mut self) {
+        if self.settings.terminal_commands.len() >= 10 {
+            if let Some(ref mut modal) = self.terminal_commands_modal {
+                modal.error = Some("Maximum 10 favorite commands reached".to_string());
+                modal.status = None;
+            }
+            return;
+        }
+        if let Some(ref mut modal) = self.terminal_commands_modal {
+            modal.mode = TerminalCommandsModalMode::Form {
+                editing_index: None,
+                command: String::new(),
+                alias: String::new(),
+                focus_alias: false,
+            };
+            modal.error = None;
+            modal.status = None;
+        }
+    }
+
+    fn start_edit_selected_terminal_command(&mut self) {
+        let Some(idx) = self.selected_terminal_command_index() else {
+            return;
+        };
+        let Some(existing) = self.settings.terminal_commands.get(idx).cloned() else {
+            return;
+        };
+        let alias = if existing.name == existing.command {
+            String::new()
+        } else {
+            existing.name
+        };
+        if let Some(ref mut modal) = self.terminal_commands_modal {
+            modal.mode = TerminalCommandsModalMode::Form {
+                editing_index: Some(idx),
+                command: existing.command,
+                alias,
+                focus_alias: false,
+            };
+            modal.error = None;
+            modal.status = None;
+        }
+    }
+
+    fn delete_selected_terminal_command(&mut self) {
+        let Some(idx) = self.selected_terminal_command_index() else {
+            return;
+        };
+        let removed = self.settings.terminal_commands.remove(idx);
+        self.persist_terminal_commands();
+        if let Some(ref mut modal) = self.terminal_commands_modal {
+            let filtered_len =
+                filtered_terminal_commands(&self.settings.terminal_commands, &modal.query).len();
+            if filtered_len == 0 {
+                modal.selected = 0;
+            } else {
+                modal.selected = modal.selected.min(filtered_len - 1);
+            }
+            modal.error = None;
+            modal.status = Some(format!("Removed \"{}\"", removed.name));
+        }
+    }
+
+    fn submit_terminal_command_form(&mut self) {
+        let Some(ref mut modal) = self.terminal_commands_modal else {
+            return;
+        };
+        let TerminalCommandsModalMode::Form {
+            editing_index,
+            ref command,
+            ref alias,
+            ..
+        } = modal.mode
+        else {
+            return;
+        };
+        let trimmed_cmd = command.trim().to_string();
+        if trimmed_cmd.is_empty() {
+            modal.error = Some("Command cannot be empty".to_string());
+            modal.status = None;
+            return;
+        }
+        let trimmed_alias = alias.trim().to_string();
+        let final_name = if trimmed_alias.is_empty() {
+            trimmed_cmd.clone()
+        } else {
+            trimmed_alias
+        };
+        let status_msg = if let Some(idx) = editing_index {
+            if let Some(entry) = self.settings.terminal_commands.get_mut(idx) {
+                entry.name = final_name.clone();
+                entry.command = trimmed_cmd;
+            }
+            format!("Updated \"{final_name}\"")
+        } else {
+            if self.settings.terminal_commands.len() >= 10 {
+                modal.error = Some("Maximum 10 favorite commands reached".to_string());
+                modal.status = None;
+                return;
+            }
+            self.settings.terminal_commands.push(TerminalCommand {
+                name: final_name.clone(),
+                command: trimmed_cmd,
+            });
+            format!("Added \"{final_name}\"")
+        };
+        modal.mode = TerminalCommandsModalMode::List;
+        modal.error = None;
+        modal.status = Some(status_msg);
+        let filtered_len =
+            filtered_terminal_commands(&self.settings.terminal_commands, &modal.query).len();
+        if editing_index.is_none() && filtered_len > 0 {
+            modal.selected = filtered_len - 1;
+        } else if filtered_len > 0 {
+            modal.selected = modal.selected.min(filtered_len - 1);
+        } else {
+            modal.selected = 0;
+        }
+        self.persist_terminal_commands();
     }
 
     fn add_current_project(&mut self) {
@@ -9334,6 +9611,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || app.confirm_revert.is_some()
                 || app.worktree_modal.is_some()
                 || app.project_modal.is_some()
+                || app.terminal_commands_modal.is_some()
                 || app.palette_open
             {
                 dim_background(f);
@@ -9934,6 +10212,205 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            // Local terminal favorite commands modal popup
+            if let Some(ref modal) = app.terminal_commands_modal {
+                match &modal.mode {
+                    TerminalCommandsModalMode::List => {
+                        let area = centered_rect(70, 58, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let block = popup_block(
+                            "LOCAL TERMINAL FAVORITE COMMANDS",
+                            Some("Ctrl+A: add | Ctrl+E: edit | Del/Ctrl+D: remove"),
+                            app.settings.theme.accent_color,
+                            app.settings.theme.muted_color,
+                        );
+                        let inner = block.inner(area);
+                        f.render_widget(block, area);
+
+                        let has_footer = modal.error.is_some() || modal.status.is_some();
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints(if has_footer {
+                                vec![
+                                    Constraint::Length(2),
+                                    Constraint::Fill(1),
+                                    Constraint::Length(1),
+                                ]
+                            } else {
+                                vec![Constraint::Length(2), Constraint::Fill(1)]
+                            })
+                            .split(inner);
+
+                        let query_widget = Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                "› ",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(modal.query.as_str()),
+                        ]))
+                        .block(
+                            Block::default().borders(Borders::BOTTOM).border_style(
+                                Style::default().fg(app.settings.theme.divider_color),
+                            ),
+                        );
+                        f.render_widget(query_widget, chunks[0]);
+
+                        let filtered = filtered_terminal_commands(
+                            &app.settings.terminal_commands,
+                            &modal.query,
+                        );
+                        let items: Vec<ListItem> = if filtered.is_empty() {
+                            let empty_msg = if app.settings.terminal_commands.is_empty() {
+                                "  (No favorite commands yet — press Ctrl+A to add one)"
+                            } else {
+                                "  (No matching commands)"
+                            };
+                            vec![ListItem::new(Span::styled(
+                                empty_msg,
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ))]
+                        } else {
+                            filtered
+                                .iter()
+                                .map(|(idx, cmd)| {
+                                    let mut spans = vec![
+                                        Span::styled(
+                                            format!("[{idx}] "),
+                                            Style::default().fg(app.settings.theme.palette_color),
+                                        ),
+                                        Span::styled(
+                                            cmd.name.clone(),
+                                            Style::default().add_modifier(Modifier::BOLD),
+                                        ),
+                                    ];
+                                    if cmd.name != cmd.command {
+                                        spans.push(Span::styled(
+                                            format!("  {}", cmd.command),
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    ListItem::new(Line::from(spans))
+                                })
+                                .collect()
+                        };
+
+                        let list = List::new(items)
+                            .highlight_style(
+                                Style::default()
+                                    .bg(app.settings.theme.palette_select_bg)
+                                    .fg(app.settings.theme.palette_select_fg)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                            .highlight_symbol("› ");
+                        let mut state = ListState::default();
+                        if !filtered.is_empty() {
+                            state.select(Some(modal.selected.min(filtered.len() - 1)));
+                        }
+                        f.render_stateful_widget(list, chunks[1], &mut state);
+
+                        if let Some(ref err) = modal.error {
+                            let err_line = Paragraph::new(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            ));
+                            f.render_widget(err_line, chunks[2]);
+                        } else if let Some(ref status) = modal.status {
+                            let status_line = Paragraph::new(Span::styled(
+                                status.as_str(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ));
+                            f.render_widget(status_line, chunks[2]);
+                        }
+                    }
+                    TerminalCommandsModalMode::Form {
+                        editing_index,
+                        command,
+                        alias,
+                        focus_alias,
+                    } => {
+                        let area = centered_rect(64, 28, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let title = if editing_index.is_some() {
+                            "EDIT FAVORITE COMMAND"
+                        } else {
+                            "ADD FAVORITE COMMAND"
+                        };
+                        let block = popup_block(
+                            title,
+                            Some("Tab: switch field | Enter: save | Esc: cancel"),
+                            app.settings.theme.accent_color,
+                            app.settings.theme.muted_color,
+                        );
+                        let inner = block.inner(area);
+                        f.render_widget(block, area);
+
+                        let cmd_label_style = if !*focus_alias {
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(app.settings.theme.muted_color)
+                        };
+                        let alias_label_style = if *focus_alias {
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(app.settings.theme.muted_color)
+                        };
+
+                        let mut lines = vec![
+                            Line::from(vec![
+                                Span::styled("Command:          ", cmd_label_style),
+                                Span::raw(command.as_str()),
+                                if !*focus_alias {
+                                    Span::styled(
+                                        "▎",
+                                        Style::default().fg(app.settings.theme.accent_color),
+                                    )
+                                } else {
+                                    Span::raw("")
+                                },
+                            ]),
+                            Line::from(""),
+                            Line::from(vec![
+                                Span::styled("Alias (optional): ", alias_label_style),
+                                Span::raw(alias.as_str()),
+                                if *focus_alias {
+                                    Span::styled(
+                                        "▎",
+                                        Style::default().fg(app.settings.theme.accent_color),
+                                    )
+                                } else {
+                                    Span::raw("")
+                                },
+                            ]),
+                        ];
+                        if let Some(ref err) = modal.error {
+                            lines.push(Line::from(""));
+                            lines.push(Line::from(Span::styled(
+                                err.as_str(),
+                                Style::default().fg(app.settings.theme.stop_color),
+                            )));
+                        }
+                        let form = Paragraph::new(lines).wrap(Wrap { trim: false });
+                        f.render_widget(form, inner);
+                    }
+                }
+            }
+
             // Command palette popup (rendered last so it overlays any open modal)
             if app.palette_open {
                 let area = centered_rect(
@@ -10040,6 +10517,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
+                        && app.terminal_commands_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -10098,6 +10576,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
+                        && app.terminal_commands_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -10338,6 +10817,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if app.palette_query.is_empty()
                                     && app.worktree_modal.is_none()
                                     && app.project_modal.is_none()
+                                    && app.terminal_commands_modal.is_none()
                                     && app.editing_file.is_none()
                                     && !app.commit_popup
                                     && app.confirm_revert.is_none()
@@ -10633,6 +11113,163 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     _ => {}
                                 }
                             }
+                        }
+                        continue;
+                    }
+                    // 0c. If the local terminal favorite commands modal is open
+                    if let Some(mode) = app
+                        .terminal_commands_modal
+                        .as_ref()
+                        .map(|m| m.mode.clone())
+                    {
+                        let is_toggle = app.settings.shortcuts.terminal_commands.matches(&key);
+                        match mode {
+                            TerminalCommandsModalMode::List => {
+                                if is_toggle || key.code == KeyCode::Esc {
+                                    app.terminal_commands_modal = None;
+                                    continue;
+                                }
+                                let filtered_len = app
+                                    .terminal_commands_modal
+                                    .as_ref()
+                                    .map(|m| {
+                                        filtered_terminal_commands(
+                                            &app.settings.terminal_commands,
+                                            &m.query,
+                                        )
+                                        .len()
+                                    })
+                                    .unwrap_or(0);
+                                match key.code {
+                                    KeyCode::Down => {
+                                        if let Some(ref mut modal) = app.terminal_commands_modal {
+                                            modal.selected =
+                                                cycle_index(modal.selected, filtered_len, true);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Up => {
+                                        if let Some(ref mut modal) = app.terminal_commands_modal {
+                                            modal.selected =
+                                                cycle_index(modal.selected, filtered_len, false);
+                                            modal.error = None;
+                                        }
+                                    }
+                                    KeyCode::Enter => {
+                                        app.run_selected_terminal_command();
+                                    }
+                                    KeyCode::Char('a') | KeyCode::Char('A')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.start_add_terminal_command();
+                                    }
+                                    KeyCode::Insert => {
+                                        app.start_add_terminal_command();
+                                    }
+                                    KeyCode::Char('e') | KeyCode::Char('E')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.start_edit_selected_terminal_command();
+                                    }
+                                    KeyCode::Delete => {
+                                        app.delete_selected_terminal_command();
+                                    }
+                                    KeyCode::Char('d') | KeyCode::Char('D')
+                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                    {
+                                        app.delete_selected_terminal_command();
+                                    }
+                                    KeyCode::Backspace => {
+                                        if let Some(ref mut modal) = app.terminal_commands_modal {
+                                            modal.query.pop();
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                            modal.status = None;
+                                        }
+                                    }
+                                    KeyCode::Char(c)
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL
+                                                | KeyModifiers::SUPER
+                                                | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        if let Some(ref mut modal) = app.terminal_commands_modal {
+                                            modal.query.push(c);
+                                            modal.selected = 0;
+                                            modal.error = None;
+                                            modal.status = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            TerminalCommandsModalMode::Form { .. } => match key.code {
+                                KeyCode::Esc => {
+                                    if let Some(ref mut modal) = app.terminal_commands_modal {
+                                        modal.mode = TerminalCommandsModalMode::List;
+                                        modal.error = None;
+                                    }
+                                }
+                                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                                    if let Some(ref mut modal) = app.terminal_commands_modal {
+                                        if let TerminalCommandsModalMode::Form {
+                                            ref mut focus_alias,
+                                            ..
+                                        } = modal.mode
+                                        {
+                                            *focus_alias = !*focus_alias;
+                                            modal.error = None;
+                                        }
+                                    }
+                                }
+                                KeyCode::Enter => {
+                                    app.submit_terminal_command_form();
+                                }
+                                KeyCode::Backspace => {
+                                    if let Some(ref mut modal) = app.terminal_commands_modal {
+                                        if let TerminalCommandsModalMode::Form {
+                                            ref mut command,
+                                            ref mut alias,
+                                            focus_alias,
+                                            ..
+                                        } = modal.mode
+                                        {
+                                            if focus_alias {
+                                                alias.pop();
+                                            } else {
+                                                command.pop();
+                                            }
+                                            modal.error = None;
+                                        }
+                                    }
+                                }
+                                KeyCode::Char(c)
+                                    if !key.modifiers.intersects(
+                                        KeyModifiers::CONTROL
+                                            | KeyModifiers::SUPER
+                                            | KeyModifiers::ALT,
+                                    ) =>
+                                {
+                                    if let Some(ref mut modal) = app.terminal_commands_modal {
+                                        if let TerminalCommandsModalMode::Form {
+                                            ref mut command,
+                                            ref mut alias,
+                                            focus_alias,
+                                            ..
+                                        } = modal.mode
+                                        {
+                                            if focus_alias {
+                                                alias.push(c);
+                                            } else {
+                                                command.push(c);
+                                            }
+                                            modal.error = None;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
                         }
                         continue;
                     }
@@ -10982,6 +11619,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if app.settings.shortcuts.worktrees.matches(&key) {
                             app.open_worktree_modal();
+                            continue;
+                        }
+                        if app.settings.shortcuts.terminal_commands.matches(&key) {
+                            app.open_terminal_commands_modal();
                             continue;
                         }
                         if app.settings.shortcuts.toggle_term_maximize.matches(&key) {
@@ -11335,6 +11976,7 @@ mod tests {
             confirm_revert: None,
             worktree_modal: None,
             project_modal: None,
+            terminal_commands_modal: None,
             pending_worktree_cd: None,
             editing_file: None,
             editor_buf: String::new(),
@@ -13682,6 +14324,128 @@ Host *.internal !excluded
         // Executing queues the command
         app.execute_palette_action(PaletteAction::RunTerminalCommand(1));
         assert_eq!(app.terminal_pending_command.as_deref(), Some("cargo build"));
+    }
+
+    #[test]
+    fn terminal_commands_modal_opens_from_palette_filters_and_runs_in_local_terminal() {
+        let mut app = test_app();
+        app.focus = Focus::Files;
+        app.settings.terminal_commands = vec![
+            super::TerminalCommand {
+                name: "Status".into(),
+                command: "git status".into(),
+            },
+            super::TerminalCommand {
+                name: "Tests".into(),
+                command: "cargo test".into(),
+            },
+        ];
+
+        let palette_entry = app
+            .filtered_context_palette_entries()
+            .into_iter()
+            .find(|i| i.action == PaletteAction::TerminalCommands)
+            .expect("Terminal: Favorite Commands should be in palette");
+        assert_eq!(palette_entry.label, "Terminal: Favorite Commands");
+        assert_eq!(palette_entry.shortcut, "");
+
+        app.execute_palette_action(PaletteAction::TerminalCommands);
+        assert!(app.terminal_commands_modal.is_some());
+        assert!(app.has_modal_open());
+
+        // When modal is open, palette shows modal-specific actions
+        let modal_palette = app.filtered_context_palette_entries();
+        assert!(modal_palette
+            .iter()
+            .any(|i| i.action == PaletteAction::TerminalCommandRunSelected));
+
+        // Filter by command text and run selected
+        app.terminal_commands_modal.as_mut().unwrap().query = "cargo".into();
+        app.run_selected_terminal_command();
+
+        assert!(app.terminal_commands_modal.is_none());
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.terminal_pending_command.as_deref(), Some("cargo test"));
+    }
+
+    #[test]
+    fn terminal_commands_modal_add_edit_delete_persists_and_validates() {
+        let tmp = std::env::temp_dir().join(format!(
+            "micro_ide_term_cmds_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let settings_path = tmp.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        app.open_terminal_commands_modal();
+
+        // Empty name/command is rejected
+        app.start_add_terminal_command();
+        app.submit_terminal_command_form();
+        assert!(app
+            .terminal_commands_modal
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some());
+
+        // Add valid command without alias (defaults name to command)
+        if let Some(ref mut modal) = app.terminal_commands_modal {
+            modal.mode = super::TerminalCommandsModalMode::Form {
+                editing_index: None,
+                command: "npm run dev".into(),
+                alias: String::new(),
+                focus_alias: false,
+            };
+        }
+        app.submit_terminal_command_form();
+        assert_eq!(app.settings.terminal_commands.len(), 1);
+        assert_eq!(app.settings.terminal_commands[0].name, "npm run dev");
+        assert_eq!(app.settings.terminal_commands[0].command, "npm run dev");
+
+        // Reload from disk to verify persistence
+        let (reloaded, _) = Settings::load_from_file(&settings_path).unwrap();
+        assert_eq!(reloaded.terminal_commands.len(), 1);
+        assert_eq!(reloaded.terminal_commands[0].name, "npm run dev");
+
+        // Edit selected command (starts with empty alias since name == command, then set alias)
+        app.start_edit_selected_terminal_command();
+        assert!(matches!(
+            app.terminal_commands_modal.as_ref().unwrap().mode,
+            super::TerminalCommandsModalMode::Form {
+                editing_index: Some(0),
+                ref alias,
+                ..
+            } if alias.is_empty()
+        ));
+        if let Some(ref mut modal) = app.terminal_commands_modal {
+            modal.mode = super::TerminalCommandsModalMode::Form {
+                editing_index: Some(0),
+                command: "cargo build --release".into(),
+                alias: "Build".into(),
+                focus_alias: true,
+            };
+        }
+        app.submit_terminal_command_form();
+        assert_eq!(app.settings.terminal_commands[0].name, "Build");
+        assert_eq!(
+            app.settings.terminal_commands[0].command,
+            "cargo build --release"
+        );
+
+        // Delete selected command
+        app.delete_selected_terminal_command();
+        assert!(app.settings.terminal_commands.is_empty());
+        let (reloaded_after_del, _) = Settings::load_from_file(&settings_path).unwrap();
+        assert!(reloaded_after_del.terminal_commands.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

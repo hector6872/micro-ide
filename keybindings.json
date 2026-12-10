@@ -21,6 +21,7 @@
   "toggle_agent_passthrough": "Alt+A",
   "open_folder": "F9",
   "worktrees": "none",
+  "terminal_commands": "none",
   "toggle_term_maximize": "F12",
   "quit": "Mod+Q"
 }
