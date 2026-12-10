@@ -370,6 +370,8 @@ enum PaletteAction {
     AgentQueueCopy,
     AgentQueueRemove,
     AgentQueueClear,
+    AgentQueueDeleteConfirm,
+    AgentQueueDeleteCancel,
     AgentQueueMoveUp,
     AgentQueueMoveDown,
     ToggleMouse,
@@ -384,6 +386,8 @@ enum PaletteAction {
     TerminalCommandAdd,
     TerminalCommandEditSelected,
     TerminalCommandDeleteSelected,
+    TerminalCommandConfirmDelete,
+    TerminalCommandCancelSubmode,
     TerminalCommandMoveUp,
     TerminalCommandMoveDown,
     TerminalCommandClose,
@@ -391,6 +395,7 @@ enum PaletteAction {
     ProjectSwitchCurrent,
     ProjectAddCurrent,
     ProjectDeleteSelected,
+    ProjectConfirmDelete,
     ProjectClose,
     ProjectSaveAndSwitch,
     ProjectDiscardAndSwitch,
@@ -2617,9 +2622,16 @@ struct ProjectEntry {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+enum AgentQueueDeleteTarget {
+    Selected { index: usize, preview: String },
+    All(usize),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum ProjectModalMode {
     List,
     ConfirmUnsavedSwitch { target_path: PathBuf },
+    ConfirmDelete { entry: ProjectEntry },
 }
 
 #[derive(Clone, Debug)]
@@ -2640,6 +2652,11 @@ enum TerminalCommandsModalMode {
         command: String,
         alias: String,
         focus_alias: bool,
+    },
+    ConfirmDelete {
+        index: usize,
+        name: String,
+        command: String,
     },
 }
 
@@ -2790,6 +2807,7 @@ struct App {
     commit_popup: bool,
     commit_msg: String,
     confirm_revert: Option<RevertTarget>,
+    confirm_agent_queue_delete: Option<AgentQueueDeleteTarget>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
@@ -2895,6 +2913,7 @@ impl App {
             commit_popup: false,
             commit_msg: String::new(),
             confirm_revert: None,
+            confirm_agent_queue_delete: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -3481,6 +3500,39 @@ impl App {
         }
     }
 
+    fn request_remove_agent_queue_selected(&mut self) {
+        if self.agent_queue.is_empty() {
+            return;
+        }
+        let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
+        self.confirm_agent_queue_delete = Some(AgentQueueDeleteTarget::Selected {
+            index: idx,
+            preview: self.agent_queue[idx].clone(),
+        });
+    }
+
+    fn request_clear_agent_queue(&mut self) {
+        if self.agent_queue.is_empty() {
+            return;
+        }
+        self.confirm_agent_queue_delete =
+            Some(AgentQueueDeleteTarget::All(self.agent_queue.len()));
+    }
+
+    fn execute_agent_queue_delete(&mut self, target: AgentQueueDeleteTarget) {
+        match target {
+            AgentQueueDeleteTarget::Selected { index, .. } => {
+                if index < self.agent_queue.len() {
+                    self.agent_queue_selected = index;
+                    self.remove_agent_queue_selected();
+                }
+            }
+            AgentQueueDeleteTarget::All(_) => {
+                self.clear_agent_queue();
+            }
+        }
+    }
+
     fn remove_agent_queue_selected(&mut self) {
         if self.agent_queue.is_empty() {
             return;
@@ -3588,10 +3640,10 @@ impl App {
                 self.start_agent_queue_edit();
             }
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
-                self.remove_agent_queue_selected();
+                self.request_remove_agent_queue_selected();
             }
             KeyCode::Char('x') | KeyCode::Char('X') if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.clear_agent_queue();
+                self.request_clear_agent_queue();
             }
             KeyCode::Char('c') => {
                 self.copy_agent_queue_selected();
@@ -3950,6 +4002,18 @@ impl App {
                     "Esc",
                     PaletteAction::TerminalCommandClose,
                 )],
+                TerminalCommandsModalMode::ConfirmDelete { .. } => vec![
+                    make_entry(
+                        "Terminal Command: Confirm Delete",
+                        "y, Enter",
+                        PaletteAction::TerminalCommandConfirmDelete,
+                    ),
+                    make_entry(
+                        "Terminal Command: Cancel Delete",
+                        "n, Esc",
+                        PaletteAction::TerminalCommandCancelSubmode,
+                    ),
+                ],
             };
         }
 
@@ -3987,6 +4051,18 @@ impl App {
                     make_entry(
                         "Project: Cancel Switch",
                         "Esc",
+                        PaletteAction::ProjectCancelSubmode,
+                    ),
+                ],
+                ProjectModalMode::ConfirmDelete { .. } => vec![
+                    make_entry(
+                        "Project: Confirm Delete",
+                        "y, Enter",
+                        PaletteAction::ProjectConfirmDelete,
+                    ),
+                    make_entry(
+                        "Project: Cancel Delete",
+                        "n, Esc",
                         PaletteAction::ProjectCancelSubmode,
                     ),
                 ],
@@ -4049,6 +4125,21 @@ impl App {
             return vec![
                 make_entry("Revert: Confirm", "y, Enter", PaletteAction::RevertConfirm),
                 make_entry("Revert: Cancel", "n, Esc", PaletteAction::RevertCancel),
+            ];
+        }
+
+        if self.confirm_agent_queue_delete.is_some() {
+            return vec![
+                make_entry(
+                    "Agent Queue: Confirm Delete",
+                    "y, Enter",
+                    PaletteAction::AgentQueueDeleteConfirm,
+                ),
+                make_entry(
+                    "Agent Queue: Cancel Delete",
+                    "n, Esc",
+                    PaletteAction::AgentQueueDeleteCancel,
+                ),
             ];
         }
 
@@ -4257,6 +4348,7 @@ impl App {
             || self.editing_file.is_some()
             || self.commit_popup
             || self.confirm_revert.is_some()
+            || self.confirm_agent_queue_delete.is_some()
     }
 
     #[cfg(test)]
@@ -4289,7 +4381,25 @@ impl App {
                 self.start_edit_selected_terminal_command()
             }
             PaletteAction::TerminalCommandDeleteSelected => {
-                self.delete_selected_terminal_command()
+                self.request_delete_selected_terminal_command();
+            }
+            PaletteAction::TerminalCommandConfirmDelete => {
+                let target_idx = self.terminal_commands_modal.as_ref().and_then(|m| {
+                    if let TerminalCommandsModalMode::ConfirmDelete { index, .. } = m.mode {
+                        Some(index)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(idx) = target_idx {
+                    self.execute_delete_terminal_command(idx);
+                }
+            }
+            PaletteAction::TerminalCommandCancelSubmode => {
+                if let Some(ref mut modal) = self.terminal_commands_modal {
+                    modal.mode = TerminalCommandsModalMode::List;
+                    modal.error = None;
+                }
             }
             PaletteAction::TerminalCommandMoveUp => self.move_selected_terminal_command(true),
             PaletteAction::TerminalCommandMoveDown => self.move_selected_terminal_command(false),
@@ -4338,8 +4448,17 @@ impl App {
             PaletteAction::AgentQueueInsert => self.insert_agent_queue_selected(),
             PaletteAction::AgentQueueSend => self.send_agent_queue_selected(),
             PaletteAction::AgentQueueCopy => self.copy_agent_queue_selected(),
-            PaletteAction::AgentQueueRemove => self.remove_agent_queue_selected(),
-            PaletteAction::AgentQueueClear => self.clear_agent_queue(),
+            PaletteAction::AgentQueueRemove => self.request_remove_agent_queue_selected(),
+            PaletteAction::AgentQueueClear => self.request_clear_agent_queue(),
+            PaletteAction::AgentQueueDeleteConfirm => {
+                if let Some(target) = self.confirm_agent_queue_delete.take() {
+                    self.execute_agent_queue_delete(target);
+                }
+            }
+            PaletteAction::AgentQueueDeleteCancel => {
+                self.confirm_agent_queue_delete = None;
+                self.status_msg = "Queue delete canceled".into();
+            }
             PaletteAction::AgentQueueMoveUp => self.move_agent_queue_selected(true),
             PaletteAction::AgentQueueMoveDown => self.move_agent_queue_selected(false),
             PaletteAction::ToggleMouse => self.toggle_mouse(),
@@ -4361,7 +4480,19 @@ impl App {
                 }
             }
             PaletteAction::ProjectAddCurrent => self.add_current_project(),
-            PaletteAction::ProjectDeleteSelected => self.delete_selected_project(),
+            PaletteAction::ProjectDeleteSelected => self.request_delete_selected_project(),
+            PaletteAction::ProjectConfirmDelete => {
+                let target_entry = self.project_modal.as_ref().and_then(|m| {
+                    if let ProjectModalMode::ConfirmDelete { entry } = &m.mode {
+                        Some(entry.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(entry) = target_entry {
+                    self.execute_delete_project(entry);
+                }
+            }
             PaletteAction::ProjectClose => self.project_modal = None,
             PaletteAction::ProjectSaveAndSwitch => {
                 let target = self.project_modal.as_ref().and_then(|m| {
@@ -4807,13 +4938,34 @@ impl App {
         }
     }
 
-    fn delete_selected_terminal_command(&mut self) {
+    fn request_delete_selected_terminal_command(&mut self) {
         let Some(idx) = self.selected_terminal_command_index() else {
             return;
         };
+        let entry = self.settings.terminal_commands[idx].clone();
+        if let Some(ref mut modal) = self.terminal_commands_modal {
+            modal.mode = TerminalCommandsModalMode::ConfirmDelete {
+                index: idx,
+                name: entry.name,
+                command: entry.command,
+            };
+            modal.error = None;
+            modal.status = None;
+        }
+    }
+
+    fn execute_delete_terminal_command(&mut self, idx: usize) {
+        if idx >= self.settings.terminal_commands.len() {
+            if let Some(ref mut modal) = self.terminal_commands_modal {
+                modal.mode = TerminalCommandsModalMode::List;
+                modal.error = None;
+            }
+            return;
+        }
         let removed = self.settings.terminal_commands.remove(idx);
         self.persist_terminal_commands();
         if let Some(ref mut modal) = self.terminal_commands_modal {
+            modal.mode = TerminalCommandsModalMode::List;
             let filtered_len =
                 filtered_terminal_commands(&self.settings.terminal_commands, &modal.query).len();
             if filtered_len == 0 {
@@ -4963,7 +5115,7 @@ impl App {
         }
     }
 
-    fn delete_selected_project(&mut self) {
+    fn request_delete_selected_project(&mut self) {
         let selected_entry = self.project_modal.as_ref().and_then(|m| {
             let filtered = filtered_project_entries(m);
             filtered
@@ -4974,7 +5126,14 @@ impl App {
         let Some(entry) = selected_entry else {
             return;
         };
+        if let Some(ref mut modal) = self.project_modal {
+            modal.mode = ProjectModalMode::ConfirmDelete { entry };
+            modal.error = None;
+            modal.status = None;
+        }
+    }
 
+    fn execute_delete_project(&mut self, entry: ProjectEntry) {
         let before_len = self.settings.projects.len();
         self.settings
             .projects
@@ -4991,6 +5150,7 @@ impl App {
 
         let new_entries = self.build_project_entries();
         if let Some(ref mut modal) = self.project_modal {
+            modal.mode = ProjectModalMode::List;
             modal.entries = new_entries;
             let filtered_len = filtered_project_entries(modal).len();
             if filtered_len == 0 {
@@ -9781,6 +9941,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if app.editing_file.is_some()
                 || app.commit_popup
                 || app.confirm_revert.is_some()
+                || app.confirm_agent_queue_delete.is_some()
                 || app.worktree_modal.is_some()
                 || app.project_modal.is_some()
                 || app.terminal_commands_modal.is_some()
@@ -9993,6 +10154,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .wrap(Wrap { trim: false })
                     .block(popup_block(
                         "REVERT CHANGES",
+                        Some("y / Enter: confirm | n / Esc: cancel"),
+                        app.settings.theme.stop_color,
+                        app.settings.theme.muted_color,
+                    ));
+                f.render_widget(confirm_box, area);
+            }
+
+            // Agent queue delete/clear confirmation popup
+            if let Some(ref target) = app.confirm_agent_queue_delete {
+                let area = centered_rect(54, 18, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let (title, prompt_text) = match target {
+                    AgentQueueDeleteTarget::Selected { preview, .. } => {
+                        let snippet: String = if preview.chars().count() > 100 {
+                            let mut s: String = preview.chars().take(97).collect();
+                            s.push_str("...");
+                            s
+                        } else {
+                            preview.clone()
+                        };
+                        (
+                            "REMOVE QUEUED MESSAGE",
+                            format!("Remove queued message \"{snippet}\"?"),
+                        )
+                    }
+                    AgentQueueDeleteTarget::All(count) => (
+                        "CLEAR AGENT QUEUE",
+                        format!(
+                            "Clear ALL queued messages ({count} {})?",
+                            if *count == 1 { "message" } else { "messages" }
+                        ),
+                    ),
+                };
+                let confirm_box = Paragraph::new(prompt_text)
+                    .wrap(Wrap { trim: false })
+                    .block(popup_block(
+                        title,
                         Some("y / Enter: confirm | n / Esc: cancel"),
                         app.settings.theme.stop_color,
                         app.settings.theme.muted_color,
@@ -10381,6 +10584,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 ));
                         f.render_widget(confirm_box, area);
                     }
+                    ProjectModalMode::ConfirmDelete { entry } => {
+                        let area = centered_rect(60, 22, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let lines = vec![
+                            Line::from(format!("Remove project \"{}\" from list?", entry.name)),
+                            Line::from(Span::styled(
+                                entry.path.display().to_string(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                        ];
+                        let confirm_box =
+                            Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .block(popup_block(
+                                    "DELETE PROJECT",
+                                    Some("y / Enter: confirm | n / Esc: cancel"),
+                                    app.settings.theme.stop_color,
+                                    app.settings.theme.muted_color,
+                                ));
+                        f.render_widget(confirm_box, area);
+                    }
                 }
             }
 
@@ -10579,6 +10808,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let form = Paragraph::new(lines).wrap(Wrap { trim: false });
                         f.render_widget(form, inner);
+                    }
+                    TerminalCommandsModalMode::ConfirmDelete { name, command, .. } => {
+                        let area = centered_rect(60, 22, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let mut lines = vec![Line::from(format!(
+                            "Delete favorite command \"{name}\"?"
+                        ))];
+                        if command != name {
+                            lines.push(Line::from(Span::styled(
+                                command.as_str(),
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )));
+                        }
+                        let confirm_box =
+                            Paragraph::new(lines)
+                                .wrap(Wrap { trim: false })
+                                .block(popup_block(
+                                    "DELETE FAVORITE COMMAND",
+                                    Some("y / Enter: confirm | n / Esc: cancel"),
+                                    app.settings.theme.stop_color,
+                                    app.settings.theme.muted_color,
+                                ));
+                        f.render_widget(confirm_box, area);
                     }
                 }
             }
@@ -10993,6 +11250,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     && app.editing_file.is_none()
                                     && !app.commit_popup
                                     && app.confirm_revert.is_none()
+                                    && app.confirm_agent_queue_delete.is_none()
                                     && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
                                     && !key.modifiers.intersects(
                                         KeyModifiers::CONTROL
@@ -11228,12 +11486,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.add_current_project();
                                     }
                                     KeyCode::Delete => {
-                                        app.delete_selected_project();
+                                        app.request_delete_selected_project();
                                     }
                                     KeyCode::Char('d') | KeyCode::Char('D')
                                         if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                     {
-                                        app.delete_selected_project();
+                                        app.request_delete_selected_project();
                                     }
                                     KeyCode::Backspace => {
                                         let should_delete =
@@ -11243,7 +11501,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     .as_ref()
                                                     .is_some_and(|m| m.query.is_empty());
                                         if should_delete {
-                                            app.delete_selected_project();
+                                            app.request_delete_selected_project();
                                         } else if let Some(ref mut modal) = app.project_modal {
                                             modal.query.pop();
                                             modal.selected = 0;
@@ -11285,6 +11543,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     _ => {}
                                 }
                             }
+                            ProjectModalMode::ConfirmDelete { entry } => match key.code {
+                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                    app.execute_delete_project(entry);
+                                }
+                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                    if let Some(ref mut modal) = app.project_modal {
+                                        modal.mode = ProjectModalMode::List;
+                                        modal.error = None;
+                                    }
+                                }
+                                _ => {}
+                            },
                         }
                         continue;
                     }
@@ -11356,12 +11626,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.start_edit_selected_terminal_command();
                                     }
                                     KeyCode::Delete => {
-                                        app.delete_selected_terminal_command();
+                                        app.request_delete_selected_terminal_command();
                                     }
                                     KeyCode::Char('d') | KeyCode::Char('D')
                                         if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                     {
-                                        app.delete_selected_terminal_command();
+                                        app.request_delete_selected_terminal_command();
                                     }
                                     KeyCode::Backspace => {
                                         if let Some(ref mut modal) = app.terminal_commands_modal {
@@ -11454,6 +11724,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 _ => {}
                             },
+                            TerminalCommandsModalMode::ConfirmDelete { index, .. } => {
+                                match key.code {
+                                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                        app.execute_delete_terminal_command(index);
+                                    }
+                                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                        if let Some(ref mut modal) = app.terminal_commands_modal {
+                                            modal.mode = TerminalCommandsModalMode::List;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                         continue;
                     }
@@ -11740,6 +12024,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                                 app.confirm_revert = None;
                                 app.status_msg = "Revert canceled".into();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // 2c. If the agent queue delete/clear confirmation popup is open
+                    if let Some(target) = app.confirm_agent_queue_delete.clone() {
+                        match key.code {
+                            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                app.confirm_agent_queue_delete = None;
+                                app.execute_agent_queue_delete(target);
+                            }
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                app.confirm_agent_queue_delete = None;
+                                app.status_msg = "Queue delete canceled".into();
                             }
                             _ => {}
                         }
@@ -12106,6 +12406,7 @@ mod tests {
             commit_popup: false,
             commit_msg: String::new(),
             confirm_revert: None,
+            confirm_agent_queue_delete: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -12673,15 +12974,40 @@ mod tests {
         assert_eq!(app.focus, Focus::Agent);
         assert!(app.agent_queue.is_empty());
 
-        // Remove and clear
+        // Remove and clear require confirmation
         app.agent_queue = vec!["only".into()];
-        app.remove_agent_queue_selected();
+        app.agent_queue_selected = 0;
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+        assert!(app.confirm_agent_queue_delete.is_some());
+        assert_eq!(app.agent_queue, vec!["only"]);
+        app.execute_palette_action(PaletteAction::AgentQueueDeleteCancel);
+        assert!(app.confirm_agent_queue_delete.is_none());
+        assert_eq!(app.agent_queue, vec!["only"]);
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        assert!(app.confirm_agent_queue_delete.is_some());
+        app.execute_palette_action(PaletteAction::AgentQueueDeleteConfirm);
+        assert!(app.confirm_agent_queue_delete.is_none());
         assert!(app.agent_queue.is_empty());
 
         app.agent_queue = vec!["a".into(), "b".into()];
         app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT));
         assert_eq!(app.agent_queue, vec!["a", "b"]);
+        assert!(app.confirm_agent_queue_delete.is_none());
         app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        assert!(matches!(
+            app.confirm_agent_queue_delete,
+            Some(super::AgentQueueDeleteTarget::All(2))
+        ));
+        assert_eq!(app.agent_queue, vec!["a", "b"]);
+        app.execute_palette_action(PaletteAction::AgentQueueDeleteCancel);
+        assert_eq!(app.agent_queue, vec!["a", "b"]);
+        app.execute_palette_action(PaletteAction::AgentQueueClear);
+        assert!(matches!(
+            app.confirm_agent_queue_delete,
+            Some(super::AgentQueueDeleteTarget::All(2))
+        ));
+        app.execute_palette_action(PaletteAction::AgentQueueDeleteConfirm);
+        assert!(app.confirm_agent_queue_delete.is_none());
         assert!(app.agent_queue.is_empty());
 
         // Dispatching an item in the middle selects the previous item rather than advancing to the next
@@ -14612,8 +14938,30 @@ Host *.internal !excluded
             "cargo build --release"
         );
 
-        // Delete selected command
-        app.delete_selected_terminal_command();
+        // Delete selected command requires confirmation
+        app.request_delete_selected_terminal_command();
+        assert!(matches!(
+            app.terminal_commands_modal.as_ref().unwrap().mode,
+            super::TerminalCommandsModalMode::ConfirmDelete { index: 0, .. }
+        ));
+        assert_eq!(app.settings.terminal_commands.len(), 1);
+        app.execute_palette_action(PaletteAction::TerminalCommandCancelSubmode);
+        assert!(matches!(
+            app.terminal_commands_modal.as_ref().unwrap().mode,
+            super::TerminalCommandsModalMode::List
+        ));
+        assert_eq!(app.settings.terminal_commands.len(), 1);
+
+        app.execute_palette_action(PaletteAction::TerminalCommandDeleteSelected);
+        assert!(matches!(
+            app.terminal_commands_modal.as_ref().unwrap().mode,
+            super::TerminalCommandsModalMode::ConfirmDelete { index: 0, .. }
+        ));
+        app.execute_palette_action(PaletteAction::TerminalCommandConfirmDelete);
+        assert!(matches!(
+            app.terminal_commands_modal.as_ref().unwrap().mode,
+            super::TerminalCommandsModalMode::List
+        ));
         assert!(app.settings.terminal_commands.is_empty());
         let (reloaded_after_del, _) = Settings::load_from_file(&settings_path).unwrap();
         assert!(reloaded_after_del.terminal_commands.is_empty());
@@ -14807,8 +15155,30 @@ Host *.internal !excluded
             Some("Current path is already in projects")
         );
 
-        // Delete selected project
-        app.delete_selected_project();
+        // Delete selected project requires confirmation
+        app.request_delete_selected_project();
+        assert!(matches!(
+            app.project_modal.as_ref().unwrap().mode,
+            super::ProjectModalMode::ConfirmDelete { .. }
+        ));
+        assert_eq!(app.settings.projects.len(), 1);
+        app.execute_palette_action(PaletteAction::ProjectCancelSubmode);
+        assert!(matches!(
+            app.project_modal.as_ref().unwrap().mode,
+            super::ProjectModalMode::List
+        ));
+        assert_eq!(app.settings.projects.len(), 1);
+
+        app.execute_palette_action(PaletteAction::ProjectDeleteSelected);
+        assert!(matches!(
+            app.project_modal.as_ref().unwrap().mode,
+            super::ProjectModalMode::ConfirmDelete { .. }
+        ));
+        app.execute_palette_action(PaletteAction::ProjectConfirmDelete);
+        assert!(matches!(
+            app.project_modal.as_ref().unwrap().mode,
+            super::ProjectModalMode::List
+        ));
         assert!(app.settings.projects.is_empty());
         let saved_after = Settings::load_from_file(&settings_path).unwrap().0;
         assert!(saved_after.projects.is_empty());
