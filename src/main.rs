@@ -438,6 +438,16 @@ struct PaletteEntry {
 }
 
 #[cfg(target_os = "macos")]
+const ALT_MOD_LABEL: &str = "Opt";
+#[cfg(not(target_os = "macos"))]
+const ALT_MOD_LABEL: &str = "Alt";
+
+#[cfg(target_os = "macos")]
+const REVERT_ALL_SHORTCUT: &str = "Opt+R";
+#[cfg(not(target_os = "macos"))]
+const REVERT_ALL_SHORTCUT: &str = "Alt+R";
+
+#[cfg(target_os = "macos")]
 const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in Finder";
 #[cfg(windows)]
 const OPEN_FOLDER_PALETTE_LABEL: &str = "File: Open Folder in Explorer";
@@ -477,7 +487,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Git: Revert All Changes",
-        shortcut: "Shift+R",
+        shortcut: "Alt+R",
         action: PaletteAction::RevertAllChanges,
     },
     PaletteItem {
@@ -632,12 +642,12 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Agent Queue: Move Up",
-        shortcut: "Shift+K, Shift+↑",
+        shortcut: "Shift+↑, Alt+↑",
         action: PaletteAction::AgentQueueMoveUp,
     },
     PaletteItem {
         label: "Agent Queue: Move Down",
-        shortcut: "Shift+J, Shift+↓",
+        shortcut: "Shift+↓, Alt+↓",
         action: PaletteAction::AgentQueueMoveDown,
     },
     PaletteItem {
@@ -693,6 +703,10 @@ fn format_palette_shortcut(shortcut: &str) -> String {
                 .split('+')
                 .map(|part| {
                     let lower = part.trim().to_lowercase();
+                    #[cfg(target_os = "macos")]
+                    if lower == "alt" {
+                        return "opt".to_string();
+                    }
                     if let Some(num_str) = lower.strip_prefix('f') {
                         if let Ok(n) = num_str.parse::<u8>() {
                             if (1..=24).contains(&n) {
@@ -766,7 +780,7 @@ fn format_status_bar_right(
             Focus::Files => {
                 items.push(("Enter", "Edit"));
                 items.push(("r", "Revert"));
-                items.push(("R", "Revert All"));
+                items.push((REVERT_ALL_SHORTCUT, "Revert All"));
             }
             Focus::History => {
                 items.push(("c", "Copy"));
@@ -1021,7 +1035,7 @@ impl KeyChord {
             labels.push("Ctrl");
         }
         if modifiers.contains(KeyModifiers::ALT) {
-            labels.push("Alt");
+            labels.push(ALT_MOD_LABEL);
         }
         if modifiers.contains(KeyModifiers::SHIFT) {
             labels.push("Shift");
@@ -3724,24 +3738,10 @@ impl App {
                 }
             }
             KeyCode::Char('k') => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.move_agent_queue_selected(true);
-                } else {
-                    self.select_agent_queue(self.agent_queue_selected.saturating_sub(1));
-                }
+                self.select_agent_queue(self.agent_queue_selected.saturating_sub(1));
             }
             KeyCode::Char('j') => {
-                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                    self.move_agent_queue_selected(false);
-                } else {
-                    self.select_agent_queue(self.agent_queue_selected + 1);
-                }
-            }
-            KeyCode::Char('K') => {
-                self.move_agent_queue_selected(true);
-            }
-            KeyCode::Char('J') => {
-                self.move_agent_queue_selected(false);
+                self.select_agent_queue(self.agent_queue_selected + 1);
             }
             _ => {}
         }
@@ -12188,8 +12188,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             {
                                 app.open_repo_folder();
                             }
-                            KeyCode::Char('r') => app.request_revert_selected(),
-                            KeyCode::Char('R') => app.request_revert_all(),
+                            KeyCode::Char('r') | KeyCode::Char('R')
+                                if key.modifiers.contains(KeyModifiers::ALT) =>
+                            {
+                                app.request_revert_all();
+                            }
+                            KeyCode::Char('r')
+                                if !key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                            {
+                                app.request_revert_selected();
+                            }
                             _ => {}
                         },
                         Focus::Diff => match key.code {
@@ -12961,7 +12971,7 @@ mod tests {
         assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
         assert_eq!(app.agent_queue_selected, 0);
 
-        // Reorder via keyboard shortcuts (Shift+Up/Down, Alt+Up/Down, K/J)
+        // Reorder via keyboard shortcuts (Shift+Up/Down, Opt/Alt+Up/Down)
         app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
         assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
         assert_eq!(app.agent_queue_selected, 1);
@@ -12971,14 +12981,6 @@ mod tests {
         assert_eq!(app.agent_queue_selected, 0);
 
         app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
-        assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
-        assert_eq!(app.agent_queue_selected, 1);
-
-        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT));
-        assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
-        assert_eq!(app.agent_queue_selected, 0);
-
-        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE));
         assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
         assert_eq!(app.agent_queue_selected, 1);
 
@@ -14022,8 +14024,8 @@ struct App {"
 
         assert_eq!(cfg.palette.display, "Ctrl+P");
         assert_eq!(cfg.commit.display, "Ctrl+M");
-        assert_eq!(cfg.push.display, "Alt+P");
-        assert_eq!(cfg.pull.display, "Alt+L");
+        assert_eq!(cfg.push.display, format!("{}+P", super::ALT_MOD_LABEL));
+        assert_eq!(cfg.pull.display, format!("{}+L", super::ALT_MOD_LABEL));
         assert_eq!(cfg.focus_files.display, "F3");
         assert_eq!(cfg.quit.display, "");
 
@@ -14053,7 +14055,10 @@ struct App {"
             "linux",
         )
         .unwrap();
-        assert_eq!(linux_cfg.commit.display, "Alt+C, F10");
+        assert_eq!(
+            linux_cfg.commit.display,
+            format!("{}+C, F10", super::ALT_MOD_LABEL)
+        );
         assert_eq!(linux_cfg.push.display, "F11");
         assert!(linux_cfg
             .commit
@@ -14104,8 +14109,14 @@ struct App {"
     #[test]
     fn directional_and_alt_jk_focus_navigation_and_palette_actions() {
         let mut app = test_app();
-        assert_eq!(app.settings.shortcuts.focus_prev.display, "Alt+J");
-        assert_eq!(app.settings.shortcuts.focus_next.display, "Alt+K");
+        assert_eq!(
+            app.settings.shortcuts.focus_prev.display,
+            format!("{}+J", super::ALT_MOD_LABEL)
+        );
+        assert_eq!(
+            app.settings.shortcuts.focus_next.display,
+            format!("{}+K", super::ALT_MOD_LABEL)
+        );
         assert_eq!(app.settings.shortcuts.focus_left.display, "");
         assert_eq!(app.settings.shortcuts.focus_down.display, "");
         assert_eq!(app.settings.shortcuts.focus_up.display, "");
@@ -14220,7 +14231,7 @@ struct App {"
             false,
         );
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(rendered.contains("Alt+Space Palette"));
+        assert!(rendered.contains(&format!("{}+Space Palette", super::ALT_MOD_LABEL)));
         assert!(!rendered.contains("Quit"));
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
@@ -15870,7 +15881,10 @@ Host *.internal !excluded
     #[test]
     fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
         let defaults = ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
-        assert_eq!(defaults.toggle_agent_passthrough.primary_display(), "Alt+A");
+        assert_eq!(
+            defaults.toggle_agent_passthrough.primary_display(),
+            format!("{}+A", super::ALT_MOD_LABEL)
+        );
         assert!(defaults
             .toggle_agent_passthrough
             .matches(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT)));
@@ -15891,7 +15905,7 @@ Host *.internal !excluded
         let normal_text = line_text(Focus::Files, false, false, false);
         assert!(normal_text.contains("Enter Edit"));
         assert!(normal_text.contains("r Revert"));
-        assert!(normal_text.contains("R Revert All"));
+        assert!(normal_text.contains(&format!("{} Revert All", super::REVERT_ALL_SHORTCUT)));
         assert!(normal_text.contains("Palette"));
         assert!(!normal_text.contains("Quit"));
         assert!(!normal_text.contains("PASSTHROUGH ON"));
@@ -15902,7 +15916,7 @@ Host *.internal !excluded
         assert!(agent_idle.contains("Palette"));
 
         let agent_running = line_text(Focus::Agent, false, true, false);
-        assert!(agent_running.contains("Alt+A Passthrough"));
+        assert!(agent_running.contains(&format!("{}+A Passthrough", super::ALT_MOD_LABEL)));
         assert!(agent_running.contains("Palette"));
 
         let queue_list = line_text(Focus::AgentQueue, false, false, false);
@@ -15916,7 +15930,7 @@ Host *.internal !excluded
 
         let pass_text = line_text(Focus::Agent, true, true, false);
         assert!(pass_text.contains("PASSTHROUGH ON"));
-        assert!(pass_text.contains("Alt+A Exit"));
+        assert!(pass_text.contains(&format!("{}+A Exit", super::ALT_MOD_LABEL)));
     }
 
     #[test]
