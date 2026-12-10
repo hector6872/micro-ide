@@ -3490,6 +3490,7 @@ impl App {
             self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
         }
         self.agent_queue_pending_send = Some(PendingAgentQueueSend { text: msg, submit });
+        self.set_focus(Focus::Agent);
         self.persist_agent_queue();
     }
 
@@ -5936,10 +5937,12 @@ fn format_diff_lines(
         .collect()
 }
 
-fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
-    let Ok(repo) = Repository::open(".") else {
-        return vec![Line::from("Not a Git repository")];
-    };
+fn compute_git_diff(
+    repo: &Repository,
+    settings: &Settings,
+    selected_path: Option<&str>,
+) -> Vec<Line<'static>> {
+    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
     let mut opts = DiffOptions::new();
     opts.include_untracked(true)
         .show_untracked_content(true)
@@ -5948,7 +5951,8 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
     if let Some(path) = selected_path {
         opts.pathspec(path);
     }
-    let Ok(diff) = repo.diff_index_to_workdir(None, Some(&mut opts)) else {
+    let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
+    else {
         return vec![Line::from("No changes")];
     };
     let mut raw_lines = Vec::new();
@@ -5974,6 +5978,13 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
         }
     }
     lines
+}
+
+fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
+    let Ok(repo) = Repository::open(".") else {
+        return vec![Line::from("Not a Git repository")];
+    };
+    compute_git_diff(&repo, settings, selected_path)
 }
 
 const HISTORY_PAGE_SIZE: usize = 25;
@@ -11844,19 +11855,23 @@ mod tests {
         assert!(app.agent_queue_editing.is_some());
         assert_eq!(app.agent_queue.len(), 2);
 
-        // Sending with active agent dequeues and queues pending send (with submit = true)
+        // Sending with active agent dequeues, queues pending send (with submit = true), and focuses Agent
         app.agent_active_launcher = Some(0);
+        app.set_focus(Focus::AgentQueue);
         app.send_agent_queue_selected();
         let pending = app.agent_queue_pending_send.take().expect("pending send");
         assert_eq!(pending.text, "second tass");
         assert!(pending.submit);
+        assert_eq!(app.focus, Focus::Agent);
         assert_eq!(app.agent_queue, vec!["first task"]);
 
-        // Inserting with active agent dequeues and queues pending send without submit
+        // Inserting with active agent dequeues, queues pending send without submit, and focuses Agent
+        app.set_focus(Focus::AgentQueue);
         app.insert_agent_queue_selected();
         let pending_insert = app.agent_queue_pending_send.take().expect("pending insert");
         assert_eq!(pending_insert.text, "first task");
         assert!(!pending_insert.submit);
+        assert_eq!(app.focus, Focus::Agent);
         assert!(app.agent_queue.is_empty());
 
         // Remove and clear
@@ -12488,6 +12503,63 @@ mod tests {
                 deletions: 7,
             }
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_git_diff_includes_staged_unstaged_and_untracked() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-git-diff-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+        std::fs::write(dir.join("file.txt"), "line1\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+                .unwrap();
+            idx.write().unwrap();
+            let tree_id = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+                .unwrap();
+        }
+
+        let settings = Settings::default();
+        let line_text = |lines: &[ratatui::text::Line<'_>]| -> String {
+            lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // Unstaged modification
+        std::fs::write(dir.join("file.txt"), "line1\nunstaged\n").unwrap();
+        let unstaged = line_text(&super::compute_git_diff(&repo, &settings, Some("file.txt")));
+        assert!(unstaged.contains("+unstaged"), "got: {unstaged}");
+
+        // Staged modification (index == workdir, HEAD != index)
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("file.txt")).unwrap();
+            idx.write().unwrap();
+        }
+        let staged = line_text(&super::compute_git_diff(&repo, &settings, Some("file.txt")));
+        assert!(staged.contains("+unstaged"), "got: {staged}");
+
+        // Untracked file
+        std::fs::write(dir.join("new.txt"), "hello\n").unwrap();
+        let untracked = line_text(&super::compute_git_diff(&repo, &settings, Some("new.txt")));
+        assert!(untracked.contains("+hello"), "got: {untracked}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
