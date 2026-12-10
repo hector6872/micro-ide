@@ -622,17 +622,17 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Agent Queue: Clear All",
-        shortcut: "C",
+        shortcut: "Alt+X",
         action: PaletteAction::AgentQueueClear,
     },
     PaletteItem {
         label: "Agent Queue: Move Up",
-        shortcut: "K, Shift+↑",
+        shortcut: "Shift+K, Shift+↑",
         action: PaletteAction::AgentQueueMoveUp,
     },
     PaletteItem {
         label: "Agent Queue: Move Down",
-        shortcut: "J, Shift+↓",
+        shortcut: "Shift+J, Shift+↓",
         action: PaletteAction::AgentQueueMoveDown,
     },
     PaletteItem {
@@ -679,6 +679,31 @@ fn filtered_palette_items(query: &str) -> Vec<&'static PaletteItem> {
         .collect()
 }
 
+fn format_palette_shortcut(shortcut: &str) -> String {
+    shortcut
+        .split(',')
+        .map(|chord| {
+            chord
+                .trim()
+                .split('+')
+                .map(|part| {
+                    let lower = part.trim().to_lowercase();
+                    if let Some(num_str) = lower.strip_prefix('f') {
+                        if let Ok(n) = num_str.parse::<u8>() {
+                            if (1..=24).contains(&n) {
+                                return format!("F{n}");
+                            }
+                        }
+                    }
+                    lower
+                })
+                .collect::<Vec<_>>()
+                .join("+")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn format_palette_item_line(
     label: &str,
     shortcut: &str,
@@ -688,7 +713,8 @@ fn format_palette_item_line(
     if shortcut.is_empty() {
         return Line::from(Span::raw(label.to_string()));
     }
-    let shortcut_text = format!("[{shortcut}]");
+    let shortcut_display = format_palette_shortcut(shortcut);
+    let shortcut_text = format!("[{shortcut_display}]");
     let label_len = label.chars().count();
     let shortcut_len = shortcut_text.chars().count();
     let gap = width.saturating_sub(label_len + shortcut_len).max(1);
@@ -3564,7 +3590,7 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
                 self.remove_agent_queue_selected();
             }
-            KeyCode::Char('C') => {
+            KeyCode::Char('x') | KeyCode::Char('X') if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.clear_agent_queue();
             }
             KeyCode::Char('c') => {
@@ -12653,7 +12679,9 @@ mod tests {
         assert!(app.agent_queue.is_empty());
 
         app.agent_queue = vec!["a".into(), "b".into()];
-        app.clear_agent_queue();
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('C'), KeyModifiers::SHIFT));
+        assert_eq!(app.agent_queue, vec!["a", "b"]);
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
         assert!(app.agent_queue.is_empty());
 
         // Dispatching an item in the middle selects the previous item rather than advancing to the next
@@ -13587,6 +13615,10 @@ struct App {"
         assert!(rendered.starts_with("Git: Push"));
         assert!(rendered.ends_with("[F3]"));
 
+        let combo = format_palette_item_line("Editor: Find Next", "F3, Ctrl+N", 40, Color::DarkGray);
+        let rendered_combo: String = combo.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(rendered_combo.ends_with("[F3, ctrl+n]"));
+
         let no_shortcut = format_palette_item_line("Settings: Reload", "", 30, Color::DarkGray);
         let rendered_no_shortcut: String = no_shortcut
             .spans
@@ -13597,7 +13629,7 @@ struct App {"
 
         let narrow = format_palette_item_line("Very Long Command", "Ctrl+Q", 10, Color::DarkGray);
         let rendered_narrow: String = narrow.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(rendered_narrow, "Very Long Command [Ctrl+Q]");
+        assert_eq!(rendered_narrow, "Very Long Command [ctrl+q]");
     }
 
     #[test]
