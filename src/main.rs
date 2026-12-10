@@ -7494,6 +7494,14 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
+fn centered_fixed_rect(max_width: u16, height: u16, r: Rect) -> Rect {
+    let w = max_width.min(r.width.saturating_sub(2).max(1)).min(r.width);
+    let h = height.min(r.height.saturating_sub(2).max(1)).min(r.height);
+    let x = r.x + r.width.saturating_sub(w) / 2;
+    let y = r.y + r.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
+}
+
 fn line_col_from_offset(buf: &str, offset: usize, tab_size: usize) -> (usize, usize) {
     let mut clamped = offset.min(buf.len());
     while clamped > 0 && !buf.is_char_boundary(clamped) {
@@ -10476,7 +10484,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Revert confirmation popup
             if let Some(ref target) = app.confirm_revert {
-                let area = centered_rect(54, 18, f.area());
+                let area = centered_fixed_rect(56, 5, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
@@ -10508,7 +10516,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Push confirmation popup
             if let Some(ref prompt_text) = app.confirm_push {
-                let area = centered_rect(54, 18, f.area());
+                let area = centered_fixed_rect(56, 5, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
@@ -10528,7 +10536,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Agent queue delete/clear confirmation popup
             if let Some(ref target) = app.confirm_agent_queue_delete {
-                let area = centered_rect(54, 18, f.area());
+                let area = centered_fixed_rect(56, 5, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
@@ -10735,7 +10743,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         force,
                         delete_branch,
                     } => {
-                        let area = centered_rect(64, 28, f.area());
+                        let area = centered_fixed_rect(64, 9, f.area());
                         f.render_widget(Clear, area);
                         if app.settings.theme.bg_color != Color::Reset
                             || app.settings.theme.fg_color != Color::Reset
@@ -10950,7 +10958,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(confirm_box, area);
                     }
                     ProjectModalMode::ConfirmDelete { entry } => {
-                        let area = centered_rect(60, 22, f.area());
+                        let area = centered_fixed_rect(58, 5, f.area());
                         f.render_widget(Clear, area);
                         if app.settings.theme.bg_color != Color::Reset
                             || app.settings.theme.fg_color != Color::Reset
@@ -11175,7 +11183,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(form, inner);
                     }
                     TerminalCommandsModalMode::ConfirmDelete { name, command, .. } => {
-                        let area = centered_rect(60, 22, f.area());
+                        let area = centered_fixed_rect(58, 5, f.area());
                         f.render_widget(Clear, area);
                         if app.settings.theme.bg_color != Color::Reset
                             || app.settings.theme.fg_color != Color::Reset
