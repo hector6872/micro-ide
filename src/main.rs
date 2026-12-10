@@ -3465,7 +3465,7 @@ impl App {
             self.agent_queue_selected = 0;
             self.agent_queue_list_state.select(None);
         } else {
-            self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
+            self.agent_queue_selected = idx.saturating_sub(1).min(self.agent_queue.len() - 1);
         }
         self.status_msg = format!("Removed message ({} left)", self.agent_queue.len());
         self.persist_agent_queue();
@@ -3543,7 +3543,7 @@ impl App {
             self.agent_queue_selected = 0;
             self.agent_queue_list_state.select(None);
         } else {
-            self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
+            self.agent_queue_selected = idx.saturating_sub(1).min(self.agent_queue.len() - 1);
         }
         self.agent_queue_pending_send = Some(PendingAgentQueueSend { text: msg, submit });
         self.set_focus(Focus::Agent);
@@ -12655,6 +12655,16 @@ mod tests {
         app.agent_queue = vec!["a".into(), "b".into()];
         app.clear_agent_queue();
         assert!(app.agent_queue.is_empty());
+
+        // Dispatching an item in the middle selects the previous item rather than advancing to the next
+        app.agent_queue = (1..=7).map(|i| format!("item {i}")).collect();
+        app.agent_queue_selected = 5; // item 6
+        app.agent_active_launcher = Some(0);
+        app.send_agent_queue_selected();
+        let pending_mid = app.agent_queue_pending_send.take().expect("pending mid");
+        assert_eq!(pending_mid.text, "item 6");
+        assert_eq!(app.agent_queue_selected, 4); // item 5
+        assert_eq!(app.agent_queue[app.agent_queue_selected], "item 5");
     }
 
     #[test]
