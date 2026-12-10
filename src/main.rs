@@ -1349,6 +1349,7 @@ struct Settings {
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
     terminal_maximized: TerminalMaximized,
+    agent_resume_last_conversation: bool,
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
@@ -1382,6 +1383,7 @@ impl Default for Settings {
             agent_panel_width_percent: 32,
             agent_panel_position: AgentPanelPosition::Right,
             terminal_maximized: TerminalMaximized::None,
+            agent_resume_last_conversation: true,
             agent_launchers: vec![
                 AgentLauncher {
                     name: "Claude".to_string(),
@@ -1429,6 +1431,7 @@ impl Settings {
   "agent_panel_width_percent": 32,
   "agent_panel_position": "right",
   "terminal_maximized": "none",
+  "agent_resume_last_conversation": true,
   "agent_launchers": [
     { "name": "Claude", "command": "claude" },
     { "name": "Antigravity", "command": "agy" },
@@ -1538,6 +1541,17 @@ impl Settings {
                             return Err(format!(
                             "Invalid terminal_maximized: {other} (expected none, local or remote)"
                         ))
+                        }
+                    };
+                }
+                "agent_resume_last_conversation" => {
+                    s.agent_resume_last_conversation = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Invalid boolean for agent_resume_last_conversation: {val}"
+                            ))
                         }
                     };
                 }
@@ -1801,6 +1815,46 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
         launchers.push(AgentLauncher { name, command });
     }
     Ok(launchers)
+}
+
+/// Resolves the shell command for an agent launcher, optionally appending the
+/// CLI's resume-last-conversation flag when `resume_last` is enabled.
+fn resolve_agent_launch_command(command: &str, resume_last: bool) -> String {
+    let trimmed = command.trim();
+    if !resume_last || trimmed.is_empty() {
+        return command.to_string();
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return command.to_string();
+    };
+    let bin = Path::new(first)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(first);
+    let rest: Vec<&str> = parts.collect();
+    match bin {
+        "claude" | "agy" => {
+            if rest.iter().any(|arg| {
+                matches!(
+                    *arg,
+                    "--continue" | "-c" | "--resume" | "-r" | "--conversation"
+                )
+            }) {
+                command.to_string()
+            } else {
+                format!("{trimmed} --continue")
+            }
+        }
+        "codex" => {
+            if rest.iter().any(|arg| matches!(*arg, "resume" | "continue")) {
+                command.to_string()
+            } else {
+                format!("{trimmed} resume --last")
+            }
+        }
+        _ => command.to_string(),
+    }
 }
 
 fn parse_terminal_commands(val: &str) -> Result<Vec<TerminalCommand>, String> {
@@ -8057,8 +8111,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ref cwd) = launch_cwd {
                     app.local_term_cwd = Some(cwd.clone());
                 }
+                let launch_cmd = resolve_agent_launch_command(
+                    &launcher.command,
+                    app.settings.agent_resume_last_conversation,
+                );
                 match PtySession::spawn_in_dir(
-                    Some(&launcher.command),
+                    Some(&launch_cmd),
                     agent_last_size,
                     launch_cwd.as_deref(),
                 ) {
@@ -8070,7 +8128,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.clear_agent_done_notify();
                         app.clear_agent_turn_pending();
                         app.status_msg =
-                            format!("Launched {} ({})", launcher.name, launcher.command);
+                            format!("Launched {} ({})", launcher.name, launch_cmd);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
@@ -8079,7 +8137,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.clear_agent_turn_pending();
                         app.agent_error = Some(format!(
                             "Failed to launch {} ({}):\n{err}",
-                            launcher.name, launcher.command
+                            launcher.name, launch_cmd
                         ));
                         app.status_msg = format!("Failed to launch {}: {err}", launcher.name);
                     }
@@ -14349,5 +14407,53 @@ Host *.internal !excluded
         parser.lock().unwrap().process(b"\x1b[?1000h\x1b[?1006h");
         super::scroll_pty_mouse(&parser, &writer, false, 3, area, 12, 6);
         assert_eq!(shared.0.lock().unwrap().as_slice(), b"\x1b[<65;3;2M");
+    }
+
+    #[test]
+    fn agent_resume_last_conversation_setting_and_command_resolution() {
+        let defaults = Settings::default();
+        assert!(defaults.agent_resume_last_conversation);
+        let parsed_defaults = Settings::from_json_str(Settings::default_json()).unwrap();
+        assert!(parsed_defaults.agent_resume_last_conversation);
+
+        let disabled =
+            Settings::from_json_str(r#"{ "agent_resume_last_conversation": false }"#).unwrap();
+        assert!(!disabled.agent_resume_last_conversation);
+        assert!(
+            Settings::from_json_str(r#"{ "agent_resume_last_conversation": "yes" }"#).is_err()
+        );
+
+        assert_eq!(
+            super::resolve_agent_launch_command("claude", true),
+            "claude --continue"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("/usr/local/bin/agy --model pro", true),
+            "/usr/local/bin/agy --model pro --continue"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("claude --resume abc", true),
+            "claude --resume abc"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("codex", true),
+            "codex resume --last"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("codex resume --all", true),
+            "codex resume --all"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("my-custom-agent", true),
+            "my-custom-agent"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("claude", false),
+            "claude"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("codex", false),
+            "codex"
+        );
     }
 }
