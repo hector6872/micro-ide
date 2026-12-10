@@ -3550,6 +3550,80 @@ impl App {
         self.persist_agent_queue();
     }
 
+    fn handle_agent_queue_key(&mut self, key: &KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.focus = Focus::Agent;
+            }
+            KeyCode::Char('a') | KeyCode::Char('+') | KeyCode::Char('n') => {
+                self.start_agent_queue_add();
+            }
+            KeyCode::Char('e') => {
+                self.start_agent_queue_edit();
+            }
+            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
+                self.remove_agent_queue_selected();
+            }
+            KeyCode::Char('C') => {
+                self.clear_agent_queue();
+            }
+            KeyCode::Char('c') => {
+                self.copy_agent_queue_selected();
+            }
+            KeyCode::Enter => {
+                if key.modifiers.contains(KeyModifiers::ALT) {
+                    self.send_agent_queue_selected();
+                } else {
+                    self.insert_agent_queue_selected();
+                }
+            }
+            KeyCode::Char('s') => {
+                self.send_agent_queue_selected();
+            }
+            KeyCode::Up => {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.move_agent_queue_selected(true);
+                } else {
+                    self.select_agent_queue(self.agent_queue_selected.saturating_sub(1));
+                }
+            }
+            KeyCode::Down => {
+                if key
+                    .modifiers
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                {
+                    self.move_agent_queue_selected(false);
+                } else {
+                    self.select_agent_queue(self.agent_queue_selected + 1);
+                }
+            }
+            KeyCode::Char('k') => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.move_agent_queue_selected(true);
+                } else {
+                    self.select_agent_queue(self.agent_queue_selected.saturating_sub(1));
+                }
+            }
+            KeyCode::Char('j') => {
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.move_agent_queue_selected(false);
+                } else {
+                    self.select_agent_queue(self.agent_queue_selected + 1);
+                }
+            }
+            KeyCode::Char('K') => {
+                self.move_agent_queue_selected(true);
+            }
+            KeyCode::Char('J') => {
+                self.move_agent_queue_selected(false);
+            }
+            _ => {}
+        }
+    }
+
     fn handle_agent_queue_input_key(&mut self, key: &KeyEvent) {
         match key.code {
             KeyCode::Enter => self.commit_agent_queue_input(),
@@ -11859,59 +11933,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                        Focus::AgentQueue => match key.code {
-                            KeyCode::Esc => {
-                                app.focus = Focus::Agent;
-                            }
-                            KeyCode::Char('a') | KeyCode::Char('+') | KeyCode::Char('n') => {
-                                app.start_agent_queue_add();
-                            }
-                            KeyCode::Char('e') => {
-                                app.start_agent_queue_edit();
-                            }
-                            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
-                                app.remove_agent_queue_selected();
-                            }
-                            KeyCode::Char('C') => {
-                                app.clear_agent_queue();
-                            }
-                            KeyCode::Char('c') => {
-                                app.copy_agent_queue_selected();
-                            }
-                            KeyCode::Enter => {
-                                if key.modifiers.contains(KeyModifiers::ALT) {
-                                    app.send_agent_queue_selected();
-                                } else {
-                                    app.insert_agent_queue_selected();
-                                }
-                            }
-                            KeyCode::Char('s') => {
-                                app.send_agent_queue_selected();
-                            }
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                                    app.move_agent_queue_selected(true);
-                                } else {
-                                    app.select_agent_queue(
-                                        app.agent_queue_selected.saturating_sub(1),
-                                    );
-                                }
-                            }
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                if key.modifiers.contains(KeyModifiers::SHIFT) {
-                                    app.move_agent_queue_selected(false);
-                                } else {
-                                    app.select_agent_queue(app.agent_queue_selected + 1);
-                                }
-                            }
-                            KeyCode::Char('K') => {
-                                app.move_agent_queue_selected(true);
-                            }
-                            KeyCode::Char('J') => {
-                                app.move_agent_queue_selected(false);
-                            }
-                            _ => {}
-                        },
+                        Focus::AgentQueue => app.handle_agent_queue_key(&key),
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.refresh_git(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
@@ -12537,6 +12559,31 @@ mod tests {
 
         // Move up
         app.move_agent_queue_selected(true);
+        assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        // Reorder via keyboard shortcuts (Shift+Up/Down, Alt+Up/Down, K/J)
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
+        assert_eq!(app.agent_queue_selected, 1);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
+        assert_eq!(app.agent_queue_selected, 1);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT));
+        assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
+        assert_eq!(app.agent_queue_selected, 1);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
         assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
         assert_eq!(app.agent_queue_selected, 0);
 
