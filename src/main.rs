@@ -386,7 +386,8 @@ enum PaletteAction {
     AgentQueueMoveDown,
     ToggleMouse,
     ToggleAutoCopySelection,
-    EditSettings,
+    EditSettingsGlobal,
+    EditSettingsLocal,
     ReloadSettings,
     NewInstance,
     Quit,
@@ -681,9 +682,14 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::ToggleAutoCopySelection,
     },
     PaletteItem {
-        label: "Settings: Edit (settings.json)",
+        label: "Settings: Edit Global (settings.json)",
         shortcut: "",
-        action: PaletteAction::EditSettings,
+        action: PaletteAction::EditSettingsGlobal,
+    },
+    PaletteItem {
+        label: "Settings: Edit Local (.micro-ide/settings.json)",
+        shortcut: "",
+        action: PaletteAction::EditSettingsLocal,
     },
     PaletteItem {
         label: "Settings: Reload",
@@ -2362,24 +2368,64 @@ fn parse_color(spec: &str) -> Result<Color, String> {
     }
 }
 
+fn global_settings_file_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        return Some(
+            PathBuf::from(appdata)
+                .join("micro-ide")
+                .join("settings.json"),
+        );
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return Some(
+            PathBuf::from(home)
+                .join(".config")
+                .join("micro-ide")
+                .join("settings.json"),
+        );
+    }
+    None
+}
+
 fn settings_file_path() -> PathBuf {
     let local = PathBuf::from(".micro-ide/settings.json");
     if local.exists() {
         return local;
     }
-    #[cfg(windows)]
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        return PathBuf::from(appdata)
-            .join("micro-ide")
-            .join("settings.json");
+    global_settings_file_path().unwrap_or(local)
+}
+
+fn absolutize_settings_path(path: PathBuf) -> PathBuf {
+    if path.is_relative() {
+        std::env::current_dir()
+            .map(|cwd| normalize_path(&cwd.join(&path)))
+            .unwrap_or(path)
+    } else {
+        path
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("micro-ide")
-            .join("settings.json");
+}
+
+fn load_settings_with_global_projects(
+    settings_path: &Path,
+    global_settings_path: &Path,
+) -> Result<(Settings, Option<String>), String> {
+    ensure_settings_file(settings_path);
+    let (mut settings, warn) = Settings::load_from_file(settings_path)?;
+    if !global_settings_path.as_os_str().is_empty() && global_settings_path != settings_path {
+        ensure_settings_file(global_settings_path);
+        match Settings::load_from_file(global_settings_path) {
+            Ok((global, _)) => {
+                settings.projects = global.projects;
+                settings.last_project = global.last_project;
+            }
+            Err(_) => {
+                settings.projects = Vec::new();
+                settings.last_project = None;
+            }
+        }
     }
-    local
+    Ok((settings, warn))
 }
 
 fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<String> {
@@ -2946,27 +2992,24 @@ struct App {
     terminal_pending_command: Option<String>,
     settings: Settings,
     settings_path: PathBuf,
+    global_settings_path: PathBuf,
 }
 
 impl App {
     fn new() -> Self {
-        let raw_settings_path = settings_file_path();
-        let settings_path = if raw_settings_path.is_relative() {
-            std::env::current_dir()
-                .map(|cwd| normalize_path(&cwd.join(&raw_settings_path)))
-                .unwrap_or(raw_settings_path)
-        } else {
-            raw_settings_path
-        };
-        ensure_settings_file(&settings_path);
-        let (settings, mut init_status) = match Settings::load_from_file(&settings_path) {
-            Ok((s, Some(warn))) => (s, warn),
-            Ok((s, None)) => (s, "Ready".to_string()),
-            Err(e) => (
-                Settings::default(),
-                format!("Settings error (using defaults): {e}"),
-            ),
-        };
+        let settings_path = absolutize_settings_path(settings_file_path());
+        let global_settings_path = global_settings_file_path()
+            .map(absolutize_settings_path)
+            .unwrap_or_else(|| settings_path.clone());
+        let (settings, mut init_status) =
+            match load_settings_with_global_projects(&settings_path, &global_settings_path) {
+                Ok((s, Some(warn))) => (s, warn),
+                Ok((s, None)) => (s, "Ready".to_string()),
+                Err(e) => (
+                    Settings::default(),
+                    format!("Settings error (using defaults): {e}"),
+                ),
+            };
         if init_status == "Ready" && !is_git_cli_available() {
             init_status = format!("Warning: {GIT_CLI_MISSING_MSG}");
         }
@@ -3053,15 +3096,18 @@ impl App {
             terminal_pending_command: None,
             settings,
             settings_path,
+            global_settings_path,
         };
         app.refresh_git();
         app
     }
 
     fn reload_settings(&mut self) {
-        self.settings_path = settings_file_path();
-        ensure_settings_file(&self.settings_path);
-        match Settings::load_from_file(&self.settings_path) {
+        self.settings_path = absolutize_settings_path(settings_file_path());
+        self.global_settings_path = global_settings_file_path()
+            .map(absolutize_settings_path)
+            .unwrap_or_else(|| self.settings_path.clone());
+        match load_settings_with_global_projects(&self.settings_path, &self.global_settings_path) {
             Ok((s, theme_warn)) => {
                 self.agent_panel_open = s.agent_panel_open;
                 if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue)
@@ -3107,7 +3153,7 @@ impl App {
             self.editing_file = None;
             self.editor_prompt = EditorPrompt::None;
             self.editor_prompt_input.clear();
-            if Path::new(path) == self.settings_path {
+            if self.is_settings_file_path(Path::new(path)) {
                 self.reload_settings();
             } else {
                 self.refresh_git();
@@ -3167,13 +3213,40 @@ impl App {
         }
     }
 
-    fn open_settings_editor(&mut self) {
-        self.settings_path = settings_file_path();
-        ensure_settings_file(&self.settings_path);
-        let path_str = self.settings_path.to_string_lossy().to_string();
-        let content = fs::read_to_string(&self.settings_path)
-            .unwrap_or_else(|_| Settings::default_json().to_string());
+    fn local_settings_file_path(&self) -> PathBuf {
+        absolutize_settings_path(resolve_repo_root().join(".micro-ide/settings.json"))
+    }
+
+    fn is_settings_file_path(&self, path: &Path) -> bool {
+        let normalized = absolutize_settings_path(path.to_path_buf());
+        (!self.settings_path.as_os_str().is_empty() && normalized == self.settings_path)
+            || (!self.global_settings_path.as_os_str().is_empty()
+                && normalized == self.global_settings_path)
+            || normalized == self.local_settings_file_path()
+    }
+
+    fn open_settings_editor_for(&mut self, path: PathBuf) {
+        ensure_settings_file(&path);
+        let path_str = path.to_string_lossy().to_string();
+        let content =
+            fs::read_to_string(&path).unwrap_or_else(|_| Settings::default_json().to_string());
         self.open_editor(path_str, content);
+    }
+
+    fn open_global_settings_editor(&mut self) {
+        let path = if !self.global_settings_path.as_os_str().is_empty() {
+            self.global_settings_path.clone()
+        } else {
+            global_settings_file_path()
+                .map(absolutize_settings_path)
+                .unwrap_or_else(|| self.settings_path.clone())
+        };
+        self.open_settings_editor_for(path);
+    }
+
+    fn open_local_settings_editor(&mut self) {
+        let path = self.local_settings_file_path();
+        self.open_settings_editor_for(path);
     }
 
     fn toggle_mouse(&mut self) {
@@ -4550,7 +4623,8 @@ impl App {
             PaletteAction::AgentQueueMoveDown => self.move_agent_queue_selected(false),
             PaletteAction::ToggleMouse => self.toggle_mouse(),
             PaletteAction::ToggleAutoCopySelection => self.toggle_auto_copy_selection(),
-            PaletteAction::EditSettings => self.open_settings_editor(),
+            PaletteAction::EditSettingsGlobal => self.open_global_settings_editor(),
+            PaletteAction::EditSettingsLocal => self.open_local_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::NewInstance => self.launch_new_instance(),
             PaletteAction::Quit => self.should_quit = true,
@@ -4815,10 +4889,20 @@ impl App {
         }
     }
 
+    fn projects_settings_path(&self) -> &Path {
+        if !self.global_settings_path.as_os_str().is_empty() {
+            &self.global_settings_path
+        } else {
+            &self.settings_path
+        }
+    }
+
     fn persist_projects(&self) {
-        if self.settings_path.as_os_str().is_empty() {
+        let path = self.projects_settings_path();
+        if path.as_os_str().is_empty() {
             return;
         }
+        ensure_settings_file(path);
         let val_json = if self.settings.projects.is_empty() {
             "[]".to_string()
         } else {
@@ -4830,24 +4914,26 @@ impl App {
                 .collect();
             format!("[\n{}\n  ]", items.join(",\n"))
         };
-        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+        if let Ok(raw) = fs::read_to_string(path) {
             if let Some(updated) = upsert_json_value(&raw, "projects", &val_json) {
-                let _ = fs::write(&self.settings_path, updated);
+                let _ = fs::write(path, updated);
             }
         }
     }
 
     fn persist_last_project(&self) {
-        if self.settings_path.as_os_str().is_empty() {
+        let path = self.projects_settings_path();
+        if path.as_os_str().is_empty() {
             return;
         }
+        ensure_settings_file(path);
         let val_json = match &self.settings.last_project {
             Some(p) => escape_json_string(p),
             None => "null".to_string(),
         };
-        if let Ok(raw) = fs::read_to_string(&self.settings_path) {
+        if let Ok(raw) = fs::read_to_string(path) {
             if let Some(updated) = upsert_json_value(&raw, "last_project", &val_json) {
-                let _ = fs::write(&self.settings_path, updated);
+                let _ = fs::write(path, updated);
             }
         }
     }
@@ -12654,6 +12740,7 @@ mod tests {
             terminal_pending_command: None,
             settings: Settings::default(),
             settings_path: PathBuf::new(),
+            global_settings_path: PathBuf::new(),
         }
     }
 
@@ -15323,6 +15410,83 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn projects_always_load_from_and_persist_to_global_settings() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_proj_global_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let local_settings = base.join("local_settings.json");
+        let global_settings = base.join("global_settings.json");
+        let project_a = base.join("project_a");
+        let project_b = base.join("project_b");
+        std::fs::create_dir_all(&project_a).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+
+        std::fs::write(
+            &local_settings,
+            format!(
+                r#"{{ "tab_size": 4, "projects": [{}], "last_project": {} }}"#,
+                super::escape_json_string(&project_a.to_string_lossy()),
+                super::escape_json_string(&project_a.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &global_settings,
+            format!(
+                r#"{{ "tab_size": 2, "projects": [{}], "last_project": null }}"#,
+                super::escape_json_string(&project_b.to_string_lossy()),
+            ),
+        )
+        .unwrap();
+
+        let (loaded, _) =
+            super::load_settings_with_global_projects(&local_settings, &global_settings).unwrap();
+        assert_eq!(loaded.tab_size, 4);
+        assert_eq!(
+            loaded.projects,
+            vec![project_b.to_string_lossy().to_string()]
+        );
+        assert_eq!(loaded.last_project, None);
+
+        let mut app = test_app();
+        app.settings = loaded;
+        app.settings_path = local_settings.clone();
+        app.global_settings_path = global_settings.clone();
+        app.local_term_cwd = Some(project_a.clone());
+        app.add_current_project();
+        app.settings.last_project = Some(project_b.to_string_lossy().to_string());
+        app.persist_last_project();
+
+        let global_after = Settings::load_from_file(&global_settings).unwrap().0;
+        assert_eq!(global_after.projects.len(), 2);
+        assert!(global_after
+            .projects
+            .iter()
+            .any(|p| super::paths_refer_to_same_dir(Path::new(p), &project_a)));
+        assert_eq!(
+            global_after.last_project.as_deref(),
+            Some(project_b.to_string_lossy().as_ref())
+        );
+
+        let local_after = Settings::load_from_file(&local_settings).unwrap().0;
+        assert_eq!(
+            local_after.projects,
+            vec![project_a.to_string_lossy().to_string()]
+        );
+        assert_eq!(
+            local_after.last_project.as_deref(),
+            Some(project_a.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn project_modal_add_current_dedupes_and_delete_persists() {
         let base = std::env::temp_dir().join(format!(
             "micro_ide_proj_persist_{}",
@@ -15391,6 +15555,42 @@ Host *.internal !excluded
             Path::new(&app.settings.projects[0]),
             &term_dir
         ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn settings_palette_offers_global_and_local_editors() {
+        assert!(super::PALETTE_ITEMS
+            .iter()
+            .any(|i| i.action == PaletteAction::EditSettingsGlobal));
+        assert!(super::PALETTE_ITEMS
+            .iter()
+            .any(|i| i.action == PaletteAction::EditSettingsLocal));
+
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_edit_settings_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let global_settings = base.join("global_settings.json");
+        let local_settings = base.join(".micro-ide/settings.json");
+
+        let mut app = test_app();
+        app.global_settings_path = global_settings.clone();
+        app.settings_path = local_settings.clone();
+
+        app.execute_palette_action(PaletteAction::EditSettingsGlobal);
+        assert_eq!(
+            app.editing_file.as_deref(),
+            Some(global_settings.to_string_lossy().as_ref())
+        );
+        assert!(global_settings.exists());
+        assert!(app.is_settings_file_path(&global_settings));
+        assert!(app.is_settings_file_path(&local_settings));
 
         let _ = std::fs::remove_dir_all(&base);
     }
