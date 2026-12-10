@@ -729,8 +729,7 @@ fn format_palette_item_line(
     ])
 }
 
-fn format_status_shortcuts_line(shortcuts: &ShortcutsConfig, theme: &Theme) -> Line<'static> {
-    let items = shortcuts.status_bar_items();
+fn format_status_bar_items(items: &[(&str, &str)], theme: &Theme) -> Line<'static> {
     let mut spans = Vec::with_capacity(items.len() * 3);
     for (idx, (key, label)) in items.iter().enumerate() {
         if idx > 0 {
@@ -756,10 +755,69 @@ fn format_status_shortcuts_line(shortcuts: &ShortcutsConfig, theme: &Theme) -> L
 fn format_status_bar_right(
     shortcuts: &ShortcutsConfig,
     theme: &Theme,
+    focus: Focus,
     agent_passthrough: bool,
+    agent_running: bool,
+    agent_queue_editing: bool,
 ) -> Line<'static> {
     if !agent_passthrough {
-        return format_status_shortcuts_line(shortcuts, theme);
+        let mut items: Vec<(&str, &str)> = Vec::new();
+        match focus {
+            Focus::Files => {
+                items.push(("Enter", "Edit"));
+                items.push(("r", "Revert"));
+                items.push(("R", "Revert All"));
+            }
+            Focus::History => {
+                items.push(("c", "Copy"));
+                items.push(("o", "Open"));
+                items.push(("b", "Branch"));
+            }
+            Focus::Diff => {
+                items.push(("j/k", "Scroll"));
+                items.push(("r", "Refresh"));
+            }
+            Focus::Term | Focus::RemoteTerm => {
+                let cmds = shortcuts.terminal_commands.primary_display();
+                if !cmds.is_empty() {
+                    items.push((cmds, "Cmds"));
+                }
+                let max = shortcuts.toggle_term_maximize.primary_display();
+                if !max.is_empty() {
+                    items.push((max, "Max"));
+                }
+            }
+            Focus::Agent => {
+                if agent_running {
+                    let pass = shortcuts.toggle_agent_passthrough.primary_display();
+                    if !pass.is_empty() {
+                        items.push((pass, "Passthrough"));
+                    }
+                } else {
+                    items.push(("Enter", "Launch"));
+                }
+                let queue = shortcuts.focus_agent_queue.primary_display();
+                if !queue.is_empty() {
+                    items.push((queue, "Queue"));
+                }
+            }
+            Focus::AgentQueue => {
+                if agent_queue_editing {
+                    items.push(("Enter", "Save"));
+                    items.push(("Esc", "Cancel"));
+                } else {
+                    items.push(("a", "Add"));
+                    items.push(("e", "Edit"));
+                    items.push(("s", "Send"));
+                    items.push(("d", "Del"));
+                }
+            }
+        }
+        let palette = shortcuts.palette.primary_display();
+        if !palette.is_empty() {
+            items.push((palette, "Palette"));
+        }
+        return format_status_bar_items(&items, theme);
     }
     let key = shortcuts.toggle_agent_passthrough.primary_display();
     let exit_hint = if key.is_empty() {
@@ -1370,19 +1428,6 @@ impl ShortcutsConfig {
         }
     }
 
-    fn status_bar_items(&self) -> Vec<(&str, &'static str)> {
-        [(&self.palette, "Palette"), (&self.quit, "Quit")]
-            .into_iter()
-            .filter_map(|(binding, label)| {
-                let key = binding.primary_display();
-                if key.is_empty() {
-                    None
-                } else {
-                    Some((key, label))
-                }
-            })
-            .collect()
-    }
 }
 
 #[derive(Clone)]
@@ -9930,7 +9975,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let shortcuts = Paragraph::new(format_status_bar_right(
                 &app.settings.shortcuts,
                 &app.settings.theme,
+                app.focus,
                 app.agent_passthrough,
+                app.agent_active_launcher.is_some(),
+                app.agent_queue_editing.is_some(),
             ))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
@@ -12368,7 +12416,7 @@ mod tests {
         ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
         files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
         format_diff_line, format_diff_lines, format_git_time, format_history_line,
-        format_history_status, format_palette_item_line, format_status_shortcuts_line,
+        format_history_status, format_palette_item_line,
         get_git_history_from_repo, highlight_editor_line, is_relevant_git_event, is_relevant_path,
         is_worktree_dirty, line_col_from_offset, max_vertical_scroll, next_char_boundary,
         normalize_path, offset_from_line_col, parent_summary_line, parse_color,
@@ -14163,9 +14211,17 @@ struct App {"
             ""
         );
 
-        let bar = format_status_shortcuts_line(&settings.shortcuts, &settings.theme);
+        let bar = super::format_status_bar_right(
+            &settings.shortcuts,
+            &settings.theme,
+            Focus::Diff,
+            false,
+            false,
+            false,
+        );
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(rendered, "Alt+Space Palette ");
+        assert!(rendered.contains("Alt+Space Palette"));
+        assert!(!rendered.contains("Quit"));
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
         std::fs::write(&kb_path, r#"{ "commit": "InvalidMod+X" }"#).unwrap();
@@ -15824,17 +15880,41 @@ Host *.internal !excluded
         assert_eq!(custom.toggle_agent_passthrough.primary_display(), "F11");
 
         let theme = Theme::default();
-        let normal_line = super::format_status_bar_right(&defaults, &theme, false);
-        let normal_text: String = normal_line
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
+        let line_text = |focus: Focus, pass: bool, running: bool, editing: bool| -> String {
+            super::format_status_bar_right(&defaults, &theme, focus, pass, running, editing)
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect()
+        };
+
+        let normal_text = line_text(Focus::Files, false, false, false);
+        assert!(normal_text.contains("Enter Edit"));
+        assert!(normal_text.contains("r Revert"));
+        assert!(normal_text.contains("R Revert All"));
         assert!(normal_text.contains("Palette"));
+        assert!(!normal_text.contains("Quit"));
         assert!(!normal_text.contains("PASSTHROUGH ON"));
 
-        let pass_line = super::format_status_bar_right(&defaults, &theme, true);
-        let pass_text: String = pass_line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let agent_idle = line_text(Focus::Agent, false, false, false);
+        assert!(agent_idle.contains("Enter Launch"));
+        assert!(agent_idle.contains("Queue"));
+        assert!(agent_idle.contains("Palette"));
+
+        let agent_running = line_text(Focus::Agent, false, true, false);
+        assert!(agent_running.contains("Alt+A Passthrough"));
+        assert!(agent_running.contains("Palette"));
+
+        let queue_list = line_text(Focus::AgentQueue, false, false, false);
+        assert!(queue_list.contains("a Add"));
+        assert!(queue_list.contains("d Del"));
+        assert!(queue_list.contains("Palette"));
+
+        let queue_edit = line_text(Focus::AgentQueue, false, false, true);
+        assert!(queue_edit.contains("Enter Save"));
+        assert!(queue_edit.contains("Esc Cancel"));
+
+        let pass_text = line_text(Focus::Agent, true, true, false);
         assert!(pass_text.contains("PASSTHROUGH ON"));
         assert!(pass_text.contains("Alt+A Exit"));
     }
