@@ -358,10 +358,6 @@ enum PaletteAction {
     FocusAgentQueue,
     FocusPrev,
     FocusNext,
-    FocusLeft,
-    FocusDown,
-    FocusUp,
-    FocusRight,
     LaunchSelectedAgent,
     ToggleAgentPanel,
     ToggleAgentPassthrough,
@@ -1309,10 +1305,6 @@ impl ShortcutsConfig {
             PaletteAction::FocusAgentQueue => self.focus_agent_queue.display.clone(),
             PaletteAction::FocusPrev => self.focus_prev.display.clone(),
             PaletteAction::FocusNext => self.focus_next.display.clone(),
-            PaletteAction::FocusLeft => self.focus_left.display.clone(),
-            PaletteAction::FocusDown => self.focus_down.display.clone(),
-            PaletteAction::FocusUp => self.focus_up.display.clone(),
-            PaletteAction::FocusRight => self.focus_right.display.clone(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough.display.clone(),
@@ -4031,10 +4023,6 @@ impl App {
             PaletteAction::FocusAgentQueue => self.focus_agent_queue_panel(),
             PaletteAction::FocusPrev => self.focus_prev(),
             PaletteAction::FocusNext => self.focus_next(),
-            PaletteAction::FocusLeft => self.focus_left(),
-            PaletteAction::FocusDown => self.focus_down(),
-            PaletteAction::FocusUp => self.focus_up(),
-            PaletteAction::FocusRight => self.focus_right(),
             PaletteAction::LaunchSelectedAgent => {
                 let len = self.settings.agent_launchers.len();
                 if len > 0 {
@@ -12755,38 +12743,38 @@ struct App {"
         // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
         app.agent_panel_open = false;
         app.focus = Focus::Files;
-        app.execute_palette_action(PaletteAction::FocusRight);
+        app.focus_right();
         assert_eq!(app.focus, Focus::Diff);
-        app.execute_palette_action(PaletteAction::FocusDown);
+        app.focus_down();
         assert_eq!(app.focus, Focus::RemoteTerm);
-        app.execute_palette_action(PaletteAction::FocusLeft);
+        app.focus_left();
         assert_eq!(app.focus, Focus::Term);
-        app.execute_palette_action(PaletteAction::FocusUp);
+        app.focus_up();
         assert_eq!(app.focus, Focus::History);
-        app.execute_palette_action(PaletteAction::FocusUp);
+        app.focus_up();
         assert_eq!(app.focus, Focus::Files);
-        app.execute_palette_action(PaletteAction::FocusDown);
+        app.focus_down();
         assert_eq!(app.focus, Focus::History);
 
         // Agent panel open on Right: Diff -> Agent -> AgentQueue -> RemoteTerm
         app.agent_panel_open = true;
         app.settings.agent_panel_position = AgentPanelPosition::Right;
         app.focus = Focus::Diff;
-        app.execute_palette_action(PaletteAction::FocusRight);
+        app.focus_right();
         assert_eq!(app.focus, Focus::Agent);
-        app.execute_palette_action(PaletteAction::FocusDown);
+        app.focus_down();
         assert_eq!(app.focus, Focus::AgentQueue);
-        app.execute_palette_action(PaletteAction::FocusLeft);
+        app.focus_left();
         assert_eq!(app.focus, Focus::RemoteTerm);
 
         // Agent panel open on Left: Files -> Agent -> AgentQueue -> Term
         app.settings.agent_panel_position = AgentPanelPosition::Left;
         app.focus = Focus::Files;
-        app.execute_palette_action(PaletteAction::FocusLeft);
+        app.focus_left();
         assert_eq!(app.focus, Focus::Agent);
-        app.execute_palette_action(PaletteAction::FocusDown);
+        app.focus_down();
         assert_eq!(app.focus, Focus::AgentQueue);
-        app.execute_palette_action(PaletteAction::FocusRight);
+        app.focus_right();
         assert_eq!(app.focus, Focus::Term);
 
         // Palette actions for FocusNext / FocusPrev / FocusAgentQueue
