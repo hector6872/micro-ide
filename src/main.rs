@@ -6433,7 +6433,7 @@ fn render_pty_screen(
     allow_real_cursor: bool,
 ) {
     let mut use_real_cursor = false;
-    let cursor_pos = if !screen.hide_cursor() {
+    let cursor_pos = if !screen.hide_cursor() && screen.scrollback() == 0 {
         let (c_row, c_col) = screen.cursor_position();
         if c_row < area.height && c_col < area.width {
             Some(Position::new(area.x + c_col, area.y + c_row))
@@ -7383,7 +7383,8 @@ impl PtySession {
         let mut reader = master.try_clone_reader()?;
         let writer = Arc::new(Mutex::new(master.take_writer()?));
         let writer_clone = Arc::clone(&writer);
-        let parser = Arc::new(Mutex::new(Parser::new(rows, cols, 0)));
+        const PTY_SCROLLBACK_LEN: usize = 10_000;
+        let parser = Arc::new(Mutex::new(Parser::new(rows, cols, PTY_SCROLLBACK_LEN)));
         let parser_clone = Arc::clone(&parser);
         let reader_done = Arc::new(AtomicBool::new(false));
         let reader_done_clone = Arc::clone(&reader_done);
@@ -7525,7 +7526,11 @@ impl PtySession {
     }
 
     fn write_key(&mut self, key: &crossterm::event::KeyEvent) {
-        let app_cursor = self.parser.lock().unwrap().screen().application_cursor();
+        let app_cursor = {
+            let mut parser = self.parser.lock().unwrap();
+            parser.screen_mut().set_scrollback(0);
+            parser.screen().application_cursor()
+        };
         if let Ok(mut w) = self.writer.lock() {
             write_key_to_writer_with_mode(&mut **w, key, app_cursor);
             let _ = w.flush();
@@ -7533,6 +7538,7 @@ impl PtySession {
     }
 
     fn write_paste(&mut self, text: &str) {
+        self.parser.lock().unwrap().screen_mut().set_scrollback(0);
         if let Ok(mut w) = self.writer.lock() {
             let _ = write!(w, "\x1b[200~{text}\x1b[201~");
             let _ = w.flush();
@@ -7540,9 +7546,100 @@ impl PtySession {
     }
 
     fn write_command(&mut self, command: &str) {
+        self.parser.lock().unwrap().screen_mut().set_scrollback(0);
         if let Ok(mut w) = self.writer.lock() {
             let _ = write!(w, "{command}\r");
             let _ = w.flush();
+        }
+    }
+
+    /// Scroll the PTY viewport like a terminal: forward mouse-wheel events when
+    /// the child enabled mouse reporting, send arrow keys in alternate-screen
+    /// pagers, or adjust the vt100 scrollback buffer in normal screen mode.
+    fn scroll_mouse(&mut self, up: bool, lines: usize, area: Rect, col: u16, row: u16) {
+        scroll_pty_mouse(&self.parser, &self.writer, up, lines, area, col, row);
+    }
+}
+
+fn scroll_pty_mouse(
+    parser: &Arc<Mutex<Parser>>,
+    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
+    up: bool,
+    lines: usize,
+    area: Rect,
+    col: u16,
+    row: u16,
+) {
+    enum Action {
+        None,
+        ForwardSgr { btn: u8, cx: u16, cy: u16 },
+        ForwardLegacy { btn: u8, cx: u16, cy: u16 },
+        SendArrows { seq: &'static str, count: usize },
+    }
+
+    let action = {
+        let mut parser = parser.lock().unwrap();
+        let screen = parser.screen();
+        let mode = screen.mouse_protocol_mode();
+        if mode != vt100::MouseProtocolMode::None {
+            let cx = col.saturating_sub(area.x) + 1;
+            let cy = row.saturating_sub(area.y) + 1;
+            let btn = if up { 64 } else { 65 };
+            if screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr {
+                Action::ForwardSgr { btn, cx, cy }
+            } else {
+                Action::ForwardLegacy { btn, cx, cy }
+            }
+        } else if screen.alternate_screen() {
+            let seq = match (up, screen.application_cursor()) {
+                (true, true) => "\x1bOA",
+                (true, false) => "\x1b[A",
+                (false, true) => "\x1bOB",
+                (false, false) => "\x1b[B",
+            };
+            Action::SendArrows { seq, count: lines }
+        } else {
+            let cur = screen.scrollback();
+            let next = if up {
+                cur.saturating_add(lines)
+            } else {
+                cur.saturating_sub(lines)
+            };
+            parser.screen_mut().set_scrollback(next);
+            Action::None
+        }
+    };
+
+    match action {
+        Action::None => {}
+        Action::ForwardSgr { btn, cx, cy } => {
+            if let Ok(mut w) = writer.lock() {
+                let _ = write!(w, "\x1b[<{btn};{cx};{cy}M");
+                let _ = w.flush();
+            }
+        }
+        Action::ForwardLegacy { btn, cx, cy } => {
+            if cx <= 223 && cy <= 223 {
+                if let Ok(mut w) = writer.lock() {
+                    let _ = w.write_all(&[
+                        0x1b,
+                        b'[',
+                        b'M',
+                        btn + 32,
+                        (cx as u8) + 32,
+                        (cy as u8) + 32,
+                    ]);
+                    let _ = w.flush();
+                }
+            }
+        }
+        Action::SendArrows { seq, count } => {
+            if let Ok(mut w) = writer.lock() {
+                for _ in 0..count {
+                    let _ = w.write_all(seq.as_bytes());
+                }
+                let _ = w.flush();
+            }
         }
     }
 }
@@ -10012,28 +10109,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::Up(MouseButton::Left) => {
                                 app.finish_panel_selection(&mut last_selected_text);
                             }
-                            MouseEventKind::ScrollUp => {
+                            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                                let up = matches!(mouse.kind, MouseEventKind::ScrollUp);
                                 if agent_queue_area.contains(pos) && !app.agent_queue.is_empty() {
-                                    app.select_agent_queue(
-                                        app.agent_queue_selected.saturating_sub(1),
+                                    let next = if up {
+                                        app.agent_queue_selected.saturating_sub(1)
+                                    } else {
+                                        app.agent_queue_selected + 1
+                                    };
+                                    app.select_agent_queue(next);
+                                } else if agent_body_area.contains(pos) {
+                                    if let Some(ref mut pty) = agent_pty {
+                                        pty.scroll_mouse(
+                                            up,
+                                            3,
+                                            agent_body_area,
+                                            mouse.column,
+                                            mouse.row,
+                                        );
+                                    }
+                                } else if term_body_area.contains(pos) {
+                                    main_pty.scroll_mouse(
+                                        up,
+                                        3,
+                                        term_body_area,
+                                        mouse.column,
+                                        mouse.row,
                                     );
+                                } else if remote_body_area.contains(pos) {
+                                    if let Some(ref mut pty) = remote_pty {
+                                        pty.scroll_mouse(
+                                            up,
+                                            3,
+                                            remote_body_area,
+                                            mouse.column,
+                                            mouse.row,
+                                        );
+                                    }
                                 } else if diff_area.contains(pos) {
-                                    app.diff_scroll = app.diff_scroll.saturating_sub(3);
+                                    if up {
+                                        app.diff_scroll = app.diff_scroll.saturating_sub(3);
+                                    } else {
+                                        app.scroll_diff_down(3);
+                                    }
                                 } else if history_area.contains(pos) && !app.history.is_empty() {
-                                    app.select_history(app.selected_history.saturating_sub(1));
+                                    let next = if up {
+                                        app.selected_history.saturating_sub(1)
+                                    } else {
+                                        app.selected_history + 1
+                                    };
+                                    app.select_history(next);
                                 } else if files_area.contains(pos) && !app.files.is_empty() {
-                                    app.select_file(app.selected_file.saturating_sub(1));
-                                }
-                            }
-                            MouseEventKind::ScrollDown => {
-                                if agent_queue_area.contains(pos) && !app.agent_queue.is_empty() {
-                                    app.select_agent_queue(app.agent_queue_selected + 1);
-                                } else if diff_area.contains(pos) {
-                                    app.scroll_diff_down(3);
-                                } else if history_area.contains(pos) && !app.history.is_empty() {
-                                    app.select_history(app.selected_history + 1);
-                                } else if files_area.contains(pos) && !app.files.is_empty() {
-                                    app.select_file(app.selected_file + 1);
+                                    let next = if up {
+                                        app.selected_file.saturating_sub(1)
+                                    } else {
+                                        app.selected_file + 1
+                                    };
+                                    app.select_file(next);
                                 }
                             }
                             _ => {}
@@ -14114,5 +14246,71 @@ Host *.internal !excluded
         let pass_text: String = pass_line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(pass_text.contains("PASSTHROUGH ON"));
         assert!(pass_text.contains("Alt+A Exit"));
+    }
+
+    #[test]
+    fn pty_scrollback_and_mouse_scroll_modes() {
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+        use ratatui::Terminal;
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let shared = SharedBuf::default();
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+            Arc::new(Mutex::new(Box::new(shared.clone())));
+        let parser = Arc::new(Mutex::new(vt100::Parser::new(4, 20, 100)));
+        {
+            let mut p = parser.lock().unwrap();
+            for i in 1..=10 {
+                p.process(format!("line {i}\r\n").as_bytes());
+            }
+        }
+
+        let area = Rect::new(10, 5, 20, 4);
+        // 1. Normal screen: scrolling up adjusts vt100 scrollback and hides cursor.
+        super::scroll_pty_mouse(&parser, &writer, true, 3, area, 12, 6);
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 3);
+        {
+            let backend = TestBackend::new(20, 4);
+            let mut terminal = Terminal::new(backend).unwrap();
+            let p = parser.lock().unwrap();
+            terminal
+                .draw(|f| {
+                    super::render_pty_screen(f, f.area(), p.screen(), false, true);
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            // When scrolled back, live cursor must not be drawn.
+            assert!(!buf[(0, 3)].modifier.contains(Modifier::REVERSED));
+        }
+
+        super::scroll_pty_mouse(&parser, &writer, false, 2, area, 12, 6);
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 1);
+        super::scroll_pty_mouse(&parser, &writer, false, 5, area, 12, 6);
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
+
+        // 2. Alternate screen without mouse protocol sends Up/Down arrow keys.
+        parser.lock().unwrap().process(b"\x1b[?1049h");
+        super::scroll_pty_mouse(&parser, &writer, true, 2, area, 12, 6);
+        assert_eq!(shared.0.lock().unwrap().as_slice(), b"\x1b[A\x1b[A");
+        shared.0.lock().unwrap().clear();
+
+        // 3. Mouse protocol enabled (SGR): forwards SGR wheel sequence with relative coords.
+        parser.lock().unwrap().process(b"\x1b[?1000h\x1b[?1006h");
+        super::scroll_pty_mouse(&parser, &writer, false, 3, area, 12, 6);
+        assert_eq!(shared.0.lock().unwrap().as_slice(), b"\x1b[<65;3;2M");
     }
 }
