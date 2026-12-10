@@ -1501,6 +1501,7 @@ struct Settings {
     diff_ignore_whitespace: bool,
     diff_context_lines: u32,
     auto_copy_selection: bool,
+    mouse_capture: bool,
     shortcuts: ShortcutsConfig,
 }
 
@@ -1548,6 +1549,7 @@ impl Default for Settings {
             diff_ignore_whitespace: true,
             diff_context_lines: 3,
             auto_copy_selection: true,
+            mouse_capture: true,
             shortcuts: ShortcutsConfig::default(),
         }
     }
@@ -1586,7 +1588,8 @@ impl Settings {
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
   "diff_context_lines": 3,
-  "auto_copy_selection": true
+  "auto_copy_selection": true,
+  "mouse_capture": true
 }
 "#
     }
@@ -1764,6 +1767,13 @@ impl Settings {
                         "true" => true,
                         "false" => false,
                         _ => return Err(format!("Invalid boolean for auto_copy_selection: {val}")),
+                    };
+                }
+                "mouse_capture" => {
+                    s.mouse_capture = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("Invalid boolean for mouse_capture: {val}")),
                     };
                 }
                 _ => {}
@@ -3059,7 +3069,7 @@ impl App {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
-            mouse_enabled: true,
+            mouse_enabled: settings.mouse_capture,
             panel_selection: None,
             window_focused: true,
             should_quit: false,
@@ -3124,6 +3134,14 @@ impl App {
                         && self.terminal_maximized == TerminalMaximized::Local)
                 {
                     self.focus = Focus::Files;
+                }
+                if self.mouse_enabled != s.mouse_capture {
+                    self.mouse_enabled = s.mouse_capture;
+                    if self.mouse_enabled {
+                        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+                    } else {
+                        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+                    }
                 }
                 self.settings = s;
                 self.update_diff_for_selected(false);
@@ -3254,6 +3272,9 @@ impl App {
 
     fn toggle_mouse(&mut self) {
         self.mouse_enabled = !self.mouse_enabled;
+        self.settings.mouse_capture = self.mouse_enabled;
+        let val_json = if self.mouse_enabled { "true" } else { "false" };
+        self.persist_settings_value("mouse_capture", val_json);
         let key = self.settings.shortcuts.toggle_mouse.primary_display();
         let key_hint = if key.is_empty() { "palette" } else { key };
         if self.mouse_enabled {
@@ -8804,12 +8825,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_git_refresh: Option<Instant> = None;
 
     let mut terminal = ratatui::init();
-    execute!(
-        std::io::stdout(),
-        EnableMouseCapture,
-        EnableFocusChange,
-        EnableBracketedPaste
-    )?;
+    execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste)?;
+    if app.mouse_enabled {
+        execute!(std::io::stdout(), EnableMouseCapture)?;
+    }
     let mut files_area = Rect::default();
     let mut files_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
@@ -16405,6 +16424,49 @@ Host *.internal !excluded
         app.execute_palette_action(PaletteAction::ToggleAutoCopySelection);
         assert!(app.settings.auto_copy_selection);
         assert_eq!(app.status_msg, "Auto-copy selection: ON");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mouse_capture_setting_parses_toggles_and_persists() {
+        let defaults = Settings::default();
+        assert!(defaults.mouse_capture);
+        assert!(
+            Settings::from_json_str(Settings::default_json())
+                .unwrap()
+                .mouse_capture
+        );
+
+        let disabled = Settings::from_json_str(r#"{ "mouse_capture": false }"#).unwrap();
+        assert!(!disabled.mouse_capture);
+        assert!(Settings::from_json_str(r#"{ "mouse_capture": "yes" }"#).is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-mouse-capture-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        assert!(app.mouse_enabled);
+        assert!(app.settings.mouse_capture);
+
+        app.execute_palette_action(PaletteAction::ToggleMouse);
+        assert!(!app.mouse_enabled);
+        assert!(!app.settings.mouse_capture);
+        let persisted = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(!persisted.mouse_capture);
+
+        app.execute_palette_action(PaletteAction::ToggleMouse);
+        assert!(app.mouse_enabled);
+        assert!(app.settings.mouse_capture);
+        let persisted = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(persisted.mouse_capture);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

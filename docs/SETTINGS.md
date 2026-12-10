@@ -42,7 +42,8 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately — you can 
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
   "diff_context_lines": 3,
-  "auto_copy_selection": true
+  "auto_copy_selection": true,
+  "mouse_capture": true
 }
 ```
 
@@ -58,4 +59,5 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately — you can 
 - **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
 - **Git diff viewer**: tabs in diff lines expand using `tab_size`; `diff_ignore_whitespace` (`true` by default) hides whitespace-only changes, and `diff_context_lines` (`3` by default, clamped to `0`–`100`) sets the number of unchanged context lines around each hunk.
 - **Auto-copy selection**: `auto_copy_selection` (`true` by default) automatically copies mouse-dragged text inside a panel when you release the mouse button; set to `false` to keep the highlight until you press `Alt+C` manually (also toggleable via `View: Toggle Auto-Copy Selection` in the Command Palette).
+- **Mouse capture**: `mouse_capture` (`true` by default) enables or disables mouse capture on startup and persists changes made via `View: Toggle Mouse Capture` in the Command Palette (or `"toggle_mouse"` in `keybindings.json`).
 - **Keybindings**: set `"keybindings"` to a keybindings JSON file path (default `"keybindings.json"`, resolved relative to `settings.json`, `~/...`, or absolute) — see [Keyboard Shortcuts & `keybindings.json`](SHORTCUTS.md) for all actions, `Mod`, and per-OS overrides.
