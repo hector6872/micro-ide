@@ -433,6 +433,8 @@ enum PaletteAction {
     CommitCancel,
     RevertConfirm,
     RevertCancel,
+    PushConfirm,
+    PushCancel,
 }
 
 struct PaletteItem {
@@ -2932,6 +2934,7 @@ struct App {
     commit_popup: bool,
     commit_msg: String,
     confirm_revert: Option<RevertTarget>,
+    confirm_push: Option<String>,
     confirm_agent_queue_delete: Option<AgentQueueDeleteTarget>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
@@ -3036,6 +3039,7 @@ impl App {
             commit_popup: false,
             commit_msg: String::new(),
             confirm_revert: None,
+            confirm_push: None,
             confirm_agent_queue_delete: None,
             worktree_modal: None,
             project_modal: None,
@@ -4008,6 +4012,49 @@ impl App {
         }
     }
 
+    fn contextual_palette_shortcut(&self, action: PaletteAction, fallback: &str) -> String {
+        let local_shortcut_active = match action {
+            PaletteAction::EditSelected
+            | PaletteAction::RevertSelectedFile
+            | PaletteAction::RevertAllChanges => self.focus == Focus::Files,
+            PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
+            PaletteAction::CopyCommitHash
+            | PaletteAction::OpenCommitInBrowser
+            | PaletteAction::ToggleHistoryBranchOnly => self.focus == Focus::History,
+            PaletteAction::ReloadSshHosts => {
+                self.focus == Focus::RemoteTerm
+                    && self.remote_term_state == RemoteTermState::Selecting
+            }
+            PaletteAction::LaunchSelectedAgent => {
+                self.focus == Focus::Agent
+                    && self.agent_active_launcher.is_none()
+                    && !self.settings.agent_launchers.is_empty()
+            }
+            PaletteAction::AgentQueueAdd
+            | PaletteAction::AgentQueueEdit
+            | PaletteAction::AgentQueueInsert
+            | PaletteAction::AgentQueueSend
+            | PaletteAction::AgentQueueCopy
+            | PaletteAction::AgentQueueRemove
+            | PaletteAction::AgentQueueClear
+            | PaletteAction::AgentQueueMoveUp
+            | PaletteAction::AgentQueueMoveDown => self.focus == Focus::AgentQueue,
+            PaletteAction::OpenFolder => {
+                return if self.focus == Focus::Files {
+                    self.settings.shortcuts.palette_shortcut(action, fallback)
+                } else {
+                    self.settings.shortcuts.open_folder.display.clone()
+                };
+            }
+            _ => true,
+        };
+        if local_shortcut_active {
+            self.settings.shortcuts.palette_shortcut(action, fallback)
+        } else {
+            String::new()
+        }
+    }
+
     fn context_palette_entries(&self) -> Vec<PaletteEntry> {
         let make_entry = |label: &str, shortcut: &str, action: PaletteAction| PaletteEntry {
             label: label.to_string(),
@@ -4268,6 +4315,13 @@ impl App {
             ];
         }
 
+        if self.confirm_push.is_some() {
+            return vec![
+                make_entry("Push: Confirm", "y, Enter", PaletteAction::PushConfirm),
+                make_entry("Push: Cancel", "n, Esc", PaletteAction::PushCancel),
+            ];
+        }
+
         if self.confirm_agent_queue_delete.is_some() {
             return vec![
                 make_entry(
@@ -4348,10 +4402,7 @@ impl App {
 
         let to_entry = |item: &PaletteItem| PaletteEntry {
             label: item.label.to_string(),
-            shortcut: self
-                .settings
-                .shortcuts
-                .palette_shortcut(item.action, item.shortcut),
+            shortcut: self.contextual_palette_shortcut(item.action, item.shortcut),
             action: item.action,
         };
 
@@ -4500,6 +4551,7 @@ impl App {
             || self.editing_file.is_some()
             || self.commit_popup
             || self.confirm_revert.is_some()
+            || self.confirm_push.is_some()
             || self.confirm_agent_queue_delete.is_some()
     }
 
@@ -4515,7 +4567,7 @@ impl App {
     ) {
         match action {
             PaletteAction::CommitAll => self.commit_popup = true,
-            PaletteAction::GitPush => self.run_git_cmd(&["push"]),
+            PaletteAction::GitPush => self.request_push(),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.refresh_git(),
             PaletteAction::Worktrees => self.open_worktree_modal(),
@@ -4860,6 +4912,14 @@ impl App {
             PaletteAction::RevertCancel => {
                 self.confirm_revert = None;
                 self.status_msg = "Revert canceled".into();
+            }
+            PaletteAction::PushConfirm => {
+                self.confirm_push = None;
+                self.run_git_cmd(&["push"]);
+            }
+            PaletteAction::PushCancel => {
+                self.confirm_push = None;
+                self.status_msg = "Push canceled".into();
             }
         }
     }
@@ -5663,6 +5723,23 @@ impl App {
                 self.status_msg = format!("Failed to open folder: {err}");
             }
         }
+    }
+
+    fn request_push(&mut self) {
+        let branch = Repository::open(".")
+            .ok()
+            .and_then(|repo| {
+                repo.head()
+                    .ok()
+                    .and_then(|h| h.shorthand().ok().map(str::to_string))
+            });
+        let prompt = match branch {
+            Some(b) if !b.is_empty() && b != "HEAD" => {
+                format!("Push branch \"{b}\" to remote?")
+            }
+            _ => "Push commits to remote?".to_string(),
+        };
+        self.confirm_push = Some(prompt);
     }
 
     fn request_revert_selected(&mut self) {
@@ -10193,6 +10270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if app.editing_file.is_some()
                 || app.commit_popup
                 || app.confirm_revert.is_some()
+                || app.confirm_push.is_some()
                 || app.confirm_agent_queue_delete.is_some()
                 || app.worktree_modal.is_some()
                 || app.project_modal.is_some()
@@ -10408,6 +10486,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "REVERT CHANGES",
                         Some("y / Enter: confirm | n / Esc: cancel"),
                         app.settings.theme.stop_color,
+                        app.settings.theme.muted_color,
+                    ));
+                f.render_widget(confirm_box, area);
+            }
+
+            // Push confirmation popup
+            if let Some(ref prompt_text) = app.confirm_push {
+                let area = centered_rect(54, 18, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let confirm_box = Paragraph::new(prompt_text.as_str())
+                    .wrap(Wrap { trim: false })
+                    .block(popup_block(
+                        "GIT PUSH",
+                        Some("y / Enter: confirm | n / Esc: cancel"),
+                        app.settings.theme.accent_color,
                         app.settings.theme.muted_color,
                     ));
                 f.render_widget(confirm_box, area);
@@ -11512,6 +11610,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     && app.editing_file.is_none()
                                     && !app.commit_popup
                                     && app.confirm_revert.is_none()
+                                    && app.confirm_push.is_none()
                                     && app.confirm_agent_queue_delete.is_none()
                                     && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
                                     && !key.modifiers.intersects(
@@ -12292,6 +12391,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    // 2b-push. If the push confirmation popup is open
+                    if app.confirm_push.is_some() {
+                        match key.code {
+                            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                app.confirm_push = None;
+                                app.run_git_cmd(&["push"]);
+                            }
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                app.confirm_push = None;
+                                app.status_msg = "Push canceled".into();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     // 2c. If the agent queue delete/clear confirmation popup is open
                     if let Some(target) = app.confirm_agent_queue_delete.clone() {
                         match key.code {
@@ -12344,7 +12459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         if app.settings.shortcuts.push.matches(&key) {
-                            app.run_git_cmd(&["push"]);
+                            app.request_push();
                             continue;
                         }
                         if app.settings.shortcuts.pull.matches(&key) {
@@ -12680,6 +12795,7 @@ mod tests {
             commit_popup: false,
             commit_msg: String::new(),
             confirm_revert: None,
+            confirm_push: None,
             confirm_agent_queue_delete: None,
             worktree_modal: None,
             project_modal: None,
@@ -14883,6 +14999,104 @@ prunable gitdir file points to non-existent location
     }
 
     #[test]
+    fn palette_hides_non_contextual_panel_shortcuts() {
+        let mut app = test_app();
+        let shortcut_for = |entries: &[super::PaletteEntry], action: PaletteAction| -> String {
+            entries
+                .iter()
+                .find(|e| e.action == action)
+                .map(|e| e.shortcut.clone())
+                .unwrap_or_default()
+        };
+
+        // In Terminal: global shortcuts remain, panel-local shortcuts are hidden
+        app.focus = Focus::Term;
+        let term_entries = app.context_palette_entries();
+        assert!(!shortcut_for(&term_entries, PaletteAction::CommitAll).is_empty());
+        assert!(!shortcut_for(&term_entries, PaletteAction::GitPush).is_empty());
+        assert!(!shortcut_for(&term_entries, PaletteAction::GitPull).is_empty());
+        assert_eq!(shortcut_for(&term_entries, PaletteAction::GitRefresh), "");
+        assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::RevertSelectedFile),
+            ""
+        );
+        assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::RevertAllChanges),
+            ""
+        );
+        assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::CopyCommitHash),
+            ""
+        );
+        assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::OpenCommitInBrowser),
+            ""
+        );
+        assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::ToggleHistoryBranchOnly),
+            ""
+        );
+        assert_eq!(shortcut_for(&term_entries, PaletteAction::EditSelected), "");
+        assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::AgentQueueAdd),
+            ""
+        );
+        assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::OpenFolder),
+            "F9"
+        );
+
+        // In Files: Files-local shortcuts appear, History/Diff-local ones do not
+        app.focus = Focus::Files;
+        let files_entries = app.context_palette_entries();
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::EditSelected),
+            "Enter"
+        );
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::RevertSelectedFile),
+            "r"
+        );
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::RevertAllChanges),
+            "Alt+R"
+        );
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::OpenFolder),
+            "o, F9"
+        );
+        assert_eq!(shortcut_for(&files_entries, PaletteAction::GitRefresh), "");
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::CopyCommitHash),
+            ""
+        );
+
+        // In History: History-local shortcuts appear, Files-local ones do not
+        app.focus = Focus::History;
+        let history_entries = app.context_palette_entries();
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::CopyCommitHash),
+            "c"
+        );
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::OpenCommitInBrowser),
+            "o"
+        );
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::ToggleHistoryBranchOnly),
+            "b"
+        );
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::GitRefresh),
+            "r"
+        );
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::RevertSelectedFile),
+            ""
+        );
+    }
+
+    #[test]
     fn palette_shows_only_modal_actions_when_modal_is_open() {
         let mut app = test_app();
 
@@ -14914,6 +15128,26 @@ prunable gitdir file points to non-existent location
             .iter()
             .all(|e| e.label.starts_with("Commit: ")));
         app.commit_popup = false;
+    }
+
+    #[test]
+    fn git_push_opens_confirmation_modal_and_cancels_cleanly() {
+        let mut app = test_app();
+        assert!(!app.has_modal_open());
+
+        app.execute_palette_action(PaletteAction::GitPush);
+        assert!(app.confirm_push.is_some());
+        assert!(app.has_modal_open());
+
+        let push_entries = app.context_palette_entries();
+        assert_eq!(push_entries.len(), 2);
+        assert_eq!(push_entries[0].action, PaletteAction::PushConfirm);
+        assert_eq!(push_entries[1].action, PaletteAction::PushCancel);
+
+        app.execute_palette_action(PaletteAction::PushCancel);
+        assert!(app.confirm_push.is_none());
+        assert!(!app.has_modal_open());
+        assert_eq!(app.status_msg, "Push canceled");
     }
 
     #[test]
