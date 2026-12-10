@@ -7069,6 +7069,58 @@ fn normalize_vt100_sequences(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Process PTY output through `normalize_vt100_sequences` and also translate
+/// cursor tabulation (`CSI n Z` / `CSI n I`) into `CHA` (`CSI col G`) using
+/// the parser's live cursor column, since `vt100` 0.16 ignores `CBT` and `CHT`.
+fn process_vt100_bytes(parser: &mut Parser, data: &[u8]) {
+    let normalized = normalize_vt100_sequences(data);
+    let bytes = normalized.as_ref();
+    let mut last = 0;
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'Z' | b'I') {
+                if i > last {
+                    parser.process(&bytes[last..i]);
+                }
+                let param = std::str::from_utf8(&bytes[i + 2..j])
+                    .ok()
+                    .and_then(|s| if s.is_empty() { Some(1usize) } else { s.parse::<usize>().ok() })
+                    .unwrap_or(1)
+                    .max(1);
+                let (_, col) = parser.screen().cursor_position();
+                let col = col as usize;
+                let (_, cols) = parser.screen().size();
+                let target_col = if bytes[j] == b'Z' {
+                    if col == 0 {
+                        0
+                    } else {
+                        ((col - 1) / 8).saturating_sub(param - 1).saturating_mul(8)
+                    }
+                } else {
+                    (col / 8)
+                        .saturating_add(param)
+                        .saturating_mul(8)
+                        .min((cols as usize).saturating_sub(1))
+                };
+                let cha = format!("\x1b[{}G", target_col + 1);
+                parser.process(cha.as_bytes());
+                last = j + 1;
+                i = last;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if last < bytes.len() {
+        parser.process(&bytes[last..]);
+    }
+}
+
 /// Buffers PTY output between synchronized-update markers (`CSI ? 2026 h` / `l`)
 /// so `vt100` processes complete TUI redraws atomically without mid-frame tearing.
 struct SyncOutputBuffer {
@@ -7400,8 +7452,7 @@ impl PtySession {
                 let mut emitted = false;
                 sync_buf.push(&buf[..n], |chunk| {
                     if !chunk.is_empty() {
-                        let normalized = normalize_vt100_sequences(chunk);
-                        parser_clone.lock().unwrap().process(&normalized);
+                        process_vt100_bytes(&mut parser_clone.lock().unwrap(), chunk);
                         emitted = true;
                     }
                 });
@@ -14014,6 +14065,24 @@ Host *.internal !excluded
         assert_eq!(lines.get(1).copied(), Some("  hi"));
         // Row 2 (1-based) + 2 down (e) - 1 up (k) = row 3 (2 in 0-based), col 4 + 4 right (a) - 2 left (j) = col 6.
         assert_eq!(lines.get(2).copied(), Some("      !"));
+    }
+
+    #[test]
+    fn process_vt100_bytes_handles_cbt_and_cht_tab_stops() {
+        let mut parser = vt100::Parser::new(4, 30, 0);
+        // Write 23 chars (cursor at col 23), then CBT 3 (\x1b[3Z) -> 23 -> 16 -> 8 -> 0.
+        super::process_vt100_bytes(&mut parser, b"> ok esto es una preuba\x1b[3Z");
+        assert_eq!(parser.screen().cursor_position(), (0, 0));
+
+        // CHT 2 (\x1b[2I) from col 0 -> col 16, then CBT 1 (\x1b[Z) -> col 8.
+        super::process_vt100_bytes(&mut parser, b"\x1b[2I");
+        assert_eq!(parser.screen().cursor_position(), (0, 16));
+        super::process_vt100_bytes(&mut parser, b"\x1b[Z");
+        assert_eq!(parser.screen().cursor_position(), (0, 8));
+
+        // CHT from col 20 clamps at last column (29).
+        super::process_vt100_bytes(&mut parser, b"\x1b[21G\x1b[5I");
+        assert_eq!(parser.screen().cursor_position(), (0, 29));
     }
 
     #[test]
