@@ -384,6 +384,8 @@ enum PaletteAction {
     TerminalCommandAdd,
     TerminalCommandEditSelected,
     TerminalCommandDeleteSelected,
+    TerminalCommandMoveUp,
+    TerminalCommandMoveDown,
     TerminalCommandClose,
     Projects,
     ProjectSwitchCurrent,
@@ -3828,6 +3830,16 @@ impl App {
                         PaletteAction::TerminalCommandDeleteSelected,
                     ),
                     make_entry(
+                        "Terminal Command: Move Up",
+                        "Shift+Up",
+                        PaletteAction::TerminalCommandMoveUp,
+                    ),
+                    make_entry(
+                        "Terminal Command: Move Down",
+                        "Shift+Down",
+                        PaletteAction::TerminalCommandMoveDown,
+                    ),
+                    make_entry(
                         "Terminal Command: Close",
                         "Esc",
                         PaletteAction::TerminalCommandClose,
@@ -4179,6 +4191,8 @@ impl App {
             PaletteAction::TerminalCommandDeleteSelected => {
                 self.delete_selected_terminal_command()
             }
+            PaletteAction::TerminalCommandMoveUp => self.move_selected_terminal_command(true),
+            PaletteAction::TerminalCommandMoveDown => self.move_selected_terminal_command(false),
             PaletteAction::TerminalCommandClose => self.terminal_commands_modal = None,
             PaletteAction::Projects => self.open_project_modal(),
             PaletteAction::FocusFiles => self.focus = Focus::Files,
@@ -4710,6 +4724,40 @@ impl App {
             modal.error = None;
             modal.status = Some(format!("Removed \"{}\"", removed.name));
         }
+    }
+
+    fn move_selected_terminal_command(&mut self, up: bool) {
+        let Some(ref modal) = self.terminal_commands_modal else {
+            return;
+        };
+        let indices: Vec<usize> =
+            filtered_terminal_commands(&self.settings.terminal_commands, &modal.query)
+                .into_iter()
+                .map(|(idx, _)| idx)
+                .collect();
+        if indices.len() < 2 {
+            return;
+        }
+        let pos = modal.selected.min(indices.len() - 1);
+        let target_pos = if up {
+            let Some(prev) = pos.checked_sub(1) else {
+                return;
+            };
+            prev
+        } else if pos + 1 < indices.len() {
+            pos + 1
+        } else {
+            return;
+        };
+        self.settings
+            .terminal_commands
+            .swap(indices[pos], indices[target_pos]);
+        if let Some(ref mut modal) = self.terminal_commands_modal {
+            modal.selected = target_pos;
+            modal.error = None;
+            modal.status = None;
+        }
+        self.persist_terminal_commands();
     }
 
     fn submit_terminal_command_form(&mut self) {
@@ -10225,7 +10273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         let block = popup_block(
                             "LOCAL TERMINAL FAVORITE COMMANDS",
-                            Some("Ctrl+A: add | Ctrl+E: edit | Del/Ctrl+D: remove"),
+                            Some("Ctrl+A: add | Ctrl+E: edit | Del/Ctrl+D: remove | Shift+↑/↓: move"),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
                         );
@@ -11142,14 +11190,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .unwrap_or(0);
                                 match key.code {
                                     KeyCode::Down => {
-                                        if let Some(ref mut modal) = app.terminal_commands_modal {
+                                        if key.modifiers.intersects(
+                                            KeyModifiers::SHIFT | KeyModifiers::ALT,
+                                        ) {
+                                            app.move_selected_terminal_command(false);
+                                        } else if let Some(ref mut modal) =
+                                            app.terminal_commands_modal
+                                        {
                                             modal.selected =
                                                 cycle_index(modal.selected, filtered_len, true);
                                             modal.error = None;
                                         }
                                     }
                                     KeyCode::Up => {
-                                        if let Some(ref mut modal) = app.terminal_commands_modal {
+                                        if key.modifiers.intersects(
+                                            KeyModifiers::SHIFT | KeyModifiers::ALT,
+                                        ) {
+                                            app.move_selected_terminal_command(true);
+                                        } else if let Some(ref mut modal) =
+                                            app.terminal_commands_modal
+                                        {
                                             modal.selected =
                                                 cycle_index(modal.selected, filtered_len, false);
                                             modal.error = None;
@@ -14444,6 +14504,61 @@ Host *.internal !excluded
         assert!(app.settings.terminal_commands.is_empty());
         let (reloaded_after_del, _) = Settings::load_from_file(&settings_path).unwrap();
         assert!(reloaded_after_del.terminal_commands.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn terminal_commands_modal_reorder_persists() {
+        let tmp = std::env::temp_dir().join(format!(
+            "micro_ide_term_cmds_reorder_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let settings_path = tmp.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        app.settings.terminal_commands = vec![
+            super::TerminalCommand {
+                name: "First".into(),
+                command: "echo 1".into(),
+            },
+            super::TerminalCommand {
+                name: "Second".into(),
+                command: "echo 2".into(),
+            },
+            super::TerminalCommand {
+                name: "Third".into(),
+                command: "echo 3".into(),
+            },
+        ];
+        app.open_terminal_commands_modal();
+        app.terminal_commands_modal.as_mut().unwrap().selected = 1;
+
+        app.move_selected_terminal_command(true);
+        assert_eq!(app.terminal_commands_modal.as_ref().unwrap().selected, 0);
+        assert_eq!(app.settings.terminal_commands[0].name, "Second");
+        assert_eq!(app.settings.terminal_commands[1].name, "First");
+
+        // Moving past top is a no-op
+        app.move_selected_terminal_command(true);
+        assert_eq!(app.terminal_commands_modal.as_ref().unwrap().selected, 0);
+        assert_eq!(app.settings.terminal_commands[0].name, "Second");
+
+        app.move_selected_terminal_command(false);
+        assert_eq!(app.terminal_commands_modal.as_ref().unwrap().selected, 1);
+        assert_eq!(app.settings.terminal_commands[0].name, "First");
+        assert_eq!(app.settings.terminal_commands[1].name, "Second");
+
+        let (reloaded, _) = Settings::load_from_file(&settings_path).unwrap();
+        assert_eq!(reloaded.terminal_commands[0].name, "First");
+        assert_eq!(reloaded.terminal_commands[1].name, "Second");
+        assert_eq!(reloaded.terminal_commands[2].name, "Third");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
