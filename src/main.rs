@@ -7149,6 +7149,28 @@ fn next_word_boundary(buf: &str, offset: usize) -> usize {
     pos
 }
 
+/// Maximum `ListState` item offset that still fills `viewport_height` from the bottom.
+fn max_list_offset(items: &[ListItem], viewport_height: u16) -> usize {
+    let avail = viewport_height as usize;
+    if items.is_empty() || avail == 0 {
+        return 0;
+    }
+    let mut used = 0usize;
+    let mut first_fit = items.len();
+    for (i, item) in items.iter().enumerate().rev() {
+        let h = item.height();
+        if used + h > avail && first_fit < items.len() {
+            break;
+        }
+        used += h;
+        first_fit = i;
+        if used >= avail {
+            break;
+        }
+    }
+    first_fit
+}
+
 fn build_queue_input_line(
     prefix: &str,
     input: &str,
@@ -9634,6 +9656,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     })
                                     .collect();
+                                let max_offset = max_list_offset(&q_items, q_list_area.height);
                                 let q_list = if q_active && !is_adding && editing_idx.is_none() {
                                     List::new(q_items)
                                         .highlight_style(
@@ -9653,15 +9676,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 };
                                 if is_adding {
                                     app.agent_queue_list_state.select(None);
-                                    *app.agent_queue_list_state.offset_mut() = app
-                                        .agent_queue
-                                        .len()
-                                        .saturating_sub(q_list_area.height as usize);
+                                    *app.agent_queue_list_state.offset_mut() = max_offset;
                                 } else if let Some(idx) = editing_idx {
                                     app.agent_queue_list_state
                                         .select(Some(idx.min(app.agent_queue.len() - 1)));
+                                    *app.agent_queue_list_state.offset_mut() =
+                                        app.agent_queue_list_state.offset().min(max_offset);
                                 } else {
                                     app.agent_queue_list_state.select(Some(sel));
+                                    *app.agent_queue_list_state.offset_mut() =
+                                        app.agent_queue_list_state.offset().min(max_offset);
                                 }
                                 f.render_stateful_widget(
                                     q_list,
@@ -15515,5 +15539,45 @@ Host *.internal !excluded
             super::resolve_agent_launch_command("codex", false),
             "codex"
         );
+    }
+
+    #[test]
+    fn agent_queue_scroll_offset_clamps_after_removing_items() {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{List, ListItem};
+        use ratatui::Terminal;
+
+        let items: Vec<ListItem> = (1..=6).map(|i| ListItem::new(format!("{i}. item"))).collect();
+        assert_eq!(super::max_list_offset(&items, 4), 2);
+        assert_eq!(super::max_list_offset(&items[..3], 4), 0);
+
+        let multi_line = vec![
+            ListItem::new("1. a"),
+            ListItem::new("2. b"),
+            ListItem::new("3. c\nd\ne"),
+        ];
+        assert_eq!(super::max_list_offset(&multi_line, 4), 1);
+
+        // Simulate a 4-row queue scrolled to offset=3, then removing the bottom item so 5 remain.
+        let mut state = ratatui::widgets::ListState::default();
+        *state.offset_mut() = 3;
+        state.select(Some(4));
+        let remaining: Vec<ListItem> = (1..=5).map(|i| ListItem::new(format!("{i}. item"))).collect();
+        let max_offset = super::max_list_offset(&remaining, 4);
+        assert_eq!(max_offset, 1);
+        *state.offset_mut() = state.offset().min(max_offset);
+
+        let backend = TestBackend::new(20, 4);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| {
+                f.render_stateful_widget(List::new(remaining), f.area(), &mut state);
+            })
+            .unwrap();
+
+        assert_eq!(state.offset(), 1);
+        let buf = terminal.backend().buffer();
+        let row3: String = (0..20).map(|x| buf[(x, 3)].symbol()).collect();
+        assert!(row3.starts_with("5. item"), "expected no blank bottom row, got: {row3:?}");
     }
 }
