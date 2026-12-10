@@ -2945,6 +2945,10 @@ struct App {
     confirm_revert: Option<RevertTarget>,
     confirm_push: Option<String>,
     confirm_agent_queue_delete: Option<AgentQueueDeleteTarget>,
+    pending_git_cmd: Option<(
+        String,
+        std::sync::mpsc::Receiver<Result<std::process::Output, std::io::Error>>,
+    )>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
@@ -3050,6 +3054,7 @@ impl App {
             confirm_revert: None,
             confirm_push: None,
             confirm_agent_queue_delete: None,
+            pending_git_cmd: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -6168,17 +6173,49 @@ impl App {
     }
 
     fn run_git_cmd(&mut self, args: &[&str]) {
-        self.status_msg = format!("Running git {}...", args.join(" "));
-        match Command::new("git").args(args).output() {
-            Ok(out) if out.status.success() => {
-                self.status_msg = format!("git {} OK", args.join(" "));
-                self.refresh_git();
+        if let Some((ref running, _)) = self.pending_git_cmd {
+            self.status_msg = format!("Already running git {running}...");
+            return;
+        }
+        let label = args.join(" ");
+        self.status_msg = format!("Running git {label}...");
+        let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_cmd = Some((label, rx));
+        std::thread::spawn(move || {
+            let res = Command::new("git").args(&owned_args).output();
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_pending_git_cmd(&mut self) -> bool {
+        let Some((label, rx)) = self.pending_git_cmd.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(res) => {
+                match res {
+                    Ok(out) if out.status.success() => {
+                        self.status_msg = format!("git {label} OK");
+                        self.refresh_git();
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr);
+                        self.status_msg =
+                            format!("Error: {}", err.lines().next().unwrap_or("failed"));
+                    }
+                    Err(e) => self.status_msg = format_git_spawn_error("Error", &e),
+                }
+                true
             }
-            Ok(out) => {
-                let err = String::from_utf8_lossy(&out.stderr);
-                self.status_msg = format!("Error: {}", err.lines().next().unwrap_or("failed"));
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_cmd = Some((label, rx));
+                false
             }
-            Err(e) => self.status_msg = format_git_spawn_error("Error", &e),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = format!("Error: git {label} aborted");
+                true
+            }
         }
     }
 }
@@ -8874,6 +8911,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         let main_seq = main_pty.output_seq();
+        if app.poll_pending_git_cmd() {
+            needs_redraw = true;
+        }
         if main_seq != last_draw_main_seq {
             needs_redraw = true;
         }
@@ -12819,6 +12859,7 @@ mod tests {
             confirm_revert: None,
             confirm_push: None,
             confirm_agent_queue_delete: None,
+            pending_git_cmd: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
