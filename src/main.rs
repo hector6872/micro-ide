@@ -365,6 +365,7 @@ enum PaletteAction {
     StopAgent,
     AgentQueueAdd,
     AgentQueueEdit,
+    AgentQueueInsert,
     AgentQueueSend,
     AgentQueueCopy,
     AgentQueueRemove,
@@ -587,8 +588,13 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::AgentQueueEdit,
     },
     PaletteItem {
+        label: "Agent Queue: Insert Selected into Agent",
+        shortcut: "Enter",
+        action: PaletteAction::AgentQueueInsert,
+    },
+    PaletteItem {
         label: "Agent Queue: Send Selected to Agent",
-        shortcut: "Enter, s",
+        shortcut: "Alt+Enter, s",
         action: PaletteAction::AgentQueueSend,
     },
     PaletteItem {
@@ -2680,6 +2686,11 @@ fn load_ssh_config_hosts() -> Vec<SshHostEntry> {
     }
 }
 
+struct PendingAgentQueueSend {
+    text: String,
+    submit: bool,
+}
+
 struct App {
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
@@ -2744,7 +2755,7 @@ struct App {
     agent_queue_editing: Option<AgentQueueEditMode>,
     agent_queue_input: String,
     agent_queue_cursor: usize,
-    agent_queue_pending_send: Option<String>,
+    agent_queue_pending_send: Option<PendingAgentQueueSend>,
     terminal_maximized: TerminalMaximized,
     remote_hosts: Vec<SshHostEntry>,
     remote_selected_host: usize,
@@ -3452,7 +3463,15 @@ impl App {
         }
     }
 
+    fn insert_agent_queue_selected(&mut self) {
+        self.dispatch_agent_queue_selected(false);
+    }
+
     fn send_agent_queue_selected(&mut self) {
+        self.dispatch_agent_queue_selected(true);
+    }
+
+    fn dispatch_agent_queue_selected(&mut self, submit: bool) {
         if self.agent_queue.is_empty() {
             self.status_msg = "Agent queue is empty".into();
             return;
@@ -3470,7 +3489,7 @@ impl App {
         } else {
             self.agent_queue_selected = idx.min(self.agent_queue.len() - 1);
         }
-        self.agent_queue_pending_send = Some(msg);
+        self.agent_queue_pending_send = Some(PendingAgentQueueSend { text: msg, submit });
         self.persist_agent_queue();
     }
 
@@ -3849,6 +3868,7 @@ impl App {
                 PaletteAction::StopAgent,
                 PaletteAction::ToggleAgentPassthrough,
                 PaletteAction::AgentQueueAdd,
+                PaletteAction::AgentQueueInsert,
                 PaletteAction::AgentQueueSend,
                 PaletteAction::AgentQueueCopy,
                 PaletteAction::ToggleAgentPanel,
@@ -3856,6 +3876,7 @@ impl App {
             ],
             Focus::AgentQueue => &[
                 PaletteAction::AgentQueueAdd,
+                PaletteAction::AgentQueueInsert,
                 PaletteAction::AgentQueueSend,
                 PaletteAction::AgentQueueCopy,
                 PaletteAction::AgentQueueEdit,
@@ -4096,6 +4117,7 @@ impl App {
                 self.start_agent_queue_add();
             }
             PaletteAction::AgentQueueEdit => self.start_agent_queue_edit(),
+            PaletteAction::AgentQueueInsert => self.insert_agent_queue_selected(),
             PaletteAction::AgentQueueSend => self.send_agent_queue_selected(),
             PaletteAction::AgentQueueCopy => self.copy_agent_queue_selected(),
             PaletteAction::AgentQueueRemove => self.remove_agent_queue_selected(),
@@ -8144,17 +8166,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        if let Some(msg) = app.agent_queue_pending_send.take() {
+        if let Some(pending) = app.agent_queue_pending_send.take() {
             needs_redraw = true;
             if let Some(ref mut pty) = agent_pty {
-                pty.write_command(&msg);
-                app.clear_agent_done_notify();
-                app.note_agent_turn_submitted(Instant::now(), pty.output_seq());
-                let preview: String = msg.chars().take(40).collect();
-                let ellipsis = if msg.chars().count() > 40 { "…" } else { "" };
-                app.status_msg = format!("Sent to agent: {preview}{ellipsis}");
+                if pending.submit {
+                    pty.write_command(&pending.text);
+                    app.clear_agent_done_notify();
+                    app.note_agent_turn_submitted(Instant::now(), pty.output_seq());
+                } else {
+                    pty.write_paste(&pending.text);
+                    app.clear_agent_done_notify();
+                }
+                let preview: String = pending.text.chars().take(40).collect();
+                let ellipsis = if pending.text.chars().count() > 40 {
+                    "…"
+                } else {
+                    ""
+                };
+                app.status_msg = if pending.submit {
+                    format!("Sent to agent: {preview}{ellipsis}")
+                } else {
+                    format!("Inserted into agent: {preview}{ellipsis}")
+                };
             } else {
-                app.agent_queue.insert(0, msg);
+                app.agent_queue.insert(0, pending.text);
                 app.agent_queue_selected = 0;
                 app.persist_agent_queue();
                 app.status_msg = "No active agent running (start an agent first)".into();
@@ -11131,7 +11166,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Char('c') => {
                                 app.copy_agent_queue_selected();
                             }
-                            KeyCode::Enter | KeyCode::Char('s') => {
+                            KeyCode::Enter => {
+                                if key.modifiers.contains(KeyModifiers::ALT) {
+                                    app.send_agent_queue_selected();
+                                } else {
+                                    app.insert_agent_queue_selected();
+                                }
+                            }
+                            KeyCode::Char('s') => {
                                 app.send_agent_queue_selected();
                             }
                             KeyCode::Up | KeyCode::Char('k') => {
@@ -11802,13 +11844,23 @@ mod tests {
         assert!(app.agent_queue_editing.is_some());
         assert_eq!(app.agent_queue.len(), 2);
 
-        // Sending with active agent dequeues and queues pending send
+        // Sending with active agent dequeues and queues pending send (with submit = true)
         app.agent_active_launcher = Some(0);
         app.send_agent_queue_selected();
-        assert_eq!(app.agent_queue_pending_send.as_deref(), Some("second tass"));
+        let pending = app.agent_queue_pending_send.take().expect("pending send");
+        assert_eq!(pending.text, "second tass");
+        assert!(pending.submit);
         assert_eq!(app.agent_queue, vec!["first task"]);
 
+        // Inserting with active agent dequeues and queues pending send without submit
+        app.insert_agent_queue_selected();
+        let pending_insert = app.agent_queue_pending_send.take().expect("pending insert");
+        assert_eq!(pending_insert.text, "first task");
+        assert!(!pending_insert.submit);
+        assert!(app.agent_queue.is_empty());
+
         // Remove and clear
+        app.agent_queue = vec!["only".into()];
         app.remove_agent_queue_selected();
         assert!(app.agent_queue.is_empty());
 
@@ -12573,6 +12625,11 @@ enum RevertTarget {
     All,
 }
 
+struct PendingAgentQueueSend {
+    text: String,
+    submit: bool,
+}
+
 struct App {",
             2,
             &theme,
@@ -12585,6 +12642,11 @@ struct App {",
 enum RevertTarget {
     File(String),
     All,
+}
+
+struct PendingAgentQueueSend {
+    text: String,
+    submit: bool,
 }
 
 struct App {"

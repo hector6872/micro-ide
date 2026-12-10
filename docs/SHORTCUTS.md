@@ -26,7 +26,7 @@
 | `b` (in `History`) | Toggle between current branch commits only and all commits |
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running |
 | `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
-| `a`/`+`/`n`, `e`, `d`/`Del`, `Enter`/`s`, `c`, `C`, `Shift+↑`/`↓` (`J`/`K`) (in `Agent Queue`) | Add, edit, remove, send to agent, copy, clear, or reorder queued messages in `LOCAL QUEUE` |
+| `a`/`+`/`n`, `e`, `d`/`Del`, `Enter`, `Alt+Enter`/`s`, `c`, `C`, `Shift+↑`/`↓` (`J`/`K`) (in `Agent Queue`) | Add, edit, remove, insert into agent input (`Enter`), send to agent (`Alt+Enter`/`s`), copy, clear, or reorder queued messages in `LOCAL QUEUE` |
 | `Enter` | Open the floating quick editor (in `Files`), copy the commit hash (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+S` (in Editor) | Save changes and close the floating editor |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
