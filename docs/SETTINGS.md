@@ -6,7 +6,7 @@
 
 > **Tip:** Because `micro-ide` also persists per-project state inside `.micro-ide/` (such as `.micro-ide/queue.json` for the Agent Local Queue), it is recommended to add `.micro-ide/` to your `.gitignore`.
 
-Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editing `settings.json` from an external editor, run `Settings: Reload` in the Command Palette (`Ctrl+P`) when you're ready to apply them. Any new default keys introduced in updates are automatically added to existing `settings.json` files without overwriting your settings.
+Changes saved from the built-in editor (`Ctrl+S`) apply immediately — you can choose between `Settings: Edit Global (settings.json)` and `Settings: Edit Local (.micro-ide/settings.json)` in the Command Palette (`Ctrl+P`). When editing `settings.json` from an external editor, run `Settings: Reload` in the Command Palette (`Ctrl+P`) when you're ready to apply them. Any new default keys introduced in updates are automatically added to existing `settings.json` files without overwriting your settings.
 
 ## Default Configuration
 
@@ -28,6 +28,7 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
   "agent_panel_width_percent": 32,
   "agent_panel_position": "right",
   "terminal_maximized": "none",
+  "agent_resume_last_conversation": true,
   "agent_launchers": [
     { "name": "Claude", "command": "claude" },
     { "name": "Antigravity", "command": "agy" },
@@ -41,7 +42,8 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
   "diff_context_lines": 3,
-  "auto_copy_selection": true
+  "auto_copy_selection": true,
+  "mouse_capture": true
 }
 ```
 
@@ -49,12 +51,13 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately. When editin
 
 - **Theme**: set `"theme"` to a theme JSON file path — see [Theme Configuration](THEME.md) for details and color keys.
 - **Layout percentages**: `top_height_percent`, `sidebar_width_percent`, `files_height_percent`, `status_left_width_percent`, and `agent_panel_width_percent` are clamped to `20`–`80` (popups `editor_*`, `commit_*`, `palette_*` are clamped to `10`–`95`).
-- **Agent panel**: `agent_panel_open` (`true`/`false`), `agent_panel_position` (`"right"` or `"left"`, also switchable via `Agent: Toggle Position` in the Command Palette), and `agent_launchers` (array of `{ "name": "...", "command": "..." }` entries executed in your shell).
+- **Agent panel**: `agent_panel_open` (`true`/`false`), `agent_panel_position` (`"right"` or `"left"`, also switchable via `Agent: Toggle Position` in the Command Palette), `agent_resume_last_conversation` (`true` by default; when enabled, built-in launchers automatically resume the most recent conversation using `--continue` for `claude`/`agy` and `resume --last` for `codex`), and `agent_launchers` (array of `{ "name": "...", "command": "..." }` entries executed in your shell).
 - **Terminal layout**: `terminal_maximized` (`"none"`, `"local"`, or `"remote"`) persists which terminal is maximized (also updated automatically when toggling with `F12`).
-- **Terminal commands**: `terminal_commands` (array of up to 10 `{ "name": "...", "command": "..." }` entries) appears in the Command Palette only when `Local Terminal` or `Remote Terminal` is focused, and can be executed immediately with `0`–`9` (or `Enter`) in the active terminal.
+- **Terminal commands**: `terminal_commands` (array of `{ "name": "...", "command": "..." }` entries) can be managed from the `Terminal: Favorite Commands` modal in the Command Palette (filter, run in `Local Terminal`, add, edit, delete, and reorder). The first 10 entries also appear in the Command Palette when `Local Terminal` or `Remote Terminal` is focused and can be executed immediately with `0`–`9` (or `Enter`) in the active terminal.
 - **Open folder command**: `open_folder_command` (`null` by default) opens the repository root using the OS file manager (`open` on macOS, `explorer` on Windows, `xdg-open` on Linux). Set it to any custom shell command (e.g. `"code ."`, `"cursor ."`, or `"open -a \"Visual Studio Code\" {path}"`) to open the repository root in another app; it runs with the repository root as the working directory and optionally expands `{path}`.
-- **Projects**: `projects` (array of folder paths) stores predefined projects accessible via `Project: Switch / Manage` in the Command Palette (sorted by last modification time, with live text search, add current path, and remove). `last_project` automatically tracks the previous folder you switched from and appears as a `[LAST]` entry when different from the current directory.
+- **Projects**: `projects` (array of folder paths) stores predefined projects accessible via `Project: Switch / Manage` in the Command Palette (sorted by last modification time, with live text search, add current path, and remove). `last_project` automatically tracks the previous folder you switched from and appears as a `[LAST]` entry when different from the current directory. Both `projects` and `last_project` are always read from and saved to your global `settings.json`, even when a local `.micro-ide/settings.json` is active.
 - **Editor indentation**: `tab_size` is clamped to `1`–`16`, and `insert_spaces` controls whether `Tab` inserts spaces (`true`) or a literal `\t` (`false`).
 - **Git diff viewer**: tabs in diff lines expand using `tab_size`; `diff_ignore_whitespace` (`true` by default) hides whitespace-only changes, and `diff_context_lines` (`3` by default, clamped to `0`–`100`) sets the number of unchanged context lines around each hunk.
 - **Auto-copy selection**: `auto_copy_selection` (`true` by default) automatically copies mouse-dragged text inside a panel when you release the mouse button; set to `false` to keep the highlight until you press `Alt+C` manually (also toggleable via `View: Toggle Auto-Copy Selection` in the Command Palette).
+- **Mouse capture**: `mouse_capture` (`true` by default) enables or disables mouse capture on startup and persists changes made via `View: Toggle Mouse Capture` in the Command Palette (or `"toggle_mouse"` in `keybindings.json`).
 - **Keybindings**: set `"keybindings"` to a keybindings JSON file path (default `"keybindings.json"`, resolved relative to `settings.json`, `~/...`, or absolute) — see [Keyboard Shortcuts & `keybindings.json`](SHORTCUTS.md) for all actions, `Mod`, and per-OS overrides.
