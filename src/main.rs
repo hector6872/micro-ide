@@ -1469,7 +1469,6 @@ impl ShortcutsConfig {
             _ => fallback.to_string(),
         }
     }
-
 }
 
 #[derive(Clone)]
@@ -3673,8 +3672,7 @@ impl App {
         if self.agent_queue.is_empty() {
             return;
         }
-        self.confirm_agent_queue_delete =
-            Some(AgentQueueDeleteTarget::All(self.agent_queue.len()));
+        self.confirm_agent_queue_delete = Some(AgentQueueDeleteTarget::All(self.agent_queue.len()));
     }
 
     fn execute_agent_queue_delete(&mut self, target: AgentQueueDeleteTarget) {
@@ -3800,7 +3798,9 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace => {
                 self.request_remove_agent_queue_selected();
             }
-            KeyCode::Char('x') | KeyCode::Char('X') if key.modifiers.contains(KeyModifiers::ALT) => {
+            KeyCode::Char('x') | KeyCode::Char('X')
+                if key.modifiers.contains(KeyModifiers::ALT) =>
+            {
                 self.request_clear_agent_queue();
             }
             KeyCode::Char('c') => {
@@ -4624,10 +4624,8 @@ impl App {
             PaletteAction::ReloadSshHosts => {
                 self.remote_hosts = load_ssh_config_hosts();
                 self.remote_selected_host = 0;
-                self.status_msg = format!(
-                    "Reloaded ~/.ssh/config ({} hosts)",
-                    self.remote_hosts.len()
-                );
+                self.status_msg =
+                    format!("Reloaded ~/.ssh/config ({} hosts)", self.remote_hosts.len());
             }
             PaletteAction::RunTerminalCommand(idx) => {
                 if let Some(cmd) = self.settings.terminal_commands.get(idx) {
@@ -5726,13 +5724,11 @@ impl App {
     }
 
     fn request_push(&mut self) {
-        let branch = Repository::open(".")
-            .ok()
-            .and_then(|repo| {
-                repo.head()
-                    .ok()
-                    .and_then(|h| h.shorthand().ok().map(str::to_string))
-            });
+        let branch = Repository::open(".").ok().and_then(|repo| {
+            repo.head()
+                .ok()
+                .and_then(|h| h.shorthand().ok().map(str::to_string))
+        });
         let prompt = match branch {
             Some(b) if !b.is_empty() && b != "HEAD" => {
                 format!("Push branch \"{b}\" to remote?")
@@ -6786,8 +6782,7 @@ fn compute_git_diff(
     if let Some(path) = selected_path {
         opts.pathspec(path);
     }
-    let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
-    else {
+    let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts)) else {
         return vec![Line::from("No changes")];
     };
     let mut raw_lines = Vec::new();
@@ -8021,7 +8016,13 @@ fn process_vt100_bytes(parser: &mut Parser, data: &[u8]) {
                 }
                 let param = std::str::from_utf8(&bytes[i + 2..j])
                     .ok()
-                    .and_then(|s| if s.is_empty() { Some(1usize) } else { s.parse::<usize>().ok() })
+                    .and_then(|s| {
+                        if s.is_empty() {
+                            Some(1usize)
+                        } else {
+                            s.parse::<usize>().ok()
+                        }
+                    })
                     .unwrap_or(1)
                     .max(1);
                 let (_, col) = parser.screen().cursor_position();
@@ -8906,11 +8907,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(mut old) = remote_pty.take() {
                 old.kill();
             }
-            match PtySession::spawn_in_dir(
-                None,
-                remote_last_size,
-                app.local_term_cwd.as_deref(),
-            ) {
+            match PtySession::spawn_in_dir(None, remote_last_size, app.local_term_cwd.as_deref()) {
                 Ok(pty) => {
                     remote_pty = Some(pty);
                     app.remote_term_state = RemoteTermState::Local;
@@ -9052,8 +9049,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.agent_error = None;
                         app.clear_agent_done_notify();
                         app.clear_agent_turn_pending();
-                        app.status_msg =
-                            format!("Launched {} ({})", launcher.name, launch_cmd);
+                        app.status_msg = format!("Launched {} ({})", launcher.name, launch_cmd);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
@@ -11920,10 +11916,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                     // 0c. If the local terminal favorite commands modal is open
-                    if let Some(mode) = app
-                        .terminal_commands_modal
-                        .as_ref()
-                        .map(|m| m.mode.clone())
+                    if let Some(mode) = app.terminal_commands_modal.as_ref().map(|m| m.mode.clone())
                     {
                         let is_toggle = app.settings.shortcuts.terminal_commands.matches(&key);
                         match mode {
@@ -11945,9 +11938,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .unwrap_or(0);
                                 match key.code {
                                     KeyCode::Down => {
-                                        if key.modifiers.intersects(
-                                            KeyModifiers::SHIFT | KeyModifiers::ALT,
-                                        ) {
+                                        if key
+                                            .modifiers
+                                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                                        {
                                             app.move_selected_terminal_command(false);
                                         } else if let Some(ref mut modal) =
                                             app.terminal_commands_modal
@@ -11958,9 +11952,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                     KeyCode::Up => {
-                                        if key.modifiers.intersects(
-                                            KeyModifiers::SHIFT | KeyModifiers::ALT,
-                                        ) {
+                                        if key
+                                            .modifiers
+                                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                                        {
                                             app.move_selected_terminal_command(true);
                                         } else if let Some(ref mut modal) =
                                             app.terminal_commands_modal
@@ -12757,15 +12752,15 @@ mod tests {
         ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
         files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
         format_diff_line, format_diff_lines, format_git_time, format_history_line,
-        format_history_status, format_palette_item_line,
-        get_git_history_from_repo, highlight_editor_line, is_relevant_git_event, is_relevant_path,
-        is_worktree_dirty, line_col_from_offset, max_vertical_scroll, next_char_boundary,
-        normalize_path, offset_from_line_col, parent_summary_line, parse_color,
-        parse_worktree_list_porcelain, prev_char_boundary, resolve_repo_root, revert_all_in_repo,
-        revert_file_in_repo, spawn_open_folder, AgentLauncher, AgentPanelPosition, App,
-        CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
-        PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme, WorktreeEntry,
-        WorktreeModalMode, WorktreeModalState, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        format_history_status, format_palette_item_line, get_git_history_from_repo,
+        highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
+        line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
+        offset_from_line_col, parent_summary_line, parse_color, parse_worktree_list_porcelain,
+        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
+        spawn_open_folder, AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats,
+        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
+        Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode, WorktreeModalState,
+        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
@@ -14325,7 +14320,8 @@ struct App {"
         assert!(rendered.starts_with("Git: Push"));
         assert!(rendered.ends_with("[F3]"));
 
-        let combo = format_palette_item_line("Editor: Find Next", "F3, Ctrl+N", 40, Color::DarkGray);
+        let combo =
+            format_palette_item_line("Editor: Find Next", "F3, Ctrl+N", 40, Color::DarkGray);
         let rendered_combo: String = combo.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(rendered_combo.ends_with("[F3, ctrl+n]"));
 
@@ -15041,10 +15037,7 @@ prunable gitdir file points to non-existent location
             shortcut_for(&term_entries, PaletteAction::AgentQueueAdd),
             ""
         );
-        assert_eq!(
-            shortcut_for(&term_entries, PaletteAction::OpenFolder),
-            "F9"
-        );
+        assert_eq!(shortcut_for(&term_entries, PaletteAction::OpenFolder), "F9");
 
         // In Files: Files-local shortcuts appear, History/Diff-local ones do not
         app.focus = Focus::Files;
@@ -16574,9 +16567,7 @@ Host *.internal !excluded
         let disabled =
             Settings::from_json_str(r#"{ "agent_resume_last_conversation": false }"#).unwrap();
         assert!(!disabled.agent_resume_last_conversation);
-        assert!(
-            Settings::from_json_str(r#"{ "agent_resume_last_conversation": "yes" }"#).is_err()
-        );
+        assert!(Settings::from_json_str(r#"{ "agent_resume_last_conversation": "yes" }"#).is_err());
 
         assert_eq!(
             super::resolve_agent_launch_command("claude", true),
@@ -16606,10 +16597,7 @@ Host *.internal !excluded
             super::resolve_agent_launch_command("claude", false),
             "claude"
         );
-        assert_eq!(
-            super::resolve_agent_launch_command("codex", false),
-            "codex"
-        );
+        assert_eq!(super::resolve_agent_launch_command("codex", false), "codex");
     }
 
     #[test]
@@ -16618,7 +16606,9 @@ Host *.internal !excluded
         use ratatui::widgets::{List, ListItem};
         use ratatui::Terminal;
 
-        let items: Vec<ListItem> = (1..=6).map(|i| ListItem::new(format!("{i}. item"))).collect();
+        let items: Vec<ListItem> = (1..=6)
+            .map(|i| ListItem::new(format!("{i}. item")))
+            .collect();
         assert_eq!(super::max_list_offset(&items, 4), 2);
         assert_eq!(super::max_list_offset(&items[..3], 4), 0);
 
@@ -16633,7 +16623,9 @@ Host *.internal !excluded
         let mut state = ratatui::widgets::ListState::default();
         *state.offset_mut() = 3;
         state.select(Some(4));
-        let remaining: Vec<ListItem> = (1..=5).map(|i| ListItem::new(format!("{i}. item"))).collect();
+        let remaining: Vec<ListItem> = (1..=5)
+            .map(|i| ListItem::new(format!("{i}. item")))
+            .collect();
         let max_offset = super::max_list_offset(&remaining, 4);
         assert_eq!(max_offset, 1);
         *state.offset_mut() = state.offset().min(max_offset);
@@ -16649,7 +16641,10 @@ Host *.internal !excluded
         assert_eq!(state.offset(), 1);
         let buf = terminal.backend().buffer();
         let row3: String = (0..20).map(|x| buf[(x, 3)].symbol()).collect();
-        assert!(row3.starts_with("5. item"), "expected no blank bottom row, got: {row3:?}");
+        assert!(
+            row3.starts_with("5. item"),
+            "expected no blank bottom row, got: {row3:?}"
+        );
     }
 
     #[test]
@@ -16661,14 +16656,23 @@ Host *.internal !excluded
         let selecting_entries = app.context_palette_entries();
         assert_eq!(selecting_entries[0].action, PaletteAction::ReloadSshHosts);
         assert_eq!(selecting_entries[0].shortcut, "r");
-        assert_eq!(selecting_entries[1].action, PaletteAction::ToggleTermMaximize);
+        assert_eq!(
+            selecting_entries[1].action,
+            PaletteAction::ToggleTermMaximize
+        );
 
         app.remote_term_state = super::RemoteTermState::Connected {
             host: "prod".into(),
         };
         let connected_entries = app.context_palette_entries();
-        assert_eq!(connected_entries[0].action, PaletteAction::ToggleTermMaximize);
-        assert_eq!(connected_entries[1].action, PaletteAction::DisconnectRemoteTerm);
+        assert_eq!(
+            connected_entries[0].action,
+            PaletteAction::ToggleTermMaximize
+        );
+        assert_eq!(
+            connected_entries[1].action,
+            PaletteAction::DisconnectRemoteTerm
+        );
 
         app.remote_term_state = super::RemoteTermState::Local;
         let local_entries = app.context_palette_entries();
