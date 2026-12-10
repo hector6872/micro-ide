@@ -717,7 +717,7 @@ fn format_status_bar_right(
     }
     let key = shortcuts.toggle_agent_passthrough.primary_display();
     let exit_hint = if key.is_empty() {
-        "Click Pass to exit".to_string()
+        "Click Passthrough to exit".to_string()
     } else {
         format!("{key} Exit")
     };
@@ -8870,11 +8870,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let queue_area = agent_rows[3];
 
                 if agent_pty.is_some() {
-                    let pass_label = if app.agent_passthrough {
-                        " Pass:ON "
-                    } else {
-                        " Pass "
-                    };
+                    let pass_label = " Passthrough ";
                     let pass_w = pass_label.chars().count() as u16;
                     let stop_label = "× Stop";
                     let stop_w = stop_label.chars().count() as u16;

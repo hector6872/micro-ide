@@ -38,7 +38,7 @@
 | `Alt+L` | Run `git pull` |
 | *(unbound — via Command Palette)* | Toggle mouse capture ON/OFF (`View: Toggle Mouse Capture` — disable to select/copy text natively without holding `Fn`/`Option`/`Shift`, or bind `"toggle_mouse"` in `keybindings.json`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
-| `Alt+A` | Toggle **Agent Passthrough Mode** ON/OFF (disables all other `micro-ide` global shortcuts so keys pass straight to the agent; also clickable via `Pass` in the Agent header or `PASSTHROUGH ON` in the status bar) |
+| `Alt+A` | Toggle **Agent Passthrough Mode** ON/OFF (disables all other `micro-ide` global shortcuts so keys pass straight to the agent; also clickable via `Passthrough` in the Agent header or `PASSTHROUGH ON` in the status bar) |
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
 | `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
