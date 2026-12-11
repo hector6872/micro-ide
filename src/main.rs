@@ -2975,6 +2975,7 @@ struct App {
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
     pending_worktree_cd: Option<PathBuf>,
+    pending_worktree_refresh: Option<PathBuf>,
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
@@ -3082,6 +3083,7 @@ impl App {
             project_modal: None,
             terminal_commands_modal: None,
             pending_worktree_cd: None,
+            pending_worktree_refresh: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -5736,9 +5738,9 @@ impl App {
         self.history_limit = 25;
         self.worktree_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.pending_worktree_refresh = Some(target_path.to_path_buf());
         self.switch_agent_queue_project(&resolve_repo_root());
-        self.refresh_git();
-        self.status_msg = format!("Switched worktree to {}", target_path.display());
+        self.status_msg = format!("Switching worktree to {}...", target_path.display());
     }
 
     fn request_delete_worktree(&mut self, entry: WorktreeEntry) {
@@ -8993,6 +8995,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut git_watcher = start_git_watcher();
     let mut pending_git_refresh: Option<Instant> = None;
+    let mut pending_worktree_sync: Option<PathBuf> = None;
 
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste)?;
@@ -9307,12 +9310,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 needs_redraw = true;
             }
         }
-        if let Some(new_root) = app.pending_worktree_cd.take() {
-            main_pty.send_cd(&new_root);
-            app.local_term_cwd = Some(new_root);
+        if let Some(switched_root) = pending_worktree_sync.take() {
             drop(git_watcher.take());
             git_watcher = start_git_watcher();
             pending_git_refresh = None;
+            if app.pending_worktree_refresh.take().is_some() {
+                app.refresh_git();
+                app.status_msg = format!("Switched worktree to {}", switched_root.display());
+            }
+            needs_redraw = true;
+        }
+        if let Some(new_root) = app.pending_worktree_cd.take() {
+            main_pty.send_cd(&new_root);
+            app.local_term_cwd = Some(new_root.clone());
+            pending_worktree_sync = Some(new_root);
             needs_redraw = true;
         }
         if let Some((_, ref dirty)) = git_watcher {
@@ -11499,7 +11510,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         }
 
-        if event::poll(Duration::from_millis(30))? {
+        let poll_timeout = if pending_worktree_sync.is_some() {
+            Duration::from_millis(0)
+        } else {
+            Duration::from_millis(30)
+        };
+        if event::poll(poll_timeout)? {
             match event::read()? {
                 Event::Mouse(mouse) => {
                     if !matches!(mouse.kind, MouseEventKind::Moved) {
@@ -13032,6 +13048,7 @@ mod tests {
             project_modal: None,
             terminal_commands_modal: None,
             pending_worktree_cd: None,
+            pending_worktree_refresh: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
