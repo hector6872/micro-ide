@@ -19,6 +19,7 @@ use ratatui::{
     },
 };
 use std::{
+    collections::HashSet,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -4652,7 +4653,10 @@ impl App {
             PaletteAction::CommitAll => self.commit_popup = true,
             PaletteAction::GitPush => self.request_push(),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
-            PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::GitRefresh => {
+                self.status_msg = "Refreshing git...".into();
+                self.start_git_refresh_async(true, Some("Git refreshed".into()));
+            }
             PaletteAction::Worktrees => self.open_worktree_modal(),
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
@@ -7595,38 +7599,73 @@ fn get_git_history_from_repo(
     }
 
     let take_count = limit.saturating_add(1);
-    let mut entries: Vec<HistoryEntry> = revwalk
+    let mut commits: Vec<(git2::Oid, git2::Commit)> = revwalk
         .take(take_count)
         .filter_map(|oid| {
             let oid = oid.ok()?;
             let commit = repo.find_commit(oid).ok()?;
+            Some((oid, commit))
+        })
+        .collect();
+
+    let has_more = commits.len() > limit;
+    if has_more {
+        commits.truncate(limit);
+    }
+    if commits.is_empty() {
+        return (vec![], has_more, branch_commit_count);
+    }
+
+    let target_set: HashSet<git2::Oid> = commits.iter().map(|(oid, _)| *oid).collect();
+    let min_time = commits
+        .iter()
+        .map(|(_, c)| c.time().seconds())
+        .min()
+        .unwrap_or(0);
+
+    let local_reachable: Option<HashSet<git2::Oid>> = upstream_oid
+        .map(|_| walk_reachable_targets(repo, &[head_oid], &target_set, min_time));
+    let remote_reachable = walk_reachable_targets(repo, &remote_tips, &target_set, min_time);
+    let base_reachable: Option<HashSet<git2::Oid>> = if branch_only {
+        None
+    } else {
+        parent_base_oid.map(|base_oid| walk_reachable_targets(repo, &[base_oid], &target_set, min_time))
+    };
+
+    let branch_reachable: Vec<(&str, HashSet<git2::Oid>)> = local_branches
+        .iter()
+        .map(|(name, tip)| {
+            (
+                name.as_str(),
+                walk_reachable_targets(repo, &[*tip], &target_set, min_time),
+            )
+        })
+        .collect();
+
+    let entries: Vec<HistoryEntry> = commits
+        .into_iter()
+        .map(|(oid, commit)| {
             let hash = commit.id().to_string();
             let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
             let author = commit.author().name().unwrap_or("unknown").to_string();
             let date = format_git_time(&commit.time());
-            let in_local =
-                oid == head_oid || repo.graph_descendant_of(head_oid, oid).unwrap_or(false);
-            let in_remote = remote_tips.iter().any(|&r_oid| {
-                oid == r_oid || repo.graph_descendant_of(r_oid, oid).unwrap_or(false)
-            });
+            let in_local = local_reachable
+                .as_ref()
+                .is_none_or(|set| set.contains(&oid));
+            let in_remote = remote_reachable.contains(&oid);
             let location = match (in_local, in_remote) {
                 (true, true) => CommitLocation::Both,
                 (true, false) => CommitLocation::LocalOnly,
                 (false, true) => CommitLocation::RemoteOnly,
                 (false, false) => CommitLocation::LocalOnly,
             };
-            let on_current_branch = match parent_base_oid {
-                Some(base_oid) => {
-                    oid != base_oid && !repo.graph_descendant_of(base_oid, oid).unwrap_or(false)
-                }
-                None => true,
-            };
-            let matching_branches: Vec<&str> = local_branches
+            let on_current_branch = base_reachable
+                .as_ref()
+                .is_none_or(|set| !set.contains(&oid));
+            let matching_branches: Vec<&str> = branch_reachable
                 .iter()
-                .filter(|(_, tip)| {
-                    oid == *tip || repo.graph_descendant_of(*tip, oid).unwrap_or(false)
-                })
-                .map(|(name, _)| name.as_str())
+                .filter(|(_, set)| set.contains(&oid))
+                .map(|(name, _)| *name)
                 .collect();
             let branch = if !matching_branches.is_empty() {
                 if matching_branches.len() <= 3 {
@@ -7643,7 +7682,7 @@ fn get_git_history_from_repo(
             } else {
                 head_branch.clone()
             };
-            Some(HistoryEntry {
+            HistoryEntry {
                 hash,
                 summary,
                 branch,
@@ -7651,15 +7690,45 @@ fn get_git_history_from_repo(
                 author,
                 location,
                 on_current_branch,
-            })
+            }
         })
         .collect();
 
-    let has_more = entries.len() > limit;
-    if has_more {
-        entries.truncate(limit);
-    }
     (entries, has_more, branch_commit_count)
+}
+
+fn walk_reachable_targets(
+    repo: &Repository,
+    tips: &[git2::Oid],
+    targets: &HashSet<git2::Oid>,
+    min_target_time: i64,
+) -> HashSet<git2::Oid> {
+    let mut found = HashSet::new();
+    if tips.is_empty() || targets.is_empty() {
+        return found;
+    }
+    let Ok(mut rw) = repo.revwalk() else {
+        return found;
+    };
+    let _ = rw.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME);
+    for &tip in tips {
+        let _ = rw.push(tip);
+    }
+    let cutoff = min_target_time.saturating_sub(86_400 * 30);
+    for oid in rw.flatten() {
+        if targets.contains(&oid) {
+            found.insert(oid);
+            if found.len() == targets.len() {
+                break;
+            }
+        }
+        if let Ok(commit) = repo.find_commit(oid) {
+            if commit.time().seconds() < cutoff {
+                break;
+            }
+        }
+    }
+    found
 }
 
 fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Color) {
@@ -8157,9 +8226,16 @@ fn is_relevant_path(path: &Path) -> bool {
         return true;
     }
 
+    let relevant_slice = if after_git.first().and_then(|s| s.to_str()) == Some("worktrees") {
+        // Linked worktrees store their state under .git/worktrees/<name>/{index,HEAD,MERGE_HEAD,refs}
+        after_git.get(2..)
+    } else {
+        Some(after_git.as_slice())
+    };
+
     matches!(
-        after_git.first().and_then(|s| s.to_str()),
-        Some("index" | "HEAD" | "MERGE_HEAD" | "refs")
+        relevant_slice.and_then(|s| s.first()).and_then(|s| s.to_str()),
+        Some("index" | "HEAD" | "MERGE_HEAD" | "refs" | "packed-refs")
     )
 }
 
@@ -8186,6 +8262,29 @@ fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
     watcher
         .watch(Path::new("."), RecursiveMode::Recursive)
         .ok()?;
+
+    // In linked worktrees, `.git` is a file pointing outside `.` (to `<main>/.git/worktrees/<name>`),
+    // so commits/stage changes won't emit events under `.`. Watch the worktree gitdir and shared refs too.
+    if let Ok(repo) = Repository::open(".") {
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let git_dir = std::fs::canonicalize(repo.path()).unwrap_or_else(|_| repo.path().to_path_buf());
+        let common_dir =
+            std::fs::canonicalize(repo.commondir()).unwrap_or_else(|_| repo.commondir().to_path_buf());
+        let inside_cwd = cwd.as_ref().is_some_and(|c| git_dir.starts_with(c));
+        if !inside_cwd {
+            let _ = watcher.watch(&git_dir, RecursiveMode::Recursive);
+        }
+        if common_dir != git_dir {
+            let refs_dir = common_dir.join("refs");
+            if refs_dir.exists() {
+                let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
+            }
+            let _ = watcher.watch(&common_dir, RecursiveMode::NonRecursive);
+        }
+    }
+
     Some((watcher, dirty))
 }
 
@@ -13562,6 +13661,16 @@ mod tests {
             attrs: Default::default(),
         };
         assert!(!is_relevant_git_event(&create_noisy));
+    }
+
+    #[test]
+    fn git_watcher_handles_linked_worktree_git_paths() {
+        assert!(is_relevant_path(Path::new("/repo/.git/worktrees/feat/HEAD")));
+        assert!(is_relevant_path(Path::new("/repo/.git/worktrees/feat/index")));
+        assert!(is_relevant_path(Path::new("/repo/.git/worktrees/feat/refs/heads/feat")));
+        assert!(is_relevant_path(Path::new("/repo/.git/packed-refs")));
+        assert!(!is_relevant_path(Path::new("/repo/.git/worktrees/feat/logs/HEAD")));
+        assert!(!is_relevant_path(Path::new("/repo/.git/objects/ab/cdef")));
     }
 
     #[test]
