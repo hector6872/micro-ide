@@ -286,6 +286,57 @@ fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
     }
 }
 
+fn build_external_terminal_spec(dir: &Path) -> FolderOpenSpec {
+    let cwd = normalize_path(dir);
+    #[cfg(target_os = "macos")]
+    {
+        FolderOpenSpec {
+            program: "open".to_string(),
+            args: vec![
+                "-a".to_string(),
+                "Terminal".to_string(),
+                cwd.to_string_lossy().to_string(),
+            ],
+            cwd,
+        }
+    }
+    #[cfg(windows)]
+    {
+        FolderOpenSpec {
+            program: "cmd.exe".to_string(),
+            args: vec![
+                "/C".to_string(),
+                "start".to_string(),
+                String::new(),
+                "/D".to_string(),
+                cwd.to_string_lossy().to_string(),
+                "cmd.exe".to_string(),
+            ],
+            cwd,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let quoted_cwd = shell_quote_path(&cwd);
+        let script = format!(
+            "if command -v x-terminal-emulator >/dev/null 2>&1; then exec x-terminal-emulator; \
+             elif command -v gnome-terminal >/dev/null 2>&1; then exec gnome-terminal --working-directory={quoted_cwd}; \
+             elif command -v konsole >/dev/null 2>&1; then exec konsole --workdir {quoted_cwd}; \
+             elif command -v xfce4-terminal >/dev/null 2>&1; then exec xfce4-terminal --working-directory={quoted_cwd}; \
+             elif command -v alacritty >/dev/null 2>&1; then exec alacritty --working-directory {quoted_cwd}; \
+             elif command -v kitty >/dev/null 2>&1; then exec kitty --directory {quoted_cwd}; \
+             elif command -v wezterm >/dev/null 2>&1; then exec wezterm start --cwd {quoted_cwd}; \
+             elif command -v xterm >/dev/null 2>&1; then exec xterm; \
+             else exit 1; fi"
+        );
+        FolderOpenSpec {
+            program: default_shell(),
+            args: vec!["-lc".to_string(), script],
+            cwd,
+        }
+    }
+}
+
 fn spawn_open_folder(spec: &FolderOpenSpec) -> Result<(), String> {
     let mut child = Command::new(&spec.program)
         .args(&spec.args)
@@ -360,6 +411,7 @@ enum PaletteAction {
     FocusDiff,
     FocusTerm,
     FocusRemoteTerm,
+    OpenExternalTerminal,
     ToggleTermMaximize,
     DisconnectRemoteTerm,
     BackToRemoteList,
@@ -565,6 +617,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Terminal: Favorite Commands",
         shortcut: "",
         action: PaletteAction::TerminalCommands,
+    },
+    PaletteItem {
+        label: "Terminal: Open External",
+        shortcut: "",
+        action: PaletteAction::OpenExternalTerminal,
     },
     PaletteItem {
         label: "Terminal: Maximize / Restore Active",
@@ -4462,6 +4519,7 @@ impl App {
             ],
             Focus::Term => &[
                 PaletteAction::TerminalCommands,
+                PaletteAction::OpenExternalTerminal,
                 PaletteAction::ToggleTermMaximize,
                 PaletteAction::FocusRemoteTerm,
             ],
@@ -4704,6 +4762,7 @@ impl App {
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
             PaletteAction::FocusTerm => self.focus_local_term(),
             PaletteAction::FocusRemoteTerm => self.focus_remote_term(),
+            PaletteAction::OpenExternalTerminal => self.open_external_terminal(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize(),
             PaletteAction::DisconnectRemoteTerm | PaletteAction::BackToRemoteList => {
                 self.remote_pending_disconnect = true;
@@ -5057,6 +5116,23 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Failed to launch new instance: {err}");
+            }
+        }
+    }
+
+    fn open_external_terminal(&mut self) {
+        let dir = self
+            .local_term_cwd
+            .clone()
+            .unwrap_or_else(resolve_repo_root);
+        let spec = build_external_terminal_spec(&dir);
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg =
+                    format!("Opened external terminal in {}", spec.cwd.display());
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to open external terminal: {err}");
             }
         }
     }
@@ -9446,6 +9522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut diff_body_area = Rect::default();
     let mut term_area = Rect::default();
     let mut term_body_area = Rect::default();
+    let mut local_term_external_hit = Rect::default();
     let mut remote_term_area = Rect::default();
     let mut remote_body_area = Rect::default();
     let mut minimized_term_tab_area = Rect::default();
@@ -10114,6 +10191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             remote_host_hits.clear();
             remote_exit_hit = Rect::default();
+            local_term_external_hit = Rect::default();
             let (opt_local_rect, opt_remote_rect, opt_min_tab_rect) = match app.terminal_maximized {
                 TerminalMaximized::None => {
                     let cols = Layout::default()
@@ -10149,14 +10227,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(local_rect) = opt_local_rect {
                 let local_title = format!("LOCAL · {shell_name}");
-                let term_body = split_panel_with_header(
-                    f,
-                    local_rect,
-                    &local_title,
-                    None,
-                    app.focus == Focus::Term,
-                    &app.settings.theme,
-                );
+                let ext_label = "external";
+                let ext_w = ext_label.chars().count() as u16;
+                let term_body = if local_rect.height >= 2 {
+                    let v_chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                        .split(local_rect);
+                    if v_chunks[0].width > local_title.chars().count() as u16 + ext_w + 5 {
+                        let h_chunks = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Fill(1), Constraint::Length(ext_w)])
+                            .split(v_chunks[0]);
+                        split_panel_with_header(
+                            f,
+                            h_chunks[0],
+                            &local_title,
+                            None,
+                            app.focus == Focus::Term,
+                            &app.settings.theme,
+                        );
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                ext_label,
+                                Style::default().fg(app.settings.theme.accent_color),
+                            )),
+                            h_chunks[1],
+                        );
+                        local_term_external_hit = h_chunks[1];
+                    } else {
+                        split_panel_with_header(
+                            f,
+                            v_chunks[0],
+                            &local_title,
+                            None,
+                            app.focus == Focus::Term,
+                            &app.settings.theme,
+                        );
+                    }
+                    v_chunks[1]
+                } else {
+                    split_panel_with_header(
+                        f,
+                        local_rect,
+                        &local_title,
+                        None,
+                        app.focus == Focus::Term,
+                        &app.settings.theme,
+                    )
+                };
                 term_body_area = term_body;
                 render_pty_widget(
                     f,
@@ -12120,7 +12239,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if term_area.contains(pos) {
                                     app.focus = Focus::Term;
-                                    if term_body_area.contains(pos) {
+                                    if local_term_external_hit.contains(pos) {
+                                        app.open_external_terminal();
+                                    } else if term_body_area.contains(pos) {
                                         selection_rect = Some(term_body_area);
                                     }
                                 } else if remote_term_area.contains(pos) {
@@ -13456,7 +13577,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_new_instance_spec, build_open_folder_spec, commit_web_url_from_remote,
+        build_external_terminal_spec, build_new_instance_spec, build_open_folder_spec,
+        commit_web_url_from_remote,
         compute_parent_diff_stats, compute_repo_diff_stats, editor_gutter_width,
         ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
         files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
@@ -14525,6 +14647,46 @@ mod tests {
         let matches = filtered_palette_items("new instance");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].label, "App: New Instance");
+    }
+
+    #[test]
+    fn builds_external_terminal_spec_and_palette_entry() {
+        let dir = Path::new("/tmp/my repo/");
+        let spec = build_external_terminal_spec(dir);
+        assert_eq!(spec.cwd, normalize_path(dir));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(spec.program, "open");
+            assert_eq!(spec.args, vec!["-a", "Terminal", "/tmp/my repo"]);
+        }
+
+        #[cfg(windows)]
+        {
+            assert_eq!(spec.program, "cmd.exe");
+            assert_eq!(spec.args[0], "/C");
+            assert_eq!(spec.args[1], "start");
+            assert_eq!(spec.args[5], "cmd.exe");
+        }
+
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            assert_eq!(spec.args[0], "-lc");
+            assert!(spec.args[1].contains("/tmp/my repo"));
+        }
+
+        let matches = filtered_palette_items("open external");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].label, "Terminal: Open External");
+        assert_eq!(matches[0].action, PaletteAction::OpenExternalTerminal);
+
+        let mut app = test_app();
+        app.focus = Focus::Term;
+        let term_entries = app.context_palette_entries();
+        assert!(term_entries
+            .iter()
+            .take(4)
+            .any(|e| e.action == PaletteAction::OpenExternalTerminal));
     }
 
     #[test]
