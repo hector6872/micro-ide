@@ -2738,6 +2738,19 @@ enum WorktreeListUpdate {
     DirtyFlags(Vec<(PathBuf, bool)>),
 }
 
+struct GitRefreshSnapshot {
+    generation: u64,
+    files: Vec<FileEntry>,
+    files_diff_stats: DiffStats,
+    parent_diff_stats: Option<ParentDiffStats>,
+    history: Vec<HistoryEntry>,
+    history_has_more: bool,
+    history_branch_commit_count: usize,
+    diff_lines: Option<Vec<Line<'static>>>,
+    reset_scroll: bool,
+    status_override: Option<String>,
+}
+
 #[derive(Clone, Debug)]
 struct WorktreeModalState {
     entries: Vec<WorktreeEntry>,
@@ -2977,6 +2990,8 @@ struct App {
     )>,
     pending_worktree_delete: Option<std::sync::mpsc::Receiver<WorktreeDeleteOutcome>>,
     pending_worktree_list: Option<std::sync::mpsc::Receiver<WorktreeListUpdate>>,
+    pending_git_refresh: Option<std::sync::mpsc::Receiver<GitRefreshSnapshot>>,
+    git_refresh_gen: u64,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
@@ -3086,6 +3101,8 @@ impl App {
             pending_git_cmd: None,
             pending_worktree_delete: None,
             pending_worktree_list: None,
+            pending_git_refresh: None,
+            git_refresh_gen: 0,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -6188,11 +6205,9 @@ impl App {
         self.refresh_git_with_scroll(true);
     }
 
-    fn refresh_git_auto(&mut self) {
-        self.refresh_git_with_scroll(false);
-    }
-
     fn refresh_git_with_scroll(&mut self, reset_scroll: bool) {
+        self.git_refresh_gen = self.git_refresh_gen.wrapping_add(1);
+        self.pending_git_refresh = None;
         self.files = get_modified_files();
         self.files_diff_stats = if self.files.is_empty() {
             DiffStats::default()
@@ -6208,6 +6223,102 @@ impl App {
             self.update_history_status();
         }
         self.update_diff_for_selected(reset_scroll);
+    }
+
+    fn start_git_refresh_async(&mut self, reset_scroll: bool, status_override: Option<String>) {
+        self.git_refresh_gen = self.git_refresh_gen.wrapping_add(1);
+        let generation = self.git_refresh_gen;
+        let history_limit = self.history_limit;
+        let history_branch_only = self.history_branch_only;
+        let selected_file = self.selected_file;
+        let compute_diff = self.focus != Focus::History;
+        let settings = self.settings.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_refresh = Some(rx);
+        std::thread::spawn(move || {
+            let files = get_modified_files();
+            let files_diff_stats = if files.is_empty() {
+                DiffStats::default()
+            } else {
+                get_git_diff_stats()
+            };
+            let parent_diff_stats = get_parent_diff_stats();
+            let (history, history_has_more, history_branch_commit_count) =
+                get_git_history(history_limit, history_branch_only);
+            let diff_lines = if compute_diff {
+                let clamped_idx = if files.is_empty() {
+                    0
+                } else {
+                    selected_file.min(files.len() - 1)
+                };
+                let selected = files.get(clamped_idx).map(|f| f.path.as_str());
+                Some(get_git_diff(&settings, selected))
+            } else {
+                None
+            };
+            let _ = tx.send(GitRefreshSnapshot {
+                generation,
+                files,
+                files_diff_stats,
+                parent_diff_stats,
+                history,
+                history_has_more,
+                history_branch_commit_count,
+                diff_lines,
+                reset_scroll,
+                status_override,
+            });
+        });
+    }
+
+    fn apply_git_refresh_snapshot(&mut self, snapshot: GitRefreshSnapshot) -> bool {
+        if snapshot.generation != self.git_refresh_gen {
+            return false;
+        }
+        self.files = snapshot.files;
+        self.files_diff_stats = snapshot.files_diff_stats;
+        self.parent_diff_stats = snapshot.parent_diff_stats;
+        if self.selected_file >= self.files.len() {
+            self.selected_file = self.files.len().saturating_sub(1);
+        }
+        self.history = snapshot.history;
+        self.history_has_more = snapshot.history_has_more;
+        self.history_branch_commit_count = snapshot.history_branch_commit_count;
+        if self.selected_history >= self.history.len() {
+            self.selected_history = self.history.len().saturating_sub(1);
+        }
+        if self.focus == Focus::History {
+            self.update_history_status();
+        } else if let Some(diff_lines) = snapshot.diff_lines {
+            self.diff_lines = diff_lines;
+            if snapshot.reset_scroll {
+                self.diff_scroll = 0;
+            } else {
+                let max_scroll =
+                    max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
+                self.diff_scroll = self.diff_scroll.min(max_scroll);
+            }
+        } else {
+            self.update_diff_for_selected(snapshot.reset_scroll);
+        }
+        if let Some(status) = snapshot.status_override {
+            self.status_msg = status;
+        }
+        true
+    }
+
+    fn poll_pending_git_refresh(&mut self) -> bool {
+        let Some(rx) = self.pending_git_refresh.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(snapshot) => self.apply_git_refresh_snapshot(snapshot),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_refresh = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        }
     }
 
     fn load_history(&mut self) {
@@ -9128,6 +9239,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if app.poll_pending_worktree_list() {
             needs_redraw = true;
         }
+        if app.poll_pending_git_refresh() {
+            needs_redraw = true;
+        }
         if main_seq != last_draw_main_seq {
             needs_redraw = true;
         }
@@ -9398,8 +9512,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             git_watcher = start_git_watcher();
             pending_git_refresh = None;
             if app.pending_worktree_refresh.take().is_some() {
-                app.refresh_git();
-                app.status_msg = format!("Switched worktree to {}", switched_root.display());
+                app.start_git_refresh_async(
+                    true,
+                    Some(format!("Switched worktree to {}", switched_root.display())),
+                );
             }
             needs_redraw = true;
         }
@@ -9416,8 +9532,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(since) = pending_git_refresh {
                 if since.elapsed() >= Duration::from_millis(200) {
                     pending_git_refresh = None;
-                    app.refresh_git_auto();
-                    needs_redraw = true;
+                    app.start_git_refresh_async(false, None);
                 }
             }
         }
@@ -13143,6 +13258,8 @@ mod tests {
             pending_git_cmd: None,
             pending_worktree_delete: None,
             pending_worktree_list: None,
+            pending_git_refresh: None,
+            git_refresh_gen: 0,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
