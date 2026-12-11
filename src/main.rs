@@ -8495,6 +8495,7 @@ struct Vt100StreamState {
 
 /// Process PTY output through `normalize_vt100_sequences` and emulate ANSI
 /// sequences that `vt100` 0.16 ignores (`CBT`/`CHT` tab stops and `IRM` insert mode).
+#[cfg(test)]
 fn process_vt100_bytes(parser: &mut Parser, data: &[u8]) {
     let mut state = Vt100StreamState::default();
     process_vt100_bytes_with_state(parser, &mut state, data);
