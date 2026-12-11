@@ -8812,6 +8812,77 @@ impl SyncOutputBuffer {
     }
 }
 
+/// Detects standalone BEL (`0x07`) bytes across chunked PTY reads while ignoring
+/// `0x07` used as the string terminator for OSC/DCS/SOS/PM/APC sequences.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum BelDetectorState {
+    #[default]
+    Normal,
+    Esc,
+    InString,
+    InStringEsc,
+}
+
+#[derive(Default)]
+struct StandaloneBelDetector {
+    state: BelDetectorState,
+}
+
+impl StandaloneBelDetector {
+    fn feed_byte(&mut self, b: u8) -> bool {
+        match (self.state, b) {
+            (BelDetectorState::Normal, 0x1b) => {
+                self.state = BelDetectorState::Esc;
+                false
+            }
+            (BelDetectorState::Normal, 0x07) => true,
+            (BelDetectorState::Normal, _) => false,
+            (BelDetectorState::Esc, b']' | b'P' | b'^' | b'_' | b'X') => {
+                self.state = BelDetectorState::InString;
+                false
+            }
+            (BelDetectorState::Esc, 0x1b) => false,
+            (BelDetectorState::Esc, 0x07) => {
+                self.state = BelDetectorState::Normal;
+                true
+            }
+            (BelDetectorState::Esc, _) => {
+                self.state = BelDetectorState::Normal;
+                false
+            }
+            (BelDetectorState::InString, 0x07 | 0x18 | 0x1a) => {
+                self.state = BelDetectorState::Normal;
+                false
+            }
+            (BelDetectorState::InString, 0x1b) => {
+                self.state = BelDetectorState::InStringEsc;
+                false
+            }
+            (BelDetectorState::InString, _) => false,
+            (BelDetectorState::InStringEsc, b'\\' | 0x07 | 0x18 | 0x1a) => {
+                self.state = BelDetectorState::Normal;
+                false
+            }
+            (BelDetectorState::InStringEsc, 0x1b) => false,
+            (BelDetectorState::InStringEsc, _) => {
+                self.state = BelDetectorState::InString;
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut seen = false;
+        for &b in bytes {
+            if self.feed_byte(b) {
+                seen = true;
+            }
+        }
+        seen
+    }
+}
+
 struct PtySession {
     master: Box<dyn portable_pty::MasterPty + Send>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
@@ -9059,6 +9130,7 @@ impl PtySession {
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut dsr_state: u8 = 0;
+            let mut bel_detector = StandaloneBelDetector::default();
             let mut sync_buf = SyncOutputBuffer::new();
             let mut vt_state = Vt100StreamState::default();
             while let Ok(n) = reader.read(&mut buf) {
@@ -9067,7 +9139,7 @@ impl PtySession {
                 }
                 let mut dsr_requests = 0usize;
                 for &b in &buf[..n] {
-                    if b == 0x07 {
+                    if bel_detector.feed_byte(b) {
                         bel_seen_clone.store(true, Ordering::Release);
                     }
                     dsr_state = match (dsr_state, b) {
@@ -17074,6 +17146,34 @@ Host *.internal !excluded
             (true, true)
         );
         assert!(!app.agent_turn_pending);
+    }
+
+    #[test]
+    fn standalone_bel_detector_ignores_osc_and_string_terminators() {
+        let mut detector = super::StandaloneBelDetector::default();
+
+        // OSC title updates (e.g. Claude spinner) terminated with BEL must not trigger.
+        assert!(!detector.feed(b"\x1b]0;\xe2\xa0\x8b Thinking...\x07"));
+        assert!(!detector.feed(b"\x1b]2;Working\x07\x1b]8;;https://example.com\x07link\x1b]8;;\x07"));
+
+        // Other string control sequences (DCS, PM, APC, SOS) terminated with BEL must not trigger.
+        assert!(!detector.feed(b"\x1bP1$q\x07\x1b^pm\x07\x1b_apc\x07\x1bXsos\x07"));
+
+        // Chunked OSC across read boundaries must not trigger.
+        assert!(!detector.feed(b"\x1b"));
+        assert!(!detector.feed(b"]0;Spinner"));
+        assert!(!detector.feed(b"\x07"));
+
+        // Standalone BEL outside OSC/string sequences must trigger.
+        assert!(detector.feed(b"done\x07"));
+
+        // OSC terminated with ST (\x1b\\) split across chunks, followed by standalone BEL.
+        assert!(!detector.feed(b"\x1b]0;Title\x1b"));
+        assert!(!detector.feed(b"\\"));
+        assert!(detector.feed(b"\x07"));
+
+        // OSC terminated by BEL immediately followed by standalone BEL.
+        assert!(detector.feed(b"\x1b]0;Title\x07\x07"));
     }
 
     #[test]
