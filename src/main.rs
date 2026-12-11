@@ -2726,6 +2726,13 @@ enum WorktreeModalMode {
     },
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum WorktreeDeleteOutcome {
+    Removed { note: String },
+    RemovedBranchFailed { message: String },
+    Failed { error: String },
+}
+
 #[derive(Clone, Debug)]
 struct WorktreeModalState {
     entries: Vec<WorktreeEntry>,
@@ -2963,6 +2970,7 @@ struct App {
         String,
         std::sync::mpsc::Receiver<Result<std::process::Output, std::io::Error>>,
     )>,
+    pending_worktree_delete: Option<std::sync::mpsc::Receiver<WorktreeDeleteOutcome>>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
@@ -3069,6 +3077,7 @@ impl App {
             confirm_push: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
+            pending_worktree_delete: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -4828,6 +4837,9 @@ impl App {
             PaletteAction::WorktreeRefresh => self.refresh_worktree_modal(),
             PaletteAction::WorktreeClose => self.worktree_modal = None,
             PaletteAction::WorktreeConfirmDelete => {
+                if self.pending_worktree_delete.is_some() {
+                    return;
+                }
                 let confirm = self.worktree_modal.as_ref().and_then(|m| {
                     if let WorktreeModalMode::ConfirmDelete {
                         target,
@@ -4845,6 +4857,9 @@ impl App {
                 }
             }
             PaletteAction::WorktreeToggleForce => {
+                if self.pending_worktree_delete.is_some() {
+                    return;
+                }
                 if let Some(ref mut modal) = self.worktree_modal {
                     if let WorktreeModalMode::ConfirmDelete {
                         target,
@@ -4862,6 +4877,9 @@ impl App {
                 }
             }
             PaletteAction::WorktreeToggleDeleteBranch => {
+                if self.pending_worktree_delete.is_some() {
+                    return;
+                }
                 if let Some(ref mut modal) = self.worktree_modal {
                     if let WorktreeModalMode::ConfirmDelete {
                         target,
@@ -4881,6 +4899,10 @@ impl App {
                 }
             }
             PaletteAction::WorktreeCancelSubmode => {
+                if self.pending_worktree_delete.is_some() {
+                    self.worktree_modal = None;
+                    return;
+                }
                 if let Some(ref mut modal) = self.worktree_modal {
                     modal.mode = WorktreeModalMode::List;
                     modal.error = None;
@@ -5741,13 +5763,29 @@ impl App {
     }
 
     fn execute_delete_worktree(&mut self, target: WorktreeEntry, force: bool, delete_branch: bool) {
+        if self.pending_worktree_delete.is_some() {
+            return;
+        }
+        if let Some(ref mut modal) = self.worktree_modal {
+            modal.error = None;
+        }
         let branch_to_delete = if delete_branch {
-            target.branch_ref.as_deref()
+            target.branch_ref.clone()
         } else {
             None
         };
-        match remove_git_worktree(&target.path, force, branch_to_delete) {
-            Ok(note) => {
+        let path = target.path;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_worktree_delete = Some(rx);
+        std::thread::spawn(move || {
+            let outcome = remove_git_worktree(&path, force, branch_to_delete.as_deref());
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn apply_worktree_delete_outcome(&mut self, outcome: WorktreeDeleteOutcome) {
+        match outcome {
+            WorktreeDeleteOutcome::Removed { note } => {
                 if let Some(ref mut modal) = self.worktree_modal {
                     modal.mode = WorktreeModalMode::List;
                     modal.error = None;
@@ -5756,10 +5794,44 @@ impl App {
                 self.refresh_git();
                 self.status_msg = note;
             }
-            Err(err) => {
+            WorktreeDeleteOutcome::RemovedBranchFailed { message } => {
                 if let Some(ref mut modal) = self.worktree_modal {
-                    modal.error = Some(err);
+                    modal.mode = WorktreeModalMode::List;
+                    modal.error = None;
                 }
+                self.refresh_worktree_modal();
+                self.refresh_git();
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(message.clone());
+                }
+                self.status_msg = message;
+            }
+            WorktreeDeleteOutcome::Failed { error } => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn poll_pending_worktree_delete(&mut self) -> bool {
+        let Some(rx) = self.pending_worktree_delete.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.apply_worktree_delete_outcome(outcome);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_worktree_delete = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.apply_worktree_delete_outcome(WorktreeDeleteOutcome::Failed {
+                    error: "Worktree removal aborted".into(),
+                });
+                true
             }
         }
     }
@@ -6445,7 +6517,7 @@ fn remove_git_worktree(
     path: &Path,
     force: bool,
     delete_branch: Option<&str>,
-) -> Result<String, String> {
+) -> WorktreeDeleteOutcome {
     let path_str = path.to_string_lossy().to_string();
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -6453,44 +6525,61 @@ fn remove_git_worktree(
     }
     args.push(&path_str);
 
-    let out = Command::new("git")
-        .args(&args)
-        .output()
-        .map_err(|e| format_git_spawn_error("Failed to run git worktree remove", &e))?;
+    let out = match Command::new("git").args(&args).output() {
+        Ok(out) => out,
+        Err(e) => {
+            return WorktreeDeleteOutcome::Failed {
+                error: format_git_spawn_error("Failed to run git worktree remove", &e),
+            };
+        }
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err
-            .lines()
-            .next()
-            .unwrap_or("git worktree remove failed")
-            .to_string());
+        return WorktreeDeleteOutcome::Failed {
+            error: err
+                .lines()
+                .next()
+                .unwrap_or("git worktree remove failed")
+                .to_string(),
+        };
     }
 
     if let Some(branch) = delete_branch {
         let branch_flag = if force { "-D" } else { "-d" };
-        let branch_out = Command::new("git")
+        let branch_out = match Command::new("git")
             .args(["branch", branch_flag, branch])
             .output()
-            .map_err(|e| {
-                format!(
-                    "Worktree removed, but failed to delete branch {branch}: {}",
-                    format_git_spawn_error("git branch", &e)
-                )
-            })?;
+        {
+            Ok(out) => out,
+            Err(e) => {
+                return WorktreeDeleteOutcome::RemovedBranchFailed {
+                    message: format!(
+                        "Worktree removed, but failed to delete branch {branch}: {}",
+                        format_git_spawn_error("git branch", &e)
+                    ),
+                };
+            }
+        };
         if !branch_out.status.success() {
             let err = String::from_utf8_lossy(&branch_out.stderr);
-            return Err(format!(
-                "Worktree removed, but branch '{branch}' not deleted: {}",
-                err.lines().next().unwrap_or("failed")
-            ));
+            return WorktreeDeleteOutcome::RemovedBranchFailed {
+                message: format!(
+                    "Worktree removed, but branch '{branch}' not deleted: {}",
+                    err.lines().next().unwrap_or("failed")
+                ),
+            };
         }
-        return Ok(format!(
-            "Removed worktree {} and branch '{branch}'",
-            path.display()
-        ));
+        return WorktreeDeleteOutcome::Removed {
+            note: format!(
+                "Removed worktree {} and branch '{branch}'",
+                path.display()
+            ),
+        };
     }
 
-    Ok(format!("Removed worktree {}", path.display()))
+    WorktreeDeleteOutcome::Removed {
+        note: format!("Removed worktree {}", path.display()),
+    }
 }
 
 fn get_modified_files() -> Vec<FileEntry> {
@@ -8950,6 +9039,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if app.poll_pending_git_cmd() {
             needs_redraw = true;
         }
+        if app.poll_pending_worktree_delete() {
+            needs_redraw = true;
+        }
         if main_seq != last_draw_main_seq {
             needs_redraw = true;
         }
@@ -10678,7 +10770,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 vec![
                                     Constraint::Length(2),
                                     Constraint::Fill(1),
-                                    Constraint::Length(1),
+                                    Constraint::Length(2),
                                 ]
                             } else {
                                 vec![Constraint::Length(2), Constraint::Fill(1)]
@@ -10774,7 +10866,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
-                            ));
+                            ))
+                            .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
                         }
                     }
@@ -10818,13 +10911,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         force,
                         delete_branch,
                     } => {
-                        let area = centered_fixed_rect(64, 9, f.area());
-                        f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
-                        {
-                            f.render_widget(Block::default().style(base_style), area);
-                        }
+                        let is_deleting = app.pending_worktree_delete.is_some();
                         let mut lines = vec![
                             Line::from(format!("Remove worktree \"{}\"?", target.branch)),
                             Line::from(Span::styled(
@@ -10848,18 +10935,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if *delete_branch { "ON" } else { "OFF" }
                             )));
                         }
-                        if let Some(ref err) = modal.error {
+                        if is_deleting {
+                            lines.push(Line::from(Span::styled(
+                                "Removing worktree...",
+                                Style::default().fg(app.settings.theme.accent_color),
+                            )));
+                        } else if let Some(ref err) = modal.error {
                             lines.push(Line::from(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
                             )));
                         }
+                        let max_w = 64u16.min(f.area().width.saturating_sub(2).max(1));
+                        let inner_w = max_w.saturating_sub(2).max(1);
+                        let content_rows: u16 = lines
+                            .iter()
+                            .map(|line| {
+                                let text: String =
+                                    line.spans.iter().map(|s| s.content.as_ref()).collect();
+                                wrapped_line_count(&text, inner_w)
+                            })
+                            .sum();
+                        let area = centered_fixed_rect(64, (content_rows + 2).max(7), f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let footer = if is_deleting {
+                            "Removing worktree... | Esc: close"
+                        } else {
+                            "y / Enter: confirm | n / Esc: cancel"
+                        };
                         let confirm_box =
                             Paragraph::new(lines)
                                 .wrap(Wrap { trim: false })
                                 .block(popup_block(
                                     "DELETE WORKTREE",
-                                    Some("y / Enter: confirm | n / Esc: cancel"),
+                                    Some(footer),
                                     app.settings.theme.stop_color,
                                     app.settings.theme.muted_color,
                                 ));
@@ -10987,7 +11101,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
-                            ));
+                            ))
+                            .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
                         } else if let Some(ref status) = modal.status {
                             let status_line = Paragraph::new(Span::styled(
@@ -11168,7 +11283,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
-                            ));
+                            ))
+                            .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
                         } else if let Some(ref status) = modal.status {
                             let status_line = Paragraph::new(Span::styled(
@@ -11857,40 +11973,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 target,
                                 force,
                                 delete_branch,
-                            } => match key.code {
-                                KeyCode::Char('f') | KeyCode::Char('F') => {
-                                    if let Some(ref mut modal) = app.worktree_modal {
-                                        modal.mode = WorktreeModalMode::ConfirmDelete {
-                                            target,
-                                            force: !force,
-                                            delete_branch,
-                                        };
-                                        modal.error = None;
+                            } => {
+                                if app.pending_worktree_delete.is_some() {
+                                    if matches!(key.code, KeyCode::Esc) {
+                                        app.worktree_modal = None;
                                     }
+                                    continue;
                                 }
-                                KeyCode::Char('b') | KeyCode::Char('B') => {
-                                    if target.branch_ref.is_some() {
+                                match key.code {
+                                    KeyCode::Char('f') | KeyCode::Char('F') => {
                                         if let Some(ref mut modal) = app.worktree_modal {
                                             modal.mode = WorktreeModalMode::ConfirmDelete {
                                                 target,
-                                                force,
-                                                delete_branch: !delete_branch,
+                                                force: !force,
+                                                delete_branch,
                                             };
                                             modal.error = None;
                                         }
                                     }
-                                }
-                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                                    app.execute_delete_worktree(target, force, delete_branch);
-                                }
-                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                                    if let Some(ref mut modal) = app.worktree_modal {
-                                        modal.mode = WorktreeModalMode::List;
-                                        modal.error = None;
+                                    KeyCode::Char('b') | KeyCode::Char('B') => {
+                                        if target.branch_ref.is_some() {
+                                            if let Some(ref mut modal) = app.worktree_modal {
+                                                modal.mode = WorktreeModalMode::ConfirmDelete {
+                                                    target,
+                                                    force,
+                                                    delete_branch: !delete_branch,
+                                                };
+                                                modal.error = None;
+                                            }
+                                        }
                                     }
+                                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                        app.execute_delete_worktree(target, force, delete_branch);
+                                    }
+                                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.mode = WorktreeModalMode::List;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
-                            },
+                            }
                         }
                         continue;
                     }
@@ -12903,6 +13027,7 @@ mod tests {
             confirm_push: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
+            pending_worktree_delete: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -15003,6 +15128,93 @@ prunable gitdir file points to non-existent location
             }
         );
         assert!(modal.error.is_none());
+    }
+
+    #[test]
+    fn worktree_delete_outcome_transitions_cleanly() {
+        let other_wt = WorktreeEntry {
+            path: PathBuf::from("/repo/wt-other"),
+            branch: "other".into(),
+            branch_ref: Some("other".into()),
+            head_short: "3333333".into(),
+            is_main: false,
+            is_current: false,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+
+        // Failed outcome keeps ConfirmDelete open and surfaces the error.
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: vec![other_wt.clone()],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::ConfirmDelete {
+                target: other_wt.clone(),
+                force: false,
+                delete_branch: false,
+            },
+            error: None,
+        });
+        app.apply_worktree_delete_outcome(super::WorktreeDeleteOutcome::Failed {
+            error: "dirty worktree".into(),
+        });
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert!(matches!(modal.mode, WorktreeModalMode::ConfirmDelete { .. }));
+        assert_eq!(modal.error.as_deref(), Some("dirty worktree"));
+
+        // RemovedBranchFailed exits ConfirmDelete (so dialog is not stuck) and preserves status_msg.
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: vec![other_wt.clone()],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::ConfirmDelete {
+                target: other_wt.clone(),
+                force: false,
+                delete_branch: true,
+            },
+            error: None,
+        });
+        app.apply_worktree_delete_outcome(super::WorktreeDeleteOutcome::RemovedBranchFailed {
+            message: "Worktree removed, but branch 'other' not deleted".into(),
+        });
+        assert!(!matches!(
+            app.worktree_modal.as_ref().map(|m| &m.mode),
+            Some(WorktreeModalMode::ConfirmDelete { .. })
+        ));
+        assert_eq!(
+            app.status_msg,
+            "Worktree removed, but branch 'other' not deleted"
+        );
+
+        // Removed outcome exits ConfirmDelete and sets status_msg to the removal note.
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: vec![other_wt.clone()],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::ConfirmDelete {
+                target: other_wt,
+                force: false,
+                delete_branch: false,
+            },
+            error: None,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_worktree_delete = Some(rx);
+        tx.send(super::WorktreeDeleteOutcome::Removed {
+            note: "Removed worktree /repo/wt-other".into(),
+        })
+        .unwrap();
+        assert!(app.poll_pending_worktree_delete());
+        assert!(app.pending_worktree_delete.is_none());
+        assert!(!matches!(
+            app.worktree_modal.as_ref().map(|m| &m.mode),
+            Some(WorktreeModalMode::ConfirmDelete { .. })
+        ));
+        assert_eq!(app.status_msg, "Removed worktree /repo/wt-other");
     }
 
     #[test]
