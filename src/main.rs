@@ -2809,6 +2809,22 @@ struct GitRefreshSnapshot {
     status_override: Option<String>,
 }
 
+struct HistoryLoadSnapshot {
+    generation: u64,
+    entries: Vec<HistoryEntry>,
+    has_more: bool,
+    branch_commit_count: usize,
+    reset_selected: bool,
+    branch_only_empty_hint: bool,
+}
+
+struct DiffLoadSnapshot {
+    generation: u64,
+    lines: Vec<Line<'static>>,
+    reset_scroll: bool,
+    clear_loading_status: bool,
+}
+
 #[derive(Clone, Debug)]
 struct WorktreeModalState {
     entries: Vec<WorktreeEntry>,
@@ -3050,11 +3066,17 @@ struct App {
     pending_worktree_list: Option<std::sync::mpsc::Receiver<WorktreeListUpdate>>,
     pending_git_refresh: Option<std::sync::mpsc::Receiver<GitRefreshSnapshot>>,
     git_refresh_gen: u64,
+    pending_history_load: Option<std::sync::mpsc::Receiver<HistoryLoadSnapshot>>,
+    history_load_gen: u64,
+    pending_diff_load: Option<std::sync::mpsc::Receiver<DiffLoadSnapshot>>,
+    diff_load_gen: u64,
+    pending_git_commit: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pending_git_revert: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
     pending_worktree_cd: Option<PathBuf>,
-    pending_worktree_refresh: Option<PathBuf>,
+    pending_worktree_refresh: Option<String>,
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
@@ -3161,6 +3183,12 @@ impl App {
             pending_worktree_list: None,
             pending_git_refresh: None,
             git_refresh_gen: 0,
+            pending_history_load: None,
+            history_load_gen: 0,
+            pending_diff_load: None,
+            diff_load_gen: 0,
+            pending_git_commit: None,
+            pending_git_revert: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -3256,7 +3284,7 @@ impl App {
                     }
                 }
                 self.settings = s;
-                self.update_diff_for_selected(false);
+                self.start_diff_load_async(false, false);
                 self.status_msg = match theme_warn {
                     Some(warn) => warn,
                     None => format!("Settings reloaded ({})", self.settings_path.display()),
@@ -4711,10 +4739,7 @@ impl App {
             PaletteAction::CommitAll => self.commit_popup = true,
             PaletteAction::GitPush => self.request_push(),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
-            PaletteAction::GitRefresh => {
-                self.status_msg = "Refreshing git...".into();
-                self.start_git_refresh_async(true, Some("Git refreshed".into()));
-            }
+            PaletteAction::GitRefresh => self.request_git_refresh(),
             PaletteAction::Worktrees => self.open_worktree_modal(),
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
@@ -5661,9 +5686,10 @@ impl App {
         self.history_limit = 25;
         self.project_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.pending_worktree_refresh =
+            Some(format!("Switched project to {}", target_path.display()));
         self.switch_agent_queue_project(&resolve_repo_root());
-        self.refresh_git();
-        self.status_msg = format!("Switched project to {}", target_path.display());
+        self.status_msg = format!("Switching project to {}...", target_path.display());
     }
 
     fn sync_terminal_cwd(&mut self, new_cwd: PathBuf) -> bool {
@@ -5707,7 +5733,8 @@ impl App {
         self.diff_scroll = 0;
         self.history_limit = 25;
         self.switch_agent_queue_project(&new_root);
-        self.refresh_git();
+        self.status_msg = format!("Switching to {}...", new_root.display());
+        self.start_git_refresh_async(true, Some(format!("Switched to {}", new_root.display())));
         if self.project_modal.is_some() {
             let new_entries = self.build_project_entries();
             if let Some(ref mut modal) = self.project_modal {
@@ -5921,7 +5948,8 @@ impl App {
         self.history_limit = 25;
         self.worktree_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
-        self.pending_worktree_refresh = Some(target_path.to_path_buf());
+        self.pending_worktree_refresh =
+            Some(format!("Switched worktree to {}", target_path.display()));
         self.switch_agent_queue_project(&resolve_repo_root());
         self.status_msg = format!("Switching worktree to {}...", target_path.display());
     }
@@ -5976,7 +6004,7 @@ impl App {
                     modal.error = None;
                 }
                 self.refresh_worktree_modal();
-                self.refresh_git();
+                self.start_git_refresh_async(true, None);
                 self.status_msg = note;
             }
             WorktreeDeleteOutcome::RemovedBranchFailed { message } => {
@@ -5985,7 +6013,7 @@ impl App {
                     modal.error = None;
                 }
                 self.refresh_worktree_modal();
-                self.refresh_git();
+                self.start_git_refresh_async(true, None);
                 if let Some(ref mut modal) = self.worktree_modal {
                     modal.error = Some(message.clone());
                 }
@@ -6074,17 +6102,46 @@ impl App {
     }
 
     fn execute_revert(&mut self, target: RevertTarget) {
-        let res = match &target {
-            RevertTarget::File(path) => revert_file(path).map(|()| format!("Reverted {path}")),
-            RevertTarget::All => revert_all().map(|()| "Reverted all changes".to_string()),
+        if self.pending_git_revert.is_some() {
+            self.status_msg = "Revert already in progress...".into();
+            return;
+        }
+        self.status_msg = match &target {
+            RevertTarget::File(path) => format!("Reverting {path}..."),
+            RevertTarget::All => "Reverting all changes...".into(),
         };
-        match res {
-            Ok(msg) => {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_revert = Some(rx);
+        std::thread::spawn(move || {
+            let res = match target {
+                RevertTarget::File(path) => revert_file(&path).map(|()| format!("Reverted {path}")),
+                RevertTarget::All => revert_all().map(|()| "Reverted all changes".to_string()),
+            };
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_pending_git_revert(&mut self) -> bool {
+        let Some(rx) = self.pending_git_revert.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
                 self.status_msg = msg;
-                self.refresh_git();
+                self.start_git_refresh_async(true, None);
+                true
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 self.status_msg = format!("Revert error: {err}");
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_revert = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "Revert aborted".into();
+                true
             }
         }
     }
@@ -6281,6 +6338,11 @@ impl App {
         self.normalize_focus_side_effects();
     }
 
+    fn request_git_refresh(&mut self) {
+        self.status_msg = "Refreshing git...".into();
+        self.start_git_refresh_async(true, Some("Git refreshed".into()));
+    }
+
     fn refresh_git(&mut self) {
         self.refresh_git_with_scroll(true);
     }
@@ -6288,6 +6350,10 @@ impl App {
     fn refresh_git_with_scroll(&mut self, reset_scroll: bool) {
         self.git_refresh_gen = self.git_refresh_gen.wrapping_add(1);
         self.pending_git_refresh = None;
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        self.pending_history_load = None;
+        self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
+        self.pending_diff_load = None;
         self.files = get_modified_files();
         self.files_diff_stats = if self.files.is_empty() {
             DiffStats::default()
@@ -6355,6 +6421,10 @@ impl App {
         if snapshot.generation != self.git_refresh_gen {
             return false;
         }
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        self.pending_history_load = None;
+        self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
+        self.pending_diff_load = None;
         self.files = snapshot.files;
         self.files_diff_stats = snapshot.files_diff_stats;
         self.parent_diff_stats = snapshot.parent_diff_stats;
@@ -6412,15 +6482,77 @@ impl App {
         }
     }
 
+    fn start_history_load_async(
+        &mut self,
+        reset_selected: bool,
+        branch_only_empty_hint: bool,
+        loading_msg: &str,
+    ) {
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        let generation = self.history_load_gen;
+        let limit = self.history_limit;
+        let branch_only = self.history_branch_only;
+        self.status_msg = loading_msg.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_history_load = Some(rx);
+        std::thread::spawn(move || {
+            let (entries, has_more, branch_commit_count) = get_git_history(limit, branch_only);
+            let _ = tx.send(HistoryLoadSnapshot {
+                generation,
+                entries,
+                has_more,
+                branch_commit_count,
+                reset_selected,
+                branch_only_empty_hint,
+            });
+        });
+    }
+
+    fn poll_pending_history_load(&mut self) -> bool {
+        let Some(rx) = self.pending_history_load.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(snapshot) => {
+                if snapshot.generation != self.history_load_gen {
+                    return false;
+                }
+                self.history = snapshot.entries;
+                self.history_has_more = snapshot.has_more;
+                self.history_branch_commit_count = snapshot.branch_commit_count;
+                if snapshot.reset_selected {
+                    self.selected_history = 0;
+                } else if self.selected_history >= self.history.len() {
+                    self.selected_history = self.history.len().saturating_sub(1);
+                }
+                if snapshot.branch_only_empty_hint
+                    && self.history.is_empty()
+                    && self.history_branch_only
+                {
+                    self.status_msg =
+                        "No commits unique to this branch (press b for all)".into();
+                } else {
+                    self.update_history_status();
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_history_load = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        }
+    }
+
     fn toggle_history_branch_only(&mut self) {
         self.history_branch_only = !self.history_branch_only;
         self.selected_history = 0;
-        self.load_history();
-        if self.history.is_empty() && self.history_branch_only {
-            self.status_msg = "No commits unique to this branch (press b for all)".into();
+        let msg = if self.history_branch_only {
+            "Loading branch history..."
         } else {
-            self.update_history_status();
-        }
+            "Loading full history..."
+        };
+        self.start_history_load_async(true, self.history_branch_only, msg);
     }
 
     fn select_history(&mut self, idx: usize) {
@@ -6428,17 +6560,22 @@ impl App {
             self.selected_history = 0;
             return;
         }
+        let mut need_more = false;
         if idx >= self.history.len() && self.history_has_more {
             self.history_limit += HISTORY_PAGE_SIZE;
-            self.load_history();
+            need_more = true;
         }
         let clamped = idx.min(self.history.len() - 1);
         self.selected_history = clamped;
         if clamped + 1 >= self.history.len() && self.history_has_more {
             self.history_limit += HISTORY_PAGE_SIZE;
-            self.load_history();
+            need_more = true;
         }
-        self.update_history_status();
+        if need_more {
+            self.start_history_load_async(false, false, "Loading more commits...");
+        } else {
+            self.update_history_status();
+        }
     }
 
     fn update_history_status(&mut self) {
@@ -6502,7 +6639,64 @@ impl App {
         let clamped = idx.min(self.files.len() - 1);
         if clamped != self.selected_file {
             self.selected_file = clamped;
-            self.update_diff_for_selected(true);
+            if let Some(file) = self.files.get(clamped) {
+                self.status_msg = format!("Loading diff for {}...", file.path);
+            }
+            self.start_diff_load_async(true, true);
+        }
+    }
+
+    fn start_diff_load_async(&mut self, reset_scroll: bool, clear_loading_status: bool) {
+        if reset_scroll {
+            self.diff_scroll = 0;
+        }
+        self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
+        let generation = self.diff_load_gen;
+        let selected = self
+            .files
+            .get(self.selected_file)
+            .map(|f| f.path.clone());
+        let settings = self.settings.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_diff_load = Some(rx);
+        std::thread::spawn(move || {
+            let lines = get_git_diff(&settings, selected.as_deref());
+            let _ = tx.send(DiffLoadSnapshot {
+                generation,
+                lines,
+                reset_scroll,
+                clear_loading_status,
+            });
+        });
+    }
+
+    fn poll_pending_diff_load(&mut self) -> bool {
+        let Some(rx) = self.pending_diff_load.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(snapshot) => {
+                if snapshot.generation != self.diff_load_gen {
+                    return false;
+                }
+                self.diff_lines = snapshot.lines;
+                if snapshot.reset_scroll {
+                    self.diff_scroll = 0;
+                } else {
+                    let max_scroll =
+                        max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
+                    self.diff_scroll = self.diff_scroll.min(max_scroll);
+                }
+                if snapshot.clear_loading_status && self.status_msg.starts_with("Loading diff") {
+                    self.status_msg.clear();
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_diff_load = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
         }
     }
 
@@ -6529,33 +6723,55 @@ impl App {
     }
 
     fn git_commit_all(&mut self) {
-        let res = (|| -> Result<String, git2::Error> {
-            let repo = Repository::open(".")?;
-            let mut index = repo.index()?;
-            index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
-            index.write()?;
-            let tree_id = index.write_tree()?;
-            let tree = repo.find_tree(tree_id)?;
-            let sig = repo.signature()?;
-            let parent = repo.head()?.peel_to_commit()?;
-            let oid = repo.commit(
-                Some("HEAD"),
-                &sig,
-                &sig,
-                &self.commit_msg,
-                &tree,
-                &[&parent],
-            )?;
-            Ok(oid.to_string()[..7].to_string())
-        })();
+        if self.pending_git_commit.is_some() {
+            self.status_msg = "Commit already in progress...".into();
+            return;
+        }
+        let msg = self.commit_msg.clone();
+        self.status_msg = "Creating commit...".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_commit = Some(rx);
+        std::thread::spawn(move || {
+            let res = (|| -> Result<String, git2::Error> {
+                let repo = Repository::open(".")?;
+                let mut index = repo.index()?;
+                index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
+                index.write()?;
+                let tree_id = index.write_tree()?;
+                let tree = repo.find_tree(tree_id)?;
+                let sig = repo.signature()?;
+                let parent = repo.head()?.peel_to_commit()?;
+                let oid = repo.commit(Some("HEAD"), &sig, &sig, &msg, &tree, &[&parent])?;
+                Ok(oid.to_string()[..7].to_string())
+            })()
+            .map_err(|e| e.message().to_string());
+            let _ = tx.send(res);
+        });
+    }
 
-        match res {
-            Ok(hash) => {
+    fn poll_pending_git_commit(&mut self) -> bool {
+        let Some(rx) = self.pending_git_commit.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(hash)) => {
                 self.status_msg = format!("Commit {hash} created");
                 self.commit_msg.clear();
-                self.refresh_git();
+                self.start_git_refresh_async(true, None);
+                true
             }
-            Err(e) => self.status_msg = format!("Commit error: {}", e.message()),
+            Ok(Err(err)) => {
+                self.status_msg = format!("Commit error: {err}");
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_commit = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "Commit aborted".into();
+                true
+            }
         }
     }
 
@@ -6584,7 +6800,7 @@ impl App {
                 match res {
                     Ok(out) if out.status.success() => {
                         self.status_msg = format!("git {label} OK");
-                        self.refresh_git();
+                        self.start_git_refresh_async(true, None);
                     }
                     Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr);
@@ -9611,6 +9827,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_selected_text: Option<String> = None;
     let mut last_main_seq = main_pty.output_seq();
     let mut last_cwd_check = Instant::now();
+    let mut pending_cwd_check: Option<std::sync::mpsc::Receiver<Option<PathBuf>>> = None;
     let mut needs_redraw = true;
     let mut last_draw_main_seq = last_main_seq;
     let mut last_draw_remote_seq = 0u64;
@@ -9625,6 +9842,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if app.poll_pending_git_cmd() {
             needs_redraw = true;
         }
+        if app.poll_pending_git_commit() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_git_revert() {
+            needs_redraw = true;
+        }
         if app.poll_pending_worktree_delete() {
             needs_redraw = true;
         }
@@ -9634,19 +9857,43 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if app.poll_pending_git_refresh() {
             needs_redraw = true;
         }
+        if app.poll_pending_history_load() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_diff_load() {
+            needs_redraw = true;
+        }
         if main_seq != last_draw_main_seq {
             needs_redraw = true;
         }
-        if main_seq != last_main_seq && last_cwd_check.elapsed() >= Duration::from_millis(400) {
+        if let Some(rx) = pending_cwd_check.take() {
+            match rx.try_recv() {
+                Ok(Some(cwd)) => {
+                    if app.sync_terminal_cwd(cwd) {
+                        drop(git_watcher.take());
+                        git_watcher = start_git_watcher();
+                        pending_git_refresh = None;
+                        needs_redraw = true;
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    pending_cwd_check = Some(rx);
+                }
+            }
+        }
+        if pending_cwd_check.is_none()
+            && main_seq != last_main_seq
+            && last_cwd_check.elapsed() >= Duration::from_millis(400)
+        {
             last_main_seq = main_seq;
             last_cwd_check = Instant::now();
-            if let Some(cwd) = main_pty.current_cwd() {
-                if app.sync_terminal_cwd(cwd) {
-                    drop(git_watcher.take());
-                    git_watcher = start_git_watcher();
-                    pending_git_refresh = None;
-                    needs_redraw = true;
-                }
+            if let Some(pid) = main_pty.child.process_id() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                pending_cwd_check = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(process_cwd(pid));
+                });
             }
         }
         if let Some(ref mut pty) = remote_pty {
@@ -9899,15 +10146,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 needs_redraw = true;
             }
         }
-        if let Some(switched_root) = pending_worktree_sync.take() {
+        if let Some(_switched_root) = pending_worktree_sync.take() {
             drop(git_watcher.take());
             git_watcher = start_git_watcher();
             pending_git_refresh = None;
-            if app.pending_worktree_refresh.take().is_some() {
-                app.start_git_refresh_async(
-                    true,
-                    Some(format!("Switched worktree to {}", switched_root.display())),
-                );
+            if let Some(status_msg) = app.pending_worktree_refresh.take() {
+                app.start_git_refresh_async(true, Some(status_msg));
             }
             needs_redraw = true;
         }
@@ -13425,7 +13669,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Up | KeyCode::Char('k') => {
                                 app.diff_scroll = app.diff_scroll.saturating_sub(1)
                             }
-                            KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Char('r') => app.request_git_refresh(),
                             _ => {}
                         },
                         Focus::Term => {
@@ -13571,7 +13815,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Focus::AgentQueue => app.handle_agent_queue_key(&key),
                         Focus::History => match key.code {
-                            KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
                             KeyCode::Char('c') | KeyCode::Enter => {
                                 app.copy_selected_history_hash();
@@ -13700,6 +13944,12 @@ mod tests {
             pending_worktree_list: None,
             pending_git_refresh: None,
             git_refresh_gen: 0,
+            pending_history_load: None,
+            history_load_gen: 0,
+            pending_diff_load: None,
+            diff_load_gen: 0,
+            pending_git_commit: None,
+            pending_git_revert: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -17267,6 +17517,14 @@ Host *.internal !excluded
             &std::env::current_dir().unwrap(),
             &repo_b
         ));
+        let start = std::time::Instant::now();
+        while app.pending_git_refresh.is_some()
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            app.poll_pending_git_refresh();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pending_git_refresh.is_none());
         assert_eq!(app.files.len(), 1);
         assert_eq!(app.files[0].path, "new_file.txt");
 
