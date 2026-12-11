@@ -2733,6 +2733,11 @@ enum WorktreeDeleteOutcome {
     Failed { error: String },
 }
 
+enum WorktreeListUpdate {
+    Entries(Result<Vec<WorktreeEntry>, String>),
+    DirtyFlags(Vec<(PathBuf, bool)>),
+}
+
 #[derive(Clone, Debug)]
 struct WorktreeModalState {
     entries: Vec<WorktreeEntry>,
@@ -2971,6 +2976,7 @@ struct App {
         std::sync::mpsc::Receiver<Result<std::process::Output, std::io::Error>>,
     )>,
     pending_worktree_delete: Option<std::sync::mpsc::Receiver<WorktreeDeleteOutcome>>,
+    pending_worktree_list: Option<std::sync::mpsc::Receiver<WorktreeListUpdate>>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
@@ -3079,6 +3085,7 @@ impl App {
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
             pending_worktree_delete: None,
+            pending_worktree_list: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -5614,41 +5621,67 @@ impl App {
     }
 
     fn open_worktree_modal(&mut self) {
-        match list_git_worktrees() {
-            Ok(entries) => {
-                if entries.len() <= 1 {
-                    self.status_msg = "No additional worktrees found".into();
-                    return;
-                }
-                let selected = entries.iter().position(|e| e.is_current).unwrap_or(0);
-                self.worktree_modal = Some(WorktreeModalState {
-                    entries,
-                    selected,
-                    query: String::new(),
-                    mode: WorktreeModalMode::List,
-                    error: None,
-                });
-            }
-            Err(err) => {
-                self.status_msg = format!("Worktrees error: {err}");
-            }
-        }
+        self.worktree_modal = Some(WorktreeModalState {
+            entries: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+        self.start_worktree_list_load();
     }
 
     fn refresh_worktree_modal(&mut self) {
         if self.worktree_modal.is_none() {
             return;
         }
-        match list_git_worktrees() {
+        self.start_worktree_list_load();
+    }
+
+    fn start_worktree_list_load(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_worktree_list = Some(rx);
+        std::thread::spawn(move || match list_git_worktrees_fast() {
             Ok(entries) => {
-                if entries.len() <= 1 {
-                    self.worktree_modal = None;
-                    self.status_msg = "No additional worktrees found".into();
+                let dirty_targets: Vec<PathBuf> = entries
+                    .iter()
+                    .filter(|e| e.path.exists() && e.branch != "(bare)")
+                    .map(|e| e.path.clone())
+                    .collect();
+                if tx.send(WorktreeListUpdate::Entries(Ok(entries))).is_err() {
                     return;
                 }
-                let Some(ref mut modal) = self.worktree_modal else {
-                    return;
-                };
+                if !dirty_targets.is_empty() {
+                    let flags: Vec<(PathBuf, bool)> = std::thread::scope(|s| {
+                        let handles: Vec<_> = dirty_targets
+                            .iter()
+                            .map(|p| s.spawn(move || (p.clone(), is_worktree_dirty(p))))
+                            .collect();
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    });
+                    let _ = tx.send(WorktreeListUpdate::DirtyFlags(flags));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(WorktreeListUpdate::Entries(Err(err)));
+            }
+        });
+    }
+
+    fn apply_worktree_list_update(&mut self, update: WorktreeListUpdate) -> bool {
+        let Some(ref mut modal) = self.worktree_modal else {
+            return false;
+        };
+        match update {
+            WorktreeListUpdate::Entries(Ok(entries)) => {
+                if entries.len() <= 1 {
+                    let was_initial = modal.entries.is_empty();
+                    self.worktree_modal = None;
+                    if was_initial {
+                        self.status_msg = "No additional worktrees found".into();
+                    }
+                    return false;
+                }
                 let prev_path = modal.entries.get(modal.selected).map(|e| e.path.clone());
                 modal.entries = entries;
                 if let Some(prev) = prev_path {
@@ -5658,16 +5691,69 @@ impl App {
                         .position(|e| e.path == prev)
                         .unwrap_or_else(|| modal.selected.min(modal.entries.len() - 1));
                 } else {
-                    modal.selected = modal.selected.min(modal.entries.len() - 1);
+                    modal.selected = modal
+                        .entries
+                        .iter()
+                        .position(|e| e.is_current)
+                        .unwrap_or(0);
                 }
                 modal.error = None;
+                true
             }
-            Err(err) => {
-                if let Some(ref mut modal) = self.worktree_modal {
+            WorktreeListUpdate::Entries(Err(err)) => {
+                if modal.entries.is_empty() {
+                    self.worktree_modal = None;
+                    self.status_msg = format!("Worktrees error: {err}");
+                } else {
                     modal.error = Some(err);
+                }
+                false
+            }
+            WorktreeListUpdate::DirtyFlags(flags) => {
+                for (path, dirty) in flags {
+                    if let Some(entry) = modal.entries.iter_mut().find(|e| e.path == path) {
+                        entry.is_dirty = dirty;
+                    }
+                    if let WorktreeModalMode::ConfirmDelete { ref mut target, .. } = modal.mode {
+                        if target.path == path {
+                            target.is_dirty = dirty;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn poll_pending_worktree_list(&mut self) -> bool {
+        let Some(rx) = self.pending_worktree_list.take() else {
+            return false;
+        };
+        if self.worktree_modal.is_none() {
+            return false;
+        }
+        let mut changed = false;
+        let mut keep_rx = true;
+        loop {
+            match rx.try_recv() {
+                Ok(update) => {
+                    changed = true;
+                    if !self.apply_worktree_list_update(update) {
+                        keep_rx = false;
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    keep_rx = false;
+                    break;
                 }
             }
         }
+        if keep_rx {
+            self.pending_worktree_list = Some(rx);
+        }
+        changed
     }
 
     fn has_unsaved_editor_changes(&self) -> bool {
@@ -6491,7 +6577,7 @@ fn parse_worktree_list_porcelain(output: &str, current_root: &Path) -> Vec<Workt
     entries
 }
 
-fn list_git_worktrees() -> Result<Vec<WorktreeEntry>, String> {
+fn list_git_worktrees_fast() -> Result<Vec<WorktreeEntry>, String> {
     let output = Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .output()
@@ -6506,13 +6592,7 @@ fn list_git_worktrees() -> Result<Vec<WorktreeEntry>, String> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let current_root = resolve_repo_root();
-    let mut entries = parse_worktree_list_porcelain(&stdout, &current_root);
-    for entry in &mut entries {
-        if entry.path.exists() && entry.branch != "(bare)" {
-            entry.is_dirty = is_worktree_dirty(&entry.path);
-        }
-    }
-    Ok(entries)
+    Ok(parse_worktree_list_porcelain(&stdout, &current_root))
 }
 
 fn remove_git_worktree(
@@ -9045,6 +9125,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if app.poll_pending_worktree_delete() {
             needs_redraw = true;
         }
+        if app.poll_pending_worktree_list() {
+            needs_redraw = true;
+        }
         if main_seq != last_draw_main_seq {
             needs_redraw = true;
         }
@@ -10765,8 +10848,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
+                        let title = if app.pending_worktree_list.is_some() {
+                            if modal.entries.is_empty() {
+                                "GIT WORKTREES (loading...)"
+                            } else {
+                                "GIT WORKTREES (checking status...)"
+                            }
+                        } else {
+                            "GIT WORKTREES"
+                        };
                         let block = popup_block(
-                            "GIT WORKTREES",
+                            title,
                             Some("Ctrl+O: new window | Ctrl+D / Del: delete | Ctrl+R: refresh"),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
@@ -10806,8 +10898,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         let filtered = modal.filtered_entries();
                         let items: Vec<ListItem> = if filtered.is_empty() {
+                            let empty_label =
+                                if modal.entries.is_empty() && app.pending_worktree_list.is_some() {
+                                    "  Loading worktrees..."
+                                } else {
+                                    "  (No matching worktrees)"
+                                };
                             vec![ListItem::new(Span::styled(
-                                "  (No matching worktrees)",
+                                empty_label,
                                 Style::default().fg(app.settings.theme.muted_color),
                             ))]
                         } else {
@@ -13044,6 +13142,7 @@ mod tests {
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
             pending_worktree_delete: None,
+            pending_worktree_list: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -15232,6 +15331,62 @@ prunable gitdir file points to non-existent location
             Some(WorktreeModalMode::ConfirmDelete { .. })
         ));
         assert_eq!(app.status_msg, "Removed worktree /repo/wt-other");
+    }
+
+    #[test]
+    fn worktree_list_async_updates_entries_and_dirty_flags() {
+        let wt1 = WorktreeEntry {
+            path: PathBuf::from("/repo/main"),
+            branch: "main".into(),
+            branch_ref: Some("main".into()),
+            head_short: "1111111".into(),
+            is_main: true,
+            is_current: false,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+        let wt2 = WorktreeEntry {
+            path: PathBuf::from("/repo/wt-feat"),
+            branch: "feat".into(),
+            branch_ref: Some("feat".into()),
+            head_short: "2222222".into(),
+            is_main: false,
+            is_current: true,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_worktree_list = Some(rx);
+        tx.send(super::WorktreeListUpdate::Entries(Ok(vec![
+            wt1.clone(),
+            wt2.clone(),
+        ])))
+        .unwrap();
+        tx.send(super::WorktreeListUpdate::DirtyFlags(vec![(
+            wt2.path.clone(),
+            true,
+        )]))
+        .unwrap();
+        drop(tx);
+
+        assert!(app.poll_pending_worktree_list());
+        assert!(app.pending_worktree_list.is_none());
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(modal.entries.len(), 2);
+        assert_eq!(modal.selected, 1); // Selects is_current entry on initial load.
+        assert!(!modal.entries[0].is_dirty);
+        assert!(modal.entries[1].is_dirty);
     }
 
     #[test]
