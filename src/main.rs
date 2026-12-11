@@ -7761,6 +7761,7 @@ fn render_pty_screen(
     screen: &vt100::Screen,
     is_focused: bool,
     allow_real_cursor: bool,
+    unfocused_cursor_bg: Color,
 ) {
     let mut use_real_cursor = false;
     let cursor_pos = if !screen.hide_cursor() && screen.scrollback() == 0 {
@@ -7782,14 +7783,14 @@ fn render_pty_screen(
     // Never let tui-term write a block glyph ('█', '▁', '▏') into the buffer:
     // selecting/copying from the terminal would copy that glyph instead of the
     // underlying character or space. Highlight the unfocused cursor cell with
-    // REVERSED instead.
+    // a muted background instead of REVERSED (which becomes solid black on light themes).
     let widget =
         PseudoTerminal::new(screen).cursor(tui_term::widget::Cursor::default().visibility(false));
     f.render_widget(widget, area);
     if !use_real_cursor {
         if let Some(pos) = cursor_pos {
             if let Some(cell) = f.buffer_mut().cell_mut(pos) {
-                cell.modifier.insert(Modifier::REVERSED);
+                cell.set_bg(unfocused_cursor_bg);
             }
         }
     }
@@ -7801,10 +7802,18 @@ fn render_pty_widget(
     pty: &mut PtySession,
     is_focused: bool,
     allow_real_cursor: bool,
+    unfocused_cursor_bg: Color,
 ) {
     pty.resize_if_needed(area.height, area.width);
     let parser = pty.parser.lock().unwrap();
-    render_pty_screen(f, area, parser.screen(), is_focused, allow_real_cursor);
+    render_pty_screen(
+        f,
+        area,
+        parser.screen(),
+        is_focused,
+        allow_real_cursor,
+        unfocused_cursor_bg,
+    );
 }
 
 fn split_panel_with_header(
@@ -10020,6 +10029,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut main_pty,
                     app.focus == Focus::Term,
                     !app.has_modal_open(),
+                    app.settings.theme.muted_color,
                 );
             } else {
                 term_body_area = Rect::default();
@@ -10108,6 +10118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pty,
                         app.focus == Focus::RemoteTerm,
                         !app.has_modal_open(),
+                        app.settings.theme.muted_color,
                     );
                 } else {
                     match &app.remote_term_state {
@@ -10146,7 +10157,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if !host_focused {
                                 host_spans.push(Span::styled(
                                     " ",
-                                    Style::default().add_modifier(Modifier::REVERSED),
+                                    Style::default().bg(app.settings.theme.muted_color),
                                 ));
                             }
                             let lines = vec![
@@ -10443,6 +10454,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             pty,
                             app.focus == Focus::Agent,
                             !app.has_modal_open(),
+                            app.settings.theme.muted_color,
                         );
                     }
                 } else {
@@ -17051,10 +17063,10 @@ Host *.internal !excluded
     }
 
     #[test]
-    fn unfocused_pty_render_uses_reversed_style_without_cursor_glyph() {
+    fn unfocused_pty_render_uses_muted_bg_without_cursor_glyph() {
         use super::{extract_panel_selection_text, render_pty_screen, PanelSelection};
         use ratatui::backend::TestBackend;
-        use ratatui::style::Modifier;
+        use ratatui::style::Color;
         use ratatui::Terminal;
 
         let mut parser = vt100::Parser::new(4, 20, 0);
@@ -17063,15 +17075,15 @@ Host *.internal !excluded
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|f| {
-                render_pty_screen(f, f.area(), parser.screen(), false, true);
+                render_pty_screen(f, f.area(), parser.screen(), false, true, Color::DarkGray);
             })
             .unwrap();
 
         let buf = terminal.backend().buffer();
         // Cursor is at col 4, row 0 (right after "$ ls"): it must stay a space
-        // with REVERSED style rather than writing a block cursor glyph like '█'.
+        // with muted background rather than writing a block cursor glyph like '█'.
         assert_eq!(buf[(4, 0)].symbol(), " ");
-        assert!(buf[(4, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buf[(4, 0)].bg, Color::DarkGray);
 
         let sel = PanelSelection {
             panel_rect: Rect::new(0, 0, 20, 4),
@@ -17268,7 +17280,6 @@ Host *.internal !excluded
     #[test]
     fn pty_scrollback_and_mouse_scroll_modes() {
         use ratatui::backend::TestBackend;
-        use ratatui::style::Modifier;
         use ratatui::Terminal;
         use std::io::Write;
         use std::sync::{Arc, Mutex};
@@ -17306,12 +17317,19 @@ Host *.internal !excluded
             let p = parser.lock().unwrap();
             terminal
                 .draw(|f| {
-                    super::render_pty_screen(f, f.area(), p.screen(), false, true);
+                    super::render_pty_screen(
+                        f,
+                        f.area(),
+                        p.screen(),
+                        false,
+                        true,
+                        ratatui::style::Color::DarkGray,
+                    );
                 })
                 .unwrap();
             let buf = terminal.backend().buffer();
             // When scrolled back, live cursor must not be drawn.
-            assert!(!buf[(0, 3)].modifier.contains(Modifier::REVERSED));
+            assert_ne!(buf[(0, 3)].bg, ratatui::style::Color::DarkGray);
         }
 
         super::scroll_pty_mouse(&parser, &writer, false, 2, area, 12, 6);
