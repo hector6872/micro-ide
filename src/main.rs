@@ -10952,7 +10952,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if app.agent_queue.is_empty() {
                                 f.render_widget(
                                     Paragraph::new(Span::styled(
-                                        "  (Empty — 'a' to add)",
+                                        "  (Empty)",
                                         Style::default().fg(app.settings.theme.muted_color),
                                     )),
                                     q_list_area,
