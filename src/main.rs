@@ -19,6 +19,7 @@ use ratatui::{
     },
 };
 use std::{
+    collections::HashSet,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -285,6 +286,57 @@ fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
     }
 }
 
+fn build_external_terminal_spec(dir: &Path) -> FolderOpenSpec {
+    let cwd = normalize_path(dir);
+    #[cfg(target_os = "macos")]
+    {
+        FolderOpenSpec {
+            program: "open".to_string(),
+            args: vec![
+                "-a".to_string(),
+                "Terminal".to_string(),
+                cwd.to_string_lossy().to_string(),
+            ],
+            cwd,
+        }
+    }
+    #[cfg(windows)]
+    {
+        FolderOpenSpec {
+            program: "cmd.exe".to_string(),
+            args: vec![
+                "/C".to_string(),
+                "start".to_string(),
+                String::new(),
+                "/D".to_string(),
+                cwd.to_string_lossy().to_string(),
+                "cmd.exe".to_string(),
+            ],
+            cwd,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let quoted_cwd = shell_quote_path(&cwd);
+        let script = format!(
+            "if command -v x-terminal-emulator >/dev/null 2>&1; then exec x-terminal-emulator; \
+             elif command -v gnome-terminal >/dev/null 2>&1; then exec gnome-terminal --working-directory={quoted_cwd}; \
+             elif command -v konsole >/dev/null 2>&1; then exec konsole --workdir {quoted_cwd}; \
+             elif command -v xfce4-terminal >/dev/null 2>&1; then exec xfce4-terminal --working-directory={quoted_cwd}; \
+             elif command -v alacritty >/dev/null 2>&1; then exec alacritty --working-directory {quoted_cwd}; \
+             elif command -v kitty >/dev/null 2>&1; then exec kitty --directory {quoted_cwd}; \
+             elif command -v wezterm >/dev/null 2>&1; then exec wezterm start --cwd {quoted_cwd}; \
+             elif command -v xterm >/dev/null 2>&1; then exec xterm; \
+             else exit 1; fi"
+        );
+        FolderOpenSpec {
+            program: default_shell(),
+            args: vec!["-lc".to_string(), script],
+            cwd,
+        }
+    }
+}
+
 fn spawn_open_folder(spec: &FolderOpenSpec) -> Result<(), String> {
     let mut child = Command::new(&spec.program)
         .args(&spec.args)
@@ -359,6 +411,7 @@ enum PaletteAction {
     FocusDiff,
     FocusTerm,
     FocusRemoteTerm,
+    OpenExternalTerminal,
     ToggleTermMaximize,
     DisconnectRemoteTerm,
     BackToRemoteList,
@@ -369,6 +422,8 @@ enum PaletteAction {
     FocusPrev,
     FocusNext,
     LaunchSelectedAgent,
+    LaunchSelectedAgentNew,
+    LaunchSelectedAgentResume,
     ToggleAgentPanel,
     ToggleAgentPassthrough,
     ToggleAgentPosition,
@@ -564,6 +619,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::TerminalCommands,
     },
     PaletteItem {
+        label: "Terminal: Open External",
+        shortcut: "",
+        action: PaletteAction::OpenExternalTerminal,
+    },
+    PaletteItem {
         label: "Terminal: Maximize / Restore Active",
         shortcut: "",
         action: PaletteAction::ToggleTermMaximize,
@@ -607,6 +667,16 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Agent: Launch Selected",
         shortcut: "Enter",
         action: PaletteAction::LaunchSelectedAgent,
+    },
+    PaletteItem {
+        label: "Agent: Launch Selected (New Session)",
+        shortcut: "n",
+        action: PaletteAction::LaunchSelectedAgentNew,
+    },
+    PaletteItem {
+        label: "Agent: Launch Selected (Resume Last)",
+        shortcut: "r",
+        action: PaletteAction::LaunchSelectedAgentResume,
     },
     PaletteItem {
         label: "Agent: Toggle Side Panel",
@@ -837,6 +907,8 @@ fn format_status_bar_right(
                     }
                 } else {
                     items.push(("Enter", "Launch"));
+                    items.push(("n", "New"));
+                    items.push(("r", "Resume"));
                 }
                 let queue = shortcuts.focus_agent_queue.primary_display();
                 if !queue.is_empty() {
@@ -2712,6 +2784,47 @@ enum WorktreeModalMode {
     },
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum WorktreeDeleteOutcome {
+    Removed { note: String },
+    RemovedBranchFailed { message: String },
+    Failed { error: String },
+}
+
+enum WorktreeListUpdate {
+    Entries(Result<Vec<WorktreeEntry>, String>),
+    DirtyFlags(Vec<(PathBuf, bool)>),
+}
+
+struct GitRefreshSnapshot {
+    generation: u64,
+    files: Vec<FileEntry>,
+    files_diff_stats: DiffStats,
+    parent_diff_stats: Option<ParentDiffStats>,
+    history: Vec<HistoryEntry>,
+    history_has_more: bool,
+    history_branch_commit_count: usize,
+    diff_lines: Option<Vec<Line<'static>>>,
+    reset_scroll: bool,
+    status_override: Option<String>,
+}
+
+struct HistoryLoadSnapshot {
+    generation: u64,
+    entries: Vec<HistoryEntry>,
+    has_more: bool,
+    branch_commit_count: usize,
+    reset_selected: bool,
+    branch_only_empty_hint: bool,
+}
+
+struct DiffLoadSnapshot {
+    generation: u64,
+    lines: Vec<Line<'static>>,
+    reset_scroll: bool,
+    clear_loading_status: bool,
+}
+
 #[derive(Clone, Debug)]
 struct WorktreeModalState {
     entries: Vec<WorktreeEntry>,
@@ -2949,10 +3062,21 @@ struct App {
         String,
         std::sync::mpsc::Receiver<Result<std::process::Output, std::io::Error>>,
     )>,
+    pending_worktree_delete: Option<std::sync::mpsc::Receiver<WorktreeDeleteOutcome>>,
+    pending_worktree_list: Option<std::sync::mpsc::Receiver<WorktreeListUpdate>>,
+    pending_git_refresh: Option<std::sync::mpsc::Receiver<GitRefreshSnapshot>>,
+    git_refresh_gen: u64,
+    pending_history_load: Option<std::sync::mpsc::Receiver<HistoryLoadSnapshot>>,
+    history_load_gen: u64,
+    pending_diff_load: Option<std::sync::mpsc::Receiver<DiffLoadSnapshot>>,
+    diff_load_gen: u64,
+    pending_git_commit: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pending_git_revert: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
     pending_worktree_cd: Option<PathBuf>,
+    pending_worktree_refresh: Option<String>,
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
@@ -2978,7 +3102,7 @@ struct App {
     agent_active_launcher: Option<usize>,
     agent_launch_cwd: Option<PathBuf>,
     local_term_cwd: Option<PathBuf>,
-    agent_pending_launch: Option<usize>,
+    agent_pending_launch: Option<(usize, Option<bool>)>,
     agent_pending_stop: bool,
     agent_error: Option<String>,
     agent_done_notify: bool,
@@ -3055,10 +3179,21 @@ impl App {
             confirm_push: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
+            pending_worktree_delete: None,
+            pending_worktree_list: None,
+            pending_git_refresh: None,
+            git_refresh_gen: 0,
+            pending_history_load: None,
+            history_load_gen: 0,
+            pending_diff_load: None,
+            diff_load_gen: 0,
+            pending_git_commit: None,
+            pending_git_revert: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
             pending_worktree_cd: None,
+            pending_worktree_refresh: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -3149,7 +3284,7 @@ impl App {
                     }
                 }
                 self.settings = s;
-                self.update_diff_for_selected(false);
+                self.start_diff_load_async(false, false);
                 self.status_msg = match theme_warn {
                     Some(warn) => warn,
                     None => format!("Settings reloaded ({})", self.settings_path.display()),
@@ -3441,6 +3576,10 @@ impl App {
     }
 
     fn request_launch_agent(&mut self, index: usize) {
+        self.request_launch_agent_with_resume(index, None);
+    }
+
+    fn request_launch_agent_with_resume(&mut self, index: usize, resume_override: Option<bool>) {
         if index < self.settings.agent_launchers.len() {
             if !self.agent_panel_open {
                 self.agent_panel_open = true;
@@ -3448,7 +3587,7 @@ impl App {
             }
             self.focus = Focus::Agent;
             self.agent_selected_launcher = index;
-            self.agent_pending_launch = Some(index);
+            self.agent_pending_launch = Some((index, resume_override));
             self.agent_error = None;
             self.clear_agent_done_notify();
         }
@@ -4051,7 +4190,9 @@ impl App {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
             }
-            PaletteAction::LaunchSelectedAgent => {
+            PaletteAction::LaunchSelectedAgent
+            | PaletteAction::LaunchSelectedAgentNew
+            | PaletteAction::LaunchSelectedAgentResume => {
                 self.focus == Focus::Agent
                     && self.agent_active_launcher.is_none()
                     && !self.settings.agent_launchers.is_empty()
@@ -4380,6 +4521,8 @@ impl App {
             Focus::Diff => &[PaletteAction::GitRefresh],
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
+                PaletteAction::LaunchSelectedAgentNew,
+                PaletteAction::LaunchSelectedAgentResume,
                 PaletteAction::StopAgent,
                 PaletteAction::ToggleAgentPassthrough,
                 PaletteAction::AgentQueueAdd,
@@ -4404,6 +4547,7 @@ impl App {
             ],
             Focus::Term => &[
                 PaletteAction::TerminalCommands,
+                PaletteAction::OpenExternalTerminal,
                 PaletteAction::ToggleTermMaximize,
                 PaletteAction::FocusRemoteTerm,
             ],
@@ -4595,7 +4739,7 @@ impl App {
             PaletteAction::CommitAll => self.commit_popup = true,
             PaletteAction::GitPush => self.request_push(),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
-            PaletteAction::GitRefresh => self.refresh_git(),
+            PaletteAction::GitRefresh => self.request_git_refresh(),
             PaletteAction::Worktrees => self.open_worktree_modal(),
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
@@ -4643,6 +4787,7 @@ impl App {
             PaletteAction::FocusDiff => self.focus = Focus::Diff,
             PaletteAction::FocusTerm => self.focus_local_term(),
             PaletteAction::FocusRemoteTerm => self.focus_remote_term(),
+            PaletteAction::OpenExternalTerminal => self.open_external_terminal(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize(),
             PaletteAction::DisconnectRemoteTerm | PaletteAction::BackToRemoteList => {
                 self.remote_pending_disconnect = true;
@@ -4667,6 +4812,20 @@ impl App {
                 if len > 0 {
                     let idx = self.agent_selected_launcher.min(len - 1);
                     self.request_launch_agent(idx);
+                }
+            }
+            PaletteAction::LaunchSelectedAgentNew => {
+                let len = self.settings.agent_launchers.len();
+                if len > 0 {
+                    let idx = self.agent_selected_launcher.min(len - 1);
+                    self.request_launch_agent_with_resume(idx, Some(false));
+                }
+            }
+            PaletteAction::LaunchSelectedAgentResume => {
+                let len = self.settings.agent_launchers.len();
+                if len > 0 {
+                    let idx = self.agent_selected_launcher.min(len - 1);
+                    self.request_launch_agent_with_resume(idx, Some(true));
                 }
             }
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
@@ -4792,6 +4951,9 @@ impl App {
             PaletteAction::WorktreeRefresh => self.refresh_worktree_modal(),
             PaletteAction::WorktreeClose => self.worktree_modal = None,
             PaletteAction::WorktreeConfirmDelete => {
+                if self.pending_worktree_delete.is_some() {
+                    return;
+                }
                 let confirm = self.worktree_modal.as_ref().and_then(|m| {
                     if let WorktreeModalMode::ConfirmDelete {
                         target,
@@ -4809,6 +4971,9 @@ impl App {
                 }
             }
             PaletteAction::WorktreeToggleForce => {
+                if self.pending_worktree_delete.is_some() {
+                    return;
+                }
                 if let Some(ref mut modal) = self.worktree_modal {
                     if let WorktreeModalMode::ConfirmDelete {
                         target,
@@ -4826,6 +4991,9 @@ impl App {
                 }
             }
             PaletteAction::WorktreeToggleDeleteBranch => {
+                if self.pending_worktree_delete.is_some() {
+                    return;
+                }
                 if let Some(ref mut modal) = self.worktree_modal {
                     if let WorktreeModalMode::ConfirmDelete {
                         target,
@@ -4845,6 +5013,10 @@ impl App {
                 }
             }
             PaletteAction::WorktreeCancelSubmode => {
+                if self.pending_worktree_delete.is_some() {
+                    self.worktree_modal = None;
+                    return;
+                }
                 if let Some(ref mut modal) = self.worktree_modal {
                     modal.mode = WorktreeModalMode::List;
                     modal.error = None;
@@ -4969,6 +5141,22 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Failed to launch new instance: {err}");
+            }
+        }
+    }
+
+    fn open_external_terminal(&mut self) {
+        let dir = self
+            .local_term_cwd
+            .clone()
+            .unwrap_or_else(resolve_repo_root);
+        let spec = build_external_terminal_spec(&dir);
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg = format!("Opened external terminal in {}", spec.cwd.display());
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to open external terminal: {err}");
             }
         }
     }
@@ -5497,9 +5685,10 @@ impl App {
         self.history_limit = 25;
         self.project_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.pending_worktree_refresh =
+            Some(format!("Switched project to {}", target_path.display()));
         self.switch_agent_queue_project(&resolve_repo_root());
-        self.refresh_git();
-        self.status_msg = format!("Switched project to {}", target_path.display());
+        self.status_msg = format!("Switching project to {}...", target_path.display());
     }
 
     fn sync_terminal_cwd(&mut self, new_cwd: PathBuf) -> bool {
@@ -5543,7 +5732,8 @@ impl App {
         self.diff_scroll = 0;
         self.history_limit = 25;
         self.switch_agent_queue_project(&new_root);
-        self.refresh_git();
+        self.status_msg = format!("Switching to {}...", new_root.display());
+        self.start_git_refresh_async(true, Some(format!("Switched to {}", new_root.display())));
         if self.project_modal.is_some() {
             let new_entries = self.build_project_entries();
             if let Some(ref mut modal) = self.project_modal {
@@ -5554,41 +5744,67 @@ impl App {
     }
 
     fn open_worktree_modal(&mut self) {
-        match list_git_worktrees() {
-            Ok(entries) => {
-                if entries.len() <= 1 {
-                    self.status_msg = "No additional worktrees found".into();
-                    return;
-                }
-                let selected = entries.iter().position(|e| e.is_current).unwrap_or(0);
-                self.worktree_modal = Some(WorktreeModalState {
-                    entries,
-                    selected,
-                    query: String::new(),
-                    mode: WorktreeModalMode::List,
-                    error: None,
-                });
-            }
-            Err(err) => {
-                self.status_msg = format!("Worktrees error: {err}");
-            }
-        }
+        self.worktree_modal = Some(WorktreeModalState {
+            entries: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+        self.start_worktree_list_load();
     }
 
     fn refresh_worktree_modal(&mut self) {
         if self.worktree_modal.is_none() {
             return;
         }
-        match list_git_worktrees() {
+        self.start_worktree_list_load();
+    }
+
+    fn start_worktree_list_load(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_worktree_list = Some(rx);
+        std::thread::spawn(move || match list_git_worktrees_fast() {
             Ok(entries) => {
-                if entries.len() <= 1 {
-                    self.worktree_modal = None;
-                    self.status_msg = "No additional worktrees found".into();
+                let dirty_targets: Vec<PathBuf> = entries
+                    .iter()
+                    .filter(|e| e.path.exists() && e.branch != "(bare)")
+                    .map(|e| e.path.clone())
+                    .collect();
+                if tx.send(WorktreeListUpdate::Entries(Ok(entries))).is_err() {
                     return;
                 }
-                let Some(ref mut modal) = self.worktree_modal else {
-                    return;
-                };
+                if !dirty_targets.is_empty() {
+                    let flags: Vec<(PathBuf, bool)> = std::thread::scope(|s| {
+                        let handles: Vec<_> = dirty_targets
+                            .iter()
+                            .map(|p| s.spawn(move || (p.clone(), is_worktree_dirty(p))))
+                            .collect();
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    });
+                    let _ = tx.send(WorktreeListUpdate::DirtyFlags(flags));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(WorktreeListUpdate::Entries(Err(err)));
+            }
+        });
+    }
+
+    fn apply_worktree_list_update(&mut self, update: WorktreeListUpdate) -> bool {
+        let Some(ref mut modal) = self.worktree_modal else {
+            return false;
+        };
+        match update {
+            WorktreeListUpdate::Entries(Ok(entries)) => {
+                if entries.len() <= 1 {
+                    let was_initial = modal.entries.is_empty();
+                    self.worktree_modal = None;
+                    if was_initial {
+                        self.status_msg = "No additional worktrees found".into();
+                    }
+                    return false;
+                }
                 let prev_path = modal.entries.get(modal.selected).map(|e| e.path.clone());
                 modal.entries = entries;
                 if let Some(prev) = prev_path {
@@ -5598,16 +5814,65 @@ impl App {
                         .position(|e| e.path == prev)
                         .unwrap_or_else(|| modal.selected.min(modal.entries.len() - 1));
                 } else {
-                    modal.selected = modal.selected.min(modal.entries.len() - 1);
+                    modal.selected = modal.entries.iter().position(|e| e.is_current).unwrap_or(0);
                 }
                 modal.error = None;
+                true
             }
-            Err(err) => {
-                if let Some(ref mut modal) = self.worktree_modal {
+            WorktreeListUpdate::Entries(Err(err)) => {
+                if modal.entries.is_empty() {
+                    self.worktree_modal = None;
+                    self.status_msg = format!("Worktrees error: {err}");
+                } else {
                     modal.error = Some(err);
+                }
+                false
+            }
+            WorktreeListUpdate::DirtyFlags(flags) => {
+                for (path, dirty) in flags {
+                    if let Some(entry) = modal.entries.iter_mut().find(|e| e.path == path) {
+                        entry.is_dirty = dirty;
+                    }
+                    if let WorktreeModalMode::ConfirmDelete { ref mut target, .. } = modal.mode {
+                        if target.path == path {
+                            target.is_dirty = dirty;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn poll_pending_worktree_list(&mut self) -> bool {
+        let Some(rx) = self.pending_worktree_list.take() else {
+            return false;
+        };
+        if self.worktree_modal.is_none() {
+            return false;
+        }
+        let mut changed = false;
+        let mut keep_rx = true;
+        loop {
+            match rx.try_recv() {
+                Ok(update) => {
+                    changed = true;
+                    if !self.apply_worktree_list_update(update) {
+                        keep_rx = false;
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    keep_rx = false;
+                    break;
                 }
             }
         }
+        if keep_rx {
+            self.pending_worktree_list = Some(rx);
+        }
+        changed
     }
 
     fn has_unsaved_editor_changes(&self) -> bool {
@@ -5678,9 +5943,10 @@ impl App {
         self.history_limit = 25;
         self.worktree_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
+        self.pending_worktree_refresh =
+            Some(format!("Switched worktree to {}", target_path.display()));
         self.switch_agent_queue_project(&resolve_repo_root());
-        self.refresh_git();
-        self.status_msg = format!("Switched worktree to {}", target_path.display());
+        self.status_msg = format!("Switching worktree to {}...", target_path.display());
     }
 
     fn request_delete_worktree(&mut self, entry: WorktreeEntry) {
@@ -5705,25 +5971,75 @@ impl App {
     }
 
     fn execute_delete_worktree(&mut self, target: WorktreeEntry, force: bool, delete_branch: bool) {
+        if self.pending_worktree_delete.is_some() {
+            return;
+        }
+        if let Some(ref mut modal) = self.worktree_modal {
+            modal.error = None;
+        }
         let branch_to_delete = if delete_branch {
-            target.branch_ref.as_deref()
+            target.branch_ref.clone()
         } else {
             None
         };
-        match remove_git_worktree(&target.path, force, branch_to_delete) {
-            Ok(note) => {
+        let path = target.path;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_worktree_delete = Some(rx);
+        std::thread::spawn(move || {
+            let outcome = remove_git_worktree(&path, force, branch_to_delete.as_deref());
+            let _ = tx.send(outcome);
+        });
+    }
+
+    fn apply_worktree_delete_outcome(&mut self, outcome: WorktreeDeleteOutcome) {
+        match outcome {
+            WorktreeDeleteOutcome::Removed { note } => {
                 if let Some(ref mut modal) = self.worktree_modal {
                     modal.mode = WorktreeModalMode::List;
                     modal.error = None;
                 }
                 self.refresh_worktree_modal();
-                self.refresh_git();
+                self.start_git_refresh_async(true, None);
                 self.status_msg = note;
             }
-            Err(err) => {
+            WorktreeDeleteOutcome::RemovedBranchFailed { message } => {
                 if let Some(ref mut modal) = self.worktree_modal {
-                    modal.error = Some(err);
+                    modal.mode = WorktreeModalMode::List;
+                    modal.error = None;
                 }
+                self.refresh_worktree_modal();
+                self.start_git_refresh_async(true, None);
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(message.clone());
+                }
+                self.status_msg = message;
+            }
+            WorktreeDeleteOutcome::Failed { error } => {
+                if let Some(ref mut modal) = self.worktree_modal {
+                    modal.error = Some(error);
+                }
+            }
+        }
+    }
+
+    fn poll_pending_worktree_delete(&mut self) -> bool {
+        let Some(rx) = self.pending_worktree_delete.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.apply_worktree_delete_outcome(outcome);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_worktree_delete = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.apply_worktree_delete_outcome(WorktreeDeleteOutcome::Failed {
+                    error: "Worktree removal aborted".into(),
+                });
+                true
             }
         }
     }
@@ -5781,17 +6097,46 @@ impl App {
     }
 
     fn execute_revert(&mut self, target: RevertTarget) {
-        let res = match &target {
-            RevertTarget::File(path) => revert_file(path).map(|()| format!("Reverted {path}")),
-            RevertTarget::All => revert_all().map(|()| "Reverted all changes".to_string()),
+        if self.pending_git_revert.is_some() {
+            self.status_msg = "Revert already in progress...".into();
+            return;
+        }
+        self.status_msg = match &target {
+            RevertTarget::File(path) => format!("Reverting {path}..."),
+            RevertTarget::All => "Reverting all changes...".into(),
         };
-        match res {
-            Ok(msg) => {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_revert = Some(rx);
+        std::thread::spawn(move || {
+            let res = match target {
+                RevertTarget::File(path) => revert_file(&path).map(|()| format!("Reverted {path}")),
+                RevertTarget::All => revert_all().map(|()| "Reverted all changes".to_string()),
+            };
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_pending_git_revert(&mut self) -> bool {
+        let Some(rx) = self.pending_git_revert.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
                 self.status_msg = msg;
-                self.refresh_git();
+                self.start_git_refresh_async(true, None);
+                true
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 self.status_msg = format!("Revert error: {err}");
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_revert = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "Revert aborted".into();
+                true
             }
         }
     }
@@ -5988,15 +6333,22 @@ impl App {
         self.normalize_focus_side_effects();
     }
 
+    fn request_git_refresh(&mut self) {
+        self.status_msg = "Refreshing git...".into();
+        self.start_git_refresh_async(true, Some("Git refreshed".into()));
+    }
+
     fn refresh_git(&mut self) {
         self.refresh_git_with_scroll(true);
     }
 
-    fn refresh_git_auto(&mut self) {
-        self.refresh_git_with_scroll(false);
-    }
-
     fn refresh_git_with_scroll(&mut self, reset_scroll: bool) {
+        self.git_refresh_gen = self.git_refresh_gen.wrapping_add(1);
+        self.pending_git_refresh = None;
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        self.pending_history_load = None;
+        self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
+        self.pending_diff_load = None;
         self.files = get_modified_files();
         self.files_diff_stats = if self.files.is_empty() {
             DiffStats::default()
@@ -6014,6 +6366,106 @@ impl App {
         self.update_diff_for_selected(reset_scroll);
     }
 
+    fn start_git_refresh_async(&mut self, reset_scroll: bool, status_override: Option<String>) {
+        self.git_refresh_gen = self.git_refresh_gen.wrapping_add(1);
+        let generation = self.git_refresh_gen;
+        let history_limit = self.history_limit;
+        let history_branch_only = self.history_branch_only;
+        let selected_file = self.selected_file;
+        let compute_diff = self.focus != Focus::History;
+        let settings = self.settings.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_refresh = Some(rx);
+        std::thread::spawn(move || {
+            let files = get_modified_files();
+            let files_diff_stats = if files.is_empty() {
+                DiffStats::default()
+            } else {
+                get_git_diff_stats()
+            };
+            let parent_diff_stats = get_parent_diff_stats();
+            let (history, history_has_more, history_branch_commit_count) =
+                get_git_history(history_limit, history_branch_only);
+            let diff_lines = if compute_diff {
+                let clamped_idx = if files.is_empty() {
+                    0
+                } else {
+                    selected_file.min(files.len() - 1)
+                };
+                let selected = files.get(clamped_idx).map(|f| f.path.as_str());
+                Some(get_git_diff(&settings, selected))
+            } else {
+                None
+            };
+            let _ = tx.send(GitRefreshSnapshot {
+                generation,
+                files,
+                files_diff_stats,
+                parent_diff_stats,
+                history,
+                history_has_more,
+                history_branch_commit_count,
+                diff_lines,
+                reset_scroll,
+                status_override,
+            });
+        });
+    }
+
+    fn apply_git_refresh_snapshot(&mut self, snapshot: GitRefreshSnapshot) -> bool {
+        if snapshot.generation != self.git_refresh_gen {
+            return false;
+        }
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        self.pending_history_load = None;
+        self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
+        self.pending_diff_load = None;
+        self.files = snapshot.files;
+        self.files_diff_stats = snapshot.files_diff_stats;
+        self.parent_diff_stats = snapshot.parent_diff_stats;
+        if self.selected_file >= self.files.len() {
+            self.selected_file = self.files.len().saturating_sub(1);
+        }
+        self.history = snapshot.history;
+        self.history_has_more = snapshot.history_has_more;
+        self.history_branch_commit_count = snapshot.history_branch_commit_count;
+        if self.selected_history >= self.history.len() {
+            self.selected_history = self.history.len().saturating_sub(1);
+        }
+        if self.focus == Focus::History {
+            self.update_history_status();
+        } else if let Some(diff_lines) = snapshot.diff_lines {
+            self.diff_lines = diff_lines;
+            if snapshot.reset_scroll {
+                self.diff_scroll = 0;
+            } else {
+                let max_scroll =
+                    max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
+                self.diff_scroll = self.diff_scroll.min(max_scroll);
+            }
+        } else {
+            self.update_diff_for_selected(snapshot.reset_scroll);
+        }
+        if let Some(status) = snapshot.status_override {
+            self.status_msg = status;
+        }
+        true
+    }
+
+    fn poll_pending_git_refresh(&mut self) -> bool {
+        let Some(rx) = self.pending_git_refresh.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(snapshot) => self.apply_git_refresh_snapshot(snapshot),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_refresh = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        }
+    }
+
     fn load_history(&mut self) {
         let (entries, has_more, branch_commit_count) =
             get_git_history(self.history_limit, self.history_branch_only);
@@ -6025,15 +6477,76 @@ impl App {
         }
     }
 
+    fn start_history_load_async(
+        &mut self,
+        reset_selected: bool,
+        branch_only_empty_hint: bool,
+        loading_msg: &str,
+    ) {
+        self.history_load_gen = self.history_load_gen.wrapping_add(1);
+        let generation = self.history_load_gen;
+        let limit = self.history_limit;
+        let branch_only = self.history_branch_only;
+        self.status_msg = loading_msg.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_history_load = Some(rx);
+        std::thread::spawn(move || {
+            let (entries, has_more, branch_commit_count) = get_git_history(limit, branch_only);
+            let _ = tx.send(HistoryLoadSnapshot {
+                generation,
+                entries,
+                has_more,
+                branch_commit_count,
+                reset_selected,
+                branch_only_empty_hint,
+            });
+        });
+    }
+
+    fn poll_pending_history_load(&mut self) -> bool {
+        let Some(rx) = self.pending_history_load.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(snapshot) => {
+                if snapshot.generation != self.history_load_gen {
+                    return false;
+                }
+                self.history = snapshot.entries;
+                self.history_has_more = snapshot.has_more;
+                self.history_branch_commit_count = snapshot.branch_commit_count;
+                if snapshot.reset_selected {
+                    self.selected_history = 0;
+                } else if self.selected_history >= self.history.len() {
+                    self.selected_history = self.history.len().saturating_sub(1);
+                }
+                if snapshot.branch_only_empty_hint
+                    && self.history.is_empty()
+                    && self.history_branch_only
+                {
+                    self.status_msg = "No commits unique to this branch (press b for all)".into();
+                } else {
+                    self.update_history_status();
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_history_load = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
+        }
+    }
+
     fn toggle_history_branch_only(&mut self) {
         self.history_branch_only = !self.history_branch_only;
         self.selected_history = 0;
-        self.load_history();
-        if self.history.is_empty() && self.history_branch_only {
-            self.status_msg = "No commits unique to this branch (press b for all)".into();
+        let msg = if self.history_branch_only {
+            "Loading branch history..."
         } else {
-            self.update_history_status();
-        }
+            "Loading full history..."
+        };
+        self.start_history_load_async(true, self.history_branch_only, msg);
     }
 
     fn select_history(&mut self, idx: usize) {
@@ -6041,17 +6554,22 @@ impl App {
             self.selected_history = 0;
             return;
         }
+        let mut need_more = false;
         if idx >= self.history.len() && self.history_has_more {
             self.history_limit += HISTORY_PAGE_SIZE;
-            self.load_history();
+            need_more = true;
         }
         let clamped = idx.min(self.history.len() - 1);
         self.selected_history = clamped;
         if clamped + 1 >= self.history.len() && self.history_has_more {
             self.history_limit += HISTORY_PAGE_SIZE;
-            self.load_history();
+            need_more = true;
         }
-        self.update_history_status();
+        if need_more {
+            self.start_history_load_async(false, false, "Loading more commits...");
+        } else {
+            self.update_history_status();
+        }
     }
 
     fn update_history_status(&mut self) {
@@ -6115,7 +6633,61 @@ impl App {
         let clamped = idx.min(self.files.len() - 1);
         if clamped != self.selected_file {
             self.selected_file = clamped;
-            self.update_diff_for_selected(true);
+            if let Some(file) = self.files.get(clamped) {
+                self.status_msg = format!("Loading diff for {}...", file.path);
+            }
+            self.start_diff_load_async(true, true);
+        }
+    }
+
+    fn start_diff_load_async(&mut self, reset_scroll: bool, clear_loading_status: bool) {
+        if reset_scroll {
+            self.diff_scroll = 0;
+        }
+        self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
+        let generation = self.diff_load_gen;
+        let selected = self.files.get(self.selected_file).map(|f| f.path.clone());
+        let settings = self.settings.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_diff_load = Some(rx);
+        std::thread::spawn(move || {
+            let lines = get_git_diff(&settings, selected.as_deref());
+            let _ = tx.send(DiffLoadSnapshot {
+                generation,
+                lines,
+                reset_scroll,
+                clear_loading_status,
+            });
+        });
+    }
+
+    fn poll_pending_diff_load(&mut self) -> bool {
+        let Some(rx) = self.pending_diff_load.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(snapshot) => {
+                if snapshot.generation != self.diff_load_gen {
+                    return false;
+                }
+                self.diff_lines = snapshot.lines;
+                if snapshot.reset_scroll {
+                    self.diff_scroll = 0;
+                } else {
+                    let max_scroll =
+                        max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
+                    self.diff_scroll = self.diff_scroll.min(max_scroll);
+                }
+                if snapshot.clear_loading_status && self.status_msg.starts_with("Loading diff") {
+                    self.status_msg.clear();
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_diff_load = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
         }
     }
 
@@ -6142,33 +6714,55 @@ impl App {
     }
 
     fn git_commit_all(&mut self) {
-        let res = (|| -> Result<String, git2::Error> {
-            let repo = Repository::open(".")?;
-            let mut index = repo.index()?;
-            index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
-            index.write()?;
-            let tree_id = index.write_tree()?;
-            let tree = repo.find_tree(tree_id)?;
-            let sig = repo.signature()?;
-            let parent = repo.head()?.peel_to_commit()?;
-            let oid = repo.commit(
-                Some("HEAD"),
-                &sig,
-                &sig,
-                &self.commit_msg,
-                &tree,
-                &[&parent],
-            )?;
-            Ok(oid.to_string()[..7].to_string())
-        })();
+        if self.pending_git_commit.is_some() {
+            self.status_msg = "Commit already in progress...".into();
+            return;
+        }
+        let msg = self.commit_msg.clone();
+        self.status_msg = "Creating commit...".into();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_commit = Some(rx);
+        std::thread::spawn(move || {
+            let res = (|| -> Result<String, git2::Error> {
+                let repo = Repository::open(".")?;
+                let mut index = repo.index()?;
+                index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
+                index.write()?;
+                let tree_id = index.write_tree()?;
+                let tree = repo.find_tree(tree_id)?;
+                let sig = repo.signature()?;
+                let parent = repo.head()?.peel_to_commit()?;
+                let oid = repo.commit(Some("HEAD"), &sig, &sig, &msg, &tree, &[&parent])?;
+                Ok(oid.to_string()[..7].to_string())
+            })()
+            .map_err(|e| e.message().to_string());
+            let _ = tx.send(res);
+        });
+    }
 
-        match res {
-            Ok(hash) => {
+    fn poll_pending_git_commit(&mut self) -> bool {
+        let Some(rx) = self.pending_git_commit.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(hash)) => {
                 self.status_msg = format!("Commit {hash} created");
                 self.commit_msg.clear();
-                self.refresh_git();
+                self.start_git_refresh_async(true, None);
+                true
             }
-            Err(e) => self.status_msg = format!("Commit error: {}", e.message()),
+            Ok(Err(err)) => {
+                self.status_msg = format!("Commit error: {err}");
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_commit = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "Commit aborted".into();
+                true
+            }
         }
     }
 
@@ -6197,7 +6791,7 @@ impl App {
                 match res {
                     Ok(out) if out.status.success() => {
                         self.status_msg = format!("git {label} OK");
-                        self.refresh_git();
+                        self.start_git_refresh_async(true, None);
                     }
                     Ok(out) => {
                         let err = String::from_utf8_lossy(&out.stderr);
@@ -6381,7 +6975,7 @@ fn parse_worktree_list_porcelain(output: &str, current_root: &Path) -> Vec<Workt
     entries
 }
 
-fn list_git_worktrees() -> Result<Vec<WorktreeEntry>, String> {
+fn list_git_worktrees_fast() -> Result<Vec<WorktreeEntry>, String> {
     let output = Command::new("git")
         .args(["worktree", "list", "--porcelain"])
         .output()
@@ -6396,20 +6990,14 @@ fn list_git_worktrees() -> Result<Vec<WorktreeEntry>, String> {
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let current_root = resolve_repo_root();
-    let mut entries = parse_worktree_list_porcelain(&stdout, &current_root);
-    for entry in &mut entries {
-        if entry.path.exists() && entry.branch != "(bare)" {
-            entry.is_dirty = is_worktree_dirty(&entry.path);
-        }
-    }
-    Ok(entries)
+    Ok(parse_worktree_list_porcelain(&stdout, &current_root))
 }
 
 fn remove_git_worktree(
     path: &Path,
     force: bool,
     delete_branch: Option<&str>,
-) -> Result<String, String> {
+) -> WorktreeDeleteOutcome {
     let path_str = path.to_string_lossy().to_string();
     let mut args = vec!["worktree", "remove"];
     if force {
@@ -6417,44 +7005,58 @@ fn remove_git_worktree(
     }
     args.push(&path_str);
 
-    let out = Command::new("git")
-        .args(&args)
-        .output()
-        .map_err(|e| format_git_spawn_error("Failed to run git worktree remove", &e))?;
+    let out = match Command::new("git").args(&args).output() {
+        Ok(out) => out,
+        Err(e) => {
+            return WorktreeDeleteOutcome::Failed {
+                error: format_git_spawn_error("Failed to run git worktree remove", &e),
+            };
+        }
+    };
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err
-            .lines()
-            .next()
-            .unwrap_or("git worktree remove failed")
-            .to_string());
+        return WorktreeDeleteOutcome::Failed {
+            error: err
+                .lines()
+                .next()
+                .unwrap_or("git worktree remove failed")
+                .to_string(),
+        };
     }
 
     if let Some(branch) = delete_branch {
         let branch_flag = if force { "-D" } else { "-d" };
-        let branch_out = Command::new("git")
+        let branch_out = match Command::new("git")
             .args(["branch", branch_flag, branch])
             .output()
-            .map_err(|e| {
-                format!(
-                    "Worktree removed, but failed to delete branch {branch}: {}",
-                    format_git_spawn_error("git branch", &e)
-                )
-            })?;
+        {
+            Ok(out) => out,
+            Err(e) => {
+                return WorktreeDeleteOutcome::RemovedBranchFailed {
+                    message: format!(
+                        "Worktree removed, but failed to delete branch {branch}: {}",
+                        format_git_spawn_error("git branch", &e)
+                    ),
+                };
+            }
+        };
         if !branch_out.status.success() {
             let err = String::from_utf8_lossy(&branch_out.stderr);
-            return Err(format!(
-                "Worktree removed, but branch '{branch}' not deleted: {}",
-                err.lines().next().unwrap_or("failed")
-            ));
+            return WorktreeDeleteOutcome::RemovedBranchFailed {
+                message: format!(
+                    "Worktree removed, but branch '{branch}' not deleted: {}",
+                    err.lines().next().unwrap_or("failed")
+                ),
+            };
         }
-        return Ok(format!(
-            "Removed worktree {} and branch '{branch}'",
-            path.display()
-        ));
+        return WorktreeDeleteOutcome::Removed {
+            note: format!("Removed worktree {} and branch '{branch}'", path.display()),
+        };
     }
 
-    Ok(format!("Removed worktree {}", path.display()))
+    WorktreeDeleteOutcome::Removed {
+        note: format!("Removed worktree {}", path.display()),
+    }
 }
 
 fn get_modified_files() -> Vec<FileEntry> {
@@ -7277,38 +7879,74 @@ fn get_git_history_from_repo(
     }
 
     let take_count = limit.saturating_add(1);
-    let mut entries: Vec<HistoryEntry> = revwalk
+    let mut commits: Vec<(git2::Oid, git2::Commit)> = revwalk
         .take(take_count)
         .filter_map(|oid| {
             let oid = oid.ok()?;
             let commit = repo.find_commit(oid).ok()?;
+            Some((oid, commit))
+        })
+        .collect();
+
+    let has_more = commits.len() > limit;
+    if has_more {
+        commits.truncate(limit);
+    }
+    if commits.is_empty() {
+        return (vec![], has_more, branch_commit_count);
+    }
+
+    let target_set: HashSet<git2::Oid> = commits.iter().map(|(oid, _)| *oid).collect();
+    let min_time = commits
+        .iter()
+        .map(|(_, c)| c.time().seconds())
+        .min()
+        .unwrap_or(0);
+
+    let local_reachable: Option<HashSet<git2::Oid>> =
+        upstream_oid.map(|_| walk_reachable_targets(repo, &[head_oid], &target_set, min_time));
+    let remote_reachable = walk_reachable_targets(repo, &remote_tips, &target_set, min_time);
+    let base_reachable: Option<HashSet<git2::Oid>> = if branch_only {
+        None
+    } else {
+        parent_base_oid
+            .map(|base_oid| walk_reachable_targets(repo, &[base_oid], &target_set, min_time))
+    };
+
+    let branch_reachable: Vec<(&str, HashSet<git2::Oid>)> = local_branches
+        .iter()
+        .map(|(name, tip)| {
+            (
+                name.as_str(),
+                walk_reachable_targets(repo, &[*tip], &target_set, min_time),
+            )
+        })
+        .collect();
+
+    let entries: Vec<HistoryEntry> = commits
+        .into_iter()
+        .map(|(oid, commit)| {
             let hash = commit.id().to_string();
             let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
             let author = commit.author().name().unwrap_or("unknown").to_string();
             let date = format_git_time(&commit.time());
-            let in_local =
-                oid == head_oid || repo.graph_descendant_of(head_oid, oid).unwrap_or(false);
-            let in_remote = remote_tips.iter().any(|&r_oid| {
-                oid == r_oid || repo.graph_descendant_of(r_oid, oid).unwrap_or(false)
-            });
+            let in_local = local_reachable
+                .as_ref()
+                .is_none_or(|set| set.contains(&oid));
+            let in_remote = remote_reachable.contains(&oid);
             let location = match (in_local, in_remote) {
                 (true, true) => CommitLocation::Both,
                 (true, false) => CommitLocation::LocalOnly,
                 (false, true) => CommitLocation::RemoteOnly,
                 (false, false) => CommitLocation::LocalOnly,
             };
-            let on_current_branch = match parent_base_oid {
-                Some(base_oid) => {
-                    oid != base_oid && !repo.graph_descendant_of(base_oid, oid).unwrap_or(false)
-                }
-                None => true,
-            };
-            let matching_branches: Vec<&str> = local_branches
+            let on_current_branch = base_reachable
+                .as_ref()
+                .is_none_or(|set| !set.contains(&oid));
+            let matching_branches: Vec<&str> = branch_reachable
                 .iter()
-                .filter(|(_, tip)| {
-                    oid == *tip || repo.graph_descendant_of(*tip, oid).unwrap_or(false)
-                })
-                .map(|(name, _)| name.as_str())
+                .filter(|(_, set)| set.contains(&oid))
+                .map(|(name, _)| *name)
                 .collect();
             let branch = if !matching_branches.is_empty() {
                 if matching_branches.len() <= 3 {
@@ -7325,7 +7963,7 @@ fn get_git_history_from_repo(
             } else {
                 head_branch.clone()
             };
-            Some(HistoryEntry {
+            HistoryEntry {
                 hash,
                 summary,
                 branch,
@@ -7333,15 +7971,45 @@ fn get_git_history_from_repo(
                 author,
                 location,
                 on_current_branch,
-            })
+            }
         })
         .collect();
 
-    let has_more = entries.len() > limit;
-    if has_more {
-        entries.truncate(limit);
-    }
     (entries, has_more, branch_commit_count)
+}
+
+fn walk_reachable_targets(
+    repo: &Repository,
+    tips: &[git2::Oid],
+    targets: &HashSet<git2::Oid>,
+    min_target_time: i64,
+) -> HashSet<git2::Oid> {
+    let mut found = HashSet::new();
+    if tips.is_empty() || targets.is_empty() {
+        return found;
+    }
+    let Ok(mut rw) = repo.revwalk() else {
+        return found;
+    };
+    let _ = rw.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME);
+    for &tip in tips {
+        let _ = rw.push(tip);
+    }
+    let cutoff = min_target_time.saturating_sub(86_400 * 30);
+    for oid in rw.flatten() {
+        if targets.contains(&oid) {
+            found.insert(oid);
+            if found.len() == targets.len() {
+                break;
+            }
+        }
+        if let Ok(commit) = repo.find_commit(oid) {
+            if commit.time().seconds() < cutoff {
+                break;
+            }
+        }
+    }
+    found
 }
 
 fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Color) {
@@ -7374,6 +8042,7 @@ fn render_pty_screen(
     screen: &vt100::Screen,
     is_focused: bool,
     allow_real_cursor: bool,
+    unfocused_cursor_bg: Color,
 ) {
     let mut use_real_cursor = false;
     let cursor_pos = if !screen.hide_cursor() && screen.scrollback() == 0 {
@@ -7395,14 +8064,14 @@ fn render_pty_screen(
     // Never let tui-term write a block glyph ('█', '▁', '▏') into the buffer:
     // selecting/copying from the terminal would copy that glyph instead of the
     // underlying character or space. Highlight the unfocused cursor cell with
-    // REVERSED instead.
+    // a muted background instead of REVERSED (which becomes solid black on light themes).
     let widget =
         PseudoTerminal::new(screen).cursor(tui_term::widget::Cursor::default().visibility(false));
     f.render_widget(widget, area);
     if !use_real_cursor {
         if let Some(pos) = cursor_pos {
             if let Some(cell) = f.buffer_mut().cell_mut(pos) {
-                cell.modifier.insert(Modifier::REVERSED);
+                cell.set_bg(unfocused_cursor_bg);
             }
         }
     }
@@ -7414,10 +8083,18 @@ fn render_pty_widget(
     pty: &mut PtySession,
     is_focused: bool,
     allow_real_cursor: bool,
+    unfocused_cursor_bg: Color,
 ) {
     pty.resize_if_needed(area.height, area.width);
     let parser = pty.parser.lock().unwrap();
-    render_pty_screen(f, area, parser.screen(), is_focused, allow_real_cursor);
+    render_pty_screen(
+        f,
+        area,
+        parser.screen(),
+        is_focused,
+        allow_real_cursor,
+        unfocused_cursor_bg,
+    );
 }
 
 fn split_panel_with_header(
@@ -7839,9 +8516,18 @@ fn is_relevant_path(path: &Path) -> bool {
         return true;
     }
 
+    let relevant_slice = if after_git.first().and_then(|s| s.to_str()) == Some("worktrees") {
+        // Linked worktrees store their state under .git/worktrees/<name>/{index,HEAD,MERGE_HEAD,refs}
+        after_git.get(2..)
+    } else {
+        Some(after_git.as_slice())
+    };
+
     matches!(
-        after_git.first().and_then(|s| s.to_str()),
-        Some("index" | "HEAD" | "MERGE_HEAD" | "refs")
+        relevant_slice
+            .and_then(|s| s.first())
+            .and_then(|s| s.to_str()),
+        Some("index" | "HEAD" | "MERGE_HEAD" | "refs" | "packed-refs")
     )
 }
 
@@ -7868,6 +8554,30 @@ fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
     watcher
         .watch(Path::new("."), RecursiveMode::Recursive)
         .ok()?;
+
+    // In linked worktrees, `.git` is a file pointing outside `.` (to `<main>/.git/worktrees/<name>`),
+    // so commits/stage changes won't emit events under `.`. Watch the worktree gitdir and shared refs too.
+    if let Ok(repo) = Repository::open(".") {
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let git_dir =
+            std::fs::canonicalize(repo.path()).unwrap_or_else(|_| repo.path().to_path_buf());
+        let common_dir = std::fs::canonicalize(repo.commondir())
+            .unwrap_or_else(|_| repo.commondir().to_path_buf());
+        let inside_cwd = cwd.as_ref().is_some_and(|c| git_dir.starts_with(c));
+        if !inside_cwd {
+            let _ = watcher.watch(&git_dir, RecursiveMode::Recursive);
+        }
+        if common_dir != git_dir {
+            let refs_dir = common_dir.join("refs");
+            if refs_dir.exists() {
+                let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
+            }
+            let _ = watcher.watch(&common_dir, RecursiveMode::NonRecursive);
+        }
+    }
+
     Some((watcher, dirty))
 }
 
@@ -8062,56 +8772,182 @@ fn normalize_vt100_sequences(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Process PTY output through `normalize_vt100_sequences` and also translate
-/// cursor tabulation (`CSI n Z` / `CSI n I`) into `CHA` (`CSI col G`) using
-/// the parser's live cursor column, since `vt100` 0.16 ignores `CBT` and `CHT`.
+#[derive(Default)]
+struct Vt100StreamState {
+    insert_mode: bool,
+}
+
+/// Process PTY output through `normalize_vt100_sequences` and emulate ANSI
+/// sequences that `vt100` 0.16 ignores (`CBT`/`CHT` tab stops and `IRM` insert mode).
+#[cfg(test)]
 fn process_vt100_bytes(parser: &mut Parser, data: &[u8]) {
+    let mut state = Vt100StreamState::default();
+    process_vt100_bytes_with_state(parser, &mut state, data);
+}
+
+fn process_vt100_bytes_with_state(parser: &mut Parser, state: &mut Vt100StreamState, data: &[u8]) {
     let normalized = normalize_vt100_sequences(data);
     let bytes = normalized.as_ref();
     let mut last = 0;
     let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j < bytes.len() && matches!(bytes[j], b'Z' | b'I') {
-                if i > last {
-                    parser.process(&bytes[last..i]);
-                }
-                let param = std::str::from_utf8(&bytes[i + 2..j])
-                    .ok()
-                    .and_then(|s| {
-                        if s.is_empty() {
-                            Some(1usize)
-                        } else {
-                            s.parse::<usize>().ok()
-                        }
-                    })
-                    .unwrap_or(1)
-                    .max(1);
-                let (_, col) = parser.screen().cursor_position();
-                let col = col as usize;
-                let (_, cols) = parser.screen().size();
-                let target_col = if bytes[j] == b'Z' {
-                    if col == 0 {
-                        0
-                    } else {
-                        ((col - 1) / 8).saturating_sub(param - 1).saturating_mul(8)
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() && matches!(bytes[j], 0x30..=0x3f) {
+                        j += 1;
                     }
-                } else {
-                    (col / 8)
-                        .saturating_add(param)
-                        .saturating_mul(8)
-                        .min((cols as usize).saturating_sub(1))
-                };
-                let cha = format!("\x1b[{}G", target_col + 1);
-                parser.process(cha.as_bytes());
-                last = j + 1;
-                i = last;
-                continue;
+                    let params_end = j;
+                    while j < bytes.len() && matches!(bytes[j], 0x20..=0x2f) {
+                        j += 1;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], 0x40..=0x7e) {
+                        let params = &bytes[i + 2..params_end];
+                        let has_intermediates = params_end != j;
+                        let final_byte = bytes[j];
+                        if !has_intermediates
+                            && matches!(final_byte, b'Z' | b'I')
+                            && params.iter().all(|b| b.is_ascii_digit())
+                        {
+                            if i > last {
+                                parser.process(&bytes[last..i]);
+                            }
+                            let param = std::str::from_utf8(params)
+                                .ok()
+                                .and_then(|s| {
+                                    if s.is_empty() {
+                                        Some(1usize)
+                                    } else {
+                                        s.parse::<usize>().ok()
+                                    }
+                                })
+                                .unwrap_or(1)
+                                .max(1);
+                            let (_, col) = parser.screen().cursor_position();
+                            let col = col as usize;
+                            let (_, cols) = parser.screen().size();
+                            let target_col = if final_byte == b'Z' {
+                                if col == 0 {
+                                    0
+                                } else {
+                                    ((col - 1) / 8).saturating_sub(param - 1).saturating_mul(8)
+                                }
+                            } else {
+                                (col / 8)
+                                    .saturating_add(param)
+                                    .saturating_mul(8)
+                                    .min((cols as usize).saturating_sub(1))
+                            };
+                            let cha = format!("\x1b[{}G", target_col + 1);
+                            parser.process(cha.as_bytes());
+                            last = j + 1;
+                            i = last;
+                            continue;
+                        }
+                        if !has_intermediates
+                            && matches!(final_byte, b'h' | b'l')
+                            && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                            && params.split(|&b| b == b';').any(|p| p == b"4")
+                        {
+                            if i > last {
+                                parser.process(&bytes[last..i]);
+                            }
+                            state.insert_mode = final_byte == b'h';
+                            if params == b"4" {
+                                last = j + 1;
+                                i = last;
+                                continue;
+                            }
+                            parser.process(&bytes[i..=j]);
+                            last = j + 1;
+                            i = last;
+                            continue;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    i += 2;
+                    continue;
+                }
+                b']' | b'P' | b'^' | b'_' | b'X' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 || bytes[j] == 0x9c {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                _ => {
+                    let mut j = i + 1;
+                    while j < bytes.len() && matches!(bytes[j], 0x20..=0x2f) {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        if j == i + 1 && bytes[j] == b'c' {
+                            if i > last {
+                                parser.process(&bytes[last..i]);
+                            }
+                            state.insert_mode = false;
+                            parser.process(&bytes[i..=j]);
+                            last = j + 1;
+                            i = last;
+                            continue;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
             }
+        }
+        if state.insert_mode && bytes[i] >= 0x20 && bytes[i] != 0x7f {
+            if i > last {
+                parser.process(&bytes[last..i]);
+            }
+            let (char_len, width) = if bytes[i] < 0x80 {
+                (1, 1)
+            } else if let Ok(s) = std::str::from_utf8(&bytes[i..]) {
+                let ch = s.chars().next().unwrap();
+                let len = ch.len_utf8();
+                let w = ratatui::text::Span::raw(&s[..len]).width();
+                (len, w)
+            } else {
+                // Decode up to 4 bytes in case valid UTF-8 starts with a multi-byte char
+                // followed by non-UTF-8 later in the slice.
+                let max_len = (bytes.len() - i).min(4);
+                let mut found = (1, 1);
+                for len in 2..=max_len {
+                    if let Ok(s) = std::str::from_utf8(&bytes[i..i + len]) {
+                        if let Some(ch) = s.chars().next() {
+                            if ch.len_utf8() == len {
+                                found = (len, ratatui::text::Span::raw(s).width());
+                                break;
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            if width == 1 {
+                parser.process(b"\x1b[@");
+            } else if width > 1 {
+                let ich = format!("\x1b[{width}@");
+                parser.process(ich.as_bytes());
+            }
+            parser.process(&bytes[i..i + char_len]);
+            last = i + char_len;
+            i = last;
+            continue;
         }
         i += 1;
     }
@@ -8177,6 +9013,77 @@ impl SyncOutputBuffer {
                 break;
             }
         }
+    }
+}
+
+/// Detects standalone BEL (`0x07`) bytes across chunked PTY reads while ignoring
+/// `0x07` used as the string terminator for OSC/DCS/SOS/PM/APC sequences.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum BelDetectorState {
+    #[default]
+    Normal,
+    Esc,
+    InString,
+    InStringEsc,
+}
+
+#[derive(Default)]
+struct StandaloneBelDetector {
+    state: BelDetectorState,
+}
+
+impl StandaloneBelDetector {
+    fn feed_byte(&mut self, b: u8) -> bool {
+        match (self.state, b) {
+            (BelDetectorState::Normal, 0x1b) => {
+                self.state = BelDetectorState::Esc;
+                false
+            }
+            (BelDetectorState::Normal, 0x07) => true,
+            (BelDetectorState::Normal, _) => false,
+            (BelDetectorState::Esc, b']' | b'P' | b'^' | b'_' | b'X') => {
+                self.state = BelDetectorState::InString;
+                false
+            }
+            (BelDetectorState::Esc, 0x1b) => false,
+            (BelDetectorState::Esc, 0x07) => {
+                self.state = BelDetectorState::Normal;
+                true
+            }
+            (BelDetectorState::Esc, _) => {
+                self.state = BelDetectorState::Normal;
+                false
+            }
+            (BelDetectorState::InString, 0x07 | 0x18 | 0x1a) => {
+                self.state = BelDetectorState::Normal;
+                false
+            }
+            (BelDetectorState::InString, 0x1b) => {
+                self.state = BelDetectorState::InStringEsc;
+                false
+            }
+            (BelDetectorState::InString, _) => false,
+            (BelDetectorState::InStringEsc, b'\\' | 0x07 | 0x18 | 0x1a) => {
+                self.state = BelDetectorState::Normal;
+                false
+            }
+            (BelDetectorState::InStringEsc, 0x1b) => false,
+            (BelDetectorState::InStringEsc, _) => {
+                self.state = BelDetectorState::InString;
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        let mut seen = false;
+        for &b in bytes {
+            if self.feed_byte(b) {
+                seen = true;
+            }
+        }
+        seen
     }
 }
 
@@ -8427,14 +9334,16 @@ impl PtySession {
         thread::spawn(move || {
             let mut buf = [0u8; 4096];
             let mut dsr_state: u8 = 0;
+            let mut bel_detector = StandaloneBelDetector::default();
             let mut sync_buf = SyncOutputBuffer::new();
+            let mut vt_state = Vt100StreamState::default();
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
                 let mut dsr_requests = 0usize;
                 for &b in &buf[..n] {
-                    if b == 0x07 {
+                    if bel_detector.feed_byte(b) {
                         bel_seen_clone.store(true, Ordering::Release);
                     }
                     dsr_state = match (dsr_state, b) {
@@ -8451,7 +9360,11 @@ impl PtySession {
                 let mut emitted = false;
                 sync_buf.push(&buf[..n], |chunk| {
                     if !chunk.is_empty() {
-                        process_vt100_bytes(&mut parser_clone.lock().unwrap(), chunk);
+                        process_vt100_bytes_with_state(
+                            &mut parser_clone.lock().unwrap(),
+                            &mut vt_state,
+                            chunk,
+                        );
                         emitted = true;
                     }
                 });
@@ -8868,6 +9781,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut git_watcher = start_git_watcher();
     let mut pending_git_refresh: Option<Instant> = None;
+    let mut pending_worktree_sync: Option<PathBuf> = None;
 
     let mut terminal = ratatui::init();
     execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste)?;
@@ -8884,6 +9798,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut diff_body_area = Rect::default();
     let mut term_area = Rect::default();
     let mut term_body_area = Rect::default();
+    let mut local_term_external_hit = Rect::default();
     let mut remote_term_area = Rect::default();
     let mut remote_body_area = Rect::default();
     let mut minimized_term_tab_area = Rect::default();
@@ -8900,6 +9815,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_selected_text: Option<String> = None;
     let mut last_main_seq = main_pty.output_seq();
     let mut last_cwd_check = Instant::now();
+    let mut pending_cwd_check: Option<std::sync::mpsc::Receiver<Option<PathBuf>>> = None;
     let mut needs_redraw = true;
     let mut last_draw_main_seq = last_main_seq;
     let mut last_draw_remote_seq = 0u64;
@@ -8914,19 +9830,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if app.poll_pending_git_cmd() {
             needs_redraw = true;
         }
+        if app.poll_pending_git_commit() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_git_revert() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_worktree_delete() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_worktree_list() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_git_refresh() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_history_load() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_diff_load() {
+            needs_redraw = true;
+        }
         if main_seq != last_draw_main_seq {
             needs_redraw = true;
         }
-        if main_seq != last_main_seq && last_cwd_check.elapsed() >= Duration::from_millis(400) {
+        if let Some(rx) = pending_cwd_check.take() {
+            match rx.try_recv() {
+                Ok(Some(cwd)) => {
+                    if app.sync_terminal_cwd(cwd) {
+                        drop(git_watcher.take());
+                        git_watcher = start_git_watcher();
+                        pending_git_refresh = None;
+                        needs_redraw = true;
+                    }
+                }
+                Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    pending_cwd_check = Some(rx);
+                }
+            }
+        }
+        if pending_cwd_check.is_none()
+            && main_seq != last_main_seq
+            && last_cwd_check.elapsed() >= Duration::from_millis(400)
+        {
             last_main_seq = main_seq;
             last_cwd_check = Instant::now();
-            if let Some(cwd) = main_pty.current_cwd() {
-                if app.sync_terminal_cwd(cwd) {
-                    drop(git_watcher.take());
-                    git_watcher = start_git_watcher();
-                    pending_git_refresh = None;
-                    needs_redraw = true;
-                }
+            if let Some(pid) = main_pty.child.process_id() {
+                let (tx, rx) = std::sync::mpsc::channel();
+                pending_cwd_check = Some(rx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(process_cwd(pid));
+                });
             }
         }
         if let Some(ref mut pty) = remote_pty {
@@ -9088,7 +10043,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.status_msg = "Agent command stopped".into();
             }
         }
-        if let Some(idx) = app.agent_pending_launch.take() {
+        if let Some((idx, resume_override)) = app.agent_pending_launch.take() {
             needs_redraw = true;
             if let Some(launcher) = app.settings.agent_launchers.get(idx).cloned() {
                 if let Some(mut old) = agent_pty.take() {
@@ -9100,10 +10055,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ref cwd) = launch_cwd {
                     app.local_term_cwd = Some(cwd.clone());
                 }
-                let launch_cmd = resolve_agent_launch_command(
-                    &launcher.command,
-                    app.settings.agent_resume_last_conversation,
-                );
+                let resume_last =
+                    resume_override.unwrap_or(app.settings.agent_resume_last_conversation);
+                let launch_cmd = resolve_agent_launch_command(&launcher.command, resume_last);
                 match PtySession::spawn_in_dir(
                     Some(&launch_cmd),
                     agent_last_size,
@@ -9180,12 +10134,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 needs_redraw = true;
             }
         }
-        if let Some(new_root) = app.pending_worktree_cd.take() {
-            main_pty.send_cd(&new_root);
-            app.local_term_cwd = Some(new_root);
+        if let Some(_switched_root) = pending_worktree_sync.take() {
             drop(git_watcher.take());
             git_watcher = start_git_watcher();
             pending_git_refresh = None;
+            if let Some(status_msg) = app.pending_worktree_refresh.take() {
+                app.start_git_refresh_async(true, Some(status_msg));
+            }
+            needs_redraw = true;
+        }
+        if let Some(new_root) = app.pending_worktree_cd.take() {
+            main_pty.send_cd(&new_root);
+            app.local_term_cwd = Some(new_root.clone());
+            pending_worktree_sync = Some(new_root);
             needs_redraw = true;
         }
         if let Some((_, ref dirty)) = git_watcher {
@@ -9195,8 +10156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(since) = pending_git_refresh {
                 if since.elapsed() >= Duration::from_millis(200) {
                     pending_git_refresh = None;
-                    app.refresh_git_auto();
-                    needs_redraw = true;
+                    app.start_git_refresh_async(false, None);
                 }
             }
         }
@@ -9535,6 +10495,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             remote_host_hits.clear();
             remote_exit_hit = Rect::default();
+            local_term_external_hit = Rect::default();
             let (opt_local_rect, opt_remote_rect, opt_min_tab_rect) = match app.terminal_maximized {
                 TerminalMaximized::None => {
                     let cols = Layout::default()
@@ -9570,14 +10531,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(local_rect) = opt_local_rect {
                 let local_title = format!("LOCAL · {shell_name}");
-                let term_body = split_panel_with_header(
-                    f,
-                    local_rect,
-                    &local_title,
-                    None,
-                    app.focus == Focus::Term,
-                    &app.settings.theme,
-                );
+                let ext_label = "↗ External";
+                let ext_w = ext_label.chars().count() as u16;
+                let term_body = if local_rect.height >= 2 {
+                    let v_chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                        .split(local_rect);
+                    if v_chunks[0].width > local_title.chars().count() as u16 + ext_w + 5 {
+                        let h_chunks = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Fill(1), Constraint::Length(ext_w)])
+                            .split(v_chunks[0]);
+                        split_panel_with_header(
+                            f,
+                            h_chunks[0],
+                            &local_title,
+                            None,
+                            app.focus == Focus::Term,
+                            &app.settings.theme,
+                        );
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                ext_label,
+                                Style::default().fg(app.settings.theme.accent_color),
+                            )),
+                            h_chunks[1],
+                        );
+                        local_term_external_hit = h_chunks[1];
+                    } else {
+                        split_panel_with_header(
+                            f,
+                            v_chunks[0],
+                            &local_title,
+                            None,
+                            app.focus == Focus::Term,
+                            &app.settings.theme,
+                        );
+                    }
+                    v_chunks[1]
+                } else {
+                    split_panel_with_header(
+                        f,
+                        local_rect,
+                        &local_title,
+                        None,
+                        app.focus == Focus::Term,
+                        &app.settings.theme,
+                    )
+                };
                 term_body_area = term_body;
                 render_pty_widget(
                     f,
@@ -9585,6 +10587,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut main_pty,
                     app.focus == Focus::Term,
                     !app.has_modal_open(),
+                    app.settings.theme.muted_color,
                 );
             } else {
                 term_body_area = Rect::default();
@@ -9673,6 +10676,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pty,
                         app.focus == Focus::RemoteTerm,
                         !app.has_modal_open(),
+                        app.settings.theme.muted_color,
                     );
                 } else {
                     match &app.remote_term_state {
@@ -9711,7 +10715,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if !host_focused {
                                 host_spans.push(Span::styled(
                                     " ",
-                                    Style::default().add_modifier(Modifier::REVERSED),
+                                    Style::default().bg(app.settings.theme.muted_color),
                                 ));
                             }
                             let lines = vec![
@@ -10008,6 +11012,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             pty,
                             app.focus == Focus::Agent,
                             !app.has_modal_open(),
+                            app.settings.theme.muted_color,
                         );
                     }
                 } else {
@@ -10179,7 +11184,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if app.agent_queue.is_empty() {
                                 f.render_widget(
                                     Paragraph::new(Span::styled(
-                                        "  (Empty — 'a' to add)",
+                                        "  (Empty)",
                                         Style::default().fg(app.settings.theme.muted_color),
                                     )),
                                     q_list_area,
@@ -10627,8 +11632,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
+                        let title = if app.pending_worktree_list.is_some() {
+                            if modal.entries.is_empty() {
+                                "GIT WORKTREES (loading...)"
+                            } else {
+                                "GIT WORKTREES (checking status...)"
+                            }
+                        } else {
+                            "GIT WORKTREES"
+                        };
                         let block = popup_block(
-                            "GIT WORKTREES",
+                            title,
                             Some("Ctrl+O: new window | Ctrl+D / Del: delete | Ctrl+R: refresh"),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
@@ -10643,7 +11657,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 vec![
                                     Constraint::Length(2),
                                     Constraint::Fill(1),
-                                    Constraint::Length(1),
+                                    Constraint::Length(2),
                                 ]
                             } else {
                                 vec![Constraint::Length(2), Constraint::Fill(1)]
@@ -10668,8 +11682,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         let filtered = modal.filtered_entries();
                         let items: Vec<ListItem> = if filtered.is_empty() {
+                            let empty_label =
+                                if modal.entries.is_empty() && app.pending_worktree_list.is_some() {
+                                    "  Loading worktrees..."
+                                } else {
+                                    "  (No matching worktrees)"
+                                };
                             vec![ListItem::new(Span::styled(
-                                "  (No matching worktrees)",
+                                empty_label,
                                 Style::default().fg(app.settings.theme.muted_color),
                             ))]
                         } else {
@@ -10739,7 +11759,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
-                            ));
+                            ))
+                            .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
                         }
                     }
@@ -10783,13 +11804,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         force,
                         delete_branch,
                     } => {
-                        let area = centered_fixed_rect(64, 9, f.area());
-                        f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
-                        {
-                            f.render_widget(Block::default().style(base_style), area);
-                        }
+                        let is_deleting = app.pending_worktree_delete.is_some();
                         let mut lines = vec![
                             Line::from(format!("Remove worktree \"{}\"?", target.branch)),
                             Line::from(Span::styled(
@@ -10813,18 +11828,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if *delete_branch { "ON" } else { "OFF" }
                             )));
                         }
-                        if let Some(ref err) = modal.error {
+                        if is_deleting {
+                            lines.push(Line::from(Span::styled(
+                                "Removing worktree...",
+                                Style::default().fg(app.settings.theme.accent_color),
+                            )));
+                        } else if let Some(ref err) = modal.error {
                             lines.push(Line::from(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
                             )));
                         }
+                        let max_w = 64u16.min(f.area().width.saturating_sub(2).max(1));
+                        let inner_w = max_w.saturating_sub(2).max(1);
+                        let content_rows: u16 = lines
+                            .iter()
+                            .map(|line| {
+                                let text: String =
+                                    line.spans.iter().map(|s| s.content.as_ref()).collect();
+                                wrapped_line_count(&text, inner_w)
+                            })
+                            .sum();
+                        let area = centered_fixed_rect(64, (content_rows + 2).max(7), f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let footer = if is_deleting {
+                            "Removing worktree... | Esc: close"
+                        } else {
+                            "y / Enter: confirm | n / Esc: cancel"
+                        };
                         let confirm_box =
                             Paragraph::new(lines)
                                 .wrap(Wrap { trim: false })
                                 .block(popup_block(
                                     "DELETE WORKTREE",
-                                    Some("y / Enter: confirm | n / Esc: cancel"),
+                                    Some(footer),
                                     app.settings.theme.stop_color,
                                     app.settings.theme.muted_color,
                                 ));
@@ -10952,7 +11994,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
-                            ));
+                            ))
+                            .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
                         } else if let Some(ref status) = modal.status {
                             let status_line = Paragraph::new(Span::styled(
@@ -11133,7 +12176,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
                                 Style::default().fg(app.settings.theme.stop_color),
-                            ));
+                            ))
+                            .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
                         } else if let Some(ref status) = modal.status {
                             let status_line = Paragraph::new(Span::styled(
@@ -11348,7 +12392,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         }
 
-        if event::poll(Duration::from_millis(30))? {
+        let poll_timeout = if pending_worktree_sync.is_some() {
+            Duration::from_millis(0)
+        } else {
+            Duration::from_millis(30)
+        };
+        if event::poll(poll_timeout)? {
             match event::read()? {
                 Event::Mouse(mouse) => {
                     if !matches!(mouse.kind, MouseEventKind::Moved) {
@@ -11494,7 +12543,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 } else if term_area.contains(pos) {
                                     app.focus = Focus::Term;
-                                    if term_body_area.contains(pos) {
+                                    if local_term_external_hit.contains(pos) {
+                                        app.open_external_terminal();
+                                    } else if term_body_area.contains(pos) {
                                         selection_rect = Some(term_body_area);
                                     }
                                 } else if remote_term_area.contains(pos) {
@@ -11822,40 +12873,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 target,
                                 force,
                                 delete_branch,
-                            } => match key.code {
-                                KeyCode::Char('f') | KeyCode::Char('F') => {
-                                    if let Some(ref mut modal) = app.worktree_modal {
-                                        modal.mode = WorktreeModalMode::ConfirmDelete {
-                                            target,
-                                            force: !force,
-                                            delete_branch,
-                                        };
-                                        modal.error = None;
+                            } => {
+                                if app.pending_worktree_delete.is_some() {
+                                    if matches!(key.code, KeyCode::Esc) {
+                                        app.worktree_modal = None;
                                     }
+                                    continue;
                                 }
-                                KeyCode::Char('b') | KeyCode::Char('B') => {
-                                    if target.branch_ref.is_some() {
+                                match key.code {
+                                    KeyCode::Char('f') | KeyCode::Char('F') => {
                                         if let Some(ref mut modal) = app.worktree_modal {
                                             modal.mode = WorktreeModalMode::ConfirmDelete {
                                                 target,
-                                                force,
-                                                delete_branch: !delete_branch,
+                                                force: !force,
+                                                delete_branch,
                                             };
                                             modal.error = None;
                                         }
                                     }
-                                }
-                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                                    app.execute_delete_worktree(target, force, delete_branch);
-                                }
-                                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                                    if let Some(ref mut modal) = app.worktree_modal {
-                                        modal.mode = WorktreeModalMode::List;
-                                        modal.error = None;
+                                    KeyCode::Char('b') | KeyCode::Char('B') => {
+                                        if target.branch_ref.is_some() {
+                                            if let Some(ref mut modal) = app.worktree_modal {
+                                                modal.mode = WorktreeModalMode::ConfirmDelete {
+                                                    target,
+                                                    force,
+                                                    delete_branch: !delete_branch,
+                                                };
+                                                modal.error = None;
+                                            }
+                                        }
                                     }
+                                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                        app.execute_delete_worktree(target, force, delete_branch);
+                                    }
+                                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                        if let Some(ref mut modal) = app.worktree_modal {
+                                            modal.mode = WorktreeModalMode::List;
+                                            modal.error = None;
+                                        }
+                                    }
+                                    _ => {}
                                 }
-                                _ => {}
-                            },
+                            }
                         }
                         continue;
                     }
@@ -12598,7 +13657,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Up | KeyCode::Char('k') => {
                                 app.diff_scroll = app.diff_scroll.saturating_sub(1)
                             }
-                            KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Char('r') => app.request_git_refresh(),
                             _ => {}
                         },
                         Focus::Term => {
@@ -12726,6 +13785,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let idx = app.agent_selected_launcher.min(len - 1);
                                         app.request_launch_agent(idx);
                                     }
+                                    KeyCode::Char('n') => {
+                                        let idx = app.agent_selected_launcher.min(len - 1);
+                                        app.request_launch_agent_with_resume(idx, Some(false));
+                                    }
+                                    KeyCode::Char('r') => {
+                                        let idx = app.agent_selected_launcher.min(len - 1);
+                                        app.request_launch_agent_with_resume(idx, Some(true));
+                                    }
                                     KeyCode::Char(c @ '1'..='9') => {
                                         let idx = (c as usize) - ('1' as usize);
                                         app.request_launch_agent(idx);
@@ -12736,7 +13803,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Focus::AgentQueue => app.handle_agent_queue_key(&key),
                         Focus::History => match key.code {
-                            KeyCode::Char('r') => app.refresh_git(),
+                            KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
                             KeyCode::Char('c') | KeyCode::Enter => {
                                 app.copy_selected_history_hash();
@@ -12814,11 +13881,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_new_instance_spec, build_open_folder_spec, commit_web_url_from_remote,
-        compute_parent_diff_stats, compute_repo_diff_stats, editor_gutter_width,
-        ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
-        files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
-        format_diff_line, format_diff_lines, format_git_time, format_history_line,
+        build_external_terminal_spec, build_new_instance_spec, build_open_folder_spec,
+        commit_web_url_from_remote, compute_parent_diff_stats, compute_repo_diff_stats,
+        editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
+        files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
+        find_next_match, format_diff_line, format_diff_lines, format_git_time, format_history_line,
         format_history_status, format_palette_item_line, get_git_history_from_repo,
         highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
         line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
@@ -12860,10 +13927,21 @@ mod tests {
             confirm_push: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
+            pending_worktree_delete: None,
+            pending_worktree_list: None,
+            pending_git_refresh: None,
+            git_refresh_gen: 0,
+            pending_history_load: None,
+            history_load_gen: 0,
+            pending_diff_load: None,
+            diff_load_gen: 0,
+            pending_git_commit: None,
+            pending_git_revert: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
             pending_worktree_cd: None,
+            pending_worktree_refresh: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
@@ -13161,6 +14239,24 @@ mod tests {
             attrs: Default::default(),
         };
         assert!(!is_relevant_git_event(&create_noisy));
+    }
+
+    #[test]
+    fn git_watcher_handles_linked_worktree_git_paths() {
+        assert!(is_relevant_path(Path::new(
+            "/repo/.git/worktrees/feat/HEAD"
+        )));
+        assert!(is_relevant_path(Path::new(
+            "/repo/.git/worktrees/feat/index"
+        )));
+        assert!(is_relevant_path(Path::new(
+            "/repo/.git/worktrees/feat/refs/heads/feat"
+        )));
+        assert!(is_relevant_path(Path::new("/repo/.git/packed-refs")));
+        assert!(!is_relevant_path(Path::new(
+            "/repo/.git/worktrees/feat/logs/HEAD"
+        )));
+        assert!(!is_relevant_path(Path::new("/repo/.git/objects/ab/cdef")));
     }
 
     #[test]
@@ -13868,6 +14964,46 @@ mod tests {
         let matches = filtered_palette_items("new instance");
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].label, "App: New Instance");
+    }
+
+    #[test]
+    fn builds_external_terminal_spec_and_palette_entry() {
+        let dir = Path::new("/tmp/my repo/");
+        let spec = build_external_terminal_spec(dir);
+        assert_eq!(spec.cwd, normalize_path(dir));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(spec.program, "open");
+            assert_eq!(spec.args, vec!["-a", "Terminal", "/tmp/my repo"]);
+        }
+
+        #[cfg(windows)]
+        {
+            assert_eq!(spec.program, "cmd.exe");
+            assert_eq!(spec.args[0], "/C");
+            assert_eq!(spec.args[1], "start");
+            assert_eq!(spec.args[5], "cmd.exe");
+        }
+
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            assert_eq!(spec.args[0], "-lc");
+            assert!(spec.args[1].contains("/tmp/my repo"));
+        }
+
+        let matches = filtered_palette_items("open external");
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].label, "Terminal: Open External");
+        assert_eq!(matches[0].action, PaletteAction::OpenExternalTerminal);
+
+        let mut app = test_app();
+        app.focus = Focus::Term;
+        let term_entries = app.context_palette_entries();
+        assert!(term_entries
+            .iter()
+            .take(4)
+            .any(|e| e.action == PaletteAction::OpenExternalTerminal));
     }
 
     #[test]
@@ -14963,6 +16099,152 @@ prunable gitdir file points to non-existent location
     }
 
     #[test]
+    fn worktree_delete_outcome_transitions_cleanly() {
+        let other_wt = WorktreeEntry {
+            path: PathBuf::from("/repo/wt-other"),
+            branch: "other".into(),
+            branch_ref: Some("other".into()),
+            head_short: "3333333".into(),
+            is_main: false,
+            is_current: false,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+
+        // Failed outcome keeps ConfirmDelete open and surfaces the error.
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: vec![other_wt.clone()],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::ConfirmDelete {
+                target: other_wt.clone(),
+                force: false,
+                delete_branch: false,
+            },
+            error: None,
+        });
+        app.apply_worktree_delete_outcome(super::WorktreeDeleteOutcome::Failed {
+            error: "dirty worktree".into(),
+        });
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert!(matches!(
+            modal.mode,
+            WorktreeModalMode::ConfirmDelete { .. }
+        ));
+        assert_eq!(modal.error.as_deref(), Some("dirty worktree"));
+
+        // RemovedBranchFailed exits ConfirmDelete (so dialog is not stuck) and preserves status_msg.
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: vec![other_wt.clone()],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::ConfirmDelete {
+                target: other_wt.clone(),
+                force: false,
+                delete_branch: true,
+            },
+            error: None,
+        });
+        app.apply_worktree_delete_outcome(super::WorktreeDeleteOutcome::RemovedBranchFailed {
+            message: "Worktree removed, but branch 'other' not deleted".into(),
+        });
+        assert!(!matches!(
+            app.worktree_modal.as_ref().map(|m| &m.mode),
+            Some(WorktreeModalMode::ConfirmDelete { .. })
+        ));
+        assert_eq!(
+            app.status_msg,
+            "Worktree removed, but branch 'other' not deleted"
+        );
+
+        // Removed outcome exits ConfirmDelete and sets status_msg to the removal note.
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: vec![other_wt.clone()],
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::ConfirmDelete {
+                target: other_wt,
+                force: false,
+                delete_branch: false,
+            },
+            error: None,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_worktree_delete = Some(rx);
+        tx.send(super::WorktreeDeleteOutcome::Removed {
+            note: "Removed worktree /repo/wt-other".into(),
+        })
+        .unwrap();
+        assert!(app.poll_pending_worktree_delete());
+        assert!(app.pending_worktree_delete.is_none());
+        assert!(!matches!(
+            app.worktree_modal.as_ref().map(|m| &m.mode),
+            Some(WorktreeModalMode::ConfirmDelete { .. })
+        ));
+        assert_eq!(app.status_msg, "Removed worktree /repo/wt-other");
+    }
+
+    #[test]
+    fn worktree_list_async_updates_entries_and_dirty_flags() {
+        let wt1 = WorktreeEntry {
+            path: PathBuf::from("/repo/main"),
+            branch: "main".into(),
+            branch_ref: Some("main".into()),
+            head_short: "1111111".into(),
+            is_main: true,
+            is_current: false,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+        let wt2 = WorktreeEntry {
+            path: PathBuf::from("/repo/wt-feat"),
+            branch: "feat".into(),
+            branch_ref: Some("feat".into()),
+            head_short: "2222222".into(),
+            is_main: false,
+            is_current: true,
+            is_dirty: false,
+            is_locked: false,
+            is_prunable: false,
+        };
+
+        let mut app = test_app();
+        app.worktree_modal = Some(WorktreeModalState {
+            entries: Vec::new(),
+            selected: 0,
+            query: String::new(),
+            mode: WorktreeModalMode::List,
+            error: None,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_worktree_list = Some(rx);
+        tx.send(super::WorktreeListUpdate::Entries(Ok(vec![
+            wt1.clone(),
+            wt2.clone(),
+        ])))
+        .unwrap();
+        tx.send(super::WorktreeListUpdate::DirtyFlags(vec![(
+            wt2.path.clone(),
+            true,
+        )]))
+        .unwrap();
+        drop(tx);
+
+        assert!(app.poll_pending_worktree_list());
+        assert!(app.pending_worktree_list.is_none());
+        let modal = app.worktree_modal.as_ref().unwrap();
+        assert_eq!(modal.entries.len(), 2);
+        assert_eq!(modal.selected, 1); // Selects is_current entry on initial load.
+        assert!(!modal.entries[0].is_dirty);
+        assert!(modal.entries[1].is_dirty);
+    }
+
+    #[test]
     fn worktree_switch_prompts_when_editor_has_unsaved_changes() {
         let mut app = test_app();
         app.open_editor("src/main.rs".into(), "original".into());
@@ -15059,7 +16341,15 @@ prunable gitdir file points to non-existent location
         app.focus = Focus::Agent;
         let agent_entries = app.context_palette_entries();
         assert_eq!(agent_entries[0].action, PaletteAction::LaunchSelectedAgent);
-        assert_eq!(agent_entries[1].action, PaletteAction::StopAgent);
+        assert_eq!(
+            agent_entries[1].action,
+            PaletteAction::LaunchSelectedAgentNew
+        );
+        assert_eq!(
+            agent_entries[2].action,
+            PaletteAction::LaunchSelectedAgentResume
+        );
+        assert_eq!(agent_entries[3].action, PaletteAction::StopAgent);
     }
 
     #[test]
@@ -16107,6 +17397,36 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn standalone_bel_detector_ignores_osc_and_string_terminators() {
+        let mut detector = super::StandaloneBelDetector::default();
+
+        // OSC title updates (e.g. Claude spinner) terminated with BEL must not trigger.
+        assert!(!detector.feed(b"\x1b]0;\xe2\xa0\x8b Thinking...\x07"));
+        assert!(
+            !detector.feed(b"\x1b]2;Working\x07\x1b]8;;https://example.com\x07link\x1b]8;;\x07")
+        );
+
+        // Other string control sequences (DCS, PM, APC, SOS) terminated with BEL must not trigger.
+        assert!(!detector.feed(b"\x1bP1$q\x07\x1b^pm\x07\x1b_apc\x07\x1bXsos\x07"));
+
+        // Chunked OSC across read boundaries must not trigger.
+        assert!(!detector.feed(b"\x1b"));
+        assert!(!detector.feed(b"]0;Spinner"));
+        assert!(!detector.feed(b"\x07"));
+
+        // Standalone BEL outside OSC/string sequences must trigger.
+        assert!(detector.feed(b"done\x07"));
+
+        // OSC terminated with ST (\x1b\\) split across chunks, followed by standalone BEL.
+        assert!(!detector.feed(b"\x1b]0;Title\x1b"));
+        assert!(!detector.feed(b"\\"));
+        assert!(detector.feed(b"\x07"));
+
+        // OSC terminated by BEL immediately followed by standalone BEL.
+        assert!(detector.feed(b"\x1b]0;Title\x07\x07"));
+    }
+
+    #[test]
     fn agent_folder_diff_label_detects_mismatch() {
         let mut app = test_app();
         let base =
@@ -16197,6 +17517,14 @@ Host *.internal !excluded
             &std::env::current_dir().unwrap(),
             &repo_b
         ));
+        let start = std::time::Instant::now();
+        while app.pending_git_refresh.is_some()
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            app.poll_pending_git_refresh();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.pending_git_refresh.is_none());
         assert_eq!(app.files.len(), 1);
         assert_eq!(app.files[0].path, "new_file.txt");
 
@@ -16317,6 +17645,41 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn process_vt100_bytes_emulates_irm_insert_mode_for_nano() {
+        let mut parser = vt100::Parser::new(4, 30, 0);
+        let mut state = super::Vt100StreamState::default();
+
+        // Initial text on row 0: "hola mundo"
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"hola mundo");
+        // Move cursor to col 5 ("m") and insert "gran " using IRM (\x1b[4h ... \x1b[4l) like nano.
+        super::process_vt100_bytes_with_state(
+            &mut parser,
+            &mut state,
+            b"\x1b[1;6H\x1b[4hg\x1b[4l\x1b[1;7H\x1b[4hr\x1b[4l\x1b[1;8H\x1b[4ha\x1b[4l\x1b[1;9H\x1b[4hn\x1b[4l\x1b[1;10H\x1b[4h \x1b[4l",
+        );
+        assert_eq!(
+            parser.screen().contents().lines().next(),
+            Some("hola gran mundo")
+        );
+        assert!(!state.insert_mode);
+
+        // Insert mode persists across chunks and handles multi-byte UTF-8 characters.
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[1;1H\x1b[4h");
+        assert!(state.insert_mode);
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, "¡".as_bytes());
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[4l");
+        assert!(!state.insert_mode);
+        assert_eq!(
+            parser.screen().contents().lines().next(),
+            Some("¡hola gran mundo")
+        );
+
+        // RIS (\x1bc) resets insert mode.
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[4h\x1bc");
+        assert!(!state.insert_mode);
+    }
+
+    #[test]
     fn sync_output_buffer_holds_split_csi_sequences_for_normalization() {
         let mut sync = super::SyncOutputBuffer::new();
         let mut parser = vt100::Parser::new(4, 20, 0);
@@ -16390,10 +17753,10 @@ Host *.internal !excluded
     }
 
     #[test]
-    fn unfocused_pty_render_uses_reversed_style_without_cursor_glyph() {
+    fn unfocused_pty_render_uses_muted_bg_without_cursor_glyph() {
         use super::{extract_panel_selection_text, render_pty_screen, PanelSelection};
         use ratatui::backend::TestBackend;
-        use ratatui::style::Modifier;
+        use ratatui::style::Color;
         use ratatui::Terminal;
 
         let mut parser = vt100::Parser::new(4, 20, 0);
@@ -16402,15 +17765,15 @@ Host *.internal !excluded
         let mut terminal = Terminal::new(backend).unwrap();
         terminal
             .draw(|f| {
-                render_pty_screen(f, f.area(), parser.screen(), false, true);
+                render_pty_screen(f, f.area(), parser.screen(), false, true, Color::DarkGray);
             })
             .unwrap();
 
         let buf = terminal.backend().buffer();
         // Cursor is at col 4, row 0 (right after "$ ls"): it must stay a space
-        // with REVERSED style rather than writing a block cursor glyph like '█'.
+        // with muted background rather than writing a block cursor glyph like '█'.
         assert_eq!(buf[(4, 0)].symbol(), " ");
-        assert!(buf[(4, 0)].modifier.contains(Modifier::REVERSED));
+        assert_eq!(buf[(4, 0)].bg, Color::DarkGray);
 
         let sel = PanelSelection {
             panel_rect: Rect::new(0, 0, 20, 4),
@@ -16581,6 +17944,8 @@ Host *.internal !excluded
 
         let agent_idle = line_text(Focus::Agent, false, false, false);
         assert!(agent_idle.contains("Enter Launch"));
+        assert!(agent_idle.contains("n New"));
+        assert!(agent_idle.contains("r Resume"));
         assert!(agent_idle.contains("Queue"));
         assert!(agent_idle.contains("Palette"));
 
@@ -16605,7 +17970,6 @@ Host *.internal !excluded
     #[test]
     fn pty_scrollback_and_mouse_scroll_modes() {
         use ratatui::backend::TestBackend;
-        use ratatui::style::Modifier;
         use ratatui::Terminal;
         use std::io::Write;
         use std::sync::{Arc, Mutex};
@@ -16643,12 +18007,19 @@ Host *.internal !excluded
             let p = parser.lock().unwrap();
             terminal
                 .draw(|f| {
-                    super::render_pty_screen(f, f.area(), p.screen(), false, true);
+                    super::render_pty_screen(
+                        f,
+                        f.area(),
+                        p.screen(),
+                        false,
+                        true,
+                        ratatui::style::Color::DarkGray,
+                    );
                 })
                 .unwrap();
             let buf = terminal.backend().buffer();
             // When scrolled back, live cursor must not be drawn.
-            assert!(!buf[(0, 3)].modifier.contains(Modifier::REVERSED));
+            assert_ne!(buf[(0, 3)].bg, ratatui::style::Color::DarkGray);
         }
 
         super::scroll_pty_mouse(&parser, &writer, false, 2, area, 12, 6);
@@ -16709,6 +18080,14 @@ Host *.internal !excluded
             "claude"
         );
         assert_eq!(super::resolve_agent_launch_command("codex", false), "codex");
+
+        let mut app = App::new();
+        app.request_launch_agent(0);
+        assert_eq!(app.agent_pending_launch, Some((0, None)));
+        app.request_launch_agent_with_resume(0, Some(false));
+        assert_eq!(app.agent_pending_launch, Some((0, Some(false))));
+        app.request_launch_agent_with_resume(0, Some(true));
+        assert_eq!(app.agent_pending_launch, Some((0, Some(true))));
     }
 
     #[test]
