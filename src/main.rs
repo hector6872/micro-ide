@@ -10227,7 +10227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(local_rect) = opt_local_rect {
                 let local_title = format!("LOCAL · {shell_name}");
-                let ext_label = "external";
+                let ext_label = "↗ External";
                 let ext_w = ext_label.chars().count() as u16;
                 let term_body = if local_rect.height >= 2 {
                     let v_chunks = Layout::default()
