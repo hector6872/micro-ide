@@ -8488,56 +8488,185 @@ fn normalize_vt100_sequences(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     std::borrow::Cow::Owned(out)
 }
 
-/// Process PTY output through `normalize_vt100_sequences` and also translate
-/// cursor tabulation (`CSI n Z` / `CSI n I`) into `CHA` (`CSI col G`) using
-/// the parser's live cursor column, since `vt100` 0.16 ignores `CBT` and `CHT`.
+#[derive(Default)]
+struct Vt100StreamState {
+    insert_mode: bool,
+}
+
+/// Process PTY output through `normalize_vt100_sequences` and emulate ANSI
+/// sequences that `vt100` 0.16 ignores (`CBT`/`CHT` tab stops and `IRM` insert mode).
 fn process_vt100_bytes(parser: &mut Parser, data: &[u8]) {
+    let mut state = Vt100StreamState::default();
+    process_vt100_bytes_with_state(parser, &mut state, data);
+}
+
+fn process_vt100_bytes_with_state(
+    parser: &mut Parser,
+    state: &mut Vt100StreamState,
+    data: &[u8],
+) {
     let normalized = normalize_vt100_sequences(data);
     let bytes = normalized.as_ref();
     let mut last = 0;
     let mut i = 0;
-    while i + 1 < bytes.len() {
-        if bytes[i] == 0x1b && bytes[i + 1] == b'[' {
-            let mut j = i + 2;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j < bytes.len() && matches!(bytes[j], b'Z' | b'I') {
-                if i > last {
-                    parser.process(&bytes[last..i]);
-                }
-                let param = std::str::from_utf8(&bytes[i + 2..j])
-                    .ok()
-                    .and_then(|s| {
-                        if s.is_empty() {
-                            Some(1usize)
-                        } else {
-                            s.parse::<usize>().ok()
-                        }
-                    })
-                    .unwrap_or(1)
-                    .max(1);
-                let (_, col) = parser.screen().cursor_position();
-                let col = col as usize;
-                let (_, cols) = parser.screen().size();
-                let target_col = if bytes[j] == b'Z' {
-                    if col == 0 {
-                        0
-                    } else {
-                        ((col - 1) / 8).saturating_sub(param - 1).saturating_mul(8)
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() && matches!(bytes[j], 0x30..=0x3f) {
+                        j += 1;
                     }
-                } else {
-                    (col / 8)
-                        .saturating_add(param)
-                        .saturating_mul(8)
-                        .min((cols as usize).saturating_sub(1))
-                };
-                let cha = format!("\x1b[{}G", target_col + 1);
-                parser.process(cha.as_bytes());
-                last = j + 1;
-                i = last;
-                continue;
+                    let params_end = j;
+                    while j < bytes.len() && matches!(bytes[j], 0x20..=0x2f) {
+                        j += 1;
+                    }
+                    if j < bytes.len() && matches!(bytes[j], 0x40..=0x7e) {
+                        let params = &bytes[i + 2..params_end];
+                        let has_intermediates = params_end != j;
+                        let final_byte = bytes[j];
+                        if !has_intermediates
+                            && matches!(final_byte, b'Z' | b'I')
+                            && params.iter().all(|b| b.is_ascii_digit())
+                        {
+                            if i > last {
+                                parser.process(&bytes[last..i]);
+                            }
+                            let param = std::str::from_utf8(params)
+                                .ok()
+                                .and_then(|s| {
+                                    if s.is_empty() {
+                                        Some(1usize)
+                                    } else {
+                                        s.parse::<usize>().ok()
+                                    }
+                                })
+                                .unwrap_or(1)
+                                .max(1);
+                            let (_, col) = parser.screen().cursor_position();
+                            let col = col as usize;
+                            let (_, cols) = parser.screen().size();
+                            let target_col = if final_byte == b'Z' {
+                                if col == 0 {
+                                    0
+                                } else {
+                                    ((col - 1) / 8).saturating_sub(param - 1).saturating_mul(8)
+                                }
+                            } else {
+                                (col / 8)
+                                    .saturating_add(param)
+                                    .saturating_mul(8)
+                                    .min((cols as usize).saturating_sub(1))
+                            };
+                            let cha = format!("\x1b[{}G", target_col + 1);
+                            parser.process(cha.as_bytes());
+                            last = j + 1;
+                            i = last;
+                            continue;
+                        }
+                        if !has_intermediates
+                            && matches!(final_byte, b'h' | b'l')
+                            && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+                            && params.split(|&b| b == b';').any(|p| p == b"4")
+                        {
+                            if i > last {
+                                parser.process(&bytes[last..i]);
+                            }
+                            state.insert_mode = final_byte == b'h';
+                            if params == b"4" {
+                                last = j + 1;
+                                i = last;
+                                continue;
+                            }
+                            parser.process(&bytes[i..=j]);
+                            last = j + 1;
+                            i = last;
+                            continue;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    i += 2;
+                    continue;
+                }
+                b']' | b'P' | b'^' | b'_' | b'X' => {
+                    let mut j = i + 2;
+                    while j < bytes.len() {
+                        if bytes[j] == 0x07 || bytes[j] == 0x9c {
+                            j += 1;
+                            break;
+                        }
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                            j += 2;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                _ => {
+                    let mut j = i + 1;
+                    while j < bytes.len() && matches!(bytes[j], 0x20..=0x2f) {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        if j == i + 1 && bytes[j] == b'c' {
+                            if i > last {
+                                parser.process(&bytes[last..i]);
+                            }
+                            state.insert_mode = false;
+                            parser.process(&bytes[i..=j]);
+                            last = j + 1;
+                            i = last;
+                            continue;
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
             }
+        }
+        if state.insert_mode && bytes[i] >= 0x20 && bytes[i] != 0x7f {
+            if i > last {
+                parser.process(&bytes[last..i]);
+            }
+            let (char_len, width) = if bytes[i] < 0x80 {
+                (1, 1)
+            } else if let Ok(s) = std::str::from_utf8(&bytes[i..]) {
+                let ch = s.chars().next().unwrap();
+                let len = ch.len_utf8();
+                let w = ratatui::text::Span::raw(&s[..len]).width();
+                (len, w)
+            } else {
+                // Decode up to 4 bytes in case valid UTF-8 starts with a multi-byte char
+                // followed by non-UTF-8 later in the slice.
+                let max_len = (bytes.len() - i).min(4);
+                let mut found = (1, 1);
+                for len in 2..=max_len {
+                    if let Ok(s) = std::str::from_utf8(&bytes[i..i + len]) {
+                        if let Some(ch) = s.chars().next() {
+                            if ch.len_utf8() == len {
+                                found = (len, ratatui::text::Span::raw(s).width());
+                                break;
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            if width == 1 {
+                parser.process(b"\x1b[@");
+            } else if width > 1 {
+                let ich = format!("\x1b[{width}@");
+                parser.process(ich.as_bytes());
+            }
+            parser.process(&bytes[i..i + char_len]);
+            last = i + char_len;
+            i = last;
+            continue;
         }
         i += 1;
     }
@@ -8854,6 +8983,7 @@ impl PtySession {
             let mut buf = [0u8; 4096];
             let mut dsr_state: u8 = 0;
             let mut sync_buf = SyncOutputBuffer::new();
+            let mut vt_state = Vt100StreamState::default();
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
@@ -8877,7 +9007,11 @@ impl PtySession {
                 let mut emitted = false;
                 sync_buf.push(&buf[..n], |chunk| {
                     if !chunk.is_empty() {
-                        process_vt100_bytes(&mut parser_clone.lock().unwrap(), chunk);
+                        process_vt100_bytes_with_state(
+                            &mut parser_clone.lock().unwrap(),
+                            &mut vt_state,
+                            chunk,
+                        );
                         emitted = true;
                     }
                 });
@@ -16987,6 +17121,38 @@ Host *.internal !excluded
         // CHT from col 20 clamps at last column (29).
         super::process_vt100_bytes(&mut parser, b"\x1b[21G\x1b[5I");
         assert_eq!(parser.screen().cursor_position(), (0, 29));
+    }
+
+    #[test]
+    fn process_vt100_bytes_emulates_irm_insert_mode_for_nano() {
+        let mut parser = vt100::Parser::new(4, 30, 0);
+        let mut state = super::Vt100StreamState::default();
+
+        // Initial text on row 0: "hola mundo"
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"hola mundo");
+        // Move cursor to col 5 ("m") and insert "gran " using IRM (\x1b[4h ... \x1b[4l) like nano.
+        super::process_vt100_bytes_with_state(
+            &mut parser,
+            &mut state,
+            b"\x1b[1;6H\x1b[4hg\x1b[4l\x1b[1;7H\x1b[4hr\x1b[4l\x1b[1;8H\x1b[4ha\x1b[4l\x1b[1;9H\x1b[4hn\x1b[4l\x1b[1;10H\x1b[4h \x1b[4l",
+        );
+        assert_eq!(parser.screen().contents().lines().next(), Some("hola gran mundo"));
+        assert!(!state.insert_mode);
+
+        // Insert mode persists across chunks and handles multi-byte UTF-8 characters.
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[1;1H\x1b[4h");
+        assert!(state.insert_mode);
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, "¡".as_bytes());
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[4l");
+        assert!(!state.insert_mode);
+        assert_eq!(
+            parser.screen().contents().lines().next(),
+            Some("¡hola gran mundo")
+        );
+
+        // RIS (\x1bc) resets insert mode.
+        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[4h\x1bc");
+        assert!(!state.insert_mode);
     }
 
     #[test]
