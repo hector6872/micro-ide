@@ -5153,8 +5153,7 @@ impl App {
         let spec = build_external_terminal_spec(&dir);
         match spawn_open_folder(&spec) {
             Ok(()) => {
-                self.status_msg =
-                    format!("Opened external terminal in {}", spec.cwd.display());
+                self.status_msg = format!("Opened external terminal in {}", spec.cwd.display());
             }
             Err(err) => {
                 self.status_msg = format!("Failed to open external terminal: {err}");
@@ -5815,11 +5814,7 @@ impl App {
                         .position(|e| e.path == prev)
                         .unwrap_or_else(|| modal.selected.min(modal.entries.len() - 1));
                 } else {
-                    modal.selected = modal
-                        .entries
-                        .iter()
-                        .position(|e| e.is_current)
-                        .unwrap_or(0);
+                    modal.selected = modal.entries.iter().position(|e| e.is_current).unwrap_or(0);
                 }
                 modal.error = None;
                 true
@@ -6529,8 +6524,7 @@ impl App {
                     && self.history.is_empty()
                     && self.history_branch_only
                 {
-                    self.status_msg =
-                        "No commits unique to this branch (press b for all)".into();
+                    self.status_msg = "No commits unique to this branch (press b for all)".into();
                 } else {
                     self.update_history_status();
                 }
@@ -6652,10 +6646,7 @@ impl App {
         }
         self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
         let generation = self.diff_load_gen;
-        let selected = self
-            .files
-            .get(self.selected_file)
-            .map(|f| f.path.clone());
+        let selected = self.files.get(self.selected_file).map(|f| f.path.clone());
         let settings = self.settings.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_diff_load = Some(rx);
@@ -7059,10 +7050,7 @@ fn remove_git_worktree(
             };
         }
         return WorktreeDeleteOutcome::Removed {
-            note: format!(
-                "Removed worktree {} and branch '{branch}'",
-                path.display()
-            ),
+            note: format!("Removed worktree {} and branch '{branch}'", path.display()),
         };
     }
 
@@ -7915,13 +7903,14 @@ fn get_git_history_from_repo(
         .min()
         .unwrap_or(0);
 
-    let local_reachable: Option<HashSet<git2::Oid>> = upstream_oid
-        .map(|_| walk_reachable_targets(repo, &[head_oid], &target_set, min_time));
+    let local_reachable: Option<HashSet<git2::Oid>> =
+        upstream_oid.map(|_| walk_reachable_targets(repo, &[head_oid], &target_set, min_time));
     let remote_reachable = walk_reachable_targets(repo, &remote_tips, &target_set, min_time);
     let base_reachable: Option<HashSet<git2::Oid>> = if branch_only {
         None
     } else {
-        parent_base_oid.map(|base_oid| walk_reachable_targets(repo, &[base_oid], &target_set, min_time))
+        parent_base_oid
+            .map(|base_oid| walk_reachable_targets(repo, &[base_oid], &target_set, min_time))
     };
 
     let branch_reachable: Vec<(&str, HashSet<git2::Oid>)> = local_branches
@@ -8535,7 +8524,9 @@ fn is_relevant_path(path: &Path) -> bool {
     };
 
     matches!(
-        relevant_slice.and_then(|s| s.first()).and_then(|s| s.to_str()),
+        relevant_slice
+            .and_then(|s| s.first())
+            .and_then(|s| s.to_str()),
         Some("index" | "HEAD" | "MERGE_HEAD" | "refs" | "packed-refs")
     )
 }
@@ -8570,9 +8561,10 @@ fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
         let cwd = std::env::current_dir()
             .ok()
             .and_then(|p| std::fs::canonicalize(p).ok());
-        let git_dir = std::fs::canonicalize(repo.path()).unwrap_or_else(|_| repo.path().to_path_buf());
-        let common_dir =
-            std::fs::canonicalize(repo.commondir()).unwrap_or_else(|_| repo.commondir().to_path_buf());
+        let git_dir =
+            std::fs::canonicalize(repo.path()).unwrap_or_else(|_| repo.path().to_path_buf());
+        let common_dir = std::fs::canonicalize(repo.commondir())
+            .unwrap_or_else(|_| repo.commondir().to_path_buf());
         let inside_cwd = cwd.as_ref().is_some_and(|c| git_dir.starts_with(c));
         if !inside_cwd {
             let _ = watcher.watch(&git_dir, RecursiveMode::Recursive);
@@ -8793,11 +8785,7 @@ fn process_vt100_bytes(parser: &mut Parser, data: &[u8]) {
     process_vt100_bytes_with_state(parser, &mut state, data);
 }
 
-fn process_vt100_bytes_with_state(
-    parser: &mut Parser,
-    state: &mut Vt100StreamState,
-    data: &[u8],
-) {
+fn process_vt100_bytes_with_state(parser: &mut Parser, state: &mut Vt100StreamState, data: &[u8]) {
     let normalized = normalize_vt100_sequences(data);
     let bytes = normalized.as_ref();
     let mut last = 0;
@@ -13894,11 +13882,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::{
         build_external_terminal_spec, build_new_instance_spec, build_open_folder_spec,
-        commit_web_url_from_remote,
-        compute_parent_diff_stats, compute_repo_diff_stats, editor_gutter_width,
-        ensure_editor_cursor_visible, expand_folder_command_template, files_open_button_label,
-        files_panel_rows, files_summary_line, filtered_palette_items, find_next_match,
-        format_diff_line, format_diff_lines, format_git_time, format_history_line,
+        commit_web_url_from_remote, compute_parent_diff_stats, compute_repo_diff_stats,
+        editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
+        files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
+        find_next_match, format_diff_line, format_diff_lines, format_git_time, format_history_line,
         format_history_status, format_palette_item_line, get_git_history_from_repo,
         highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
         line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
@@ -14256,11 +14243,19 @@ mod tests {
 
     #[test]
     fn git_watcher_handles_linked_worktree_git_paths() {
-        assert!(is_relevant_path(Path::new("/repo/.git/worktrees/feat/HEAD")));
-        assert!(is_relevant_path(Path::new("/repo/.git/worktrees/feat/index")));
-        assert!(is_relevant_path(Path::new("/repo/.git/worktrees/feat/refs/heads/feat")));
+        assert!(is_relevant_path(Path::new(
+            "/repo/.git/worktrees/feat/HEAD"
+        )));
+        assert!(is_relevant_path(Path::new(
+            "/repo/.git/worktrees/feat/index"
+        )));
+        assert!(is_relevant_path(Path::new(
+            "/repo/.git/worktrees/feat/refs/heads/feat"
+        )));
         assert!(is_relevant_path(Path::new("/repo/.git/packed-refs")));
-        assert!(!is_relevant_path(Path::new("/repo/.git/worktrees/feat/logs/HEAD")));
+        assert!(!is_relevant_path(Path::new(
+            "/repo/.git/worktrees/feat/logs/HEAD"
+        )));
         assert!(!is_relevant_path(Path::new("/repo/.git/objects/ab/cdef")));
     }
 
@@ -16134,7 +16129,10 @@ prunable gitdir file points to non-existent location
             error: "dirty worktree".into(),
         });
         let modal = app.worktree_modal.as_ref().unwrap();
-        assert!(matches!(modal.mode, WorktreeModalMode::ConfirmDelete { .. }));
+        assert!(matches!(
+            modal.mode,
+            WorktreeModalMode::ConfirmDelete { .. }
+        ));
         assert_eq!(modal.error.as_deref(), Some("dirty worktree"));
 
         // RemovedBranchFailed exits ConfirmDelete (so dialog is not stuck) and preserves status_msg.
@@ -17404,7 +17402,9 @@ Host *.internal !excluded
 
         // OSC title updates (e.g. Claude spinner) terminated with BEL must not trigger.
         assert!(!detector.feed(b"\x1b]0;\xe2\xa0\x8b Thinking...\x07"));
-        assert!(!detector.feed(b"\x1b]2;Working\x07\x1b]8;;https://example.com\x07link\x1b]8;;\x07"));
+        assert!(
+            !detector.feed(b"\x1b]2;Working\x07\x1b]8;;https://example.com\x07link\x1b]8;;\x07")
+        );
 
         // Other string control sequences (DCS, PM, APC, SOS) terminated with BEL must not trigger.
         assert!(!detector.feed(b"\x1bP1$q\x07\x1b^pm\x07\x1b_apc\x07\x1bXsos\x07"));
@@ -17657,7 +17657,10 @@ Host *.internal !excluded
             &mut state,
             b"\x1b[1;6H\x1b[4hg\x1b[4l\x1b[1;7H\x1b[4hr\x1b[4l\x1b[1;8H\x1b[4ha\x1b[4l\x1b[1;9H\x1b[4hn\x1b[4l\x1b[1;10H\x1b[4h \x1b[4l",
         );
-        assert_eq!(parser.screen().contents().lines().next(), Some("hola gran mundo"));
+        assert_eq!(
+            parser.screen().contents().lines().next(),
+            Some("hola gran mundo")
+        );
         assert!(!state.insert_mode);
 
         // Insert mode persists across chunks and handles multi-byte UTF-8 characters.
