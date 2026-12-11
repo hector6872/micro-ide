@@ -369,6 +369,8 @@ enum PaletteAction {
     FocusPrev,
     FocusNext,
     LaunchSelectedAgent,
+    LaunchSelectedAgentNew,
+    LaunchSelectedAgentResume,
     ToggleAgentPanel,
     ToggleAgentPassthrough,
     ToggleAgentPosition,
@@ -609,6 +611,16 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::LaunchSelectedAgent,
     },
     PaletteItem {
+        label: "Agent: Launch Selected (New Session)",
+        shortcut: "n",
+        action: PaletteAction::LaunchSelectedAgentNew,
+    },
+    PaletteItem {
+        label: "Agent: Launch Selected (Resume Last)",
+        shortcut: "r",
+        action: PaletteAction::LaunchSelectedAgentResume,
+    },
+    PaletteItem {
         label: "Agent: Toggle Side Panel",
         shortcut: "",
         action: PaletteAction::ToggleAgentPanel,
@@ -837,6 +849,8 @@ fn format_status_bar_right(
                     }
                 } else {
                     items.push(("Enter", "Launch"));
+                    items.push(("n", "New"));
+                    items.push(("r", "Resume"));
                 }
                 let queue = shortcuts.focus_agent_queue.primary_display();
                 if !queue.is_empty() {
@@ -2978,7 +2992,7 @@ struct App {
     agent_active_launcher: Option<usize>,
     agent_launch_cwd: Option<PathBuf>,
     local_term_cwd: Option<PathBuf>,
-    agent_pending_launch: Option<usize>,
+    agent_pending_launch: Option<(usize, Option<bool>)>,
     agent_pending_stop: bool,
     agent_error: Option<String>,
     agent_done_notify: bool,
@@ -3441,6 +3455,10 @@ impl App {
     }
 
     fn request_launch_agent(&mut self, index: usize) {
+        self.request_launch_agent_with_resume(index, None);
+    }
+
+    fn request_launch_agent_with_resume(&mut self, index: usize, resume_override: Option<bool>) {
         if index < self.settings.agent_launchers.len() {
             if !self.agent_panel_open {
                 self.agent_panel_open = true;
@@ -3448,7 +3466,7 @@ impl App {
             }
             self.focus = Focus::Agent;
             self.agent_selected_launcher = index;
-            self.agent_pending_launch = Some(index);
+            self.agent_pending_launch = Some((index, resume_override));
             self.agent_error = None;
             self.clear_agent_done_notify();
         }
@@ -4051,7 +4069,9 @@ impl App {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
             }
-            PaletteAction::LaunchSelectedAgent => {
+            PaletteAction::LaunchSelectedAgent
+            | PaletteAction::LaunchSelectedAgentNew
+            | PaletteAction::LaunchSelectedAgentResume => {
                 self.focus == Focus::Agent
                     && self.agent_active_launcher.is_none()
                     && !self.settings.agent_launchers.is_empty()
@@ -4380,6 +4400,8 @@ impl App {
             Focus::Diff => &[PaletteAction::GitRefresh],
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
+                PaletteAction::LaunchSelectedAgentNew,
+                PaletteAction::LaunchSelectedAgentResume,
                 PaletteAction::StopAgent,
                 PaletteAction::ToggleAgentPassthrough,
                 PaletteAction::AgentQueueAdd,
@@ -4667,6 +4689,20 @@ impl App {
                 if len > 0 {
                     let idx = self.agent_selected_launcher.min(len - 1);
                     self.request_launch_agent(idx);
+                }
+            }
+            PaletteAction::LaunchSelectedAgentNew => {
+                let len = self.settings.agent_launchers.len();
+                if len > 0 {
+                    let idx = self.agent_selected_launcher.min(len - 1);
+                    self.request_launch_agent_with_resume(idx, Some(false));
+                }
+            }
+            PaletteAction::LaunchSelectedAgentResume => {
+                let len = self.settings.agent_launchers.len();
+                if len > 0 {
+                    let idx = self.agent_selected_launcher.min(len - 1);
+                    self.request_launch_agent_with_resume(idx, Some(true));
                 }
             }
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
@@ -9088,7 +9124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.status_msg = "Agent command stopped".into();
             }
         }
-        if let Some(idx) = app.agent_pending_launch.take() {
+        if let Some((idx, resume_override)) = app.agent_pending_launch.take() {
             needs_redraw = true;
             if let Some(launcher) = app.settings.agent_launchers.get(idx).cloned() {
                 if let Some(mut old) = agent_pty.take() {
@@ -9100,10 +9136,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ref cwd) = launch_cwd {
                     app.local_term_cwd = Some(cwd.clone());
                 }
-                let launch_cmd = resolve_agent_launch_command(
-                    &launcher.command,
-                    app.settings.agent_resume_last_conversation,
-                );
+                let resume_last =
+                    resume_override.unwrap_or(app.settings.agent_resume_last_conversation);
+                let launch_cmd = resolve_agent_launch_command(&launcher.command, resume_last);
                 match PtySession::spawn_in_dir(
                     Some(&launch_cmd),
                     agent_last_size,
@@ -12726,6 +12761,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         let idx = app.agent_selected_launcher.min(len - 1);
                                         app.request_launch_agent(idx);
                                     }
+                                    KeyCode::Char('n') => {
+                                        let idx = app.agent_selected_launcher.min(len - 1);
+                                        app.request_launch_agent_with_resume(idx, Some(false));
+                                    }
+                                    KeyCode::Char('r') => {
+                                        let idx = app.agent_selected_launcher.min(len - 1);
+                                        app.request_launch_agent_with_resume(idx, Some(true));
+                                    }
                                     KeyCode::Char(c @ '1'..='9') => {
                                         let idx = (c as usize) - ('1' as usize);
                                         app.request_launch_agent(idx);
@@ -15059,7 +15102,15 @@ prunable gitdir file points to non-existent location
         app.focus = Focus::Agent;
         let agent_entries = app.context_palette_entries();
         assert_eq!(agent_entries[0].action, PaletteAction::LaunchSelectedAgent);
-        assert_eq!(agent_entries[1].action, PaletteAction::StopAgent);
+        assert_eq!(
+            agent_entries[1].action,
+            PaletteAction::LaunchSelectedAgentNew
+        );
+        assert_eq!(
+            agent_entries[2].action,
+            PaletteAction::LaunchSelectedAgentResume
+        );
+        assert_eq!(agent_entries[3].action, PaletteAction::StopAgent);
     }
 
     #[test]
@@ -16581,6 +16632,8 @@ Host *.internal !excluded
 
         let agent_idle = line_text(Focus::Agent, false, false, false);
         assert!(agent_idle.contains("Enter Launch"));
+        assert!(agent_idle.contains("n New"));
+        assert!(agent_idle.contains("r Resume"));
         assert!(agent_idle.contains("Queue"));
         assert!(agent_idle.contains("Palette"));
 
@@ -16709,6 +16762,14 @@ Host *.internal !excluded
             "claude"
         );
         assert_eq!(super::resolve_agent_launch_command("codex", false), "codex");
+
+        let mut app = App::new();
+        app.request_launch_agent(0);
+        assert_eq!(app.agent_pending_launch, Some((0, None)));
+        app.request_launch_agent_with_resume(0, Some(false));
+        assert_eq!(app.agent_pending_launch, Some((0, Some(false))));
+        app.request_launch_agent_with_resume(0, Some(true));
+        assert_eq!(app.agent_pending_launch, Some((0, Some(true))));
     }
 
     #[test]
