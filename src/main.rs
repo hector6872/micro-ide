@@ -4012,6 +4012,17 @@ impl App {
             KeyCode::Char('s') => {
                 self.send_agent_queue_selected();
             }
+            KeyCode::Char(c @ '1'..='9')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < self.agent_queue.len() {
+                    self.select_agent_queue(idx);
+                    self.insert_agent_queue_selected();
+                }
+            }
             KeyCode::Up => {
                 if key
                     .modifiers
@@ -8537,6 +8548,132 @@ fn next_word_boundary(buf: &str, offset: usize) -> usize {
     pos
 }
 
+/// Maps a viewport-relative row in a variable-height list to the item index.
+fn queue_item_index_at_row(offset: usize, heights: &[u16], rel_row: u16) -> Option<usize> {
+    let mut y = 0u16;
+    for (idx, &h) in heights.iter().enumerate().skip(offset) {
+        let next_y = y.saturating_add(h.max(1));
+        if rel_row < next_y {
+            return Some(idx);
+        }
+        y = next_y;
+    }
+    None
+}
+
+/// Computes the total height (including border and optional input row) for `LOCAL QUEUE`.
+fn desired_agent_queue_height(
+    queue: &[String],
+    selected: usize,
+    editing: Option<&AgentQueueEditMode>,
+    agent_inner_width: u16,
+    agent_inner_height: u16,
+) -> u16 {
+    if agent_inner_height < 5 {
+        return 0;
+    }
+    let editing_h: u16 = if matches!(editing, Some(AgentQueueEditMode::Adding)) {
+        1
+    } else {
+        0
+    };
+    let list_h: u16 = if queue.is_empty() {
+        if editing_h > 0 {
+            0
+        } else {
+            1
+        }
+    } else {
+        let sel = selected.min(queue.len() - 1);
+        let is_editing_item = matches!(editing, Some(AgentQueueEditMode::Editing(_)));
+        let sel_lines = if editing_h == 0 && !is_editing_item {
+            let content_width = usize::from(agent_inner_width.saturating_sub(2)).max(1);
+            let prefix_w = format!("[{}] ", sel + 1).chars().count();
+            let body_width = content_width.saturating_sub(prefix_w).max(1);
+            wrap_words_to_width(&queue[sel], body_width).len() as u16
+        } else {
+            1
+        };
+        let other_items = (queue.len().saturating_sub(1) as u16).min(4);
+        other_items.saturating_add(sel_lines)
+    };
+    let desired_queue_h = 2 + editing_h + list_h;
+    let max_queue_h = agent_inner_height.saturating_sub(4).max(3);
+    desired_queue_h.min(max_queue_h)
+}
+
+/// Builds `Local Queue` list items, wrapping only the selected item and truncating others.
+fn build_agent_queue_list_items(
+    queue: &[String],
+    sel: usize,
+    is_adding: bool,
+    editing_idx: Option<usize>,
+    edit_input: &str,
+    edit_cursor: usize,
+    list_width: u16,
+    list_height: u16,
+    q_active: bool,
+    theme: &Theme,
+) -> Vec<ListItem<'static>> {
+    let content_width = usize::from(list_width.saturating_sub(2)).max(1);
+    let max_lines = usize::from(list_height.max(1));
+    queue
+        .iter()
+        .enumerate()
+        .map(|(i, msg)| {
+            let prefix = format!("[{}] ", i + 1);
+            let prefix_w = prefix.chars().count();
+            if editing_idx == Some(i) {
+                ListItem::new(build_queue_input_line(
+                    &format!("[{}] ✎ ", i + 1),
+                    edit_input,
+                    edit_cursor,
+                    list_width.saturating_sub(2),
+                    q_active,
+                    theme.accent_color,
+                ))
+            } else if i == sel && !is_adding && editing_idx.is_none() {
+                let body_width = content_width.saturating_sub(prefix_w).max(1);
+                let mut wrapped = wrap_words_to_width(msg, body_width);
+                if wrapped.len() > max_lines {
+                    let tail = wrapped.split_off(max_lines - 1).join(" ");
+                    wrapped.push(truncate_with_ellipsis(&tail, body_width));
+                }
+                let indent = " ".repeat(prefix_w);
+                let lines: Vec<Line<'static>> = wrapped
+                    .into_iter()
+                    .enumerate()
+                    .map(|(line_idx, part)| {
+                        if line_idx == 0 {
+                            if q_active {
+                                Line::from(format!("{prefix}{part}"))
+                            } else {
+                                Line::from(vec![
+                                    Span::styled(
+                                        prefix.clone(),
+                                        Style::default().fg(theme.accent_color),
+                                    ),
+                                    Span::raw(part),
+                                ])
+                            }
+                        } else {
+                            Line::from(format!("{indent}{part}"))
+                        }
+                    })
+                    .collect();
+                ListItem::new(lines)
+            } else {
+                let body_width = content_width.saturating_sub(prefix_w);
+                let truncated = truncate_with_ellipsis(msg, body_width);
+                ListItem::new(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(theme.muted_color)),
+                    Span::raw(truncated),
+                ]))
+            }
+        })
+        .collect()
+}
+
 /// Maximum `ListState` item offset that still fills `viewport_height` from the bottom.
 fn max_list_offset(items: &[ListItem], viewport_height: u16) -> usize {
     let avail = viewport_height as usize;
@@ -10026,6 +10163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
+    let mut agent_queue_item_heights: Vec<u16> = Vec::new();
     let mut editor_inner_area = Rect::default();
     let mut last_selected_text: Option<String> = None;
     let mut last_main_seq = main_pty.output_seq();
@@ -11134,6 +11272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             status_passthrough_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
+            agent_queue_item_heights.clear();
             if let Some(a_area) = opt_agent_area {
                 agent_area = a_area;
                 let side_border = match app.settings.agent_panel_position {
@@ -11156,28 +11295,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "AGENT".to_string()
                 };
 
-                let editing_h: u16 =
-                    if matches!(app.agent_queue_editing, Some(AgentQueueEditMode::Adding)) {
-                        1
-                    } else {
-                        0
-                    };
-                let list_h: u16 = if app.agent_queue.is_empty() {
-                    if editing_h > 0 {
-                        0
-                    } else {
-                        1
-                    }
-                } else {
-                    (app.agent_queue.len() as u16).min(5)
-                };
-                let desired_queue_h = 2 + editing_h + list_h;
-                let max_queue_h = agent_inner.height.saturating_sub(4).max(3);
-                let queue_h = if agent_inner.height >= 5 {
-                    desired_queue_h.min(max_queue_h)
-                } else {
-                    0
-                };
+                let queue_h = desired_agent_queue_height(
+                    &app.agent_queue,
+                    app.agent_queue_selected,
+                    app.agent_queue_editing.as_ref(),
+                    agent_inner.width,
+                    agent_inner.height,
+                );
 
                 let folder_diff = app.agent_folder_diff_label();
                 let diff_h: u16 = if folder_diff.is_some() && agent_inner.height >= 6 {
@@ -11435,46 +11559,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     _ => None,
                                 };
                                 let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
-                                let q_items: Vec<ListItem> = app
-                                    .agent_queue
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, msg)| {
-                                        if editing_idx == Some(i) {
-                                            ListItem::new(build_queue_input_line(
-                                                &format!("{}. ✎ ", i + 1),
-                                                &app.agent_queue_input,
-                                                app.agent_queue_cursor,
-                                                q_list_area.width.saturating_sub(2),
-                                                q_active,
-                                                app.settings.theme.accent_color,
-                                            ))
-                                        } else if i == sel
-                                            && q_active
-                                            && !is_adding
-                                            && editing_idx.is_none()
-                                        {
-                                            ListItem::new(format!("{}. {}", i + 1, msg))
-                                        } else {
-                                            ListItem::new(Line::from(vec![
-                                                Span::styled(
-                                                    format!("{}. ", i + 1),
-                                                    Style::default().fg(
-                                                        if i == sel
-                                                            && !is_adding
-                                                            && editing_idx.is_none()
-                                                        {
-                                                            app.settings.theme.accent_color
-                                                        } else {
-                                                            app.settings.theme.muted_color
-                                                        },
-                                                    ),
-                                                ),
-                                                Span::raw(msg.as_str()),
-                                            ]))
-                                        }
-                                    })
-                                    .collect();
+                                let q_items = build_agent_queue_list_items(
+                                    &app.agent_queue,
+                                    sel,
+                                    is_adding,
+                                    editing_idx,
+                                    &app.agent_queue_input,
+                                    app.agent_queue_cursor,
+                                    q_list_area.width,
+                                    q_list_area.height,
+                                    q_active,
+                                    &app.settings.theme,
+                                );
+                                agent_queue_item_heights =
+                                    q_items.iter().map(|item| item.height() as u16).collect();
                                 let max_offset = max_list_offset(&q_items, q_list_area.height);
                                 let q_list = if q_active && !is_adding && editing_idx.is_none() {
                                     List::new(q_items)
@@ -12722,9 +12820,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.focus = Focus::AgentQueue;
                                     if agent_queue_list_area.contains(pos) {
                                         selection_rect = Some(agent_queue_list_area);
-                                        let idx = app.agent_queue_list_state.offset()
-                                            + (mouse.row - agent_queue_list_area.y) as usize;
-                                        if idx < app.agent_queue.len() {
+                                        let rel_row = mouse.row - agent_queue_list_area.y;
+                                        if let Some(idx) = queue_item_index_at_row(
+                                            app.agent_queue_list_state.offset(),
+                                            &agent_queue_item_heights,
+                                            rel_row,
+                                        ) {
                                             app.select_agent_queue(idx);
                                         }
                                     }
@@ -18576,5 +18677,114 @@ Host *.internal !excluded
 
         app.execute_palette_action(PaletteAction::BackToRemoteList);
         assert!(app.remote_pending_disconnect);
+    }
+
+    #[test]
+    fn agent_queue_expands_only_selected_item_and_maps_rows() {
+        let theme = Theme::default();
+        let queue = vec![
+            "alpha beta gamma delta epsilon".to_string(),
+            "second long message that should stay truncated".to_string(),
+            "third item".to_string(),
+        ];
+        // list_width=18 => content_width=16, prefix="[1] " (4 chars) => body_width=12
+        let items =
+            super::build_agent_queue_list_items(&queue, 0, false, None, "", 0, 18, 5, true, &theme);
+        assert!(items[0].height() >= 2);
+        assert_eq!(items[1].height(), 1);
+        assert_eq!(items[2].height(), 1);
+
+        let heights: Vec<u16> = items.iter().map(|it| it.height() as u16).collect();
+        // Item 0 occupies rows 0..heights[0], item 1 is at heights[0], item 2 is at heights[0]+1.
+        assert_eq!(super::queue_item_index_at_row(0, &heights, 0), Some(0));
+        assert_eq!(
+            super::queue_item_index_at_row(0, &heights, heights[0] - 1),
+            Some(0)
+        );
+        assert_eq!(
+            super::queue_item_index_at_row(0, &heights, heights[0]),
+            Some(1)
+        );
+        assert_eq!(
+            super::queue_item_index_at_row(0, &heights, heights[0] + 1),
+            Some(2)
+        );
+        assert_eq!(
+            super::queue_item_index_at_row(0, &heights, heights[0] + 2),
+            None
+        );
+
+        // max_list_offset accounts for the expanded selected item's height.
+        let items_sel_last =
+            super::build_agent_queue_list_items(&queue, 2, false, None, "", 0, 18, 5, true, &theme);
+        assert_eq!(items_sel_last[0].height(), 1);
+        assert_eq!(items_sel_last[2].height(), 1);
+        assert_eq!(super::max_list_offset(&items, 3), 1);
+
+        // A selected item longer than list_height is capped to list_height so Ratatui List never drops it.
+        let long_queue = vec![
+            "short".to_string(),
+            "one two three four five six seven eight nine ten eleven twelve".to_string(),
+        ];
+        let capped_items = super::build_agent_queue_list_items(
+            &long_queue,
+            1,
+            false,
+            None,
+            "",
+            0,
+            18,
+            2,
+            true,
+            &theme,
+        );
+        assert_eq!(capped_items[1].height(), 2);
+        let backend = ratatui::backend::TestBackend::new(18, 2);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut state = ratatui::widgets::ListState::default();
+        state.select(Some(1));
+        terminal
+            .draw(|f| {
+                f.render_stateful_widget(
+                    ratatui::widgets::List::new(capped_items).highlight_symbol("› "),
+                    f.area(),
+                    &mut state,
+                );
+            })
+            .unwrap();
+        let row0: String = (0..18)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(row0.starts_with("› [2] one"), "got: {row0:?}");
+
+        // desired_agent_queue_height grows when the selected item wraps, and clamps to max_queue_h.
+        let single_short = vec!["short".to_string()];
+        assert_eq!(
+            super::desired_agent_queue_height(&single_short, 0, None, 18, 20),
+            3 // 2 (border+header) + 1 line
+        );
+        let single_long = vec!["alpha beta gamma delta epsilon zeta".to_string()];
+        // width=18 -> body_width=12 -> wraps to 3 lines => 2 + 3 = 5
+        assert_eq!(
+            super::desired_agent_queue_height(&single_long, 0, None, 18, 20),
+            5
+        );
+        // Clamps to agent_inner_height.saturating_sub(4).max(3) when panel is short.
+        assert_eq!(
+            super::desired_agent_queue_height(&single_long, 0, None, 18, 7),
+            3
+        );
+
+        // Pressing '2' in AgentQueue selects and inserts item #2 into the agent input.
+        let mut app = test_app();
+        app.focus = Focus::AgentQueue;
+        app.agent_active_launcher = Some(0);
+        app.agent_queue = vec!["first".to_string(), "second".to_string()];
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let pending = app.agent_queue_pending_send.as_ref().unwrap();
+        assert_eq!(pending.text, "second");
+        assert!(!pending.submit);
+        assert_eq!(app.agent_queue, vec!["first".to_string()]);
+        assert_eq!(app.focus, Focus::Agent);
     }
 }
