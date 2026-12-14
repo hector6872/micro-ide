@@ -8129,6 +8129,114 @@ fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Co
     }
 }
 
+fn wrap_words_to_width(text: &str, max_width: usize) -> Vec<String> {
+    let width = max_width.max(1);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if current.is_empty() {
+            if word_len <= width {
+                current.push_str(word);
+                current_len = word_len;
+            } else {
+                for ch in word.chars() {
+                    if current_len == width {
+                        lines.push(std::mem::take(&mut current));
+                        current_len = 0;
+                    }
+                    current.push(ch);
+                    current_len += 1;
+                }
+            }
+        } else if current_len + 1 + word_len <= width {
+            current.push(' ');
+            current.push_str(word);
+            current_len += 1 + word_len;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current_len = 0;
+            if word_len <= width {
+                current.push_str(word);
+                current_len = word_len;
+            } else {
+                for ch in word.chars() {
+                    if current_len == width {
+                        lines.push(std::mem::take(&mut current));
+                        current_len = 0;
+                    }
+                    current.push(ch);
+                    current_len += 1;
+                }
+            }
+        }
+    }
+
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn format_history_selected_lines<'a>(
+    entry: &'a HistoryEntry,
+    theme: &Theme,
+    content_width: u16,
+    focused: bool,
+) -> Vec<Line<'a>> {
+    let (badge, badge_color) = history_entry_badge(entry, theme);
+    let summary_color = if entry.on_current_branch {
+        theme.fg_color
+    } else {
+        theme.status_color
+    };
+    let text_width = usize::from(content_width.saturating_sub(2)).max(1);
+    let wrapped = wrap_words_to_width(&entry.summary, text_width);
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| {
+            if focused {
+                let prefix = if idx == 0 { badge } else { "  " };
+                Line::from(format!("{prefix}{chunk}"))
+            } else if idx == 0 {
+                Line::from(vec![
+                    Span::styled(badge, Style::default().fg(badge_color)),
+                    Span::styled(chunk, Style::default().fg(summary_color)),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(chunk, Style::default().fg(summary_color)),
+                ])
+            }
+        })
+        .collect()
+}
+
+fn build_list_row_to_item_map(
+    item_heights: &[usize],
+    offset: usize,
+    viewport_height: u16,
+) -> Vec<usize> {
+    let cap = usize::from(viewport_height);
+    let mut row_items = Vec::with_capacity(cap);
+    for (idx, &h) in item_heights.iter().enumerate().skip(offset) {
+        for _ in 0..h.max(1) {
+            if row_items.len() >= cap {
+                return row_items;
+            }
+            row_items.push(idx);
+        }
+    }
+    row_items
+}
+
 fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     let (badge, badge_color) = history_entry_badge(entry, theme);
     let summary_color = if entry.on_current_branch {
@@ -9899,6 +10007,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut history_list_area = Rect::default();
+    let mut history_row_items: Vec<usize> = Vec::new();
     let mut history_open_hit = Rect::default();
     let mut diff_area = Rect::default();
     let mut diff_body_area = Rect::default();
@@ -10544,20 +10653,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             app.history_viewport_height = history_body.height;
             history_list_area = history_body;
+            let history_content_width = history_body.width.saturating_sub(2).max(1);
+            let history_focused = app.focus == Focus::History;
+            let mut history_item_heights = Vec::with_capacity(app.history.len());
             let history_items: Vec<ListItem> = app
                 .history
                 .iter()
                 .enumerate()
                 .map(|(i, h)| {
-                    if app.focus == Focus::History && i == app.selected_history {
-                        let (badge, _) = history_entry_badge(h, &app.settings.theme);
-                        ListItem::new(format!("{badge}{}", h.summary))
+                    let item = if i == app.selected_history {
+                        ListItem::new(format_history_selected_lines(
+                            h,
+                            &app.settings.theme,
+                            history_content_width,
+                            history_focused,
+                        ))
                     } else {
                         ListItem::new(format_history_line(h, &app.settings.theme))
-                    }
+                    };
+                    history_item_heights.push(item.height());
+                    item
                 })
                 .collect();
-            let history_widget = if app.focus == Focus::History {
+            let history_widget = if history_focused {
                 List::new(history_items)
                     .highlight_style(
                         Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
@@ -10573,6 +10691,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.history_list_state.select(Some(app.selected_history));
             }
             f.render_stateful_widget(history_widget, history_body, &mut app.history_list_state);
+            history_row_items = build_list_row_to_item_map(
+                &history_item_heights,
+                app.history_list_state.offset(),
+                history_body.height,
+            );
 
             // Git Diff panel
             let diff_title = if app.diff_wrap {
@@ -12638,10 +12761,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.focus = Focus::History;
                                     if history_list_area.contains(pos) {
                                         selection_rect = Some(history_list_area);
-                                        let idx = app.history_list_state.offset()
-                                            + (mouse.row - history_list_area.y) as usize;
-                                        if idx < app.history.len() {
-                                            app.select_history(idx);
+                                        let rel_row = (mouse.row - history_list_area.y) as usize;
+                                        if let Some(&idx) = history_row_items.get(rel_row) {
+                                            if idx < app.history.len() {
+                                                app.select_history(idx);
+                                            }
                                         }
                                     } else {
                                         app.update_history_status();
@@ -16110,6 +16234,60 @@ struct App {"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_selected_commit_wraps_and_maps_rows_for_scroll() {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{List, ListItem, ListState};
+        use ratatui::Terminal;
+
+        let theme = Theme::default();
+        let entry = super::HistoryEntry {
+            hash: "abc1234".into(),
+            summary: "Implement async git refresh and expandable commit message wrapping".into(),
+            author: "Test".into(),
+            date: "2026-12-14 10:00".into(),
+            branch: "main".into(),
+            on_current_branch: true,
+            location: CommitLocation::Both,
+        };
+
+        // content_width = 22 -> text_width = 20 (2 cols for badge/indent)
+        let lines = super::format_history_selected_lines(&entry, &theme, 22, true);
+        assert!(lines.len() >= 3);
+        assert!(lines[0].to_string().starts_with("✓ "));
+        assert!(lines[1].to_string().starts_with("  "));
+        assert!(lines.iter().all(|l| l.width() <= 22));
+
+        // Verify Ratatui List advances offset when selected bottom item expands,
+        // and build_list_row_to_item_map maps each screen row to the right commit.
+        let mut heights = vec![1, 1, 1, 1, 1];
+        heights[4] = lines.len();
+        let items: Vec<ListItem> = (0..5)
+            .map(|i| {
+                if i == 4 {
+                    ListItem::new(lines.clone())
+                } else {
+                    ListItem::new(format!("✓ item {i}"))
+                }
+            })
+            .collect();
+
+        let mut state = ListState::default();
+        state.select(Some(4));
+        let mut terminal = Terminal::new(TestBackend::new(24, 5)).unwrap();
+        terminal
+            .draw(|f| {
+                let list = List::new(items).highlight_symbol("› ");
+                f.render_stateful_widget(list, f.area(), &mut state);
+            })
+            .unwrap();
+
+        let row_map = super::build_list_row_to_item_map(&heights, state.offset(), 5);
+        assert_eq!(row_map.len(), 5);
+        assert_eq!(row_map.last().copied(), Some(4));
+        assert!(state.offset() > 0);
     }
 
     #[test]
