@@ -8688,19 +8688,34 @@ fn desired_agent_queue_height(
     desired_queue_h.min(max_queue_h)
 }
 
-/// Builds `Local Queue` list items, wrapping only the selected item and truncating others.
-fn build_agent_queue_list_items(
-    queue: &[String],
+struct AgentQueueListParams<'a> {
     sel: usize,
     is_adding: bool,
     editing_idx: Option<usize>,
-    edit_input: &str,
+    edit_input: &'a str,
     edit_cursor: usize,
     list_width: u16,
     list_height: u16,
     q_active: bool,
-    theme: &Theme,
+    theme: &'a Theme,
+}
+
+/// Builds `Local Queue` list items, wrapping only the selected item and truncating others.
+fn build_agent_queue_list_items(
+    queue: &[String],
+    params: &AgentQueueListParams<'_>,
 ) -> Vec<ListItem<'static>> {
+    let AgentQueueListParams {
+        sel,
+        is_adding,
+        editing_idx,
+        edit_input,
+        edit_cursor,
+        list_width,
+        list_height,
+        q_active,
+        theme,
+    } = *params;
     let content_width = usize::from(list_width.saturating_sub(2)).max(1);
     let max_lines = usize::from(list_height.max(1));
     queue
@@ -11647,15 +11662,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
                                 let q_items = build_agent_queue_list_items(
                                     &app.agent_queue,
-                                    sel,
-                                    is_adding,
-                                    editing_idx,
-                                    &app.agent_queue_input,
-                                    app.agent_queue_cursor,
-                                    q_list_area.width,
-                                    q_list_area.height,
-                                    q_active,
-                                    &app.settings.theme,
+                                    &AgentQueueListParams {
+                                        sel,
+                                        is_adding,
+                                        editing_idx,
+                                        edit_input: &app.agent_queue_input,
+                                        edit_cursor: app.agent_queue_cursor,
+                                        list_width: q_list_area.width,
+                                        list_height: q_list_area.height,
+                                        q_active,
+                                        theme: &app.settings.theme,
+                                    },
                                 );
                                 agent_queue_item_heights =
                                     q_items.iter().map(|item| item.height() as u16).collect();
@@ -13102,13 +13119,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.select_file(next);
                                 }
                             }
-                            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
-                                if diff_area.contains(pos) {
-                                    if matches!(mouse.kind, MouseEventKind::ScrollLeft) {
-                                        app.scroll_diff_left(4);
-                                    } else {
-                                        app.scroll_diff_right(4);
-                                    }
+                            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                                if diff_area.contains(pos) =>
+                            {
+                                if matches!(mouse.kind, MouseEventKind::ScrollLeft) {
+                                    app.scroll_diff_left(4);
+                                } else {
+                                    app.scroll_diff_right(4);
                                 }
                             }
                             _ => {}
@@ -18917,8 +18934,20 @@ Host *.internal !excluded
             "third item".to_string(),
         ];
         // list_width=18 => content_width=16, prefix="[1] " (4 chars) => body_width=12
-        let items =
-            super::build_agent_queue_list_items(&queue, 0, false, None, "", 0, 18, 5, true, &theme);
+        let items = super::build_agent_queue_list_items(
+            &queue,
+            &super::AgentQueueListParams {
+                sel: 0,
+                is_adding: false,
+                editing_idx: None,
+                edit_input: "",
+                edit_cursor: 0,
+                list_width: 18,
+                list_height: 5,
+                q_active: true,
+                theme: &theme,
+            },
+        );
         assert!(items[0].height() >= 2);
         assert_eq!(items[1].height(), 1);
         assert_eq!(items[2].height(), 1);
@@ -18944,8 +18973,20 @@ Host *.internal !excluded
         );
 
         // max_list_offset accounts for the expanded selected item's height.
-        let items_sel_last =
-            super::build_agent_queue_list_items(&queue, 2, false, None, "", 0, 18, 5, true, &theme);
+        let items_sel_last = super::build_agent_queue_list_items(
+            &queue,
+            &super::AgentQueueListParams {
+                sel: 2,
+                is_adding: false,
+                editing_idx: None,
+                edit_input: "",
+                edit_cursor: 0,
+                list_width: 18,
+                list_height: 5,
+                q_active: true,
+                theme: &theme,
+            },
+        );
         assert_eq!(items_sel_last[0].height(), 1);
         assert_eq!(items_sel_last[2].height(), 1);
         assert_eq!(super::max_list_offset(&items, 3), 1);
@@ -18957,15 +18998,17 @@ Host *.internal !excluded
         ];
         let capped_items = super::build_agent_queue_list_items(
             &long_queue,
-            1,
-            false,
-            None,
-            "",
-            0,
-            18,
-            2,
-            true,
-            &theme,
+            &super::AgentQueueListParams {
+                sel: 1,
+                is_adding: false,
+                editing_idx: None,
+                edit_input: "",
+                edit_cursor: 0,
+                list_width: 18,
+                list_height: 2,
+                q_active: true,
+                theme: &theme,
+            },
         );
         assert_eq!(capped_items[1].height(), 2);
         let backend = ratatui::backend::TestBackend::new(18, 2);
