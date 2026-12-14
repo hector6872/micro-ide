@@ -1580,6 +1580,7 @@ struct Settings {
     insert_spaces: bool,
     diff_ignore_whitespace: bool,
     diff_context_lines: u32,
+    diff_wrap: bool,
     auto_copy_selection: bool,
     mouse_capture: bool,
     shortcuts: ShortcutsConfig,
@@ -1628,6 +1629,7 @@ impl Default for Settings {
             insert_spaces: true,
             diff_ignore_whitespace: true,
             diff_context_lines: 3,
+            diff_wrap: false,
             auto_copy_selection: true,
             mouse_capture: true,
             shortcuts: ShortcutsConfig::default(),
@@ -1668,6 +1670,7 @@ impl Settings {
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
   "diff_context_lines": 3,
+  "diff_wrap": false,
   "auto_copy_selection": true,
   "mouse_capture": true
 }
@@ -1841,6 +1844,13 @@ impl Settings {
                         .parse()
                         .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
                     s.diff_context_lines = n.min(100);
+                }
+                "diff_wrap" => {
+                    s.diff_wrap = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
+                    };
                 }
                 "auto_copy_selection" => {
                     s.auto_copy_selection = match val {
@@ -3296,6 +3306,13 @@ impl App {
                     } else {
                         let _ = execute!(std::io::stdout(), DisableMouseCapture);
                     }
+                }
+                if self.diff_wrap != s.diff_wrap {
+                    self.diff_wrap = s.diff_wrap;
+                    if self.diff_wrap {
+                        self.diff_h_scroll = 0;
+                    }
+                    self.clamp_diff_scroll();
                 }
                 self.settings = s;
                 self.start_diff_load_async(false, false);
@@ -6768,10 +6785,13 @@ impl App {
 
     fn toggle_diff_wrap(&mut self) {
         self.diff_wrap = !self.diff_wrap;
+        self.settings.diff_wrap = self.diff_wrap;
         if self.diff_wrap {
             self.diff_h_scroll = 0;
         }
         self.clamp_diff_scroll();
+        let val_json = if self.diff_wrap { "true" } else { "false" };
+        self.persist_settings_value("diff_wrap", val_json);
         self.status_msg = if self.diff_wrap {
             "Diff line wrap: ON".into()
         } else {
@@ -18045,6 +18065,47 @@ Host *.internal !excluded
         assert!(app.settings.mouse_capture);
         let persisted = Settings::load_from_file(&settings_path).unwrap().0;
         assert!(persisted.mouse_capture);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_wrap_setting_parses_toggles_and_persists() {
+        let defaults = Settings::default();
+        assert!(!defaults.diff_wrap);
+        assert!(
+            !Settings::from_json_str(Settings::default_json())
+                .unwrap()
+                .diff_wrap
+        );
+
+        let enabled = Settings::from_json_str(r#"{ "diff_wrap": true }"#).unwrap();
+        assert!(enabled.diff_wrap);
+        assert!(Settings::from_json_str(r#"{ "diff_wrap": "yes" }"#).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-diff-wrap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        assert!(!app.diff_wrap);
+        assert!(!app.settings.diff_wrap);
+
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        assert!(app.diff_wrap);
+        assert!(app.settings.diff_wrap);
+        let persisted = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(persisted.diff_wrap);
+
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        assert!(!app.diff_wrap);
+        assert!(!app.settings.diff_wrap);
+        let persisted = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(!persisted.diff_wrap);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
