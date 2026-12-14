@@ -1,10 +1,10 @@
 # Keyboard Shortcuts & Mouse
 
-*(Global shortcuts below are the defaults and can be customized in [`keybindings.json`](../keybindings.json) via `"keybindings"` in [`settings.json`](SETTINGS.md) — changes appear dynamically in the bottom bar and Command Palette. Use `Ctrl` / `Mod` on all platforms, including macOS, since macOS terminal emulators intercept `Cmd+K` / `Cmd+P` at the window level.)*
+*(Global shortcuts below are the defaults and can be customized in [`keybindings.json`](../keybindings.json) via `"keybindings"` in [`settings.json`](SETTINGS.md) — changes appear dynamically in the bottom bar and Command Palette. Use `Ctrl` / `Mod` on all platforms, including macOS, since macOS terminal emulators intercept `Cmd+K` / `Cmd+P` at the window level. Note: `Alt` shortcuts are displayed as `Opt` on macOS.)*
 
 | Shortcut / Action | Description |
 | --- | --- |
-| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, connect to an SSH host in `Remote Terminal`, click the minimized terminal tab at the bottom to restore the 50/50 split, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, or launch/stop an agent in `Agent` |
+| `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, connect to an SSH host or `AUX` local shell in `Remote Terminal`, click the minimized terminal tab at the bottom to restore the 50/50 split, click `↗ External` in the `Local Terminal` header to open the current working directory in an external OS terminal, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, click `Passthrough` in the `Agent` header (or `PASSTHROUGH ON` in the status bar) to toggle Passthrough Mode, or launch/stop an agent in `Agent` |
 | `Left Drag` (in any panel or Editor) / `Alt+C` | Select text scoped to that panel. Copies automatically on release when `auto_copy_selection` is `true` (default); when `false`, keeps the selection highlighted until you press `Alt+C` (toggle via `View: Toggle Auto-Copy Selection` in the Command Palette) |
 | `Mouse Wheel` (in `Diff` / `Files` / `History` / `Local Terminal` / `Remote Terminal` / `Agent`) | Scroll the Git Diff, move through `Files` / `History` (automatically paginating `History` at the bottom), or scroll back/forward through PTY history in `Local Terminal`, `Remote Terminal`, and `Agent` |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
@@ -44,6 +44,7 @@
 | `F9` or `o` (in `Files`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
 | `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
+| *(unbound — via Command Palette)* | Open the current `Local Terminal` working directory in an external OS terminal (`Terminal: Open External`, or click `↗ External` in the `Local Terminal` header) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
 | `Alt+R` (in `Files`) | Revert (discard) all working tree changes (with confirmation) |
 | `r` (in `History` / `Diff` / `Remote Terminal` selector) | Manually refresh status, diff, history, or reload `~/.ssh/config` hosts (also available as `Terminal: Reload SSH Hosts` in the Command Palette) |
