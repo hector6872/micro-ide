@@ -10,7 +10,6 @@
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Alt+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` → `Agent Queue` if open) |
 | `Alt+J` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` ← `Agent Queue` if open) |
-| *(unbound)* | Move focus directionally (left / down / up / right) across visible panels *(unbound by default so `Alt`/`Option+←`/`→`/`↑`/`↓` pass through to the active terminal or agent; bind `focus_left`, `focus_down`, `focus_up`, `focus_right` in `keybindings.json`)* |
 | `F1` | Focus the `Local Terminal` panel |
 | `F2` | Focus the `Remote Terminal` panel |
 | `F3` | Focus the `Files` panel |
@@ -19,7 +18,7 @@
 | `F6` | Focus the `Agent` panel (opens it if hidden) |
 | `F7` | Focus the `Agent Queue` panel (opens the Agent side panel if hidden) |
 | `Tab` (in Terminal / Agent) | Send `Tab` to the active PTY |
-| `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Remote SSH`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff vertically |
+| `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Remote SSH`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff vertically (`j` = up, `k` = down) |
 | `←` / `→` or `h` / `l` (in `Diff`) | Scroll the Git Diff horizontally (when line wrap is off) |
 | `w` (in `Diff`) | Toggle line wrap ON/OFF in `Git Diff` (off by default; also available as `Diff: Toggle Line Wrap` in the Command Palette) |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
@@ -30,7 +29,7 @@
 | `n` / `r` (in `Agent`) | Launch the selected agent forcing a **new** session (`n`, without `--continue` / `resume --last`) or **resume** (`r`, with `--continue` / `resume --last`), ignoring `agent_resume_last_conversation` |
 | `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
 | *(unbound — via Command Palette)* | Open the **Terminal: Favorite Commands** modal (type to filter, `Enter`: run in `Local Terminal`, `Ctrl+A`: add, `Ctrl+E`: edit, `Del`/`Ctrl+D`: delete with confirmation, `Shift+↑`/`↓`: reorder, `Esc`: close; or bind `"terminal_commands"` in `keybindings.json`) |
-| `a`/`+`/`n`, `e`, `d`/`Del`/`Backspace`, `Alt+X`, `Enter`, `1`–`9`, `Alt+Enter`/`s`, `c`, `Shift+↑`/`↓` / `Alt+↑`/`↓` (in `Agent Queue`) | Add, edit, remove (with confirmation), clear all (with confirmation), insert into agent input (`Enter` or `1`–`9`), send to agent and focus it (`Alt+Enter`/`s`), copy, or reorder queued messages in `LOCAL QUEUE` |
+| `a`/`+`/`n`, `e`, `d`/`Del`/`Backspace`, `Alt+X`, `Enter`, `1`–`9`, `Alt+Enter`/`s`, `c`, `j`/`k` / `Shift+↑`/`↓` / `Alt+↑`/`↓` (in `Agent Queue`) | Add, edit, remove (with confirmation), clear all (with confirmation), insert into agent input (`Enter` or `1`–`9`), send to agent and focus it (`Alt+Enter`/`s`), copy, or reorder queued messages in `LOCAL QUEUE` (`j` = up, `k` = down) |
 | `Enter` | Open the floating quick editor (in `Files`), copy the commit hash (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+S` (in Editor) | Save changes and close the floating editor |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
@@ -75,10 +74,6 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "pull": "Alt+L",
   "focus_prev": "Alt+J",
   "focus_next": "Alt+K",
-  "focus_left": "none",
-  "focus_down": "none",
-  "focus_up": "none",
-  "focus_right": "none",
   "toggle_mouse": "none",
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",

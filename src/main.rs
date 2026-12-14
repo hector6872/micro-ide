@@ -741,12 +741,12 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Agent Queue: Move Up",
-        shortcut: "Shift+↑, Alt+↑",
+        shortcut: "j, Shift+↑, Alt+↑",
         action: PaletteAction::AgentQueueMoveUp,
     },
     PaletteItem {
         label: "Agent Queue: Move Down",
-        shortcut: "Shift+↓, Alt+↓",
+        shortcut: "k, Shift+↓, Alt+↓",
         action: PaletteAction::AgentQueueMoveDown,
     },
     PaletteItem {
@@ -1328,10 +1328,6 @@ struct ShortcutsConfig {
     pull: ShortcutBinding,
     focus_prev: ShortcutBinding,
     focus_next: ShortcutBinding,
-    focus_left: ShortcutBinding,
-    focus_down: ShortcutBinding,
-    focus_up: ShortcutBinding,
-    focus_right: ShortcutBinding,
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
     toggle_agent_passthrough: ShortcutBinding,
@@ -1358,10 +1354,6 @@ impl Default for ShortcutsConfig {
             pull: ShortcutBinding::parse("Alt+L").expect("valid default"),
             focus_prev: ShortcutBinding::parse("Alt+J").expect("valid default"),
             focus_next: ShortcutBinding::parse("Alt+K").expect("valid default"),
-            focus_left: ShortcutBinding::parse("none").expect("valid default"),
-            focus_down: ShortcutBinding::parse("none").expect("valid default"),
-            focus_up: ShortcutBinding::parse("none").expect("valid default"),
-            focus_right: ShortcutBinding::parse("none").expect("valid default"),
             toggle_mouse: ShortcutBinding::parse("none").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             toggle_agent_passthrough: ShortcutBinding::parse("Alt+A").expect("valid default"),
@@ -1390,10 +1382,6 @@ impl ShortcutsConfig {
   "pull": "Alt+L",
   "focus_prev": "Alt+J",
   "focus_next": "Alt+K",
-  "focus_left": "none",
-  "focus_down": "none",
-  "focus_up": "none",
-  "focus_right": "none",
   "toggle_mouse": "none",
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
@@ -1438,10 +1426,6 @@ impl ShortcutsConfig {
             "pull" => self.pull = binding,
             "focus_prev" => self.focus_prev = binding,
             "focus_next" => self.focus_next = binding,
-            "focus_left" => self.focus_left = binding,
-            "focus_down" => self.focus_down = binding,
-            "focus_up" => self.focus_up = binding,
-            "focus_right" => self.focus_right = binding,
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
             "toggle_agent_passthrough" => self.toggle_agent_passthrough = binding,
@@ -3982,9 +3966,6 @@ impl App {
 
     fn handle_agent_queue_key(&mut self, key: &KeyEvent) {
         match key.code {
-            KeyCode::Esc => {
-                self.focus = Focus::Agent;
-            }
             KeyCode::Char('a') | KeyCode::Char('+') | KeyCode::Char('n') => {
                 self.start_agent_queue_add();
             }
@@ -4026,7 +4007,7 @@ impl App {
             KeyCode::Up => {
                 if key
                     .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL)
                 {
                     self.move_agent_queue_selected(true);
                 } else {
@@ -4036,18 +4017,18 @@ impl App {
             KeyCode::Down => {
                 if key
                     .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL)
                 {
                     self.move_agent_queue_selected(false);
                 } else {
                     self.select_agent_queue(self.agent_queue_selected + 1);
                 }
             }
-            KeyCode::Char('k') => {
-                self.select_agent_queue(self.agent_queue_selected.saturating_sub(1));
+            KeyCode::Char('j') | KeyCode::Char('J') => {
+                self.move_agent_queue_selected(true);
             }
-            KeyCode::Char('j') => {
-                self.select_agent_queue(self.agent_queue_selected + 1);
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                self.move_agent_queue_selected(false);
             }
             _ => {}
         }
@@ -4735,22 +4716,6 @@ impl App {
         }
         if self.settings.shortcuts.focus_agent_queue.matches(key) {
             self.focus_agent_queue_panel();
-            return true;
-        }
-        if self.settings.shortcuts.focus_left.matches(key) {
-            self.focus_left();
-            return true;
-        }
-        if self.settings.shortcuts.focus_down.matches(key) {
-            self.focus_down();
-            return true;
-        }
-        if self.settings.shortcuts.focus_up.matches(key) {
-            self.focus_up();
-            return true;
-        }
-        if self.settings.shortcuts.focus_right.matches(key) {
-            self.focus_right();
             return true;
         }
         false
@@ -6270,112 +6235,6 @@ impl App {
             }
             Focus::Agent => Focus::AgentQueue,
             Focus::AgentQueue => Focus::Files,
-        };
-        self.normalize_focus_side_effects();
-    }
-
-    fn focus_left(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files | Focus::History => {
-                if self.agent_panel_open
-                    && self.settings.agent_panel_position == AgentPanelPosition::Left
-                {
-                    Focus::Agent
-                } else {
-                    self.focus
-                }
-            }
-            Focus::Diff => Focus::Files,
-            Focus::Term => {
-                if self.agent_panel_open
-                    && self.settings.agent_panel_position == AgentPanelPosition::Left
-                {
-                    Focus::AgentQueue
-                } else {
-                    Focus::Term
-                }
-            }
-            Focus::RemoteTerm => Focus::Term,
-            Focus::Agent => {
-                if self.settings.agent_panel_position == AgentPanelPosition::Right {
-                    Focus::Diff
-                } else {
-                    Focus::Agent
-                }
-            }
-            Focus::AgentQueue => {
-                if self.settings.agent_panel_position == AgentPanelPosition::Right {
-                    Focus::RemoteTerm
-                } else {
-                    Focus::AgentQueue
-                }
-            }
-        };
-        self.normalize_focus_side_effects();
-    }
-
-    fn focus_right(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files | Focus::History => Focus::Diff,
-            Focus::Diff => {
-                if self.agent_panel_open
-                    && self.settings.agent_panel_position == AgentPanelPosition::Right
-                {
-                    Focus::Agent
-                } else {
-                    Focus::Diff
-                }
-            }
-            Focus::Term => Focus::RemoteTerm,
-            Focus::RemoteTerm => {
-                if self.agent_panel_open
-                    && self.settings.agent_panel_position == AgentPanelPosition::Right
-                {
-                    Focus::AgentQueue
-                } else {
-                    Focus::RemoteTerm
-                }
-            }
-            Focus::Agent => {
-                if self.settings.agent_panel_position == AgentPanelPosition::Left {
-                    Focus::Files
-                } else {
-                    Focus::Agent
-                }
-            }
-            Focus::AgentQueue => {
-                if self.settings.agent_panel_position == AgentPanelPosition::Left {
-                    Focus::Term
-                } else {
-                    Focus::AgentQueue
-                }
-            }
-        };
-        self.normalize_focus_side_effects();
-    }
-
-    fn focus_up(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files => Focus::Files,
-            Focus::History => Focus::Files,
-            Focus::Diff => Focus::Diff,
-            Focus::Term => Focus::History,
-            Focus::RemoteTerm => Focus::Diff,
-            Focus::Agent => Focus::Agent,
-            Focus::AgentQueue => Focus::Agent,
-        };
-        self.normalize_focus_side_effects();
-    }
-
-    fn focus_down(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files => Focus::History,
-            Focus::History => Focus::Term,
-            Focus::Diff => Focus::RemoteTerm,
-            Focus::Term => Focus::Term,
-            Focus::RemoteTerm => Focus::RemoteTerm,
-            Focus::Agent => Focus::AgentQueue,
-            Focus::AgentQueue => Focus::AgentQueue,
         };
         self.normalize_focus_side_effects();
     }
@@ -13917,6 +13776,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // 4. Global shortcuts (disabled while agent passthrough is active)
                     if !app.agent_passthrough {
+                        if app.focus == Focus::AgentQueue
+                            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+                            && key.modifiers.intersects(
+                                KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+                            )
+                        {
+                            app.handle_agent_queue_key(&key);
+                            continue;
+                        }
                         if app.handle_global_focus_shortcut(&key) {
                             continue;
                         }
@@ -13972,14 +13840,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // 4. Controls for the active panel
                     match app.focus {
                         Focus::Files => match key.code {
-                            KeyCode::Down | KeyCode::Char('j') => {
+                            KeyCode::Down | KeyCode::Char('k') => {
                                 app.select_file(cycle_index(
                                     app.selected_file,
                                     app.files.len(),
                                     true,
                                 ));
                             }
-                            KeyCode::Up | KeyCode::Char('k') => {
+                            KeyCode::Up | KeyCode::Char('j') => {
                                 app.select_file(cycle_index(
                                     app.selected_file,
                                     app.files.len(),
@@ -14009,8 +13877,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             _ => {}
                         },
                         Focus::Diff => match key.code {
-                            KeyCode::Down | KeyCode::Char('j') => app.scroll_diff_down(1),
-                            KeyCode::Up | KeyCode::Char('k') => {
+                            KeyCode::Down | KeyCode::Char('k') => app.scroll_diff_down(1),
+                            KeyCode::Up | KeyCode::Char('j') => {
                                 app.diff_scroll = app.diff_scroll.saturating_sub(1);
                             }
                             KeyCode::Right | KeyCode::Char('l') => app.scroll_diff_right(4),
@@ -14065,14 +13933,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         } else {
                                             let total = app.remote_hosts.len() + 2;
                                             match key.code {
-                                                KeyCode::Down | KeyCode::Char('j') => {
+                                                KeyCode::Down | KeyCode::Char('k') => {
                                                     app.remote_selected_host = cycle_index(
                                                         app.remote_selected_host,
                                                         total,
                                                         true,
                                                     );
                                                 }
-                                                KeyCode::Up | KeyCode::Char('k') => {
+                                                KeyCode::Up | KeyCode::Char('j') => {
                                                     app.remote_selected_host = cycle_index(
                                                         app.remote_selected_host,
                                                         total,
@@ -14132,11 +14000,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else if !app.settings.agent_launchers.is_empty() {
                                 let len = app.settings.agent_launchers.len();
                                 match key.code {
-                                    KeyCode::Down | KeyCode::Char('j') => {
+                                    KeyCode::Down | KeyCode::Char('k') => {
                                         app.agent_selected_launcher =
                                             cycle_index(app.agent_selected_launcher, len, true);
                                     }
-                                    KeyCode::Up | KeyCode::Char('k') => {
+                                    KeyCode::Up | KeyCode::Char('j') => {
                                         app.agent_selected_launcher =
                                             cycle_index(app.agent_selected_launcher, len, false);
                                     }
@@ -14170,10 +14038,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Char('o') => {
                                 app.open_selected_history_commit();
                             }
-                            KeyCode::Up | KeyCode::Char('k') => {
+                            KeyCode::Up | KeyCode::Char('j') => {
                                 app.select_history(app.selected_history.saturating_sub(1));
                             }
-                            KeyCode::Down | KeyCode::Char('j') => {
+                            KeyCode::Down | KeyCode::Char('k') => {
                                 app.select_history(app.selected_history + 1);
                             }
                             KeyCode::PageUp => {
@@ -14826,8 +14694,16 @@ mod tests {
         assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
         assert_eq!(app.agent_queue_selected, 0);
 
-        // Reorder via keyboard shortcuts (Shift+Up/Down, Opt/Alt+Up/Down)
+        // Reorder via keyboard shortcuts (Shift+Up/Down, Opt/Alt+Up/Down, K/J)
         app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
+        assert_eq!(app.agent_queue_selected, 1);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
         assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
         assert_eq!(app.agent_queue_selected, 1);
 
@@ -16062,14 +15938,10 @@ struct App {"
             app.settings.shortcuts.focus_next.display,
             format!("{}+K", super::ALT_MOD_LABEL)
         );
-        assert_eq!(app.settings.shortcuts.focus_left.display, "");
-        assert_eq!(app.settings.shortcuts.focus_down.display, "");
-        assert_eq!(app.settings.shortcuts.focus_up.display, "");
-        assert_eq!(app.settings.shortcuts.focus_right.display, "");
         assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
         assert_eq!(app.settings.shortcuts.toggle_mouse.display, "");
 
-        // Alt+arrow keys are unbound by default so PTY apps receive Option/Alt+arrow word motions.
+        // Alt+arrow keys are never bound to global focus so PTY apps receive Option/Alt+arrow word motions.
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
         assert!(
             !app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT))
@@ -16077,44 +15949,8 @@ struct App {"
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
 
-        // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
-        app.agent_panel_open = false;
-        app.focus = Focus::Files;
-        app.focus_right();
-        assert_eq!(app.focus, Focus::Diff);
-        app.focus_down();
-        assert_eq!(app.focus, Focus::RemoteTerm);
-        app.focus_left();
-        assert_eq!(app.focus, Focus::Term);
-        app.focus_up();
-        assert_eq!(app.focus, Focus::History);
-        app.focus_up();
-        assert_eq!(app.focus, Focus::Files);
-        app.focus_down();
-        assert_eq!(app.focus, Focus::History);
-
-        // Agent panel open on Right: Diff -> Agent -> AgentQueue -> RemoteTerm
-        app.agent_panel_open = true;
-        app.settings.agent_panel_position = AgentPanelPosition::Right;
-        app.focus = Focus::Diff;
-        app.focus_right();
-        assert_eq!(app.focus, Focus::Agent);
-        app.focus_down();
-        assert_eq!(app.focus, Focus::AgentQueue);
-        app.focus_left();
-        assert_eq!(app.focus, Focus::RemoteTerm);
-
-        // Agent panel open on Left: Files -> Agent -> AgentQueue -> Term
-        app.settings.agent_panel_position = AgentPanelPosition::Left;
-        app.focus = Focus::Files;
-        app.focus_left();
-        assert_eq!(app.focus, Focus::Agent);
-        app.focus_down();
-        assert_eq!(app.focus, Focus::AgentQueue);
-        app.focus_right();
-        assert_eq!(app.focus, Focus::Term);
-
         // Palette actions for FocusNext / FocusPrev / FocusAgentQueue
+        app.agent_panel_open = true;
         app.execute_palette_action(PaletteAction::FocusAgentQueue);
         assert_eq!(app.focus, Focus::AgentQueue);
         app.execute_palette_action(PaletteAction::FocusPrev);
