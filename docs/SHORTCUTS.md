@@ -22,15 +22,16 @@
 | `←` / `→` or `h` / `l` (in `Diff`) | Scroll the Git Diff horizontally (when line wrap is off) |
 | `w` (in `Diff`) | Toggle line wrap ON/OFF in `Git Diff` (off by default; also available as `Diff: Toggle Line Wrap` in the Command Palette) |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
-| `c` or `Enter` (in `History`) | Copy the selected commit's full hash to the clipboard |
-| `o` (in `History`) | Open the selected commit in the web browser (when present on remote) |
+| `c` (in `History`) | Copy the selected commit's full hash to the clipboard |
+| `o` or `Enter` (in `History`) | Open the selected commit in the web browser (when present on remote) |
+| `F9` (in `History`) | Open the repository in the web browser |
 | `b` (in `History`) | Toggle between current branch commits only and all commits |
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running (uses `agent_resume_last_conversation`) |
 | `n` / `r` (in `Agent`) | Launch the selected agent forcing a **new** session (`n`, without `--continue` / `resume --last`) or **resume** (`r`, with `--continue` / `resume --last`), ignoring `agent_resume_last_conversation` |
 | `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
 | *(unbound — via Command Palette)* | Open the **Terminal: Favorite Commands** modal (type to filter, `Enter`: run in `Local Terminal`, `Ctrl+A`: add, `Ctrl+E`: edit, `Del`/`Ctrl+D`: delete with confirmation, `Shift+↑`/`↓`: reorder, `Esc`: close; or bind `"terminal_commands"` in `keybindings.json`) |
 | `a`/`+`/`n`, `e`, `d`/`Del`/`Backspace`, `Alt+X`, `Enter`, `1`–`9`, `Alt+Enter`/`s`, `c`, `j`/`k` / `Shift+↑`/`↓` / `Alt+↑`/`↓` (in `Agent Queue`) | Add, edit, remove (with confirmation), clear all (with confirmation), insert into agent input (`Enter` or `1`–`9`), send to agent and focus it (`Alt+Enter`/`s`), copy, or reorder queued messages in `LOCAL QUEUE` (`j` = up, `k` = down) |
-| `Enter` | Open the floating quick editor (in `Files`), copy the commit hash (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
+| `Enter` | Open the floating quick editor (in `Files`), open the commit in the web browser (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+S` (in Editor) | Save changes and close the floating editor |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |

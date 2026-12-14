@@ -404,6 +404,7 @@ enum PaletteAction {
     RevertAllChanges,
     CopyCommitHash,
     OpenCommitInBrowser,
+    OpenRepoInBrowser,
     ToggleHistoryBranchOnly,
     EditSelected,
     OpenFolder,
@@ -573,6 +574,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Open Commit in Browser",
         shortcut: "o",
         action: PaletteAction::OpenCommitInBrowser,
+    },
+    PaletteItem {
+        label: "Git: Open Repository in Browser",
+        shortcut: "F9",
+        action: PaletteAction::OpenRepoInBrowser,
     },
     PaletteItem {
         label: "Git: Toggle Branch-Only History",
@@ -4213,12 +4219,14 @@ impl App {
     fn contextual_palette_shortcut(&self, action: PaletteAction, fallback: &str) -> String {
         let local_shortcut_active = match action {
             PaletteAction::EditSelected
+            | PaletteAction::OpenFolder
             | PaletteAction::RevertSelectedFile
             | PaletteAction::RevertAllChanges => self.focus == Focus::Files,
             PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
             PaletteAction::ToggleDiffWrap => self.focus == Focus::Diff,
             PaletteAction::CopyCommitHash
             | PaletteAction::OpenCommitInBrowser
+            | PaletteAction::OpenRepoInBrowser
             | PaletteAction::ToggleHistoryBranchOnly => self.focus == Focus::History,
             PaletteAction::ReloadSshHosts => {
                 self.focus == Focus::RemoteTerm
@@ -4240,13 +4248,6 @@ impl App {
             | PaletteAction::AgentQueueClear
             | PaletteAction::AgentQueueMoveUp
             | PaletteAction::AgentQueueMoveDown => self.focus == Focus::AgentQueue,
-            PaletteAction::OpenFolder => {
-                return if self.focus == Focus::Files {
-                    self.settings.shortcuts.palette_shortcut(action, fallback)
-                } else {
-                    self.settings.shortcuts.open_folder.display.clone()
-                };
-            }
             _ => true,
         };
         if local_shortcut_active {
@@ -4551,6 +4552,7 @@ impl App {
                 PaletteAction::OpenCommitInBrowser,
                 PaletteAction::ToggleHistoryBranchOnly,
                 PaletteAction::GitRefresh,
+                PaletteAction::OpenRepoInBrowser,
             ],
             Focus::Diff => &[PaletteAction::ToggleDiffWrap, PaletteAction::GitRefresh],
             Focus::Agent => &[
@@ -4764,6 +4766,7 @@ impl App {
             PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
+            PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
@@ -13967,10 +13970,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.toggle_agent_panel();
                             continue;
                         }
-                        if app.settings.shortcuts.open_folder.matches(&key) {
-                            app.open_repo_folder();
-                            continue;
-                        }
                         if app.settings.shortcuts.worktrees.matches(&key) {
                             app.open_worktree_modal();
                             continue;
@@ -13987,43 +13986,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // 4. Controls for the active panel
                     match app.focus {
-                        Focus::Files => match key.code {
-                            KeyCode::Down | KeyCode::Char('k') => {
-                                app.select_file(cycle_index(
-                                    app.selected_file,
-                                    app.files.len(),
-                                    true,
-                                ));
-                            }
-                            KeyCode::Up | KeyCode::Char('j') => {
-                                app.select_file(cycle_index(
-                                    app.selected_file,
-                                    app.files.len(),
-                                    false,
-                                ));
-                            }
-                            KeyCode::Enter => app.open_selected_file(),
-                            KeyCode::Char('o')
-                                if !key
-                                    .modifiers
-                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                            {
+                        Focus::Files => {
+                            if app.settings.shortcuts.open_folder.matches(&key) {
                                 app.open_repo_folder();
+                            } else {
+                                match key.code {
+                                    KeyCode::Down | KeyCode::Char('k') => {
+                                        app.select_file(cycle_index(
+                                            app.selected_file,
+                                            app.files.len(),
+                                            true,
+                                        ));
+                                    }
+                                    KeyCode::Up | KeyCode::Char('j') => {
+                                        app.select_file(cycle_index(
+                                            app.selected_file,
+                                            app.files.len(),
+                                            false,
+                                        ));
+                                    }
+                                    KeyCode::Enter => app.open_selected_file(),
+                                    KeyCode::Char('o')
+                                        if !key
+                                            .modifiers
+                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                    {
+                                        app.open_repo_folder();
+                                    }
+                                    KeyCode::Char('r') | KeyCode::Char('R')
+                                        if key.modifiers.contains(KeyModifiers::ALT) =>
+                                    {
+                                        app.request_revert_all();
+                                    }
+                                    KeyCode::Char('r')
+                                        if !key
+                                            .modifiers
+                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                    {
+                                        app.request_revert_selected();
+                                    }
+                                    _ => {}
+                                }
                             }
-                            KeyCode::Char('r') | KeyCode::Char('R')
-                                if key.modifiers.contains(KeyModifiers::ALT) =>
-                            {
-                                app.request_revert_all();
-                            }
-                            KeyCode::Char('r')
-                                if !key
-                                    .modifiers
-                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                            {
-                                app.request_revert_selected();
-                            }
-                            _ => {}
-                        },
+                        }
                         Focus::Diff => match key.code {
                             KeyCode::Down | KeyCode::Char('k') => app.scroll_diff_down(1),
                             KeyCode::Up | KeyCode::Char('j') => {
@@ -14180,11 +14185,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
-                            KeyCode::Char('c') | KeyCode::Enter => {
+                            KeyCode::Char('c') => {
                                 app.copy_selected_history_hash();
                             }
-                            KeyCode::Char('o') => {
+                            KeyCode::Char('o') | KeyCode::Enter => {
                                 app.open_selected_history_commit();
+                            }
+                            KeyCode::F(9) if key.modifiers.is_empty() => {
+                                app.open_repo_in_browser();
                             }
                             KeyCode::Up | KeyCode::Char('j') => {
                                 app.select_history(app.selected_history.saturating_sub(1));
@@ -16876,6 +16884,10 @@ prunable gitdir file points to non-existent location
             PaletteAction::ToggleHistoryBranchOnly
         );
         assert_eq!(history_entries[3].action, PaletteAction::GitRefresh);
+        assert_eq!(
+            history_entries[4].action,
+            PaletteAction::OpenRepoInBrowser
+        );
 
         app.focus = Focus::Agent;
         let agent_entries = app.context_palette_entries();
@@ -16926,6 +16938,10 @@ prunable gitdir file points to non-existent location
             ""
         );
         assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::OpenRepoInBrowser),
+            ""
+        );
+        assert_eq!(
             shortcut_for(&term_entries, PaletteAction::ToggleHistoryBranchOnly),
             ""
         );
@@ -16934,7 +16950,7 @@ prunable gitdir file points to non-existent location
             shortcut_for(&term_entries, PaletteAction::AgentQueueAdd),
             ""
         );
-        assert_eq!(shortcut_for(&term_entries, PaletteAction::OpenFolder), "F9");
+        assert_eq!(shortcut_for(&term_entries, PaletteAction::OpenFolder), "");
 
         // In Files: Files-local shortcuts appear, History/Diff-local ones do not
         app.focus = Focus::Files;
@@ -16960,6 +16976,10 @@ prunable gitdir file points to non-existent location
             shortcut_for(&files_entries, PaletteAction::CopyCommitHash),
             ""
         );
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::OpenRepoInBrowser),
+            ""
+        );
 
         // In History: History-local shortcuts appear, Files-local ones do not
         app.focus = Focus::History;
@@ -16972,6 +16992,11 @@ prunable gitdir file points to non-existent location
             shortcut_for(&history_entries, PaletteAction::OpenCommitInBrowser),
             "o"
         );
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::OpenRepoInBrowser),
+            "F9"
+        );
+        assert_eq!(shortcut_for(&history_entries, PaletteAction::OpenFolder), "");
         assert_eq!(
             shortcut_for(&history_entries, PaletteAction::ToggleHistoryBranchOnly),
             "b"
