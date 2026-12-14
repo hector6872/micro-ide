@@ -232,7 +232,11 @@ fn build_open_folder_spec(custom_command: Option<&str>, root: &Path) -> FolderOp
     }
 }
 
-fn build_open_file_spec(custom_command: Option<&str>, root: &Path, file_path: &Path) -> FolderOpenSpec {
+fn build_open_file_spec(
+    custom_command: Option<&str>,
+    root: &Path,
+    file_path: &Path,
+) -> FolderOpenSpec {
     let cwd = normalize_path(root);
     let resolved_file = if file_path.is_absolute() {
         normalize_path(file_path)
@@ -7632,7 +7636,10 @@ fn resolve_ssh_hostname_from_config(host: &str) -> Option<String> {
     None
 }
 
-fn repo_web_url_from_remote_with_resolver<F>(remote_url: &str, resolve_ssh_host: F) -> Option<String>
+fn repo_web_url_from_remote_with_resolver<F>(
+    remote_url: &str,
+    resolve_ssh_host: F,
+) -> Option<String>
 where
     F: Fn(&str) -> Option<String>,
 {
@@ -14100,16 +14107,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     KeyCode::Enter => app.open_selected_file(),
                                     KeyCode::Char('e')
-                                        if !key
-                                            .modifiers
-                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
                                     {
                                         app.open_selected_file();
                                     }
                                     KeyCode::Char('o')
-                                        if !key
-                                            .modifiers
-                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
                                     {
                                         app.open_selected_file_in_app();
                                     }
@@ -14119,9 +14126,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.request_revert_all();
                                     }
                                     KeyCode::Char('r')
-                                        if !key
-                                            .modifiers
-                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
                                     {
                                         app.request_revert_selected();
                                     }
@@ -14141,9 +14148,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     KeyCode::Right | KeyCode::Char('l') => app.scroll_diff_right(4),
                                     KeyCode::Left | KeyCode::Char('h') => app.scroll_diff_left(4),
                                     KeyCode::Char('o')
-                                        if !key
-                                            .modifiers
-                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
                                     {
                                         app.open_selected_file_in_app();
                                     }
@@ -14378,22 +14385,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::{
         build_external_terminal_spec, build_new_instance_spec, build_open_file_spec,
-        build_open_folder_spec,
-        commit_web_url_from_remote, commit_web_url_from_remote_with_resolver,
-        compute_parent_diff_stats, compute_repo_diff_stats,
-        editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
-        files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, format_diff_lines, format_git_time, format_history_line,
-        format_history_status, format_palette_item_line, get_git_history_from_repo,
-        highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
-        line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
-        offset_from_line_col, parent_summary_line, parse_color, parse_worktree_list_porcelain,
-        prev_char_boundary, resolve_commit_web_url, resolve_repo_root, resolve_repo_web_url,
-        revert_all_in_repo, revert_file_in_repo,
-        spawn_open_folder, AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats,
-        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
-        Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode, WorktreeModalState,
-        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        build_open_folder_spec, commit_web_url_from_remote,
+        commit_web_url_from_remote_with_resolver, compute_parent_diff_stats,
+        compute_repo_diff_stats, editor_gutter_width, ensure_editor_cursor_visible,
+        expand_folder_command_template, files_open_button_label, files_panel_rows,
+        files_summary_line, filtered_palette_items, find_next_match, format_diff_line,
+        format_diff_lines, format_git_time, format_history_line, format_history_status,
+        format_palette_item_line, get_git_history_from_repo, highlight_editor_line,
+        is_relevant_git_event, is_relevant_path, is_worktree_dirty, line_col_from_offset,
+        max_vertical_scroll, next_char_boundary, normalize_path, offset_from_line_col,
+        parent_summary_line, parse_color, parse_worktree_list_porcelain, prev_char_boundary,
+        resolve_commit_web_url, resolve_repo_root, resolve_repo_web_url, revert_all_in_repo,
+        revert_file_in_repo, spawn_open_folder, AgentLauncher, AgentPanelPosition, App,
+        CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
+        PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme, WorktreeEntry,
+        WorktreeModalMode, WorktreeModalState, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
@@ -15427,15 +15433,25 @@ mod tests {
 
         let file_spec_default = build_open_file_spec(None, root, Path::new("src/main.rs"));
         assert_eq!(file_spec_default.cwd, normalize_path(root));
-        assert!(file_spec_default.args[0].ends_with("src/main.rs") || file_spec_default.args[0].ends_with("src\\main.rs"));
+        assert!(
+            file_spec_default.args[0].ends_with("src/main.rs")
+                || file_spec_default.args[0].ends_with("src\\main.rs")
+        );
 
         let file_spec_custom = build_open_file_spec(Some("code ."), root, Path::new("src/main.rs"));
         #[cfg(not(windows))]
-        assert!(file_spec_custom.args[1].contains("code . ") && file_spec_custom.args[1].contains("src/main.rs"));
+        assert!(
+            file_spec_custom.args[1].contains("code . ")
+                && file_spec_custom.args[1].contains("src/main.rs")
+        );
 
-        let file_spec_templated = build_open_file_spec(Some("code {path}"), root, Path::new("src/main.rs"));
+        let file_spec_templated =
+            build_open_file_spec(Some("code {path}"), root, Path::new("src/main.rs"));
         #[cfg(not(windows))]
-        assert!(file_spec_templated.args[1].starts_with("code '") && file_spec_templated.args[1].contains("src/main.rs"));
+        assert!(
+            file_spec_templated.args[1].starts_with("code '")
+                && file_spec_templated.args[1].contains("src/main.rs")
+        );
 
         let repo_root = resolve_repo_root();
         assert!(repo_root.is_dir());
@@ -17011,10 +17027,7 @@ prunable gitdir file points to non-existent location
             PaletteAction::ToggleHistoryBranchOnly
         );
         assert_eq!(history_entries[3].action, PaletteAction::GitRefresh);
-        assert_eq!(
-            history_entries[4].action,
-            PaletteAction::OpenRepoInBrowser
-        );
+        assert_eq!(history_entries[4].action, PaletteAction::OpenRepoInBrowser);
 
         app.focus = Focus::Agent;
         let agent_entries = app.context_palette_entries();
@@ -17119,14 +17132,8 @@ prunable gitdir file points to non-existent location
             shortcut_for(&diff_entries, PaletteAction::OpenSelectedInApp),
             "o"
         );
-        assert_eq!(
-            shortcut_for(&diff_entries, PaletteAction::OpenFolder),
-            "F9"
-        );
-        assert_eq!(
-            shortcut_for(&diff_entries, PaletteAction::EditSelected),
-            ""
-        );
+        assert_eq!(shortcut_for(&diff_entries, PaletteAction::OpenFolder), "F9");
+        assert_eq!(shortcut_for(&diff_entries, PaletteAction::EditSelected), "");
 
         // In History: History-local shortcuts appear, Files-local ones do not
         app.focus = Focus::History;
@@ -17143,7 +17150,10 @@ prunable gitdir file points to non-existent location
             shortcut_for(&history_entries, PaletteAction::OpenRepoInBrowser),
             "F9"
         );
-        assert_eq!(shortcut_for(&history_entries, PaletteAction::OpenFolder), "");
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::OpenFolder),
+            ""
+        );
         assert_eq!(
             shortcut_for(&history_entries, PaletteAction::ToggleHistoryBranchOnly),
             "b"
