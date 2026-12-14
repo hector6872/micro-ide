@@ -7493,36 +7493,106 @@ fn format_git_time(time: &git2::Time) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
 }
 
-fn repo_web_url_from_remote(remote_url: &str) -> Option<String> {
+fn normalize_ssh_web_host(host: &str) -> String {
+    let trimmed = host.trim();
+    for prefix in ["ssh.", "altssh."] {
+        if let Some(rest) = trimmed
+            .get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .and_then(|_| trimmed.get(prefix.len()..))
+        {
+            if rest.contains('.') {
+                return rest.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn resolve_ssh_hostname_from_config(host: &str) -> Option<String> {
+    if host.is_empty() || host.starts_with('-') {
+        return None;
+    }
+    let output = Command::new("ssh")
+        .args(["-G", host])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if let Some(resolved) = line.strip_prefix("hostname ") {
+            let resolved = resolved.trim();
+            if !resolved.is_empty() {
+                return Some(resolved.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn repo_web_url_from_remote_with_resolver<F>(remote_url: &str, resolve_ssh_host: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let trimmed = remote_url.trim().trim_end_matches('/');
     let without_git = trimmed
         .strip_suffix(".git")
         .unwrap_or(trimmed)
         .trim_end_matches('/');
 
-    if without_git.starts_with("https://") || without_git.starts_with("http://") {
-        Some(without_git.to_string())
-    } else if let Some(rest) = without_git.strip_prefix("ssh://") {
+    if let Some((scheme, rest)) = without_git
+        .strip_prefix("https://")
+        .map(|r| ("https://", r))
+        .or_else(|| without_git.strip_prefix("http://").map(|r| ("http://", r)))
+    {
+        let (authority, path) = match rest.split_once('/') {
+            Some((auth, p)) => (auth, Some(p)),
+            None => (rest, None),
+        };
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        if host_port.is_empty() {
+            return None;
+        }
+        return match path {
+            Some(p) if !p.is_empty() => Some(format!("{scheme}{host_port}/{p}")),
+            _ => Some(format!("{scheme}{host_port}")),
+        };
+    }
+
+    if let Some(rest) = without_git.strip_prefix("ssh://") {
         let host_and_path = rest.split_once('@').map(|(_, rhs)| rhs).unwrap_or(rest);
         let (host_port, path) = host_and_path.split_once('/')?;
         let host = host_port
             .split_once(':')
             .map(|(h, _)| h)
             .unwrap_or(host_port);
-        Some(format!("https://{host}/{path}"))
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        let resolved = resolve_ssh_host(host).unwrap_or_else(|| host.to_string());
+        let web_host = normalize_ssh_web_host(&resolved);
+        Some(format!("https://{web_host}/{path}"))
     } else if let Some((left, path)) = without_git.split_once(':') {
         let host = left.split_once('@').map(|(_, h)| h).unwrap_or(left);
         if host.is_empty() || path.is_empty() {
             return None;
         }
-        Some(format!("https://{host}/{path}"))
+        let resolved = resolve_ssh_host(host).unwrap_or_else(|| host.to_string());
+        let web_host = normalize_ssh_web_host(&resolved);
+        Some(format!("https://{web_host}/{path}"))
     } else {
         None
     }
 }
 
-fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
-    let base = repo_web_url_from_remote(remote_url)?;
+fn commit_web_url_from_base(base: &str, hash: &str) -> String {
     let host = base
         .strip_prefix("https://")
         .or_else(|| base.strip_prefix("http://"))
@@ -7531,12 +7601,28 @@ fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
         .to_ascii_lowercase();
 
     if host.contains("gitlab") {
-        Some(format!("{base}/-/commit/{hash}"))
+        format!("{base}/-/commit/{hash}")
     } else if host.contains("bitbucket") {
-        Some(format!("{base}/commits/{hash}"))
+        format!("{base}/commits/{hash}")
     } else {
-        Some(format!("{base}/commit/{hash}"))
+        format!("{base}/commit/{hash}")
     }
+}
+
+fn commit_web_url_from_remote_with_resolver<F>(
+    remote_url: &str,
+    hash: &str,
+    resolve_ssh_host: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let base = repo_web_url_from_remote_with_resolver(remote_url, resolve_ssh_host)?;
+    Some(commit_web_url_from_base(&base, hash))
+}
+
+fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
+    commit_web_url_from_remote_with_resolver(remote_url, hash, |_| None)
 }
 
 fn get_repo_remote_url() -> Result<String, String> {
@@ -7573,12 +7659,14 @@ fn get_repo_remote_url() -> Result<String, String> {
 
 fn get_repo_web_url() -> Result<String, String> {
     let url = get_repo_remote_url()?;
-    repo_web_url_from_remote(&url).ok_or_else(|| format!("unsupported remote URL: {url}"))
+    repo_web_url_from_remote_with_resolver(&url, resolve_ssh_hostname_from_config)
+        .ok_or_else(|| format!("unsupported remote URL: {url}"))
 }
 
 fn get_commit_web_url(hash: &str) -> Result<String, String> {
     let url = get_repo_remote_url()?;
-    commit_web_url_from_remote(&url, hash).ok_or_else(|| format!("unsupported remote URL: {url}"))
+    commit_web_url_from_remote_with_resolver(&url, hash, resolve_ssh_hostname_from_config)
+        .ok_or_else(|| format!("unsupported remote URL: {url}"))
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -14109,7 +14197,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::{
         build_external_terminal_spec, build_new_instance_spec, build_open_folder_spec,
-        commit_web_url_from_remote, compute_parent_diff_stats, compute_repo_diff_stats,
+        commit_web_url_from_remote, commit_web_url_from_remote_with_resolver,
+        compute_parent_diff_stats, compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
         files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
         find_next_match, format_diff_line, format_diff_lines, format_git_time, format_history_line,
@@ -16167,6 +16256,41 @@ struct App {"
         );
         assert_eq!(
             commit_web_url_from_remote("git@bitbucket.org:team/repo.git", "abc1234").as_deref(),
+            Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote(
+                "git@ssh.bitbucket.org:gigigo/mcdonalds-brasil-android.git",
+                "abc1234"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/gigigo/mcdonalds-brasil-android/commits/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote(
+                "ssh://git@altssh.bitbucket.org:443/team/repo.git",
+                "abc1234"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("ssh://git@ssh.github.com:443/user/repo.git", "abc1234")
+                .as_deref(),
+            Some("https://github.com/user/repo/commit/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("https://username@bitbucket.org/team/repo.git", "abc1234")
+                .as_deref(),
+            Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote_with_resolver(
+                "git@work-bb:team/repo.git",
+                "abc1234",
+                |host| (host == "work-bb").then(|| "bitbucket.org".to_string())
+            )
+            .as_deref(),
             Some("https://bitbucket.org/team/repo/commits/abc1234")
         );
 
