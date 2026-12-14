@@ -1558,6 +1558,8 @@ struct Settings {
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
+    git_repo_url: Option<String>,
+    git_commit_url: Option<String>,
     projects: Vec<String>,
     last_project: Option<String>,
     tab_size: usize,
@@ -1607,6 +1609,8 @@ impl Default for Settings {
             ],
             terminal_commands: Vec::new(),
             open_folder_command: None,
+            git_repo_url: None,
+            git_commit_url: None,
             projects: Vec::new(),
             last_project: None,
             tab_size: 2,
@@ -1783,6 +1787,12 @@ impl Settings {
                             Some(raw_cmd)
                         };
                     }
+                }
+                "git_repo_url" => {
+                    s.git_repo_url = parse_optional_path(val)?;
+                }
+                "git_commit_url" => {
+                    s.git_commit_url = parse_optional_path(val)?;
                 }
                 "projects" => {
                     s.projects = parse_string_array(val, "projects")?;
@@ -6499,7 +6509,9 @@ impl App {
     }
 
     fn open_repo_in_browser(&mut self) {
-        match get_repo_web_url().and_then(|url| open_url(&url).map(|()| url)) {
+        let result = resolve_repo_web_url(self.settings.git_repo_url.as_deref(), get_repo_web_url)
+            .and_then(|url| open_url(&url).map(|()| url));
+        match result {
             Ok(_) => {
                 self.status_msg = "Opened repository in browser".into();
             }
@@ -6519,7 +6531,14 @@ impl App {
             return;
         }
         let short = &entry.hash[..entry.hash.len().min(7)];
-        match get_commit_web_url(&entry.hash).and_then(|url| open_url(&url).map(|()| url)) {
+        let result = resolve_commit_web_url(
+            self.settings.git_repo_url.as_deref(),
+            self.settings.git_commit_url.as_deref(),
+            &entry.hash,
+            get_commit_web_url,
+        )
+        .and_then(|url| open_url(&url).map(|()| url));
+        match result {
             Ok(_) => {
                 self.status_msg = format!("Opened {short} in browser");
             }
@@ -7621,6 +7640,7 @@ where
     Some(commit_web_url_from_base(&base, hash))
 }
 
+#[cfg(test)]
 fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
     commit_web_url_from_remote_with_resolver(remote_url, hash, |_| None)
 }
@@ -7667,6 +7687,46 @@ fn get_commit_web_url(hash: &str) -> Result<String, String> {
     let url = get_repo_remote_url()?;
     commit_web_url_from_remote_with_resolver(&url, hash, resolve_ssh_hostname_from_config)
         .ok_or_else(|| format!("unsupported remote URL: {url}"))
+}
+
+fn format_custom_commit_url(template: &str, hash: &str) -> String {
+    let trimmed = template.trim();
+    if trimmed.contains("{hash}") {
+        trimmed.replace("{hash}", hash)
+    } else {
+        format!("{}/{hash}", trimmed.trim_end_matches('/'))
+    }
+}
+
+fn resolve_repo_web_url<F>(custom_repo_url: Option<&str>, fallback: F) -> Result<String, String>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    if let Some(url) = custom_repo_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return Ok(url.trim_end_matches('/').to_string());
+    }
+    fallback()
+}
+
+fn resolve_commit_web_url<F>(
+    custom_repo_url: Option<&str>,
+    custom_commit_url: Option<&str>,
+    hash: &str,
+    fallback: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&str) -> Result<String, String>,
+{
+    if let Some(template) = custom_commit_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return Ok(format_custom_commit_url(template, hash));
+    }
+    if let Some(repo_url) = custom_repo_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return Ok(commit_web_url_from_base(
+            repo_url.trim_end_matches('/'),
+            hash,
+        ));
+    }
+    fallback(hash)
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -14206,7 +14266,8 @@ mod tests {
         highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
         line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
         offset_from_line_col, parent_summary_line, parse_color, parse_worktree_list_porcelain,
-        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
+        prev_char_boundary, resolve_commit_web_url, resolve_repo_root, resolve_repo_web_url,
+        revert_all_in_repo, revert_file_in_repo,
         spawn_open_folder, AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats,
         EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
         Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode, WorktreeModalState,
@@ -16292,6 +16353,59 @@ struct App {"
             )
             .as_deref(),
             Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+
+        assert_eq!(
+            resolve_repo_web_url(Some("https://git.empresa.com/proj/repo/"), || {
+                Err("should not fallback".into())
+            })
+            .as_deref(),
+            Ok("https://git.empresa.com/proj/repo")
+        );
+        assert_eq!(
+            resolve_commit_web_url(
+                Some("https://git.empresa.com/proj/repo"),
+                Some("https://git.empresa.com/proj/repo/-/commit/{hash}"),
+                "abc1234",
+                |_| Err("should not fallback".into()),
+            )
+            .as_deref(),
+            Ok("https://git.empresa.com/proj/repo/-/commit/abc1234")
+        );
+        assert_eq!(
+            resolve_commit_web_url(
+                None,
+                Some("https://git.empresa.com/proj/repo/-/commit/"),
+                "abc1234",
+                |_| Err("should not fallback".into()),
+            )
+            .as_deref(),
+            Ok("https://git.empresa.com/proj/repo/-/commit/abc1234")
+        );
+        assert_eq!(
+            resolve_commit_web_url(
+                Some("https://bitbucket.org/team/repo"),
+                None,
+                "abc1234",
+                |_| Err("should not fallback".into()),
+            )
+            .as_deref(),
+            Ok("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+        let parsed_urls = Settings::from_json_str(
+            r#"{
+                "git_repo_url": "https://git.empresa.com/proj/repo",
+                "git_commit_url": "https://git.empresa.com/proj/repo/-/commit/{hash}"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_urls.git_repo_url.as_deref(),
+            Some("https://git.empresa.com/proj/repo")
+        );
+        assert_eq!(
+            parsed_urls.git_commit_url.as_deref(),
+            Some("https://git.empresa.com/proj/repo/-/commit/{hash}")
         );
 
         let _ = std::fs::remove_dir_all(&dir);
