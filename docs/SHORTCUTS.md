@@ -6,7 +6,7 @@
 | --- | --- |
 | `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, connect to an SSH host or `AUX` local shell in `Remote Terminal`, click the minimized terminal tab at the bottom to restore the 50/50 split, click `↗ External` in the `Local Terminal` header to open the current working directory in an external OS terminal, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, click `Passthrough` in the `Agent` header (or `PASSTHROUGH ON` in the status bar) to toggle Passthrough Mode, or launch/stop an agent in `Agent` |
 | `Left Drag` (in any panel or Editor) / `Alt+C` | Select text scoped to that panel. Copies automatically on release when `auto_copy_selection` is `true` (default); when `false`, keeps the selection highlighted until you press `Alt+C` (toggle via `View: Toggle Auto-Copy Selection` in the Command Palette) |
-| `Mouse Wheel` (in `Diff` / `Files` / `History` / `Local Terminal` / `Remote Terminal` / `Agent`) | Scroll the Git Diff, move through `Files` / `History` (automatically paginating `History` at the bottom), or scroll back/forward through PTY history in `Local Terminal`, `Remote Terminal`, and `Agent` |
+| `Mouse Wheel` (in `Diff` / `Files` / `History` / `Local Terminal` / `Remote Terminal` / `Agent`) | Scroll the Git Diff vertically (or horizontally via `ScrollLeft`/`ScrollRight` or `Shift + Mouse Wheel`), move through `Files` / `History` (automatically paginating `History` at the bottom), or scroll back/forward through PTY history in `Local Terminal`, `Remote Terminal`, and `Agent` |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Alt+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` → `Agent Queue` if open) |
 | `Alt+J` | Switch focus to the previous panel (`Files` ← `History` ← `Diff` ← `Local Terminal` ← `Remote Terminal` ← `Agent` ← `Agent Queue` if open) |
@@ -19,7 +19,9 @@
 | `F6` | Focus the `Agent` panel (opens it if hidden) |
 | `F7` | Focus the `Agent Queue` panel (opens the Agent side panel if hidden) |
 | `Tab` (in Terminal / Agent) | Send `Tab` to the active PTY |
-| `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Remote SSH`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff |
+| `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Remote SSH`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff vertically |
+| `←` / `→` or `h` / `l` (in `Diff`) | Scroll the Git Diff horizontally (when line wrap is off) |
+| `w` (in `Diff`) | Toggle line wrap ON/OFF in `Git Diff` (off by default; also available as `Diff: Toggle Line Wrap` in the Command Palette) |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
 | `c` or `Enter` (in `History`) | Copy the selected commit's full hash to the clipboard |
 | `o` (in `History`) | Open the selected commit in the web browser (when present on remote) |
