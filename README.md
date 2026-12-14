@@ -13,7 +13,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 
 ## Features
 
-- **Modified files (`git status`)**: navigable list to open any changed file in the floating quick editor or revert changes (single file or all, with confirmation).
+- **Modified files (`git status`)**: navigable list to open any changed file in the floating quick editor (`Enter`/`e`) or in your configured app (`o`), open the repo folder (`F9`), or revert changes (single file or all, with confirmation).
 - **Commit history (`git log`)**: navigable and paginated commit list with local/remote indicators (`↑` local only, `↓` remote only, `✓` synced) on the current branch, branch-only filter, bottom info bar details (branch, date, author), commit hash copy, and opening the repo or commits in the browser.
 - **Live Git Diff**: displays the diff for the selected file in `FILES` (including staged vs `HEAD` and untracked file contents) with aligned line numbers, vertical/horizontal scrolling, optional line wrap, and syntax coloring.
 - **Automatic & async Git refresh**: watches the repository (including linked worktrees' gitdir and shared refs) with `notify` (debounced) and runs Git/worktree operations asynchronously so the UI stays responsive while preserving your diff scroll position.

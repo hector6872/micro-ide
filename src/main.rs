@@ -232,6 +232,52 @@ fn build_open_folder_spec(custom_command: Option<&str>, root: &Path) -> FolderOp
     }
 }
 
+fn build_open_file_spec(custom_command: Option<&str>, root: &Path, file_path: &Path) -> FolderOpenSpec {
+    let cwd = normalize_path(root);
+    let resolved_file = if file_path.is_absolute() {
+        normalize_path(file_path)
+    } else {
+        normalize_path(&cwd.join(file_path))
+    };
+    if let Some(cmd_template) = custom_command.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = if cmd_template.contains("{path}") {
+            expand_folder_command_template(cmd_template, &resolved_file)
+        } else {
+            format!("{cmd_template} {}", shell_quote_path(&resolved_file))
+        };
+        #[cfg(windows)]
+        {
+            FolderOpenSpec {
+                program: "cmd.exe".to_string(),
+                args: vec!["/C".to_string(), expanded],
+                cwd,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            FolderOpenSpec {
+                program: default_shell(),
+                args: vec!["-lc".to_string(), expanded],
+                cwd,
+            }
+        }
+    } else {
+        let target = resolved_file.to_string_lossy().to_string();
+        #[cfg(target_os = "macos")]
+        let program = "open".to_string();
+        #[cfg(windows)]
+        let program = "explorer".to_string();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let program = "xdg-open".to_string();
+
+        FolderOpenSpec {
+            program,
+            args: vec![target],
+            cwd,
+        }
+    }
+}
+
 fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
     let cwd = normalize_path(root);
     #[cfg(target_os = "macos")]
@@ -407,6 +453,7 @@ enum PaletteAction {
     OpenRepoInBrowser,
     ToggleHistoryBranchOnly,
     EditSelected,
+    OpenSelectedInApp,
     OpenFolder,
     FocusFiles,
     FocusHistory,
@@ -587,8 +634,13 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "File: Edit Selected",
-        shortcut: "Enter",
+        shortcut: "Enter, e",
         action: PaletteAction::EditSelected,
+    },
+    PaletteItem {
+        label: "File: Open Selected in App",
+        shortcut: "o",
+        action: PaletteAction::OpenSelectedInApp,
     },
     PaletteItem {
         label: OPEN_FOLDER_PALETTE_LABEL,
@@ -1513,13 +1565,7 @@ impl ShortcutsConfig {
             PaletteAction::CommitAll => self.commit.display.clone(),
             PaletteAction::GitPush => self.push.display.clone(),
             PaletteAction::GitPull => self.pull.display.clone(),
-            PaletteAction::OpenFolder => {
-                if self.open_folder.display.is_empty() {
-                    "o".to_string()
-                } else {
-                    format!("o, {}", self.open_folder.display)
-                }
-            }
+            PaletteAction::OpenFolder => self.open_folder.display.clone(),
             PaletteAction::FocusFiles => self.focus_files.display.clone(),
             PaletteAction::FocusHistory => self.focus_history.display.clone(),
             PaletteAction::FocusDiff => self.focus_diff.display.clone(),
@@ -4219,9 +4265,11 @@ impl App {
     fn contextual_palette_shortcut(&self, action: PaletteAction, fallback: &str) -> String {
         let local_shortcut_active = match action {
             PaletteAction::EditSelected
-            | PaletteAction::OpenFolder
             | PaletteAction::RevertSelectedFile
             | PaletteAction::RevertAllChanges => self.focus == Focus::Files,
+            PaletteAction::OpenSelectedInApp | PaletteAction::OpenFolder => {
+                matches!(self.focus, Focus::Files | Focus::Diff)
+            }
             PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
             PaletteAction::ToggleDiffWrap => self.focus == Focus::Diff,
             PaletteAction::CopyCommitHash
@@ -4543,6 +4591,7 @@ impl App {
         let priority_actions: &[PaletteAction] = match self.focus {
             Focus::Files => &[
                 PaletteAction::EditSelected,
+                PaletteAction::OpenSelectedInApp,
                 PaletteAction::OpenFolder,
                 PaletteAction::RevertSelectedFile,
                 PaletteAction::RevertAllChanges,
@@ -4554,7 +4603,12 @@ impl App {
                 PaletteAction::GitRefresh,
                 PaletteAction::OpenRepoInBrowser,
             ],
-            Focus::Diff => &[PaletteAction::ToggleDiffWrap, PaletteAction::GitRefresh],
+            Focus::Diff => &[
+                PaletteAction::ToggleDiffWrap,
+                PaletteAction::OpenSelectedInApp,
+                PaletteAction::OpenFolder,
+                PaletteAction::GitRefresh,
+            ],
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
                 PaletteAction::LaunchSelectedAgentNew,
@@ -4769,6 +4823,7 @@ impl App {
             PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::EditSelected => self.open_selected_file(),
+            PaletteAction::OpenSelectedInApp => self.open_selected_file_in_app(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::TerminalCommands => self.open_terminal_commands_modal(),
             PaletteAction::TerminalCommandRunSelected => self.run_selected_terminal_command(),
@@ -6086,6 +6141,27 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Failed to open folder: {err}");
+            }
+        }
+    }
+
+    fn open_selected_file_in_app(&mut self) {
+        let Some(path) = self.files.get(self.selected_file).map(|f| f.path.clone()) else {
+            self.status_msg = "No modified file selected".into();
+            return;
+        };
+        let root = resolve_repo_root();
+        let custom = self.settings.open_folder_command.as_deref();
+        let spec = build_open_file_spec(custom, &root, Path::new(&path));
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg = match custom {
+                    Some(cmd) => format!("Opened {path} ({cmd})"),
+                    None => format!("Opened {path} in default app"),
+                };
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to open {path}: {err}");
             }
         }
     }
@@ -14006,12 +14082,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ));
                                     }
                                     KeyCode::Enter => app.open_selected_file(),
+                                    KeyCode::Char('e')
+                                        if !key
+                                            .modifiers
+                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                    {
+                                        app.open_selected_file();
+                                    }
                                     KeyCode::Char('o')
                                         if !key
                                             .modifiers
                                             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                                     {
-                                        app.open_repo_folder();
+                                        app.open_selected_file_in_app();
                                     }
                                     KeyCode::Char('r') | KeyCode::Char('R')
                                         if key.modifiers.contains(KeyModifiers::ALT) =>
@@ -14029,17 +14112,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                         }
-                        Focus::Diff => match key.code {
-                            KeyCode::Down | KeyCode::Char('k') => app.scroll_diff_down(1),
-                            KeyCode::Up | KeyCode::Char('j') => {
-                                app.diff_scroll = app.diff_scroll.saturating_sub(1);
+                        Focus::Diff => {
+                            if app.settings.shortcuts.open_folder.matches(&key) {
+                                app.open_repo_folder();
+                            } else {
+                                match key.code {
+                                    KeyCode::Down | KeyCode::Char('k') => app.scroll_diff_down(1),
+                                    KeyCode::Up | KeyCode::Char('j') => {
+                                        app.diff_scroll = app.diff_scroll.saturating_sub(1);
+                                    }
+                                    KeyCode::Right | KeyCode::Char('l') => app.scroll_diff_right(4),
+                                    KeyCode::Left | KeyCode::Char('h') => app.scroll_diff_left(4),
+                                    KeyCode::Char('o')
+                                        if !key
+                                            .modifiers
+                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                                    {
+                                        app.open_selected_file_in_app();
+                                    }
+                                    KeyCode::Char('w') => app.toggle_diff_wrap(),
+                                    KeyCode::Char('r') => app.request_git_refresh(),
+                                    _ => {}
+                                }
                             }
-                            KeyCode::Right | KeyCode::Char('l') => app.scroll_diff_right(4),
-                            KeyCode::Left | KeyCode::Char('h') => app.scroll_diff_left(4),
-                            KeyCode::Char('w') => app.toggle_diff_wrap(),
-                            KeyCode::Char('r') => app.request_git_refresh(),
-                            _ => {}
-                        },
+                        }
                         Focus::Term => {
                             main_pty.write_key(&key);
                         }
@@ -14264,7 +14360,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_external_terminal_spec, build_new_instance_spec, build_open_folder_spec,
+        build_external_terminal_spec, build_new_instance_spec, build_open_file_spec,
+        build_open_folder_spec,
         commit_web_url_from_remote, commit_web_url_from_remote_with_resolver,
         compute_parent_diff_stats, compute_repo_diff_stats,
         editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
@@ -15308,8 +15405,20 @@ mod tests {
         assert_eq!(
             ShortcutsConfig::default()
                 .palette_shortcut(palette_matches[0].action, palette_matches[0].shortcut),
-            "o, F9"
+            "F9"
         );
+
+        let file_spec_default = build_open_file_spec(None, root, Path::new("src/main.rs"));
+        assert_eq!(file_spec_default.cwd, normalize_path(root));
+        assert!(file_spec_default.args[0].ends_with("src/main.rs") || file_spec_default.args[0].ends_with("src\\main.rs"));
+
+        let file_spec_custom = build_open_file_spec(Some("code ."), root, Path::new("src/main.rs"));
+        #[cfg(not(windows))]
+        assert!(file_spec_custom.args[1].contains("code . ") && file_spec_custom.args[1].contains("src/main.rs"));
+
+        let file_spec_templated = build_open_file_spec(Some("code {path}"), root, Path::new("src/main.rs"));
+        #[cfg(not(windows))]
+        assert!(file_spec_templated.args[1].starts_with("code '") && file_spec_templated.args[1].contains("src/main.rs"));
 
         let repo_root = resolve_repo_root();
         assert!(repo_root.is_dir());
@@ -16867,9 +16976,10 @@ prunable gitdir file points to non-existent location
         app.focus = Focus::Files;
         let files_entries = app.context_palette_entries();
         assert_eq!(files_entries[0].action, PaletteAction::EditSelected);
-        assert_eq!(files_entries[1].action, PaletteAction::OpenFolder);
-        assert_eq!(files_entries[2].action, PaletteAction::RevertSelectedFile);
-        assert_eq!(files_entries[3].action, PaletteAction::RevertAllChanges);
+        assert_eq!(files_entries[1].action, PaletteAction::OpenSelectedInApp);
+        assert_eq!(files_entries[2].action, PaletteAction::OpenFolder);
+        assert_eq!(files_entries[3].action, PaletteAction::RevertSelectedFile);
+        assert_eq!(files_entries[4].action, PaletteAction::RevertAllChanges);
         assert_eq!(files_entries.len(), PALETTE_ITEMS.len());
 
         app.focus = Focus::History;
@@ -16957,7 +17067,11 @@ prunable gitdir file points to non-existent location
         let files_entries = app.context_palette_entries();
         assert_eq!(
             shortcut_for(&files_entries, PaletteAction::EditSelected),
-            "Enter"
+            "Enter, e"
+        );
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::OpenSelectedInApp),
+            "o"
         );
         assert_eq!(
             shortcut_for(&files_entries, PaletteAction::RevertSelectedFile),
@@ -16969,7 +17083,7 @@ prunable gitdir file points to non-existent location
         );
         assert_eq!(
             shortcut_for(&files_entries, PaletteAction::OpenFolder),
-            "o, F9"
+            "F9"
         );
         assert_eq!(shortcut_for(&files_entries, PaletteAction::GitRefresh), "");
         assert_eq!(
@@ -16978,6 +17092,22 @@ prunable gitdir file points to non-existent location
         );
         assert_eq!(
             shortcut_for(&files_entries, PaletteAction::OpenRepoInBrowser),
+            ""
+        );
+
+        // In Diff: Diff-local shortcuts and shared Files/Diff shortcuts appear
+        app.focus = Focus::Diff;
+        let diff_entries = app.context_palette_entries();
+        assert_eq!(
+            shortcut_for(&diff_entries, PaletteAction::OpenSelectedInApp),
+            "o"
+        );
+        assert_eq!(
+            shortcut_for(&diff_entries, PaletteAction::OpenFolder),
+            "F9"
+        );
+        assert_eq!(
+            shortcut_for(&diff_entries, PaletteAction::EditSelected),
             ""
         );
 
