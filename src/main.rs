@@ -232,6 +232,56 @@ fn build_open_folder_spec(custom_command: Option<&str>, root: &Path) -> FolderOp
     }
 }
 
+fn build_open_file_spec(
+    custom_command: Option<&str>,
+    root: &Path,
+    file_path: &Path,
+) -> FolderOpenSpec {
+    let cwd = normalize_path(root);
+    let resolved_file = if file_path.is_absolute() {
+        normalize_path(file_path)
+    } else {
+        normalize_path(&cwd.join(file_path))
+    };
+    if let Some(cmd_template) = custom_command.map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = if cmd_template.contains("{path}") {
+            expand_folder_command_template(cmd_template, &resolved_file)
+        } else {
+            format!("{cmd_template} {}", shell_quote_path(&resolved_file))
+        };
+        #[cfg(windows)]
+        {
+            FolderOpenSpec {
+                program: "cmd.exe".to_string(),
+                args: vec!["/C".to_string(), expanded],
+                cwd,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            FolderOpenSpec {
+                program: default_shell(),
+                args: vec!["-lc".to_string(), expanded],
+                cwd,
+            }
+        }
+    } else {
+        let target = resolved_file.to_string_lossy().to_string();
+        #[cfg(target_os = "macos")]
+        let program = "open".to_string();
+        #[cfg(windows)]
+        let program = "explorer".to_string();
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let program = "xdg-open".to_string();
+
+        FolderOpenSpec {
+            program,
+            args: vec![target],
+            cwd,
+        }
+    }
+}
+
 fn build_new_instance_spec(exe: &Path, root: &Path) -> FolderOpenSpec {
     let cwd = normalize_path(root);
     #[cfg(target_os = "macos")]
@@ -398,13 +448,16 @@ enum PaletteAction {
     GitPush,
     GitPull,
     GitRefresh,
+    ToggleDiffWrap,
     Worktrees,
     RevertSelectedFile,
     RevertAllChanges,
     CopyCommitHash,
     OpenCommitInBrowser,
+    OpenRepoInBrowser,
     ToggleHistoryBranchOnly,
     EditSelected,
+    OpenSelectedInApp,
     OpenFolder,
     FocusFiles,
     FocusHistory,
@@ -544,6 +597,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::GitRefresh,
     },
     PaletteItem {
+        label: "Diff: Toggle Line Wrap",
+        shortcut: "w",
+        action: PaletteAction::ToggleDiffWrap,
+    },
+    PaletteItem {
         label: "Git: Worktrees",
         shortcut: "",
         action: PaletteAction::Worktrees,
@@ -569,14 +627,24 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::OpenCommitInBrowser,
     },
     PaletteItem {
+        label: "Git: Open Repository in Browser",
+        shortcut: "F9",
+        action: PaletteAction::OpenRepoInBrowser,
+    },
+    PaletteItem {
         label: "Git: Toggle Branch-Only History",
         shortcut: "b",
         action: PaletteAction::ToggleHistoryBranchOnly,
     },
     PaletteItem {
         label: "File: Edit Selected",
-        shortcut: "Enter",
+        shortcut: "Enter, e",
         action: PaletteAction::EditSelected,
+    },
+    PaletteItem {
+        label: "File: Open Selected in App",
+        shortcut: "o",
+        action: PaletteAction::OpenSelectedInApp,
     },
     PaletteItem {
         label: OPEN_FOLDER_PALETTE_LABEL,
@@ -735,12 +803,12 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Agent Queue: Move Up",
-        shortcut: "Shift+↑, Alt+↑",
+        shortcut: "j, Shift+↑, Alt+↑",
         action: PaletteAction::AgentQueueMoveUp,
     },
     PaletteItem {
         label: "Agent Queue: Move Down",
-        shortcut: "Shift+↓, Alt+↓",
+        shortcut: "k, Shift+↓, Alt+↓",
         action: PaletteAction::AgentQueueMoveDown,
     },
     PaletteItem {
@@ -887,6 +955,8 @@ fn format_status_bar_right(
             }
             Focus::Diff => {
                 items.push(("j/k", "Scroll"));
+                items.push(("h/l", "Horiz"));
+                items.push(("w", "Wrap"));
                 items.push(("r", "Refresh"));
             }
             Focus::Term | Focus::RemoteTerm => {
@@ -1320,10 +1390,6 @@ struct ShortcutsConfig {
     pull: ShortcutBinding,
     focus_prev: ShortcutBinding,
     focus_next: ShortcutBinding,
-    focus_left: ShortcutBinding,
-    focus_down: ShortcutBinding,
-    focus_up: ShortcutBinding,
-    focus_right: ShortcutBinding,
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
     toggle_agent_passthrough: ShortcutBinding,
@@ -1350,10 +1416,6 @@ impl Default for ShortcutsConfig {
             pull: ShortcutBinding::parse("Alt+L").expect("valid default"),
             focus_prev: ShortcutBinding::parse("Alt+J").expect("valid default"),
             focus_next: ShortcutBinding::parse("Alt+K").expect("valid default"),
-            focus_left: ShortcutBinding::parse("none").expect("valid default"),
-            focus_down: ShortcutBinding::parse("none").expect("valid default"),
-            focus_up: ShortcutBinding::parse("none").expect("valid default"),
-            focus_right: ShortcutBinding::parse("none").expect("valid default"),
             toggle_mouse: ShortcutBinding::parse("none").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             toggle_agent_passthrough: ShortcutBinding::parse("Alt+A").expect("valid default"),
@@ -1382,10 +1444,6 @@ impl ShortcutsConfig {
   "pull": "Alt+L",
   "focus_prev": "Alt+J",
   "focus_next": "Alt+K",
-  "focus_left": "none",
-  "focus_down": "none",
-  "focus_up": "none",
-  "focus_right": "none",
   "toggle_mouse": "none",
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
@@ -1430,10 +1488,6 @@ impl ShortcutsConfig {
             "pull" => self.pull = binding,
             "focus_prev" => self.focus_prev = binding,
             "focus_next" => self.focus_next = binding,
-            "focus_left" => self.focus_left = binding,
-            "focus_down" => self.focus_down = binding,
-            "focus_up" => self.focus_up = binding,
-            "focus_right" => self.focus_right = binding,
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
             "toggle_agent_passthrough" => self.toggle_agent_passthrough = binding,
@@ -1515,13 +1569,7 @@ impl ShortcutsConfig {
             PaletteAction::CommitAll => self.commit.display.clone(),
             PaletteAction::GitPush => self.push.display.clone(),
             PaletteAction::GitPull => self.pull.display.clone(),
-            PaletteAction::OpenFolder => {
-                if self.open_folder.display.is_empty() {
-                    "o".to_string()
-                } else {
-                    format!("o, {}", self.open_folder.display)
-                }
-            }
+            PaletteAction::OpenFolder => self.open_folder.display.clone(),
             PaletteAction::FocusFiles => self.focus_files.display.clone(),
             PaletteAction::FocusHistory => self.focus_history.display.clone(),
             PaletteAction::FocusDiff => self.focus_diff.display.clone(),
@@ -1566,12 +1614,15 @@ struct Settings {
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
+    git_repo_url: Option<String>,
+    git_commit_url: Option<String>,
     projects: Vec<String>,
     last_project: Option<String>,
     tab_size: usize,
     insert_spaces: bool,
     diff_ignore_whitespace: bool,
     diff_context_lines: u32,
+    diff_wrap: bool,
     auto_copy_selection: bool,
     mouse_capture: bool,
     shortcuts: ShortcutsConfig,
@@ -1614,12 +1665,15 @@ impl Default for Settings {
             ],
             terminal_commands: Vec::new(),
             open_folder_command: None,
+            git_repo_url: None,
+            git_commit_url: None,
             projects: Vec::new(),
             last_project: None,
             tab_size: 2,
             insert_spaces: true,
             diff_ignore_whitespace: true,
             diff_context_lines: 3,
+            diff_wrap: false,
             auto_copy_selection: true,
             mouse_capture: true,
             shortcuts: ShortcutsConfig::default(),
@@ -1660,6 +1714,7 @@ impl Settings {
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
   "diff_context_lines": 3,
+  "diff_wrap": false,
   "auto_copy_selection": true,
   "mouse_capture": true
 }
@@ -1789,6 +1844,12 @@ impl Settings {
                         };
                     }
                 }
+                "git_repo_url" => {
+                    s.git_repo_url = parse_optional_path(val)?;
+                }
+                "git_commit_url" => {
+                    s.git_commit_url = parse_optional_path(val)?;
+                }
                 "projects" => {
                     s.projects = parse_string_array(val, "projects")?;
                 }
@@ -1833,6 +1894,13 @@ impl Settings {
                         .parse()
                         .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
                     s.diff_context_lines = n.min(100);
+                }
+                "diff_wrap" => {
+                    s.diff_wrap = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
+                    };
                 }
                 "auto_copy_selection" => {
                     s.auto_copy_selection = match val {
@@ -3087,7 +3155,10 @@ struct App {
     editor_search_query: String,
     editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
+    diff_h_scroll: u16,
+    diff_wrap: bool,
     diff_viewport_height: u16,
+    diff_viewport_width: u16,
     history_viewport_height: u16,
     palette_open: bool,
     palette_query: String,
@@ -3204,7 +3275,10 @@ impl App {
             editor_search_query: String::new(),
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
+            diff_h_scroll: 0,
+            diff_wrap: false,
             diff_viewport_height: 0,
+            diff_viewport_width: 0,
             history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -3282,6 +3356,13 @@ impl App {
                     } else {
                         let _ = execute!(std::io::stdout(), DisableMouseCapture);
                     }
+                }
+                if self.diff_wrap != s.diff_wrap {
+                    self.diff_wrap = s.diff_wrap;
+                    if self.diff_wrap {
+                        self.diff_h_scroll = 0;
+                    }
+                    self.clamp_diff_scroll();
                 }
                 self.settings = s;
                 self.start_diff_load_async(false, false);
@@ -3951,9 +4032,6 @@ impl App {
 
     fn handle_agent_queue_key(&mut self, key: &KeyEvent) {
         match key.code {
-            KeyCode::Esc => {
-                self.focus = Focus::Agent;
-            }
             KeyCode::Char('a') | KeyCode::Char('+') | KeyCode::Char('n') => {
                 self.start_agent_queue_add();
             }
@@ -3981,10 +4059,21 @@ impl App {
             KeyCode::Char('s') => {
                 self.send_agent_queue_selected();
             }
+            KeyCode::Char(c @ '1'..='9')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
+            {
+                let idx = (c as usize) - ('1' as usize);
+                if idx < self.agent_queue.len() {
+                    self.select_agent_queue(idx);
+                    self.insert_agent_queue_selected();
+                }
+            }
             KeyCode::Up => {
                 if key
                     .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL)
                 {
                     self.move_agent_queue_selected(true);
                 } else {
@@ -3994,18 +4083,18 @@ impl App {
             KeyCode::Down => {
                 if key
                     .modifiers
-                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL)
                 {
                     self.move_agent_queue_selected(false);
                 } else {
                     self.select_agent_queue(self.agent_queue_selected + 1);
                 }
             }
-            KeyCode::Char('k') => {
-                self.select_agent_queue(self.agent_queue_selected.saturating_sub(1));
+            KeyCode::Char('j') | KeyCode::Char('J') => {
+                self.move_agent_queue_selected(true);
             }
-            KeyCode::Char('j') => {
-                self.select_agent_queue(self.agent_queue_selected + 1);
+            KeyCode::Char('k') | KeyCode::Char('K') => {
+                self.move_agent_queue_selected(false);
             }
             _ => {}
         }
@@ -4182,9 +4271,14 @@ impl App {
             PaletteAction::EditSelected
             | PaletteAction::RevertSelectedFile
             | PaletteAction::RevertAllChanges => self.focus == Focus::Files,
+            PaletteAction::OpenSelectedInApp | PaletteAction::OpenFolder => {
+                matches!(self.focus, Focus::Files | Focus::Diff)
+            }
             PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
+            PaletteAction::ToggleDiffWrap => self.focus == Focus::Diff,
             PaletteAction::CopyCommitHash
             | PaletteAction::OpenCommitInBrowser
+            | PaletteAction::OpenRepoInBrowser
             | PaletteAction::ToggleHistoryBranchOnly => self.focus == Focus::History,
             PaletteAction::ReloadSshHosts => {
                 self.focus == Focus::RemoteTerm
@@ -4206,13 +4300,6 @@ impl App {
             | PaletteAction::AgentQueueClear
             | PaletteAction::AgentQueueMoveUp
             | PaletteAction::AgentQueueMoveDown => self.focus == Focus::AgentQueue,
-            PaletteAction::OpenFolder => {
-                return if self.focus == Focus::Files {
-                    self.settings.shortcuts.palette_shortcut(action, fallback)
-                } else {
-                    self.settings.shortcuts.open_folder.display.clone()
-                };
-            }
             _ => true,
         };
         if local_shortcut_active {
@@ -4508,6 +4595,7 @@ impl App {
         let priority_actions: &[PaletteAction] = match self.focus {
             Focus::Files => &[
                 PaletteAction::EditSelected,
+                PaletteAction::OpenSelectedInApp,
                 PaletteAction::OpenFolder,
                 PaletteAction::RevertSelectedFile,
                 PaletteAction::RevertAllChanges,
@@ -4517,8 +4605,14 @@ impl App {
                 PaletteAction::OpenCommitInBrowser,
                 PaletteAction::ToggleHistoryBranchOnly,
                 PaletteAction::GitRefresh,
+                PaletteAction::OpenRepoInBrowser,
             ],
-            Focus::Diff => &[PaletteAction::GitRefresh],
+            Focus::Diff => &[
+                PaletteAction::ToggleDiffWrap,
+                PaletteAction::OpenSelectedInApp,
+                PaletteAction::OpenFolder,
+                PaletteAction::GitRefresh,
+            ],
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
                 PaletteAction::LaunchSelectedAgentNew,
@@ -4694,22 +4788,6 @@ impl App {
             self.focus_agent_queue_panel();
             return true;
         }
-        if self.settings.shortcuts.focus_left.matches(key) {
-            self.focus_left();
-            return true;
-        }
-        if self.settings.shortcuts.focus_down.matches(key) {
-            self.focus_down();
-            return true;
-        }
-        if self.settings.shortcuts.focus_up.matches(key) {
-            self.focus_up();
-            return true;
-        }
-        if self.settings.shortcuts.focus_right.matches(key) {
-            self.focus_right();
-            return true;
-        }
         false
     }
 
@@ -4740,13 +4818,16 @@ impl App {
             PaletteAction::GitPush => self.request_push(),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.request_git_refresh(),
+            PaletteAction::ToggleDiffWrap => self.toggle_diff_wrap(),
             PaletteAction::Worktrees => self.open_worktree_modal(),
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
+            PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::EditSelected => self.open_selected_file(),
+            PaletteAction::OpenSelectedInApp => self.open_selected_file_in_app(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::TerminalCommands => self.open_terminal_commands_modal(),
             PaletteAction::TerminalCommandRunSelected => self.run_selected_terminal_command(),
@@ -5682,6 +5763,7 @@ impl App {
         self.selected_file = 0;
         self.selected_history = 0;
         self.diff_scroll = 0;
+        self.diff_h_scroll = 0;
         self.history_limit = 25;
         self.project_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
@@ -5730,6 +5812,7 @@ impl App {
         self.selected_file = 0;
         self.selected_history = 0;
         self.diff_scroll = 0;
+        self.diff_h_scroll = 0;
         self.history_limit = 25;
         self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching to {}...", new_root.display());
@@ -5940,6 +6023,7 @@ impl App {
         self.selected_file = 0;
         self.selected_history = 0;
         self.diff_scroll = 0;
+        self.diff_h_scroll = 0;
         self.history_limit = 25;
         self.worktree_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
@@ -6061,6 +6145,27 @@ impl App {
             }
             Err(err) => {
                 self.status_msg = format!("Failed to open folder: {err}");
+            }
+        }
+    }
+
+    fn open_selected_file_in_app(&mut self) {
+        let Some(path) = self.files.get(self.selected_file).map(|f| f.path.clone()) else {
+            self.status_msg = "No modified file selected".into();
+            return;
+        };
+        let root = resolve_repo_root();
+        let custom = self.settings.open_folder_command.as_deref();
+        let spec = build_open_file_spec(custom, &root, Path::new(&path));
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg = match custom {
+                    Some(cmd) => format!("Opened {path} ({cmd})"),
+                    None => format!("Opened {path} in default app"),
+                };
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to open {path}: {err}");
             }
         }
     }
@@ -6227,112 +6332,6 @@ impl App {
         self.normalize_focus_side_effects();
     }
 
-    fn focus_left(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files | Focus::History => {
-                if self.agent_panel_open
-                    && self.settings.agent_panel_position == AgentPanelPosition::Left
-                {
-                    Focus::Agent
-                } else {
-                    self.focus
-                }
-            }
-            Focus::Diff => Focus::Files,
-            Focus::Term => {
-                if self.agent_panel_open
-                    && self.settings.agent_panel_position == AgentPanelPosition::Left
-                {
-                    Focus::AgentQueue
-                } else {
-                    Focus::Term
-                }
-            }
-            Focus::RemoteTerm => Focus::Term,
-            Focus::Agent => {
-                if self.settings.agent_panel_position == AgentPanelPosition::Right {
-                    Focus::Diff
-                } else {
-                    Focus::Agent
-                }
-            }
-            Focus::AgentQueue => {
-                if self.settings.agent_panel_position == AgentPanelPosition::Right {
-                    Focus::RemoteTerm
-                } else {
-                    Focus::AgentQueue
-                }
-            }
-        };
-        self.normalize_focus_side_effects();
-    }
-
-    fn focus_right(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files | Focus::History => Focus::Diff,
-            Focus::Diff => {
-                if self.agent_panel_open
-                    && self.settings.agent_panel_position == AgentPanelPosition::Right
-                {
-                    Focus::Agent
-                } else {
-                    Focus::Diff
-                }
-            }
-            Focus::Term => Focus::RemoteTerm,
-            Focus::RemoteTerm => {
-                if self.agent_panel_open
-                    && self.settings.agent_panel_position == AgentPanelPosition::Right
-                {
-                    Focus::AgentQueue
-                } else {
-                    Focus::RemoteTerm
-                }
-            }
-            Focus::Agent => {
-                if self.settings.agent_panel_position == AgentPanelPosition::Left {
-                    Focus::Files
-                } else {
-                    Focus::Agent
-                }
-            }
-            Focus::AgentQueue => {
-                if self.settings.agent_panel_position == AgentPanelPosition::Left {
-                    Focus::Term
-                } else {
-                    Focus::AgentQueue
-                }
-            }
-        };
-        self.normalize_focus_side_effects();
-    }
-
-    fn focus_up(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files => Focus::Files,
-            Focus::History => Focus::Files,
-            Focus::Diff => Focus::Diff,
-            Focus::Term => Focus::History,
-            Focus::RemoteTerm => Focus::Diff,
-            Focus::Agent => Focus::Agent,
-            Focus::AgentQueue => Focus::Agent,
-        };
-        self.normalize_focus_side_effects();
-    }
-
-    fn focus_down(&mut self) {
-        self.focus = match self.focus {
-            Focus::Files => Focus::History,
-            Focus::History => Focus::Term,
-            Focus::Diff => Focus::RemoteTerm,
-            Focus::Term => Focus::Term,
-            Focus::RemoteTerm => Focus::RemoteTerm,
-            Focus::Agent => Focus::AgentQueue,
-            Focus::AgentQueue => Focus::AgentQueue,
-        };
-        self.normalize_focus_side_effects();
-    }
-
     fn request_git_refresh(&mut self) {
         self.status_msg = "Refreshing git...".into();
         self.start_git_refresh_async(true, Some("Git refreshed".into()));
@@ -6437,11 +6436,9 @@ impl App {
         } else if let Some(diff_lines) = snapshot.diff_lines {
             self.diff_lines = diff_lines;
             if snapshot.reset_scroll {
-                self.diff_scroll = 0;
+                self.reset_diff_scroll();
             } else {
-                let max_scroll =
-                    max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
-                self.diff_scroll = self.diff_scroll.min(max_scroll);
+                self.clamp_diff_scroll();
             }
         } else {
             self.update_diff_for_selected(snapshot.reset_scroll);
@@ -6595,7 +6592,9 @@ impl App {
     }
 
     fn open_repo_in_browser(&mut self) {
-        match get_repo_web_url().and_then(|url| open_url(&url).map(|()| url)) {
+        let result = resolve_repo_web_url(self.settings.git_repo_url.as_deref(), get_repo_web_url)
+            .and_then(|url| open_url(&url).map(|()| url));
+        match result {
             Ok(_) => {
                 self.status_msg = "Opened repository in browser".into();
             }
@@ -6615,7 +6614,14 @@ impl App {
             return;
         }
         let short = &entry.hash[..entry.hash.len().min(7)];
-        match get_commit_web_url(&entry.hash).and_then(|url| open_url(&url).map(|()| url)) {
+        let result = resolve_commit_web_url(
+            self.settings.git_repo_url.as_deref(),
+            self.settings.git_commit_url.as_deref(),
+            &entry.hash,
+            get_commit_web_url,
+        )
+        .and_then(|url| open_url(&url).map(|()| url));
+        match result {
             Ok(_) => {
                 self.status_msg = format!("Opened {short} in browser");
             }
@@ -6642,7 +6648,7 @@ impl App {
 
     fn start_diff_load_async(&mut self, reset_scroll: bool, clear_loading_status: bool) {
         if reset_scroll {
-            self.diff_scroll = 0;
+            self.reset_diff_scroll();
         }
         self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
         let generation = self.diff_load_gen;
@@ -6672,11 +6678,9 @@ impl App {
                 }
                 self.diff_lines = snapshot.lines;
                 if snapshot.reset_scroll {
-                    self.diff_scroll = 0;
+                    self.reset_diff_scroll();
                 } else {
-                    let max_scroll =
-                        max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
-                    self.diff_scroll = self.diff_scroll.min(max_scroll);
+                    self.clamp_diff_scroll();
                 }
                 if snapshot.clear_loading_status && self.status_msg.starts_with("Loading diff") {
                     self.status_msg.clear();
@@ -6695,16 +6699,76 @@ impl App {
         let selected = self.files.get(self.selected_file).map(|f| f.path.as_str());
         self.diff_lines = get_git_diff(&self.settings, selected);
         if reset_scroll {
-            self.diff_scroll = 0;
+            self.reset_diff_scroll();
         } else {
-            let max_scroll = max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
-            self.diff_scroll = self.diff_scroll.min(max_scroll);
+            self.clamp_diff_scroll();
         }
     }
 
+    fn diff_rendered_line_count(&self) -> usize {
+        if self.diff_wrap && self.diff_viewport_width > 0 {
+            wrapped_lines_row_count(&self.diff_lines, self.diff_viewport_width)
+        } else {
+            self.diff_lines.len()
+        }
+    }
+
+    fn diff_max_vertical_scroll(&self) -> u16 {
+        max_vertical_scroll(self.diff_rendered_line_count(), self.diff_viewport_height)
+    }
+
+    fn diff_max_horizontal_scroll(&self) -> u16 {
+        if self.diff_wrap {
+            0
+        } else {
+            max_horizontal_scroll(&self.diff_lines, self.diff_viewport_width)
+        }
+    }
+
+    fn reset_diff_scroll(&mut self) {
+        self.diff_scroll = 0;
+        self.diff_h_scroll = 0;
+    }
+
+    fn clamp_diff_scroll(&mut self) {
+        self.diff_scroll = self.diff_scroll.min(self.diff_max_vertical_scroll());
+        self.diff_h_scroll = self.diff_h_scroll.min(self.diff_max_horizontal_scroll());
+    }
+
     fn scroll_diff_down(&mut self, lines: u16) {
-        let max_scroll = max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
+        let max_scroll = self.diff_max_vertical_scroll();
         self.diff_scroll = self.diff_scroll.saturating_add(lines).min(max_scroll);
+    }
+
+    fn scroll_diff_left(&mut self, cols: u16) {
+        if self.diff_wrap {
+            return;
+        }
+        self.diff_h_scroll = self.diff_h_scroll.saturating_sub(cols);
+    }
+
+    fn scroll_diff_right(&mut self, cols: u16) {
+        if self.diff_wrap {
+            return;
+        }
+        let max_scroll = self.diff_max_horizontal_scroll();
+        self.diff_h_scroll = self.diff_h_scroll.saturating_add(cols).min(max_scroll);
+    }
+
+    fn toggle_diff_wrap(&mut self) {
+        self.diff_wrap = !self.diff_wrap;
+        self.settings.diff_wrap = self.diff_wrap;
+        if self.diff_wrap {
+            self.diff_h_scroll = 0;
+        }
+        self.clamp_diff_scroll();
+        let val_json = if self.diff_wrap { "true" } else { "false" };
+        self.persist_settings_value("diff_wrap", val_json);
+        self.status_msg = if self.diff_wrap {
+            "Diff line wrap: ON".into()
+        } else {
+            "Diff line wrap: OFF".into()
+        };
     }
 
     fn scroll_editor_down(&mut self, lines: u16, viewport_height: u16) {
@@ -7318,6 +7382,20 @@ fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
 
+fn max_horizontal_scroll(lines: &[Line<'_>], viewport_width: u16) -> u16 {
+    let max_width = lines.iter().map(Line::width).max().unwrap_or(0);
+    let visible = usize::from(viewport_width.max(1));
+    u16::try_from(max_width.saturating_sub(visible)).unwrap_or(u16::MAX)
+}
+
+fn wrapped_lines_row_count(lines: &[Line<'_>], viewport_width: u16) -> usize {
+    let w = usize::from(viewport_width.max(1));
+    lines
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(w))
+        .sum()
+}
+
 fn simplify_hunk_header(text: &str, col_width: usize) -> String {
     let bar = "─".repeat(col_width * 2 + 1);
     if let Some(rest) = text.strip_prefix("@@") {
@@ -7517,36 +7595,109 @@ fn format_git_time(time: &git2::Time) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
 }
 
-fn repo_web_url_from_remote(remote_url: &str) -> Option<String> {
+fn normalize_ssh_web_host(host: &str) -> String {
+    let trimmed = host.trim();
+    for prefix in ["ssh.", "altssh."] {
+        if let Some(rest) = trimmed
+            .get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(prefix))
+            .and_then(|_| trimmed.get(prefix.len()..))
+        {
+            if rest.contains('.') {
+                return rest.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn resolve_ssh_hostname_from_config(host: &str) -> Option<String> {
+    if host.is_empty() || host.starts_with('-') {
+        return None;
+    }
+    let output = Command::new("ssh")
+        .args(["-G", host])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if let Some(resolved) = line.strip_prefix("hostname ") {
+            let resolved = resolved.trim();
+            if !resolved.is_empty() {
+                return Some(resolved.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn repo_web_url_from_remote_with_resolver<F>(
+    remote_url: &str,
+    resolve_ssh_host: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
     let trimmed = remote_url.trim().trim_end_matches('/');
     let without_git = trimmed
         .strip_suffix(".git")
         .unwrap_or(trimmed)
         .trim_end_matches('/');
 
-    if without_git.starts_with("https://") || without_git.starts_with("http://") {
-        Some(without_git.to_string())
-    } else if let Some(rest) = without_git.strip_prefix("ssh://") {
+    if let Some((scheme, rest)) = without_git
+        .strip_prefix("https://")
+        .map(|r| ("https://", r))
+        .or_else(|| without_git.strip_prefix("http://").map(|r| ("http://", r)))
+    {
+        let (authority, path) = match rest.split_once('/') {
+            Some((auth, p)) => (auth, Some(p)),
+            None => (rest, None),
+        };
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(authority);
+        if host_port.is_empty() {
+            return None;
+        }
+        return match path {
+            Some(p) if !p.is_empty() => Some(format!("{scheme}{host_port}/{p}")),
+            _ => Some(format!("{scheme}{host_port}")),
+        };
+    }
+
+    if let Some(rest) = without_git.strip_prefix("ssh://") {
         let host_and_path = rest.split_once('@').map(|(_, rhs)| rhs).unwrap_or(rest);
         let (host_port, path) = host_and_path.split_once('/')?;
         let host = host_port
             .split_once(':')
             .map(|(h, _)| h)
             .unwrap_or(host_port);
-        Some(format!("https://{host}/{path}"))
+        if host.is_empty() || path.is_empty() {
+            return None;
+        }
+        let resolved = resolve_ssh_host(host).unwrap_or_else(|| host.to_string());
+        let web_host = normalize_ssh_web_host(&resolved);
+        Some(format!("https://{web_host}/{path}"))
     } else if let Some((left, path)) = without_git.split_once(':') {
         let host = left.split_once('@').map(|(_, h)| h).unwrap_or(left);
         if host.is_empty() || path.is_empty() {
             return None;
         }
-        Some(format!("https://{host}/{path}"))
+        let resolved = resolve_ssh_host(host).unwrap_or_else(|| host.to_string());
+        let web_host = normalize_ssh_web_host(&resolved);
+        Some(format!("https://{web_host}/{path}"))
     } else {
         None
     }
 }
 
-fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
-    let base = repo_web_url_from_remote(remote_url)?;
+fn commit_web_url_from_base(base: &str, hash: &str) -> String {
     let host = base
         .strip_prefix("https://")
         .or_else(|| base.strip_prefix("http://"))
@@ -7555,12 +7706,29 @@ fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
         .to_ascii_lowercase();
 
     if host.contains("gitlab") {
-        Some(format!("{base}/-/commit/{hash}"))
+        format!("{base}/-/commit/{hash}")
     } else if host.contains("bitbucket") {
-        Some(format!("{base}/commits/{hash}"))
+        format!("{base}/commits/{hash}")
     } else {
-        Some(format!("{base}/commit/{hash}"))
+        format!("{base}/commit/{hash}")
     }
+}
+
+fn commit_web_url_from_remote_with_resolver<F>(
+    remote_url: &str,
+    hash: &str,
+    resolve_ssh_host: F,
+) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let base = repo_web_url_from_remote_with_resolver(remote_url, resolve_ssh_host)?;
+    Some(commit_web_url_from_base(&base, hash))
+}
+
+#[cfg(test)]
+fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
+    commit_web_url_from_remote_with_resolver(remote_url, hash, |_| None)
 }
 
 fn get_repo_remote_url() -> Result<String, String> {
@@ -7597,12 +7765,54 @@ fn get_repo_remote_url() -> Result<String, String> {
 
 fn get_repo_web_url() -> Result<String, String> {
     let url = get_repo_remote_url()?;
-    repo_web_url_from_remote(&url).ok_or_else(|| format!("unsupported remote URL: {url}"))
+    repo_web_url_from_remote_with_resolver(&url, resolve_ssh_hostname_from_config)
+        .ok_or_else(|| format!("unsupported remote URL: {url}"))
 }
 
 fn get_commit_web_url(hash: &str) -> Result<String, String> {
     let url = get_repo_remote_url()?;
-    commit_web_url_from_remote(&url, hash).ok_or_else(|| format!("unsupported remote URL: {url}"))
+    commit_web_url_from_remote_with_resolver(&url, hash, resolve_ssh_hostname_from_config)
+        .ok_or_else(|| format!("unsupported remote URL: {url}"))
+}
+
+fn format_custom_commit_url(template: &str, hash: &str) -> String {
+    let trimmed = template.trim();
+    if trimmed.contains("{hash}") {
+        trimmed.replace("{hash}", hash)
+    } else {
+        format!("{}/{hash}", trimmed.trim_end_matches('/'))
+    }
+}
+
+fn resolve_repo_web_url<F>(custom_repo_url: Option<&str>, fallback: F) -> Result<String, String>
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    if let Some(url) = custom_repo_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return Ok(url.trim_end_matches('/').to_string());
+    }
+    fallback()
+}
+
+fn resolve_commit_web_url<F>(
+    custom_repo_url: Option<&str>,
+    custom_commit_url: Option<&str>,
+    hash: &str,
+    fallback: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&str) -> Result<String, String>,
+{
+    if let Some(template) = custom_commit_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return Ok(format_custom_commit_url(template, hash));
+    }
+    if let Some(repo_url) = custom_repo_url.map(str::trim).filter(|u| !u.is_empty()) {
+        return Ok(commit_web_url_from_base(
+            repo_url.trim_end_matches('/'),
+            hash,
+        ));
+    }
+    fallback(hash)
 }
 
 fn open_url(url: &str) -> Result<(), String> {
@@ -8023,6 +8233,114 @@ fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Co
     }
 }
 
+fn wrap_words_to_width(text: &str, max_width: usize) -> Vec<String> {
+    let width = max_width.max(1);
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if current.is_empty() {
+            if word_len <= width {
+                current.push_str(word);
+                current_len = word_len;
+            } else {
+                for ch in word.chars() {
+                    if current_len == width {
+                        lines.push(std::mem::take(&mut current));
+                        current_len = 0;
+                    }
+                    current.push(ch);
+                    current_len += 1;
+                }
+            }
+        } else if current_len + 1 + word_len <= width {
+            current.push(' ');
+            current.push_str(word);
+            current_len += 1 + word_len;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current_len = 0;
+            if word_len <= width {
+                current.push_str(word);
+                current_len = word_len;
+            } else {
+                for ch in word.chars() {
+                    if current_len == width {
+                        lines.push(std::mem::take(&mut current));
+                        current_len = 0;
+                    }
+                    current.push(ch);
+                    current_len += 1;
+                }
+            }
+        }
+    }
+
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+fn format_history_selected_lines<'a>(
+    entry: &'a HistoryEntry,
+    theme: &Theme,
+    content_width: u16,
+    focused: bool,
+) -> Vec<Line<'a>> {
+    let (badge, badge_color) = history_entry_badge(entry, theme);
+    let summary_color = if entry.on_current_branch {
+        theme.fg_color
+    } else {
+        theme.status_color
+    };
+    let text_width = usize::from(content_width.saturating_sub(2)).max(1);
+    let wrapped = wrap_words_to_width(&entry.summary, text_width);
+    wrapped
+        .into_iter()
+        .enumerate()
+        .map(|(idx, chunk)| {
+            if focused {
+                let prefix = if idx == 0 { badge } else { "  " };
+                Line::from(format!("{prefix}{chunk}"))
+            } else if idx == 0 {
+                Line::from(vec![
+                    Span::styled(badge, Style::default().fg(badge_color)),
+                    Span::styled(chunk, Style::default().fg(summary_color)),
+                ])
+            } else {
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(chunk, Style::default().fg(summary_color)),
+                ])
+            }
+        })
+        .collect()
+}
+
+fn build_list_row_to_item_map(
+    item_heights: &[usize],
+    offset: usize,
+    viewport_height: u16,
+) -> Vec<usize> {
+    let cap = usize::from(viewport_height);
+    let mut row_items = Vec::with_capacity(cap);
+    for (idx, &h) in item_heights.iter().enumerate().skip(offset) {
+        for _ in 0..h.max(1) {
+            if row_items.len() >= cap {
+                return row_items;
+            }
+            row_items.push(idx);
+        }
+    }
+    row_items
+}
+
 fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     let (badge, badge_color) = history_entry_badge(entry, theme);
     let summary_color = if entry.on_current_branch {
@@ -8321,6 +8639,147 @@ fn next_word_boundary(buf: &str, offset: usize) -> usize {
         pos += ch.len_utf8();
     }
     pos
+}
+
+/// Maps a viewport-relative row in a variable-height list to the item index.
+fn queue_item_index_at_row(offset: usize, heights: &[u16], rel_row: u16) -> Option<usize> {
+    let mut y = 0u16;
+    for (idx, &h) in heights.iter().enumerate().skip(offset) {
+        let next_y = y.saturating_add(h.max(1));
+        if rel_row < next_y {
+            return Some(idx);
+        }
+        y = next_y;
+    }
+    None
+}
+
+/// Computes the total height (including border and optional input row) for `LOCAL QUEUE`.
+fn desired_agent_queue_height(
+    queue: &[String],
+    selected: usize,
+    editing: Option<&AgentQueueEditMode>,
+    agent_inner_width: u16,
+    agent_inner_height: u16,
+) -> u16 {
+    if agent_inner_height < 5 {
+        return 0;
+    }
+    let editing_h: u16 = if matches!(editing, Some(AgentQueueEditMode::Adding)) {
+        1
+    } else {
+        0
+    };
+    let list_h: u16 = if queue.is_empty() {
+        if editing_h > 0 {
+            0
+        } else {
+            1
+        }
+    } else {
+        let sel = selected.min(queue.len() - 1);
+        let is_editing_item = matches!(editing, Some(AgentQueueEditMode::Editing(_)));
+        let sel_lines = if editing_h == 0 && !is_editing_item {
+            let content_width = usize::from(agent_inner_width.saturating_sub(2)).max(1);
+            let prefix_w = format!("[{}] ", sel + 1).chars().count();
+            let body_width = content_width.saturating_sub(prefix_w).max(1);
+            wrap_words_to_width(&queue[sel], body_width).len() as u16
+        } else {
+            1
+        };
+        let other_items = (queue.len().saturating_sub(1) as u16).min(4);
+        other_items.saturating_add(sel_lines)
+    };
+    let desired_queue_h = 2 + editing_h + list_h;
+    let max_queue_h = agent_inner_height.saturating_sub(4).max(3);
+    desired_queue_h.min(max_queue_h)
+}
+
+struct AgentQueueListParams<'a> {
+    sel: usize,
+    is_adding: bool,
+    editing_idx: Option<usize>,
+    edit_input: &'a str,
+    edit_cursor: usize,
+    list_width: u16,
+    list_height: u16,
+    q_active: bool,
+    theme: &'a Theme,
+}
+
+/// Builds `Local Queue` list items, wrapping only the selected item and truncating others.
+fn build_agent_queue_list_items(
+    queue: &[String],
+    params: &AgentQueueListParams<'_>,
+) -> Vec<ListItem<'static>> {
+    let AgentQueueListParams {
+        sel,
+        is_adding,
+        editing_idx,
+        edit_input,
+        edit_cursor,
+        list_width,
+        list_height,
+        q_active,
+        theme,
+    } = *params;
+    let content_width = usize::from(list_width.saturating_sub(2)).max(1);
+    let max_lines = usize::from(list_height.max(1));
+    queue
+        .iter()
+        .enumerate()
+        .map(|(i, msg)| {
+            let prefix = format!("[{}] ", i + 1);
+            let prefix_w = prefix.chars().count();
+            if editing_idx == Some(i) {
+                ListItem::new(build_queue_input_line(
+                    &format!("[{}] ✎ ", i + 1),
+                    edit_input,
+                    edit_cursor,
+                    list_width.saturating_sub(2),
+                    q_active,
+                    theme.accent_color,
+                ))
+            } else if i == sel && !is_adding && editing_idx.is_none() {
+                let body_width = content_width.saturating_sub(prefix_w).max(1);
+                let mut wrapped = wrap_words_to_width(msg, body_width);
+                if wrapped.len() > max_lines {
+                    let tail = wrapped.split_off(max_lines - 1).join(" ");
+                    wrapped.push(truncate_with_ellipsis(&tail, body_width));
+                }
+                let indent = " ".repeat(prefix_w);
+                let lines: Vec<Line<'static>> = wrapped
+                    .into_iter()
+                    .enumerate()
+                    .map(|(line_idx, part)| {
+                        if line_idx == 0 {
+                            if q_active {
+                                Line::from(format!("{prefix}{part}"))
+                            } else {
+                                Line::from(vec![
+                                    Span::styled(
+                                        prefix.clone(),
+                                        Style::default().fg(theme.accent_color),
+                                    ),
+                                    Span::raw(part),
+                                ])
+                            }
+                        } else {
+                            Line::from(format!("{indent}{part}"))
+                        }
+                    })
+                    .collect();
+                ListItem::new(lines)
+            } else {
+                let body_width = content_width.saturating_sub(prefix_w);
+                let truncated = truncate_with_ellipsis(msg, body_width);
+                ListItem::new(Line::from(vec![
+                    Span::styled(prefix, Style::default().fg(theme.muted_color)),
+                    Span::raw(truncated),
+                ]))
+            }
+        })
+        .collect()
 }
 
 /// Maximum `ListState` item offset that still fills `viewport_height` from the bottom.
@@ -9793,6 +10252,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut history_list_area = Rect::default();
+    let mut history_row_items: Vec<usize> = Vec::new();
     let mut history_open_hit = Rect::default();
     let mut diff_area = Rect::default();
     let mut diff_body_area = Rect::default();
@@ -9811,6 +10271,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
+    let mut agent_queue_item_heights: Vec<u16> = Vec::new();
     let mut editor_inner_area = Rect::default();
     let mut last_selected_text: Option<String> = None;
     let mut last_main_seq = main_pty.output_seq();
@@ -10438,20 +10899,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             app.history_viewport_height = history_body.height;
             history_list_area = history_body;
+            let history_content_width = history_body.width.saturating_sub(2).max(1);
+            let history_focused = app.focus == Focus::History;
+            let mut history_item_heights = Vec::with_capacity(app.history.len());
             let history_items: Vec<ListItem> = app
                 .history
                 .iter()
                 .enumerate()
                 .map(|(i, h)| {
-                    if app.focus == Focus::History && i == app.selected_history {
-                        let (badge, _) = history_entry_badge(h, &app.settings.theme);
-                        ListItem::new(format!("{badge}{}", h.summary))
+                    let item = if i == app.selected_history {
+                        ListItem::new(format_history_selected_lines(
+                            h,
+                            &app.settings.theme,
+                            history_content_width,
+                            history_focused,
+                        ))
                     } else {
                         ListItem::new(format_history_line(h, &app.settings.theme))
-                    }
+                    };
+                    history_item_heights.push(item.height());
+                    item
                 })
                 .collect();
-            let history_widget = if app.focus == Focus::History {
+            let history_widget = if history_focused {
                 List::new(history_items)
                     .highlight_style(
                         Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
@@ -10467,22 +10937,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.history_list_state.select(Some(app.selected_history));
             }
             f.render_stateful_widget(history_widget, history_body, &mut app.history_list_state);
+            history_row_items = build_list_row_to_item_map(
+                &history_item_heights,
+                app.history_list_state.offset(),
+                history_body.height,
+            );
 
             // Git Diff panel
+            let diff_title = if app.diff_wrap {
+                "GIT DIFF [wrap]"
+            } else {
+                "GIT DIFF"
+            };
             let diff_body = split_panel_with_header(
                 f,
                 diff_inner,
-                "GIT DIFF",
+                diff_title,
                 None,
                 app.focus == Focus::Diff,
                 &app.settings.theme,
             );
             diff_body_area = diff_body;
             app.diff_viewport_height = diff_body.height;
-            app.diff_scroll = app
-                .diff_scroll
-                .min(max_vertical_scroll(app.diff_lines.len(), diff_body.height));
-            let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
+            app.diff_viewport_width = diff_body.width;
+            app.clamp_diff_scroll();
+            let mut diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((
+                app.diff_scroll,
+                if app.diff_wrap { 0 } else { app.diff_h_scroll },
+            ));
+            if app.diff_wrap {
+                diff_widget = diff_widget.wrap(Wrap { trim: false });
+            }
             f.render_widget(diff_widget, diff_body);
 
             // 2. Integrated terminals (Local + Remote split 50/50, or maximized with bottom tab)
@@ -10895,6 +11380,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             status_passthrough_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
+            agent_queue_item_heights.clear();
             if let Some(a_area) = opt_agent_area {
                 agent_area = a_area;
                 let side_border = match app.settings.agent_panel_position {
@@ -10917,28 +11403,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "AGENT".to_string()
                 };
 
-                let editing_h: u16 =
-                    if matches!(app.agent_queue_editing, Some(AgentQueueEditMode::Adding)) {
-                        1
-                    } else {
-                        0
-                    };
-                let list_h: u16 = if app.agent_queue.is_empty() {
-                    if editing_h > 0 {
-                        0
-                    } else {
-                        1
-                    }
-                } else {
-                    (app.agent_queue.len() as u16).min(5)
-                };
-                let desired_queue_h = 2 + editing_h + list_h;
-                let max_queue_h = agent_inner.height.saturating_sub(4).max(3);
-                let queue_h = if agent_inner.height >= 5 {
-                    desired_queue_h.min(max_queue_h)
-                } else {
-                    0
-                };
+                let queue_h = desired_agent_queue_height(
+                    &app.agent_queue,
+                    app.agent_queue_selected,
+                    app.agent_queue_editing.as_ref(),
+                    agent_inner.width,
+                    agent_inner.height,
+                );
 
                 let folder_diff = app.agent_folder_diff_label();
                 let diff_h: u16 = if folder_diff.is_some() && agent_inner.height >= 6 {
@@ -11196,46 +11667,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     _ => None,
                                 };
                                 let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
-                                let q_items: Vec<ListItem> = app
-                                    .agent_queue
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, msg)| {
-                                        if editing_idx == Some(i) {
-                                            ListItem::new(build_queue_input_line(
-                                                &format!("{}. ✎ ", i + 1),
-                                                &app.agent_queue_input,
-                                                app.agent_queue_cursor,
-                                                q_list_area.width.saturating_sub(2),
-                                                q_active,
-                                                app.settings.theme.accent_color,
-                                            ))
-                                        } else if i == sel
-                                            && q_active
-                                            && !is_adding
-                                            && editing_idx.is_none()
-                                        {
-                                            ListItem::new(format!("{}. {}", i + 1, msg))
-                                        } else {
-                                            ListItem::new(Line::from(vec![
-                                                Span::styled(
-                                                    format!("{}. ", i + 1),
-                                                    Style::default().fg(
-                                                        if i == sel
-                                                            && !is_adding
-                                                            && editing_idx.is_none()
-                                                        {
-                                                            app.settings.theme.accent_color
-                                                        } else {
-                                                            app.settings.theme.muted_color
-                                                        },
-                                                    ),
-                                                ),
-                                                Span::raw(msg.as_str()),
-                                            ]))
-                                        }
-                                    })
-                                    .collect();
+                                let q_items = build_agent_queue_list_items(
+                                    &app.agent_queue,
+                                    &AgentQueueListParams {
+                                        sel,
+                                        is_adding,
+                                        editing_idx,
+                                        edit_input: &app.agent_queue_input,
+                                        edit_cursor: app.agent_queue_cursor,
+                                        list_width: q_list_area.width,
+                                        list_height: q_list_area.height,
+                                        q_active,
+                                        theme: &app.settings.theme,
+                                    },
+                                );
+                                agent_queue_item_heights =
+                                    q_items.iter().map(|item| item.height() as u16).collect();
                                 let max_offset = max_list_offset(&q_items, q_list_area.height);
                                 let q_list = if q_active && !is_adding && editing_idx.is_none() {
                                     List::new(q_items)
@@ -12483,9 +12930,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.focus = Focus::AgentQueue;
                                     if agent_queue_list_area.contains(pos) {
                                         selection_rect = Some(agent_queue_list_area);
-                                        let idx = app.agent_queue_list_state.offset()
-                                            + (mouse.row - agent_queue_list_area.y) as usize;
-                                        if idx < app.agent_queue.len() {
+                                        let rel_row = mouse.row - agent_queue_list_area.y;
+                                        if let Some(idx) = queue_item_index_at_row(
+                                            app.agent_queue_list_state.offset(),
+                                            &agent_queue_item_heights,
+                                            rel_row,
+                                        ) {
                                             app.select_agent_queue(idx);
                                         }
                                     }
@@ -12522,10 +12972,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.focus = Focus::History;
                                     if history_list_area.contains(pos) {
                                         selection_rect = Some(history_list_area);
-                                        let idx = app.history_list_state.offset()
-                                            + (mouse.row - history_list_area.y) as usize;
-                                        if idx < app.history.len() {
-                                            app.select_history(idx);
+                                        let rel_row = (mouse.row - history_list_area.y) as usize;
+                                        if let Some(&idx) = history_row_items.get(rel_row) {
+                                            if idx < app.history.len() {
+                                                app.select_history(idx);
+                                            }
                                         }
                                     } else {
                                         app.update_history_status();
@@ -12648,7 +13099,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         );
                                     }
                                 } else if diff_area.contains(pos) {
-                                    if up {
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if up {
+                                            app.scroll_diff_left(4);
+                                        } else {
+                                            app.scroll_diff_right(4);
+                                        }
+                                    } else if up {
                                         app.diff_scroll = app.diff_scroll.saturating_sub(3);
                                     } else {
                                         app.scroll_diff_down(3);
@@ -12667,6 +13124,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.selected_file + 1
                                     };
                                     app.select_file(next);
+                                }
+                            }
+                            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
+                                if diff_area.contains(pos) =>
+                            {
+                                if matches!(mouse.kind, MouseEventKind::ScrollLeft) {
+                                    app.scroll_diff_left(4);
+                                } else {
+                                    app.scroll_diff_right(4);
                                 }
                             }
                             _ => {}
@@ -13561,6 +14027,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // 4. Global shortcuts (disabled while agent passthrough is active)
                     if !app.agent_passthrough {
+                        if app.focus == Focus::AgentQueue
+                            && matches!(key.code, KeyCode::Up | KeyCode::Down)
+                            && key.modifiers.intersects(
+                                KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL,
+                            )
+                        {
+                            app.handle_agent_queue_key(&key);
+                            continue;
+                        }
                         if app.handle_global_focus_shortcut(&key) {
                             continue;
                         }
@@ -13595,10 +14070,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.toggle_agent_panel();
                             continue;
                         }
-                        if app.settings.shortcuts.open_folder.matches(&key) {
-                            app.open_repo_folder();
-                            continue;
-                        }
                         if app.settings.shortcuts.worktrees.matches(&key) {
                             app.open_worktree_modal();
                             continue;
@@ -13615,51 +14086,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // 4. Controls for the active panel
                     match app.focus {
-                        Focus::Files => match key.code {
-                            KeyCode::Down | KeyCode::Char('j') => {
-                                app.select_file(cycle_index(
-                                    app.selected_file,
-                                    app.files.len(),
-                                    true,
-                                ));
-                            }
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                app.select_file(cycle_index(
-                                    app.selected_file,
-                                    app.files.len(),
-                                    false,
-                                ));
-                            }
-                            KeyCode::Enter => app.open_selected_file(),
-                            KeyCode::Char('o')
-                                if !key
-                                    .modifiers
-                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                            {
+                        Focus::Files => {
+                            if app.settings.shortcuts.open_folder.matches(&key) {
                                 app.open_repo_folder();
+                            } else {
+                                match key.code {
+                                    KeyCode::Down | KeyCode::Char('k') => {
+                                        app.select_file(cycle_index(
+                                            app.selected_file,
+                                            app.files.len(),
+                                            true,
+                                        ));
+                                    }
+                                    KeyCode::Up | KeyCode::Char('j') => {
+                                        app.select_file(cycle_index(
+                                            app.selected_file,
+                                            app.files.len(),
+                                            false,
+                                        ));
+                                    }
+                                    KeyCode::Enter => app.open_selected_file(),
+                                    KeyCode::Char('e')
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.open_selected_file();
+                                    }
+                                    KeyCode::Char('o')
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.open_selected_file_in_app();
+                                    }
+                                    KeyCode::Char('r') | KeyCode::Char('R')
+                                        if key.modifiers.contains(KeyModifiers::ALT) =>
+                                    {
+                                        app.request_revert_all();
+                                    }
+                                    KeyCode::Char('r')
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.request_revert_selected();
+                                    }
+                                    _ => {}
+                                }
                             }
-                            KeyCode::Char('r') | KeyCode::Char('R')
-                                if key.modifiers.contains(KeyModifiers::ALT) =>
-                            {
-                                app.request_revert_all();
+                        }
+                        Focus::Diff => {
+                            if app.settings.shortcuts.open_folder.matches(&key) {
+                                app.open_repo_folder();
+                            } else {
+                                match key.code {
+                                    KeyCode::Down | KeyCode::Char('k') => app.scroll_diff_down(1),
+                                    KeyCode::Up | KeyCode::Char('j') => {
+                                        app.diff_scroll = app.diff_scroll.saturating_sub(1);
+                                    }
+                                    KeyCode::Right | KeyCode::Char('l') => app.scroll_diff_right(4),
+                                    KeyCode::Left | KeyCode::Char('h') => app.scroll_diff_left(4),
+                                    KeyCode::Char('o')
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.open_selected_file_in_app();
+                                    }
+                                    KeyCode::Char('w') => app.toggle_diff_wrap(),
+                                    KeyCode::Char('r') => app.request_git_refresh(),
+                                    _ => {}
+                                }
                             }
-                            KeyCode::Char('r')
-                                if !key
-                                    .modifiers
-                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                            {
-                                app.request_revert_selected();
-                            }
-                            _ => {}
-                        },
-                        Focus::Diff => match key.code {
-                            KeyCode::Down | KeyCode::Char('j') => app.scroll_diff_down(1),
-                            KeyCode::Up | KeyCode::Char('k') => {
-                                app.diff_scroll = app.diff_scroll.saturating_sub(1)
-                            }
-                            KeyCode::Char('r') => app.request_git_refresh(),
-                            _ => {}
-                        },
+                        }
                         Focus::Term => {
                             main_pty.write_key(&key);
                         }
@@ -13706,14 +14206,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         } else {
                                             let total = app.remote_hosts.len() + 2;
                                             match key.code {
-                                                KeyCode::Down | KeyCode::Char('j') => {
+                                                KeyCode::Down | KeyCode::Char('k') => {
                                                     app.remote_selected_host = cycle_index(
                                                         app.remote_selected_host,
                                                         total,
                                                         true,
                                                     );
                                                 }
-                                                KeyCode::Up | KeyCode::Char('k') => {
+                                                KeyCode::Up | KeyCode::Char('j') => {
                                                     app.remote_selected_host = cycle_index(
                                                         app.remote_selected_host,
                                                         total,
@@ -13773,11 +14273,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else if !app.settings.agent_launchers.is_empty() {
                                 let len = app.settings.agent_launchers.len();
                                 match key.code {
-                                    KeyCode::Down | KeyCode::Char('j') => {
+                                    KeyCode::Down | KeyCode::Char('k') => {
                                         app.agent_selected_launcher =
                                             cycle_index(app.agent_selected_launcher, len, true);
                                     }
-                                    KeyCode::Up | KeyCode::Char('k') => {
+                                    KeyCode::Up | KeyCode::Char('j') => {
                                         app.agent_selected_launcher =
                                             cycle_index(app.agent_selected_launcher, len, false);
                                     }
@@ -13805,16 +14305,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
-                            KeyCode::Char('c') | KeyCode::Enter => {
+                            KeyCode::Char('c') => {
                                 app.copy_selected_history_hash();
                             }
-                            KeyCode::Char('o') => {
+                            KeyCode::Char('o') | KeyCode::Enter => {
                                 app.open_selected_history_commit();
                             }
-                            KeyCode::Up | KeyCode::Char('k') => {
+                            KeyCode::F(9) if key.modifiers.is_empty() => {
+                                app.open_repo_in_browser();
+                            }
+                            KeyCode::Up | KeyCode::Char('j') => {
                                 app.select_history(app.selected_history.saturating_sub(1));
                             }
-                            KeyCode::Down | KeyCode::Char('j') => {
+                            KeyCode::Down | KeyCode::Char('k') => {
                                 app.select_history(app.selected_history + 1);
                             }
                             KeyCode::PageUp => {
@@ -13881,20 +14384,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_external_terminal_spec, build_new_instance_spec, build_open_folder_spec,
-        commit_web_url_from_remote, compute_parent_diff_stats, compute_repo_diff_stats,
-        editor_gutter_width, ensure_editor_cursor_visible, expand_folder_command_template,
-        files_open_button_label, files_panel_rows, files_summary_line, filtered_palette_items,
-        find_next_match, format_diff_line, format_diff_lines, format_git_time, format_history_line,
-        format_history_status, format_palette_item_line, get_git_history_from_repo,
-        highlight_editor_line, is_relevant_git_event, is_relevant_path, is_worktree_dirty,
-        line_col_from_offset, max_vertical_scroll, next_char_boundary, normalize_path,
-        offset_from_line_col, parent_summary_line, parse_color, parse_worktree_list_porcelain,
-        prev_char_boundary, resolve_repo_root, revert_all_in_repo, revert_file_in_repo,
-        spawn_open_folder, AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats,
-        EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec, PaletteAction, ParentDiffStats,
-        Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode, WorktreeModalState,
-        OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
+        build_external_terminal_spec, build_new_instance_spec, build_open_file_spec,
+        build_open_folder_spec, commit_web_url_from_remote,
+        commit_web_url_from_remote_with_resolver, compute_parent_diff_stats,
+        compute_repo_diff_stats, editor_gutter_width, ensure_editor_cursor_visible,
+        expand_folder_command_template, files_open_button_label, files_panel_rows,
+        files_summary_line, filtered_palette_items, find_next_match, format_diff_line,
+        format_diff_lines, format_git_time, format_history_line, format_history_status,
+        format_palette_item_line, get_git_history_from_repo, highlight_editor_line,
+        is_relevant_git_event, is_relevant_path, is_worktree_dirty, line_col_from_offset,
+        max_vertical_scroll, next_char_boundary, normalize_path, offset_from_line_col,
+        parent_summary_line, parse_color, parse_worktree_list_porcelain, prev_char_boundary,
+        resolve_commit_web_url, resolve_repo_root, resolve_repo_web_url, revert_all_in_repo,
+        revert_file_in_repo, spawn_open_folder, AgentLauncher, AgentPanelPosition, App,
+        CommitLocation, DiffStats, EditorPrompt, FileEntry, FileStatus, Focus, FolderOpenSpec,
+        PaletteAction, ParentDiffStats, Settings, ShortcutsConfig, Theme, WorktreeEntry,
+        WorktreeModalMode, WorktreeModalState, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
@@ -13952,7 +14457,10 @@ mod tests {
             editor_search_query: String::new(),
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
+            diff_h_scroll: 0,
+            diff_wrap: false,
             diff_viewport_height: 0,
+            diff_viewport_width: 0,
             history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -14464,8 +14972,16 @@ mod tests {
         assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
         assert_eq!(app.agent_queue_selected, 0);
 
-        // Reorder via keyboard shortcuts (Shift+Up/Down, Opt/Alt+Up/Down)
+        // Reorder via keyboard shortcuts (Shift+Up/Down, Opt/Alt+Up/Down, K/J)
         app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
+        assert_eq!(app.agent_queue_selected, 1);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        assert_eq!(app.agent_queue, vec!["second tass", "first task"]);
+        assert_eq!(app.agent_queue_selected, 0);
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
         assert_eq!(app.agent_queue, vec!["first task", "second tass"]);
         assert_eq!(app.agent_queue_selected, 1);
 
@@ -14912,7 +15428,29 @@ mod tests {
         assert_eq!(
             ShortcutsConfig::default()
                 .palette_shortcut(palette_matches[0].action, palette_matches[0].shortcut),
-            "o, F9"
+            "F9"
+        );
+
+        let file_spec_default = build_open_file_spec(None, root, Path::new("src/main.rs"));
+        assert_eq!(file_spec_default.cwd, normalize_path(root));
+        assert!(
+            file_spec_default.args[0].ends_with("src/main.rs")
+                || file_spec_default.args[0].ends_with("src\\main.rs")
+        );
+
+        let file_spec_custom = build_open_file_spec(Some("code ."), root, Path::new("src/main.rs"));
+        #[cfg(not(windows))]
+        assert!(
+            file_spec_custom.args[1].contains("code . ")
+                && file_spec_custom.args[1].contains("src/main.rs")
+        );
+
+        let file_spec_templated =
+            build_open_file_spec(Some("code {path}"), root, Path::new("src/main.rs"));
+        #[cfg(not(windows))]
+        assert!(
+            file_spec_templated.args[1].starts_with("code '")
+                && file_spec_templated.args[1].contains("src/main.rs")
         );
 
         let repo_root = resolve_repo_root();
@@ -15498,6 +16036,55 @@ struct App {"
     }
 
     #[test]
+    fn diff_horizontal_scroll_clamps_to_longest_line() {
+        let mut app = test_app();
+        app.diff_lines = vec![
+            ratatui::text::Line::from("short"),
+            ratatui::text::Line::from("012345678901234567890123456789"), // 30 chars
+        ];
+        app.diff_viewport_width = 10;
+
+        app.scroll_diff_right(8);
+        assert_eq!(app.diff_h_scroll, 8);
+
+        app.scroll_diff_right(50);
+        assert_eq!(app.diff_h_scroll, 20);
+
+        app.scroll_diff_left(6);
+        assert_eq!(app.diff_h_scroll, 14);
+
+        app.scroll_diff_left(50);
+        assert_eq!(app.diff_h_scroll, 0);
+    }
+
+    #[test]
+    fn diff_wrap_defaults_false_and_toggles_cleanly() {
+        let mut app = test_app();
+        assert!(!app.diff_wrap);
+        app.focus = Focus::Diff;
+        app.diff_lines = vec![ratatui::text::Line::from("01234567890123456789")];
+        app.diff_viewport_width = 10;
+        app.scroll_diff_right(5);
+        assert_eq!(app.diff_h_scroll, 5);
+
+        let diff_entries = app.filtered_context_palette_entries();
+        let wrap_entry = diff_entries
+            .iter()
+            .find(|e| e.action == PaletteAction::ToggleDiffWrap)
+            .expect("ToggleDiffWrap should be in Diff contextual palette");
+        assert_eq!(wrap_entry.shortcut, "w");
+
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        assert!(app.diff_wrap);
+        assert_eq!(app.diff_h_scroll, 0);
+        app.scroll_diff_right(5);
+        assert_eq!(app.diff_h_scroll, 0);
+
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        assert!(!app.diff_wrap);
+    }
+
+    #[test]
     fn editor_scroll_clamps_to_last_visible_line() {
         let mut app = test_app();
         app.editor_buf = (0..20)
@@ -15651,14 +16238,10 @@ struct App {"
             app.settings.shortcuts.focus_next.display,
             format!("{}+K", super::ALT_MOD_LABEL)
         );
-        assert_eq!(app.settings.shortcuts.focus_left.display, "");
-        assert_eq!(app.settings.shortcuts.focus_down.display, "");
-        assert_eq!(app.settings.shortcuts.focus_up.display, "");
-        assert_eq!(app.settings.shortcuts.focus_right.display, "");
         assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
         assert_eq!(app.settings.shortcuts.toggle_mouse.display, "");
 
-        // Alt+arrow keys are unbound by default so PTY apps receive Option/Alt+arrow word motions.
+        // Alt+arrow keys are never bound to global focus so PTY apps receive Option/Alt+arrow word motions.
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
         assert!(
             !app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT))
@@ -15666,44 +16249,8 @@ struct App {"
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
         assert!(!app.handle_global_focus_shortcut(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
 
-        // Agent panel closed: Files <-> Diff, History -> Term, Diff <-> RemoteTerm
-        app.agent_panel_open = false;
-        app.focus = Focus::Files;
-        app.focus_right();
-        assert_eq!(app.focus, Focus::Diff);
-        app.focus_down();
-        assert_eq!(app.focus, Focus::RemoteTerm);
-        app.focus_left();
-        assert_eq!(app.focus, Focus::Term);
-        app.focus_up();
-        assert_eq!(app.focus, Focus::History);
-        app.focus_up();
-        assert_eq!(app.focus, Focus::Files);
-        app.focus_down();
-        assert_eq!(app.focus, Focus::History);
-
-        // Agent panel open on Right: Diff -> Agent -> AgentQueue -> RemoteTerm
-        app.agent_panel_open = true;
-        app.settings.agent_panel_position = AgentPanelPosition::Right;
-        app.focus = Focus::Diff;
-        app.focus_right();
-        assert_eq!(app.focus, Focus::Agent);
-        app.focus_down();
-        assert_eq!(app.focus, Focus::AgentQueue);
-        app.focus_left();
-        assert_eq!(app.focus, Focus::RemoteTerm);
-
-        // Agent panel open on Left: Files -> Agent -> AgentQueue -> Term
-        app.settings.agent_panel_position = AgentPanelPosition::Left;
-        app.focus = Focus::Files;
-        app.focus_left();
-        assert_eq!(app.focus, Focus::Agent);
-        app.focus_down();
-        assert_eq!(app.focus, Focus::AgentQueue);
-        app.focus_right();
-        assert_eq!(app.focus, Focus::Term);
-
         // Palette actions for FocusNext / FocusPrev / FocusAgentQueue
+        app.agent_panel_open = true;
         app.execute_palette_action(PaletteAction::FocusAgentQueue);
         assert_eq!(app.focus, Focus::AgentQueue);
         app.execute_palette_action(PaletteAction::FocusPrev);
@@ -15922,8 +16469,150 @@ struct App {"
             commit_web_url_from_remote("git@bitbucket.org:team/repo.git", "abc1234").as_deref(),
             Some("https://bitbucket.org/team/repo/commits/abc1234")
         );
+        assert_eq!(
+            commit_web_url_from_remote(
+                "git@ssh.bitbucket.org:gigigo/mcdonalds-brasil-android.git",
+                "abc1234"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/gigigo/mcdonalds-brasil-android/commits/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote(
+                "ssh://git@altssh.bitbucket.org:443/team/repo.git",
+                "abc1234"
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("ssh://git@ssh.github.com:443/user/repo.git", "abc1234")
+                .as_deref(),
+            Some("https://github.com/user/repo/commit/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote("https://username@bitbucket.org/team/repo.git", "abc1234")
+                .as_deref(),
+            Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+        assert_eq!(
+            commit_web_url_from_remote_with_resolver(
+                "git@work-bb:team/repo.git",
+                "abc1234",
+                |host| (host == "work-bb").then(|| "bitbucket.org".to_string())
+            )
+            .as_deref(),
+            Some("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+
+        assert_eq!(
+            resolve_repo_web_url(Some("https://git.empresa.com/proj/repo/"), || {
+                Err("should not fallback".into())
+            })
+            .as_deref(),
+            Ok("https://git.empresa.com/proj/repo")
+        );
+        assert_eq!(
+            resolve_commit_web_url(
+                Some("https://git.empresa.com/proj/repo"),
+                Some("https://git.empresa.com/proj/repo/-/commit/{hash}"),
+                "abc1234",
+                |_| Err("should not fallback".into()),
+            )
+            .as_deref(),
+            Ok("https://git.empresa.com/proj/repo/-/commit/abc1234")
+        );
+        assert_eq!(
+            resolve_commit_web_url(
+                None,
+                Some("https://git.empresa.com/proj/repo/-/commit/"),
+                "abc1234",
+                |_| Err("should not fallback".into()),
+            )
+            .as_deref(),
+            Ok("https://git.empresa.com/proj/repo/-/commit/abc1234")
+        );
+        assert_eq!(
+            resolve_commit_web_url(
+                Some("https://bitbucket.org/team/repo"),
+                None,
+                "abc1234",
+                |_| Err("should not fallback".into()),
+            )
+            .as_deref(),
+            Ok("https://bitbucket.org/team/repo/commits/abc1234")
+        );
+        let parsed_urls = Settings::from_json_str(
+            r#"{
+                "git_repo_url": "https://git.empresa.com/proj/repo",
+                "git_commit_url": "https://git.empresa.com/proj/repo/-/commit/{hash}"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_urls.git_repo_url.as_deref(),
+            Some("https://git.empresa.com/proj/repo")
+        );
+        assert_eq!(
+            parsed_urls.git_commit_url.as_deref(),
+            Some("https://git.empresa.com/proj/repo/-/commit/{hash}")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_selected_commit_wraps_and_maps_rows_for_scroll() {
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::{List, ListItem, ListState};
+        use ratatui::Terminal;
+
+        let theme = Theme::default();
+        let entry = super::HistoryEntry {
+            hash: "abc1234".into(),
+            summary: "Implement async git refresh and expandable commit message wrapping".into(),
+            author: "Test".into(),
+            date: "2026-12-14 10:00".into(),
+            branch: "main".into(),
+            on_current_branch: true,
+            location: CommitLocation::Both,
+        };
+
+        // content_width = 22 -> text_width = 20 (2 cols for badge/indent)
+        let lines = super::format_history_selected_lines(&entry, &theme, 22, true);
+        assert!(lines.len() >= 3);
+        assert!(lines[0].to_string().starts_with("✓ "));
+        assert!(lines[1].to_string().starts_with("  "));
+        assert!(lines.iter().all(|l| l.width() <= 22));
+
+        // Verify Ratatui List advances offset when selected bottom item expands,
+        // and build_list_row_to_item_map maps each screen row to the right commit.
+        let mut heights = vec![1, 1, 1, 1, 1];
+        heights[4] = lines.len();
+        let items: Vec<ListItem> = (0..5)
+            .map(|i| {
+                if i == 4 {
+                    ListItem::new(lines.clone())
+                } else {
+                    ListItem::new(format!("✓ item {i}"))
+                }
+            })
+            .collect();
+
+        let mut state = ListState::default();
+        state.select(Some(4));
+        let mut terminal = Terminal::new(TestBackend::new(24, 5)).unwrap();
+        terminal
+            .draw(|f| {
+                let list = List::new(items).highlight_symbol("› ");
+                f.render_stateful_widget(list, f.area(), &mut state);
+            })
+            .unwrap();
+
+        let row_map = super::build_list_row_to_item_map(&heights, state.offset(), 5);
+        assert_eq!(row_map.len(), 5);
+        assert_eq!(row_map.last().copied(), Some(4));
+        assert!(state.offset() > 0);
     }
 
     #[test]
@@ -16320,9 +17009,10 @@ prunable gitdir file points to non-existent location
         app.focus = Focus::Files;
         let files_entries = app.context_palette_entries();
         assert_eq!(files_entries[0].action, PaletteAction::EditSelected);
-        assert_eq!(files_entries[1].action, PaletteAction::OpenFolder);
-        assert_eq!(files_entries[2].action, PaletteAction::RevertSelectedFile);
-        assert_eq!(files_entries[3].action, PaletteAction::RevertAllChanges);
+        assert_eq!(files_entries[1].action, PaletteAction::OpenSelectedInApp);
+        assert_eq!(files_entries[2].action, PaletteAction::OpenFolder);
+        assert_eq!(files_entries[3].action, PaletteAction::RevertSelectedFile);
+        assert_eq!(files_entries[4].action, PaletteAction::RevertAllChanges);
         assert_eq!(files_entries.len(), PALETTE_ITEMS.len());
 
         app.focus = Focus::History;
@@ -16337,6 +17027,7 @@ prunable gitdir file points to non-existent location
             PaletteAction::ToggleHistoryBranchOnly
         );
         assert_eq!(history_entries[3].action, PaletteAction::GitRefresh);
+        assert_eq!(history_entries[4].action, PaletteAction::OpenRepoInBrowser);
 
         app.focus = Focus::Agent;
         let agent_entries = app.context_palette_entries();
@@ -16387,6 +17078,10 @@ prunable gitdir file points to non-existent location
             ""
         );
         assert_eq!(
+            shortcut_for(&term_entries, PaletteAction::OpenRepoInBrowser),
+            ""
+        );
+        assert_eq!(
             shortcut_for(&term_entries, PaletteAction::ToggleHistoryBranchOnly),
             ""
         );
@@ -16395,14 +17090,18 @@ prunable gitdir file points to non-existent location
             shortcut_for(&term_entries, PaletteAction::AgentQueueAdd),
             ""
         );
-        assert_eq!(shortcut_for(&term_entries, PaletteAction::OpenFolder), "F9");
+        assert_eq!(shortcut_for(&term_entries, PaletteAction::OpenFolder), "");
 
         // In Files: Files-local shortcuts appear, History/Diff-local ones do not
         app.focus = Focus::Files;
         let files_entries = app.context_palette_entries();
         assert_eq!(
             shortcut_for(&files_entries, PaletteAction::EditSelected),
-            "Enter"
+            "Enter, e"
+        );
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::OpenSelectedInApp),
+            "o"
         );
         assert_eq!(
             shortcut_for(&files_entries, PaletteAction::RevertSelectedFile),
@@ -16414,13 +17113,27 @@ prunable gitdir file points to non-existent location
         );
         assert_eq!(
             shortcut_for(&files_entries, PaletteAction::OpenFolder),
-            "o, F9"
+            "F9"
         );
         assert_eq!(shortcut_for(&files_entries, PaletteAction::GitRefresh), "");
         assert_eq!(
             shortcut_for(&files_entries, PaletteAction::CopyCommitHash),
             ""
         );
+        assert_eq!(
+            shortcut_for(&files_entries, PaletteAction::OpenRepoInBrowser),
+            ""
+        );
+
+        // In Diff: Diff-local shortcuts and shared Files/Diff shortcuts appear
+        app.focus = Focus::Diff;
+        let diff_entries = app.context_palette_entries();
+        assert_eq!(
+            shortcut_for(&diff_entries, PaletteAction::OpenSelectedInApp),
+            "o"
+        );
+        assert_eq!(shortcut_for(&diff_entries, PaletteAction::OpenFolder), "F9");
+        assert_eq!(shortcut_for(&diff_entries, PaletteAction::EditSelected), "");
 
         // In History: History-local shortcuts appear, Files-local ones do not
         app.focus = Focus::History;
@@ -16432,6 +17145,14 @@ prunable gitdir file points to non-existent location
         assert_eq!(
             shortcut_for(&history_entries, PaletteAction::OpenCommitInBrowser),
             "o"
+        );
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::OpenRepoInBrowser),
+            "F9"
+        );
+        assert_eq!(
+            shortcut_for(&history_entries, PaletteAction::OpenFolder),
+            ""
         );
         assert_eq!(
             shortcut_for(&history_entries, PaletteAction::ToggleHistoryBranchOnly),
@@ -17884,6 +18605,47 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn diff_wrap_setting_parses_toggles_and_persists() {
+        let defaults = Settings::default();
+        assert!(!defaults.diff_wrap);
+        assert!(
+            !Settings::from_json_str(Settings::default_json())
+                .unwrap()
+                .diff_wrap
+        );
+
+        let enabled = Settings::from_json_str(r#"{ "diff_wrap": true }"#).unwrap();
+        assert!(enabled.diff_wrap);
+        assert!(Settings::from_json_str(r#"{ "diff_wrap": "yes" }"#).is_err());
+
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-diff-wrap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        assert!(!app.diff_wrap);
+        assert!(!app.settings.diff_wrap);
+
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        assert!(app.diff_wrap);
+        assert!(app.settings.diff_wrap);
+        let persisted = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(persisted.diff_wrap);
+
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        assert!(!app.diff_wrap);
+        assert!(!app.settings.diff_wrap);
+        let persisted = Settings::load_from_file(&settings_path).unwrap().0;
+        assert!(!persisted.diff_wrap);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn agent_passthrough_toggles_focuses_agent_and_resets_when_panel_hidden() {
         let mut app = test_app();
         app.agent_panel_open = false;
@@ -18171,5 +18933,140 @@ Host *.internal !excluded
 
         app.execute_palette_action(PaletteAction::BackToRemoteList);
         assert!(app.remote_pending_disconnect);
+    }
+
+    #[test]
+    fn agent_queue_expands_only_selected_item_and_maps_rows() {
+        let theme = Theme::default();
+        let queue = vec![
+            "alpha beta gamma delta epsilon".to_string(),
+            "second long message that should stay truncated".to_string(),
+            "third item".to_string(),
+        ];
+        // list_width=18 => content_width=16, prefix="[1] " (4 chars) => body_width=12
+        let items = super::build_agent_queue_list_items(
+            &queue,
+            &super::AgentQueueListParams {
+                sel: 0,
+                is_adding: false,
+                editing_idx: None,
+                edit_input: "",
+                edit_cursor: 0,
+                list_width: 18,
+                list_height: 5,
+                q_active: true,
+                theme: &theme,
+            },
+        );
+        assert!(items[0].height() >= 2);
+        assert_eq!(items[1].height(), 1);
+        assert_eq!(items[2].height(), 1);
+
+        let heights: Vec<u16> = items.iter().map(|it| it.height() as u16).collect();
+        // Item 0 occupies rows 0..heights[0], item 1 is at heights[0], item 2 is at heights[0]+1.
+        assert_eq!(super::queue_item_index_at_row(0, &heights, 0), Some(0));
+        assert_eq!(
+            super::queue_item_index_at_row(0, &heights, heights[0] - 1),
+            Some(0)
+        );
+        assert_eq!(
+            super::queue_item_index_at_row(0, &heights, heights[0]),
+            Some(1)
+        );
+        assert_eq!(
+            super::queue_item_index_at_row(0, &heights, heights[0] + 1),
+            Some(2)
+        );
+        assert_eq!(
+            super::queue_item_index_at_row(0, &heights, heights[0] + 2),
+            None
+        );
+
+        // max_list_offset accounts for the expanded selected item's height.
+        let items_sel_last = super::build_agent_queue_list_items(
+            &queue,
+            &super::AgentQueueListParams {
+                sel: 2,
+                is_adding: false,
+                editing_idx: None,
+                edit_input: "",
+                edit_cursor: 0,
+                list_width: 18,
+                list_height: 5,
+                q_active: true,
+                theme: &theme,
+            },
+        );
+        assert_eq!(items_sel_last[0].height(), 1);
+        assert_eq!(items_sel_last[2].height(), 1);
+        assert_eq!(super::max_list_offset(&items, 3), 1);
+
+        // A selected item longer than list_height is capped to list_height so Ratatui List never drops it.
+        let long_queue = vec![
+            "short".to_string(),
+            "one two three four five six seven eight nine ten eleven twelve".to_string(),
+        ];
+        let capped_items = super::build_agent_queue_list_items(
+            &long_queue,
+            &super::AgentQueueListParams {
+                sel: 1,
+                is_adding: false,
+                editing_idx: None,
+                edit_input: "",
+                edit_cursor: 0,
+                list_width: 18,
+                list_height: 2,
+                q_active: true,
+                theme: &theme,
+            },
+        );
+        assert_eq!(capped_items[1].height(), 2);
+        let backend = ratatui::backend::TestBackend::new(18, 2);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut state = ratatui::widgets::ListState::default();
+        state.select(Some(1));
+        terminal
+            .draw(|f| {
+                f.render_stateful_widget(
+                    ratatui::widgets::List::new(capped_items).highlight_symbol("› "),
+                    f.area(),
+                    &mut state,
+                );
+            })
+            .unwrap();
+        let row0: String = (0..18)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(row0.starts_with("› [2] one"), "got: {row0:?}");
+
+        // desired_agent_queue_height grows when the selected item wraps, and clamps to max_queue_h.
+        let single_short = vec!["short".to_string()];
+        assert_eq!(
+            super::desired_agent_queue_height(&single_short, 0, None, 18, 20),
+            3 // 2 (border+header) + 1 line
+        );
+        let single_long = vec!["alpha beta gamma delta epsilon zeta".to_string()];
+        // width=18 -> body_width=12 -> wraps to 3 lines => 2 + 3 = 5
+        assert_eq!(
+            super::desired_agent_queue_height(&single_long, 0, None, 18, 20),
+            5
+        );
+        // Clamps to agent_inner_height.saturating_sub(4).max(3) when panel is short.
+        assert_eq!(
+            super::desired_agent_queue_height(&single_long, 0, None, 18, 7),
+            3
+        );
+
+        // Pressing '2' in AgentQueue selects and inserts item #2 into the agent input.
+        let mut app = test_app();
+        app.focus = Focus::AgentQueue;
+        app.agent_active_launcher = Some(0);
+        app.agent_queue = vec!["first".to_string(), "second".to_string()];
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        let pending = app.agent_queue_pending_send.as_ref().unwrap();
+        assert_eq!(pending.text, "second");
+        assert!(!pending.submit);
+        assert_eq!(app.agent_queue, vec!["first".to_string()]);
+        assert_eq!(app.focus, Focus::Agent);
     }
 }
