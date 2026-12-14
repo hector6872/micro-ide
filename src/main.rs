@@ -398,6 +398,7 @@ enum PaletteAction {
     GitPush,
     GitPull,
     GitRefresh,
+    ToggleDiffWrap,
     Worktrees,
     RevertSelectedFile,
     RevertAllChanges,
@@ -542,6 +543,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Refresh",
         shortcut: "r",
         action: PaletteAction::GitRefresh,
+    },
+    PaletteItem {
+        label: "Diff: Toggle Line Wrap",
+        shortcut: "w",
+        action: PaletteAction::ToggleDiffWrap,
     },
     PaletteItem {
         label: "Git: Worktrees",
@@ -887,6 +893,8 @@ fn format_status_bar_right(
             }
             Focus::Diff => {
                 items.push(("j/k", "Scroll"));
+                items.push(("h/l", "Horiz"));
+                items.push(("w", "Wrap"));
                 items.push(("r", "Refresh"));
             }
             Focus::Term | Focus::RemoteTerm => {
@@ -3087,7 +3095,10 @@ struct App {
     editor_search_query: String,
     editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
+    diff_h_scroll: u16,
+    diff_wrap: bool,
     diff_viewport_height: u16,
+    diff_viewport_width: u16,
     history_viewport_height: u16,
     palette_open: bool,
     palette_query: String,
@@ -3204,7 +3215,10 @@ impl App {
             editor_search_query: String::new(),
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
+            diff_h_scroll: 0,
+            diff_wrap: false,
             diff_viewport_height: 0,
+            diff_viewport_width: 0,
             history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -4183,6 +4197,7 @@ impl App {
             | PaletteAction::RevertSelectedFile
             | PaletteAction::RevertAllChanges => self.focus == Focus::Files,
             PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
+            PaletteAction::ToggleDiffWrap => self.focus == Focus::Diff,
             PaletteAction::CopyCommitHash
             | PaletteAction::OpenCommitInBrowser
             | PaletteAction::ToggleHistoryBranchOnly => self.focus == Focus::History,
@@ -4518,7 +4533,7 @@ impl App {
                 PaletteAction::ToggleHistoryBranchOnly,
                 PaletteAction::GitRefresh,
             ],
-            Focus::Diff => &[PaletteAction::GitRefresh],
+            Focus::Diff => &[PaletteAction::ToggleDiffWrap, PaletteAction::GitRefresh],
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
                 PaletteAction::LaunchSelectedAgentNew,
@@ -4740,6 +4755,7 @@ impl App {
             PaletteAction::GitPush => self.request_push(),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.request_git_refresh(),
+            PaletteAction::ToggleDiffWrap => self.toggle_diff_wrap(),
             PaletteAction::Worktrees => self.open_worktree_modal(),
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
@@ -5682,6 +5698,7 @@ impl App {
         self.selected_file = 0;
         self.selected_history = 0;
         self.diff_scroll = 0;
+        self.diff_h_scroll = 0;
         self.history_limit = 25;
         self.project_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
@@ -5730,6 +5747,7 @@ impl App {
         self.selected_file = 0;
         self.selected_history = 0;
         self.diff_scroll = 0;
+        self.diff_h_scroll = 0;
         self.history_limit = 25;
         self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching to {}...", new_root.display());
@@ -5940,6 +5958,7 @@ impl App {
         self.selected_file = 0;
         self.selected_history = 0;
         self.diff_scroll = 0;
+        self.diff_h_scroll = 0;
         self.history_limit = 25;
         self.worktree_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
@@ -6437,11 +6456,9 @@ impl App {
         } else if let Some(diff_lines) = snapshot.diff_lines {
             self.diff_lines = diff_lines;
             if snapshot.reset_scroll {
-                self.diff_scroll = 0;
+                self.reset_diff_scroll();
             } else {
-                let max_scroll =
-                    max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
-                self.diff_scroll = self.diff_scroll.min(max_scroll);
+                self.clamp_diff_scroll();
             }
         } else {
             self.update_diff_for_selected(snapshot.reset_scroll);
@@ -6642,7 +6659,7 @@ impl App {
 
     fn start_diff_load_async(&mut self, reset_scroll: bool, clear_loading_status: bool) {
         if reset_scroll {
-            self.diff_scroll = 0;
+            self.reset_diff_scroll();
         }
         self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
         let generation = self.diff_load_gen;
@@ -6672,11 +6689,9 @@ impl App {
                 }
                 self.diff_lines = snapshot.lines;
                 if snapshot.reset_scroll {
-                    self.diff_scroll = 0;
+                    self.reset_diff_scroll();
                 } else {
-                    let max_scroll =
-                        max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
-                    self.diff_scroll = self.diff_scroll.min(max_scroll);
+                    self.clamp_diff_scroll();
                 }
                 if snapshot.clear_loading_status && self.status_msg.starts_with("Loading diff") {
                     self.status_msg.clear();
@@ -6695,16 +6710,73 @@ impl App {
         let selected = self.files.get(self.selected_file).map(|f| f.path.as_str());
         self.diff_lines = get_git_diff(&self.settings, selected);
         if reset_scroll {
-            self.diff_scroll = 0;
+            self.reset_diff_scroll();
         } else {
-            let max_scroll = max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
-            self.diff_scroll = self.diff_scroll.min(max_scroll);
+            self.clamp_diff_scroll();
         }
     }
 
+    fn diff_rendered_line_count(&self) -> usize {
+        if self.diff_wrap && self.diff_viewport_width > 0 {
+            wrapped_lines_row_count(&self.diff_lines, self.diff_viewport_width)
+        } else {
+            self.diff_lines.len()
+        }
+    }
+
+    fn diff_max_vertical_scroll(&self) -> u16 {
+        max_vertical_scroll(self.diff_rendered_line_count(), self.diff_viewport_height)
+    }
+
+    fn diff_max_horizontal_scroll(&self) -> u16 {
+        if self.diff_wrap {
+            0
+        } else {
+            max_horizontal_scroll(&self.diff_lines, self.diff_viewport_width)
+        }
+    }
+
+    fn reset_diff_scroll(&mut self) {
+        self.diff_scroll = 0;
+        self.diff_h_scroll = 0;
+    }
+
+    fn clamp_diff_scroll(&mut self) {
+        self.diff_scroll = self.diff_scroll.min(self.diff_max_vertical_scroll());
+        self.diff_h_scroll = self.diff_h_scroll.min(self.diff_max_horizontal_scroll());
+    }
+
     fn scroll_diff_down(&mut self, lines: u16) {
-        let max_scroll = max_vertical_scroll(self.diff_lines.len(), self.diff_viewport_height);
+        let max_scroll = self.diff_max_vertical_scroll();
         self.diff_scroll = self.diff_scroll.saturating_add(lines).min(max_scroll);
+    }
+
+    fn scroll_diff_left(&mut self, cols: u16) {
+        if self.diff_wrap {
+            return;
+        }
+        self.diff_h_scroll = self.diff_h_scroll.saturating_sub(cols);
+    }
+
+    fn scroll_diff_right(&mut self, cols: u16) {
+        if self.diff_wrap {
+            return;
+        }
+        let max_scroll = self.diff_max_horizontal_scroll();
+        self.diff_h_scroll = self.diff_h_scroll.saturating_add(cols).min(max_scroll);
+    }
+
+    fn toggle_diff_wrap(&mut self) {
+        self.diff_wrap = !self.diff_wrap;
+        if self.diff_wrap {
+            self.diff_h_scroll = 0;
+        }
+        self.clamp_diff_scroll();
+        self.status_msg = if self.diff_wrap {
+            "Diff line wrap: ON".into()
+        } else {
+            "Diff line wrap: OFF".into()
+        };
     }
 
     fn scroll_editor_down(&mut self, lines: u16, viewport_height: u16) {
@@ -7316,6 +7388,20 @@ fn get_parent_diff_stats() -> Option<ParentDiffStats> {
 fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
     let visible = usize::from(viewport_height.max(1));
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
+}
+
+fn max_horizontal_scroll(lines: &[Line<'_>], viewport_width: u16) -> u16 {
+    let max_width = lines.iter().map(Line::width).max().unwrap_or(0);
+    let visible = usize::from(viewport_width.max(1));
+    u16::try_from(max_width.saturating_sub(visible)).unwrap_or(u16::MAX)
+}
+
+fn wrapped_lines_row_count(lines: &[Line<'_>], viewport_width: u16) -> usize {
+    let w = usize::from(viewport_width.max(1));
+    lines
+        .iter()
+        .map(|line| line.width().max(1).div_ceil(w))
+        .sum()
 }
 
 fn simplify_hunk_header(text: &str, col_width: usize) -> String {
@@ -10469,20 +10555,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             f.render_stateful_widget(history_widget, history_body, &mut app.history_list_state);
 
             // Git Diff panel
+            let diff_title = if app.diff_wrap {
+                "GIT DIFF [wrap]"
+            } else {
+                "GIT DIFF"
+            };
             let diff_body = split_panel_with_header(
                 f,
                 diff_inner,
-                "GIT DIFF",
+                diff_title,
                 None,
                 app.focus == Focus::Diff,
                 &app.settings.theme,
             );
             diff_body_area = diff_body;
             app.diff_viewport_height = diff_body.height;
-            app.diff_scroll = app
-                .diff_scroll
-                .min(max_vertical_scroll(app.diff_lines.len(), diff_body.height));
-            let diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((app.diff_scroll, 0));
+            app.diff_viewport_width = diff_body.width;
+            app.clamp_diff_scroll();
+            let mut diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((
+                app.diff_scroll,
+                if app.diff_wrap { 0 } else { app.diff_h_scroll },
+            ));
+            if app.diff_wrap {
+                diff_widget = diff_widget.wrap(Wrap { trim: false });
+            }
             f.render_widget(diff_widget, diff_body);
 
             // 2. Integrated terminals (Local + Remote split 50/50, or maximized with bottom tab)
@@ -12648,7 +12744,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         );
                                     }
                                 } else if diff_area.contains(pos) {
-                                    if up {
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if up {
+                                            app.scroll_diff_left(4);
+                                        } else {
+                                            app.scroll_diff_right(4);
+                                        }
+                                    } else if up {
                                         app.diff_scroll = app.diff_scroll.saturating_sub(3);
                                     } else {
                                         app.scroll_diff_down(3);
@@ -12667,6 +12769,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.selected_file + 1
                                     };
                                     app.select_file(next);
+                                }
+                            }
+                            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                                if diff_area.contains(pos) {
+                                    if matches!(mouse.kind, MouseEventKind::ScrollLeft) {
+                                        app.scroll_diff_left(4);
+                                    } else {
+                                        app.scroll_diff_right(4);
+                                    }
                                 }
                             }
                             _ => {}
@@ -13655,8 +13766,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::Diff => match key.code {
                             KeyCode::Down | KeyCode::Char('j') => app.scroll_diff_down(1),
                             KeyCode::Up | KeyCode::Char('k') => {
-                                app.diff_scroll = app.diff_scroll.saturating_sub(1)
+                                app.diff_scroll = app.diff_scroll.saturating_sub(1);
                             }
+                            KeyCode::Right | KeyCode::Char('l') => app.scroll_diff_right(4),
+                            KeyCode::Left | KeyCode::Char('h') => app.scroll_diff_left(4),
+                            KeyCode::Char('w') => app.toggle_diff_wrap(),
                             KeyCode::Char('r') => app.request_git_refresh(),
                             _ => {}
                         },
@@ -13952,7 +14066,10 @@ mod tests {
             editor_search_query: String::new(),
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
+            diff_h_scroll: 0,
+            diff_wrap: false,
             diff_viewport_height: 0,
+            diff_viewport_width: 0,
             history_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
@@ -15495,6 +15612,55 @@ struct App {"
 
         app.scroll_diff_down(50);
         assert_eq!(app.diff_scroll, 12);
+    }
+
+    #[test]
+    fn diff_horizontal_scroll_clamps_to_longest_line() {
+        let mut app = test_app();
+        app.diff_lines = vec![
+            ratatui::text::Line::from("short"),
+            ratatui::text::Line::from("012345678901234567890123456789"), // 30 chars
+        ];
+        app.diff_viewport_width = 10;
+
+        app.scroll_diff_right(8);
+        assert_eq!(app.diff_h_scroll, 8);
+
+        app.scroll_diff_right(50);
+        assert_eq!(app.diff_h_scroll, 20);
+
+        app.scroll_diff_left(6);
+        assert_eq!(app.diff_h_scroll, 14);
+
+        app.scroll_diff_left(50);
+        assert_eq!(app.diff_h_scroll, 0);
+    }
+
+    #[test]
+    fn diff_wrap_defaults_false_and_toggles_cleanly() {
+        let mut app = test_app();
+        assert!(!app.diff_wrap);
+        app.focus = Focus::Diff;
+        app.diff_lines = vec![ratatui::text::Line::from("01234567890123456789")];
+        app.diff_viewport_width = 10;
+        app.scroll_diff_right(5);
+        assert_eq!(app.diff_h_scroll, 5);
+
+        let diff_entries = app.filtered_context_palette_entries();
+        let wrap_entry = diff_entries
+            .iter()
+            .find(|e| e.action == PaletteAction::ToggleDiffWrap)
+            .expect("ToggleDiffWrap should be in Diff contextual palette");
+        assert_eq!(wrap_entry.shortcut, "w");
+
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        assert!(app.diff_wrap);
+        assert_eq!(app.diff_h_scroll, 0);
+        app.scroll_diff_right(5);
+        assert_eq!(app.diff_h_scroll, 0);
+
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        assert!(!app.diff_wrap);
     }
 
     #[test]
