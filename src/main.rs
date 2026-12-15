@@ -953,7 +953,7 @@ fn format_status_bar_right(
     agent_running: bool,
     agent_queue_editing: bool,
 ) -> Line<'static> {
-    if !agent_passthrough {
+    if !(agent_passthrough && focus == Focus::Agent) {
         let mut items: Vec<(&str, &str)> = Vec::new();
         match focus {
             Focus::Files => {
@@ -3717,6 +3717,10 @@ impl App {
             self.status_msg = "Agent panel hidden (F8 to show)".into();
         }
         self.persist_agent_panel_open();
+    }
+
+    fn is_agent_passthrough_active(&self) -> bool {
+        self.agent_passthrough && self.focus == Focus::Agent
     }
 
     fn toggle_agent_passthrough(&mut self) {
@@ -12431,7 +12435,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
-            if app.agent_passthrough {
+            if app.is_agent_passthrough_active() {
                 status_passthrough_hit = status_cols[1];
             }
 
@@ -14205,7 +14209,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
-                    if !app.agent_passthrough && app.settings.shortcuts.palette.matches(&key) {
+                    if !app.is_agent_passthrough_active()
+                        && app.settings.shortcuts.palette.matches(&key)
+                    {
                         app.palette_open = true;
                         app.palette_query.clear();
                         app.palette_selected = 0;
@@ -15209,8 +15215,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    // 4. Global shortcuts (disabled while agent passthrough is active)
-                    if !app.agent_passthrough {
+                    // 4. Global shortcuts (disabled while agent passthrough is active on the Agent panel)
+                    if !app.is_agent_passthrough_active() {
                         if app.focus == Focus::AgentQueue
                             && matches!(key.code, KeyCode::Up | KeyCode::Down)
                             && key.modifiers.intersects(
@@ -19934,6 +19940,19 @@ Host *.internal !excluded
         let pass_text = line_text(Focus::Agent, true, true, false);
         assert!(pass_text.contains("PASSTHROUGH ON"));
         assert!(pass_text.contains(&format!("{}+A Exit", super::ALT_MOD_LABEL)));
+
+        // When passthrough is enabled but another panel has focus, IDE shortcuts & status bar remain active.
+        let unfocused_pass = line_text(Focus::Files, true, true, false);
+        assert!(!unfocused_pass.contains("PASSTHROUGH ON"));
+        assert!(unfocused_pass.contains("Palette"));
+
+        let mut app = test_app();
+        app.agent_passthrough = true;
+        app.focus = Focus::Agent;
+        assert!(app.is_agent_passthrough_active());
+        app.set_focus(Focus::Files);
+        assert!(!app.is_agent_passthrough_active());
+        assert!(app.agent_passthrough);
     }
 
     #[test]
