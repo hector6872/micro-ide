@@ -9010,7 +9010,8 @@ fn render_pty_screen(
     // Never let tui-term write a block glyph ('█', '▁', '▏') into the buffer:
     // selecting/copying from the terminal would copy that glyph instead of the
     // underlying character or space. Highlight the unfocused cursor cell with
-    // a muted background instead of REVERSED (which becomes solid black on light themes).
+    // a subtle underline instead of a solid background so it is clearly distinct
+    // from the active native cursor on both light and dark themes.
     let widget =
         PseudoTerminal::new(screen).cursor(tui_term::widget::Cursor::default().visibility(false));
     f.render_widget(widget, area);
@@ -9018,7 +9019,10 @@ fn render_pty_screen(
         && let Some(pos) = cursor_pos
         && let Some(cell) = f.buffer_mut().cell_mut(pos)
     {
-        cell.set_bg(unfocused_cursor_bg);
+        if cell.symbol() == " " {
+            cell.set_fg(unfocused_cursor_bg);
+        }
+        cell.set_style(cell.style().add_modifier(Modifier::UNDERLINED));
     }
 }
 
@@ -19746,11 +19750,11 @@ Host *.internal !excluded
     }
 
     #[test]
-    fn unfocused_pty_render_uses_muted_bg_without_cursor_glyph() {
+    fn unfocused_pty_render_uses_underline_without_cursor_glyph() {
         use super::{PanelSelection, extract_panel_selection_text, render_pty_screen};
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
-        use ratatui::style::Color;
+        use ratatui::style::{Color, Modifier};
 
         let mut parser = vt100::Parser::new(4, 20, 0);
         parser.process(b"$ ls");
@@ -19764,9 +19768,10 @@ Host *.internal !excluded
 
         let buf = terminal.backend().buffer();
         // Cursor is at col 4, row 0 (right after "$ ls"): it must stay a space
-        // with muted background rather than writing a block cursor glyph like '█'.
+        // with a muted underline rather than writing a block cursor glyph like '█'.
         assert_eq!(buf[(4, 0)].symbol(), " ");
-        assert_eq!(buf[(4, 0)].bg, Color::DarkGray);
+        assert_eq!(buf[(4, 0)].fg, Color::DarkGray);
+        assert!(buf[(4, 0)].modifier.contains(Modifier::UNDERLINED));
 
         let sel = PanelSelection {
             panel_rect: Rect::new(0, 0, 20, 4),
