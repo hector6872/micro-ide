@@ -11440,7 +11440,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
-                    "  (No changes)",
+                    "  No changes",
                     Style::default().fg(app.settings.theme.muted_color),
                 ))]
             } else {
@@ -12194,7 +12194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if app.settings.agent_launchers.is_empty() {
                         f.render_widget(
                             Paragraph::new(Span::styled(
-                                "  (No agent_launchers configured in settings.json)",
+                                "  No agent_launchers configured in settings.json",
                                 Style::default().fg(app.settings.theme.muted_color),
                             )),
                             list_area,
@@ -12320,7 +12320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if app.agent_queue.is_empty() {
                                 f.render_widget(
                                     Paragraph::new(Span::styled(
-                                        "  (Empty)",
+                                        "  Empty",
                                         Style::default().fg(app.settings.theme.muted_color),
                                     )),
                                     q_list_area,
@@ -12799,7 +12799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if modal.entries.is_empty() && app.pending_worktree_list.is_some() {
                                     "  Loading worktrees..."
                                 } else {
-                                    "  (No matching worktrees)"
+                                    "  No matching worktrees"
                                 };
                             vec![ListItem::new(Span::styled(
                                 empty_label,
@@ -13209,7 +13209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             BranchDiffModalState::filtered_target_branches(query, branches);
                         let items: Vec<ListItem> = if filtered.is_empty() {
                             vec![ListItem::new(Span::styled(
-                                "  (No matching branches)",
+                                "  No matching branches",
                                 Style::default().fg(app.settings.theme.muted_color),
                             ))]
                         } else {
@@ -13297,9 +13297,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let filtered = filtered_project_entries(modal);
                         let items: Vec<ListItem> = if filtered.is_empty() {
                             let empty_msg = if modal.entries.is_empty() {
-                                "  (No projects saved yet — press Ctrl+A to add current path)"
+                                "  No projects saved yet — press Ctrl+A to add current path"
                             } else {
-                                "  (No matching projects)"
+                                "  No matching projects"
                             };
                             vec![ListItem::new(Span::styled(
                                 empty_msg,
@@ -13494,9 +13494,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         let items: Vec<ListItem> = if filtered.is_empty() {
                             let empty_msg = if app.settings.terminal_commands.is_empty() {
-                                "  (No favorite commands yet — press Ctrl+A to add one)"
+                                "  No favorite commands yet — press Ctrl+A to add one"
                             } else {
-                                "  (No matching commands)"
+                                "  No matching commands"
                             };
                             vec![ListItem::new(Span::styled(
                                 empty_msg,
@@ -13714,7 +13714,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let matches = app.filtered_context_palette_entries();
                 let items: Vec<ListItem> = if matches.is_empty() {
                     vec![ListItem::new(Span::styled(
-                        "  (No matching commands)",
+                        "  No matching commands",
                         Style::default().fg(app.settings.theme.muted_color),
                     ))]
                 } else {
