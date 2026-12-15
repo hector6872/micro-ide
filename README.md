@@ -11,9 +11,16 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 > [!NOTE]
 > **Pre-built binaries** for macOS, Linux, and Windows are available on the [GitHub Releases](https://github.com/hector6872/micro-ide/releases) page ([latest release](https://github.com/hector6872/micro-ide/releases/latest)) — download and run the binary directly without installing Rust or building from source.
 
+<p align="center">
+  <img src="docs/images/micro-ide-main.png" alt="micro-ide workspace" width="49%" />
+  <img src="docs/images/micro-ide-palette.png" alt="micro-ide Command Palette" width="49%" />
+</p>
+
+<p align="center"><sub>Screenshots from version <code>1.0.0</code>.</sub></p>
+
 ## Features
 
-- **Modified files (`git status`)**: navigable list with per-file diff stats (`+N -M`) to open any changed file in the floating quick editor (`Enter`/`e`) or in your configured app (`o`), open the repo folder (`F9`), or revert changes (single file or all, with confirmation).
+- **Modified files (`git status`)**: navigable list with per-file diff stats (`+N -M`) to open any changed file in the floating quick editor or in your configured app, open the repo folder, or revert changes (single file or all, with confirmation).
 - **Commit history (`git log`)**: navigable and paginated commit list with local/remote indicators (`↑` local only, `↓` remote only, `✓` synced) on the current branch, branch-only filter, bottom info bar details (branch, date, author), commit hash copy, and opening the repo or commits in the browser.
 - **Live Git Diff**: displays the diff for the selected file in `FILES` (including staged vs `HEAD` and untracked file contents) with aligned line numbers, vertical/horizontal scrolling, optional line wrap, `[ignore-ws]` / `[wrap]` title indicators, and syntax coloring.
 - **Branch Diff / PR Preview (`Git: Branch Diff / PR Preview` in Command Palette)**: contextual modal (prioritized when `Files`, `History`, or `Diff` is focused) to review all changed files and diffs of the current branch against a selectable target branch (defaulting to `main`) with per-file `+N -M` stats, live branch search, and line wrap toggle.
@@ -106,6 +113,8 @@ micro-ide
 ```
 
 > **Tip:** `micro-ide` stores per-project state (such as the Agent Local Queue in `.micro-ide/queue.json`, and optional local overrides in `.micro-ide/settings.json`) inside `.micro-ide/`. Adding `.micro-ide/` to your repository's `.gitignore` (or global gitignore) is recommended so these files are not tracked by Git.
+
+> **Tip (macOS):** If you launch `micro-ide` by double-clicking the binary in Finder, `Terminal.app` keeps the window open (`[Process completed]`) after you quit. To close it automatically, go to **Terminal → Settings → Profiles → Shell → When the shell exits** and select **Close if the shell exited cleanly** (or **Close the window**). Also, `micro-ide` updates the terminal window title to `micro-ide — <repo-or-folder>` whenever you switch projects, worktrees, or folders; in `Terminal.app`, you can customize which extra details appear alongside it (such as active process name or dimensions) under **Terminal → Settings → Profiles → Window → Title**.
 
 - [Keyboard Shortcuts & Mouse](docs/SHORTCUTS.md) — panel navigation, Git actions, Command Palette, editor, and Agent panel controls.
 
