@@ -16876,6 +16876,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let repo = Repository::init(&dir).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
         let sig = Signature::now("Test User", "test@example.com").unwrap();
 
         // Unborn HEAD: staged + untracked files both count as insertions
@@ -16985,6 +16989,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let repo = Repository::init(&dir).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
         let sig = Signature::now("Test User", "test@example.com").unwrap();
         std::fs::write(dir.join("file.txt"), "line1\n").unwrap();
         {
@@ -17042,6 +17050,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
 
         let repo = Repository::init(&dir).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
         let sig = Signature::now("Test User", "test@example.com").unwrap();
 
         let commit_all = |repo: &Repository, msg: &str| {
@@ -17874,6 +17886,10 @@ struct App {"
         std::fs::create_dir_all(&dir).unwrap();
 
         let repo = Repository::init(&dir).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
         let sig = Signature::now("Test User", "test@example.com").unwrap();
         std::fs::write(dir.join("a.txt"), "original a\n").unwrap();
         std::fs::write(dir.join("b.txt"), "original b\n").unwrap();
