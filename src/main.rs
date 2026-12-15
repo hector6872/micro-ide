@@ -5,6 +5,7 @@ use crossterm::{
         KeyModifiers, MouseButton, MouseEventKind,
     },
     execute,
+    terminal::SetTitle,
 };
 use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, Status, StatusOptions};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -109,6 +110,16 @@ fn resolve_repo_root_from(dir: &Path) -> PathBuf {
 fn resolve_repo_root() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     resolve_repo_root_from(&cwd)
+}
+
+fn format_terminal_title(root: &Path) -> String {
+    let name = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| root.display().to_string());
+    format!("micro-ide — {name}")
 }
 
 fn expand_project_path(raw: &str) -> PathBuf {
@@ -10877,7 +10888,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stdout,
                 DisableMouseCapture,
                 DisableFocusChange,
-                DisableBracketedPaste
+                DisableBracketedPaste,
+                SetTitle("")
             );
             ratatui::restore();
             let _ = stdout.flush();
@@ -10896,6 +10908,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste)?;
+    let mut last_title_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut last_terminal_title = format_terminal_title(&resolve_repo_root_from(&last_title_dir));
+    let _ = execute!(std::io::stdout(), SetTitle(&last_terminal_title));
     if app.mouse_enabled {
         execute!(std::io::stdout(), EnableMouseCapture)?;
     }
@@ -11297,6 +11312,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             last_draw_agent_seq = agent_pty.as_ref().map(|p| p.output_seq()).unwrap_or(0);
             last_editor_cursor_visible = editor_cursor_visible;
             last_agent_done_blink = agent_done_blink;
+            let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            if current_dir != last_title_dir {
+                last_title_dir = current_dir;
+                let new_title = format_terminal_title(&resolve_repo_root_from(&last_title_dir));
+                if new_title != last_terminal_title {
+                    last_terminal_title = new_title;
+                    let _ = execute!(std::io::stdout(), SetTitle(&last_terminal_title));
+                }
+            }
             terminal.draw(|f| {
             let base_style = Style::default()
                 .bg(app.settings.theme.bg_color)
@@ -20589,5 +20613,17 @@ Host *.internal !excluded
         app.focus_next();
         assert_eq!(app.focus, Focus::Diff);
         assert_eq!(app.status_msg, "");
+    }
+
+    #[test]
+    fn format_terminal_title_uses_folder_or_root() {
+        assert_eq!(
+            super::format_terminal_title(Path::new("/tmp/my-repo")),
+            "micro-ide — my-repo"
+        );
+        assert_eq!(
+            super::format_terminal_title(Path::new("/")),
+            "micro-ide — /"
+        );
     }
 }
