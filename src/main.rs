@@ -2677,6 +2677,7 @@ enum FileStatus {
 struct FileEntry {
     path: String,
     status: FileStatus,
+    stats: DiffStats,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -7403,6 +7404,43 @@ fn remove_git_worktree(
     }
 }
 
+fn compute_per_file_diff_stats(repo: &Repository) -> std::collections::HashMap<String, DiffStats> {
+    let mut map = std::collections::HashMap::new();
+    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true);
+    let Ok(mut diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
+    else {
+        return map;
+    };
+    let _ = diff.find_similar(None);
+    for (idx, delta) in diff.deltas().enumerate() {
+        let Some(path) = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path())
+            .map(|p| p.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        if let Ok(Some(patch)) = git2::Patch::from_diff(&diff, idx) {
+            if let Ok((_, ins, del)) = patch.line_stats() {
+                map.insert(
+                    path,
+                    DiffStats {
+                        insertions: ins,
+                        deletions: del,
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
 fn get_modified_files() -> Vec<FileEntry> {
     let Ok(repo) = Repository::open(".") else {
         return vec![];
@@ -7412,6 +7450,7 @@ fn get_modified_files() -> Vec<FileEntry> {
     let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
         return vec![];
     };
+    let per_file_stats = compute_per_file_diff_stats(&repo);
     statuses
         .iter()
         .filter_map(|entry| {
@@ -7419,9 +7458,11 @@ fn get_modified_files() -> Vec<FileEntry> {
             if path.ends_with('/') || Path::new(path).is_dir() {
                 return None;
             }
+            let stats = per_file_stats.get(path).copied().unwrap_or_default();
             Some(FileEntry {
                 path: path.to_string(),
                 status: FileStatus::from_git2(entry.status()),
+                stats,
             })
         })
         .collect()
@@ -11371,17 +11412,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app.files
                     .iter()
-                    .map(|entry| {
-                        ListItem::new(Line::from(vec![
-                            Span::styled(
+                    .enumerate()
+                    .map(|(idx, entry)| {
+                        let is_active_sel = app.focus == Focus::Files && idx == app.selected_file;
+                        if is_active_sel {
+                            ListItem::new(Line::from(format!(
+                                "{} {} · +{} -{}",
                                 entry.status.badge(),
-                                Style::default()
-                                    .fg(entry.status.color(&app.settings.theme))
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::raw(" "),
-                            Span::raw(entry.path.as_str()),
-                        ]))
+                                entry.path,
+                                entry.stats.insertions,
+                                entry.stats.deletions
+                            )))
+                        } else {
+                            let mut spans = vec![
+                                Span::styled(
+                                    entry.status.badge(),
+                                    Style::default()
+                                        .fg(entry.status.color(&app.settings.theme))
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(" "),
+                                Span::raw(entry.path.as_str()),
+                            ];
+                            spans.extend(diff_stat_spans(entry.stats, &app.settings.theme));
+                            ListItem::new(Line::from(spans))
+                        }
                     })
                     .collect()
             };
@@ -15925,10 +15980,12 @@ mod tests {
             FileEntry {
                 path: "target/".into(),
                 status: FileStatus::New,
+                stats: DiffStats::default(),
             },
             FileEntry {
                 path: "src".into(),
                 status: FileStatus::Modified,
+                stats: DiffStats::default(),
             },
         ];
 
@@ -15950,10 +16007,12 @@ mod tests {
             FileEntry {
                 path: "src/main.rs".into(),
                 status: FileStatus::Modified,
+                stats: DiffStats::default(),
             },
             FileEntry {
                 path: "README.md".into(),
                 status: FileStatus::Modified,
+                stats: DiffStats::default(),
             },
         ];
         app.diff_scroll = 12;
