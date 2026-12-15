@@ -9101,6 +9101,107 @@ fn split_panel_with_header(
     chunks[1]
 }
 
+fn render_terminal_header(
+    f: &mut ratatui::Frame,
+    area: Rect,
+    title: &str,
+    active: bool,
+    right_action: Option<(&str, Color)>,
+    min_tab_label: Option<&str>,
+    theme: &Theme,
+) -> (Rect, Rect, Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Fill(1)])
+        .split(area);
+    let header_rect = chunks[0];
+    let body_rect = chunks[1];
+
+    let title_w = if active {
+        title.chars().count() as u16 + 4
+    } else {
+        title.chars().count() as u16 + 2
+    };
+
+    let min_text = min_tab_label.map(|l| format!("▾ {l}"));
+    let min_w = min_text
+        .as_ref()
+        .map(|t| t.chars().count() as u16)
+        .unwrap_or(0);
+
+    let mut right_cursor = header_rect.x + header_rect.width;
+    let mut min_tab_rect = Rect::default();
+    if min_w > 0 && header_rect.width > title_w + min_w + 3 {
+        right_cursor -= min_w;
+        min_tab_rect = Rect::new(right_cursor, header_rect.y, min_w, 1);
+    }
+
+    let mut right_rect = Rect::default();
+    if let Some((label, _)) = right_action {
+        let rw = label.chars().count() as u16;
+        let gap = if min_tab_rect.width > 0 { 2 } else { 0 };
+        let used_right = (header_rect.x + header_rect.width) - right_cursor;
+        if header_rect.width > title_w + used_right + gap + rw + 3 {
+            right_cursor -= gap + rw;
+            right_rect = Rect::new(right_cursor, header_rect.y, rw, 1);
+        }
+    }
+
+    let left_reserved = (header_rect.x + header_rect.width) - right_cursor;
+    let left_w = header_rect.width.saturating_sub(if left_reserved > 0 {
+        left_reserved + 2
+    } else {
+        0
+    });
+
+    let spans = if active {
+        vec![
+            Span::styled(
+                "▶ ",
+                Style::default()
+                    .fg(theme.accent_color)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {title} "),
+                Style::default()
+                    .fg(theme.accent_color)
+                    .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+            ),
+        ]
+    } else {
+        vec![
+            Span::raw("  "),
+            Span::styled(title, Style::default().fg(theme.muted_color)),
+        ]
+    };
+
+    if left_w > 0 {
+        f.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(header_rect.x, header_rect.y, left_w, 1),
+        );
+    }
+    if let Some((label, color)) = right_action
+        && right_rect.width > 0
+    {
+        f.render_widget(
+            Paragraph::new(Span::styled(label, Style::default().fg(color))),
+            right_rect,
+        );
+    }
+    if let Some(text) = min_text
+        && min_tab_rect.width > 0
+    {
+        f.render_widget(
+            Paragraph::new(Span::styled(text, Style::default().fg(theme.muted_color))),
+            min_tab_rect,
+        );
+    }
+
+    (body_rect, min_tab_rect, right_rect)
+}
+
 fn dim_background(f: &mut ratatui::Frame) {
     let area = f.area();
     let buf = f.buffer_mut();
@@ -11660,7 +11761,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_host_hits.clear();
             remote_exit_hit = Rect::default();
             local_term_external_hit = Rect::default();
-            let (opt_local_rect, opt_remote_rect, opt_min_tab_rect) = match app.terminal_maximized {
+            minimized_term_tab_area = Rect::default();
+            let (opt_local_rect, opt_remote_rect) = match app.terminal_maximized {
                 TerminalMaximized::None => {
                     let cols = Layout::default()
                         .direction(Direction::Horizontal)
@@ -11668,82 +11770,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .split(term_inner);
                     term_area = cols[0];
                     remote_term_area = cols[1];
-                    minimized_term_tab_area = Rect::default();
-                    (Some(cols[0]), Some(cols[1]), None)
+                    (Some(cols[0]), Some(cols[1]))
                 }
                 TerminalMaximized::Local => {
-                    let rows = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Fill(1), Constraint::Length(1)])
-                        .split(term_inner);
-                    term_area = rows[0];
+                    term_area = term_inner;
                     remote_term_area = Rect::default();
-                    minimized_term_tab_area = rows[1];
-                    (Some(rows[0]), None, Some(rows[1]))
+                    (Some(term_inner), None)
                 }
                 TerminalMaximized::Remote => {
-                    let rows = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Fill(1), Constraint::Length(1)])
-                        .split(term_inner);
                     term_area = Rect::default();
-                    remote_term_area = rows[0];
-                    minimized_term_tab_area = rows[1];
-                    (None, Some(rows[0]), Some(rows[1]))
+                    remote_term_area = term_inner;
+                    (None, Some(term_inner))
+                }
+            };
+
+            let remote_tab_title = match &app.remote_term_state {
+                RemoteTermState::Connected { host } => format!("REMOTE · {host}"),
+                RemoteTermState::Local => format!("AUX · {shell_name}"),
+                RemoteTermState::Exited { host, .. } => format!("REMOTE · {host} (disconnected)"),
+                RemoteTermState::Selecting | RemoteTermState::EnteringHost => {
+                    "REMOTE · SSH".to_string()
                 }
             };
 
             if let Some(local_rect) = opt_local_rect {
                 let local_title = format!("LOCAL · {shell_name}");
-                let ext_label = "↗ External";
-                let ext_w = ext_label.chars().count() as u16;
-                let term_body = if local_rect.height >= 2 {
-                    let v_chunks = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Length(1), Constraint::Fill(1)])
-                        .split(local_rect);
-                    if v_chunks[0].width > local_title.chars().count() as u16 + ext_w + 5 {
-                        let h_chunks = Layout::default()
-                            .direction(Direction::Horizontal)
-                            .constraints([Constraint::Fill(1), Constraint::Length(ext_w)])
-                            .split(v_chunks[0]);
-                        split_panel_with_header(
-                            f,
-                            h_chunks[0],
-                            &local_title,
-                            None,
-                            app.focus == Focus::Term,
-                            &app.settings.theme,
-                        );
-                        f.render_widget(
-                            Paragraph::new(Span::styled(
-                                ext_label,
-                                Style::default().fg(app.settings.theme.accent_color),
-                            )),
-                            h_chunks[1],
-                        );
-                        local_term_external_hit = h_chunks[1];
-                    } else {
-                        split_panel_with_header(
-                            f,
-                            v_chunks[0],
-                            &local_title,
-                            None,
-                            app.focus == Focus::Term,
-                            &app.settings.theme,
-                        );
-                    }
-                    v_chunks[1]
-                } else {
-                    split_panel_with_header(
-                        f,
-                        local_rect,
-                        &local_title,
-                        None,
-                        app.focus == Focus::Term,
-                        &app.settings.theme,
-                    )
-                };
+                let min_tab = (app.terminal_maximized == TerminalMaximized::Local)
+                    .then_some(remote_tab_title.as_str());
+                let (term_body, min_hit, ext_hit) = render_terminal_header(
+                    f,
+                    local_rect,
+                    &local_title,
+                    app.focus == Focus::Term,
+                    Some(("↗ External", app.settings.theme.accent_color)),
+                    min_tab,
+                    &app.settings.theme,
+                );
+                if min_hit.width > 0 {
+                    minimized_term_tab_area = min_hit;
+                }
+                local_term_external_hit = ext_hit;
                 term_body_area = term_body;
                 render_pty_widget(
                     f,
@@ -11771,65 +11837,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     remote_rect
                 };
 
-                let remote_title = match &app.remote_term_state {
-                    RemoteTermState::Connected { host } => format!("REMOTE · {host}"),
-                    RemoteTermState::Local => format!("AUX · {shell_name}"),
-                    RemoteTermState::Exited { host, .. } => {
-                        format!("REMOTE · {host} (disconnected)")
-                    }
-                    RemoteTermState::Selecting | RemoteTermState::EnteringHost => {
-                        "REMOTE · SSH".to_string()
-                    }
-                };
-                let remote_body = if app.remote_term_state == RemoteTermState::Local {
-                    let v_chunks = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints([Constraint::Length(1), Constraint::Fill(1)])
-                        .split(remote_inner);
-                    let hint_label = "exit to return";
-                    let hint_w = hint_label.chars().count() as u16;
-                    if v_chunks[0].width > remote_title.chars().count() as u16 + hint_w + 5 {
-                        let h_chunks = Layout::default()
-                            .direction(Direction::Horizontal)
-                            .constraints([Constraint::Fill(1), Constraint::Length(hint_w)])
-                            .split(v_chunks[0]);
-                        split_panel_with_header(
-                            f,
-                            h_chunks[0],
-                            &remote_title,
-                            None,
-                            app.focus == Focus::RemoteTerm,
-                            &app.settings.theme,
-                        );
-                        f.render_widget(
-                            Paragraph::new(Span::styled(
-                                hint_label,
-                                Style::default().fg(app.settings.theme.muted_color),
-                            )),
-                            h_chunks[1],
-                        );
-                        remote_exit_hit = h_chunks[1];
-                    } else {
-                        split_panel_with_header(
-                            f,
-                            v_chunks[0],
-                            &remote_title,
-                            None,
-                            app.focus == Focus::RemoteTerm,
-                            &app.settings.theme,
-                        );
-                    }
-                    v_chunks[1]
-                } else {
-                    split_panel_with_header(
-                        f,
-                        remote_inner,
-                        &remote_title,
-                        None,
-                        app.focus == Focus::RemoteTerm,
-                        &app.settings.theme,
-                    )
-                };
+                let local_title = format!("LOCAL · {shell_name}");
+                let min_tab = (app.terminal_maximized == TerminalMaximized::Remote)
+                    .then_some(local_title.as_str());
+                let right_action = (app.remote_term_state == RemoteTermState::Local)
+                    .then_some(("exit to return", app.settings.theme.muted_color));
+                let (remote_body, min_hit, exit_hit) = render_terminal_header(
+                    f,
+                    remote_inner,
+                    &remote_tab_title,
+                    app.focus == Focus::RemoteTerm,
+                    right_action,
+                    min_tab,
+                    &app.settings.theme,
+                );
+                if min_hit.width > 0 {
+                    minimized_term_tab_area = min_hit;
+                }
+                remote_exit_hit = exit_hit;
                 remote_body_area = remote_body;
                 remote_last_size = (remote_body.height.max(1), remote_body.width.max(1));
 
@@ -12019,31 +12044,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         RemoteTermState::Connected { .. } | RemoteTermState::Local => {}
                     }
                 }
-            }
-
-            if let Some(tab_rect) = opt_min_tab_rect {
-                let min_label = match app.terminal_maximized {
-                    TerminalMaximized::Local => match &app.remote_term_state {
-                        RemoteTermState::Connected { host } => format!("REMOTE · {host}"),
-                        RemoteTermState::Local => format!("AUX · {shell_name}"),
-                        RemoteTermState::Exited { host, .. } => {
-                            format!("REMOTE · {host} (disconnected)")
-                        }
-                        RemoteTermState::Selecting | RemoteTermState::EnteringHost => {
-                            "REMOTE · SSH".to_string()
-                        }
-                    },
-                    TerminalMaximized::Remote => format!("LOCAL · {shell_name}"),
-                    TerminalMaximized::None => String::new(),
-                };
-                let tab_line = Line::from(vec![
-                    Span::styled(" ▾ ", Style::default().fg(app.settings.theme.muted_color)),
-                    Span::styled(
-                        min_label,
-                        Style::default().fg(app.settings.theme.muted_color),
-                    ),
-                ]);
-                f.render_widget(Paragraph::new(tab_line), tab_rect);
             }
 
             // 2b. Optional collapsible Agent side panel
