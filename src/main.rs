@@ -4383,8 +4383,9 @@ impl App {
 
     fn contextual_palette_shortcut(&self, action: PaletteAction, fallback: &str) -> String {
         let local_shortcut_active = match action {
-            PaletteAction::RevertSelectedFile
-            | PaletteAction::RevertAllChanges => self.focus == Focus::Files,
+            PaletteAction::RevertSelectedFile | PaletteAction::RevertAllChanges => {
+                self.focus == Focus::Files
+            }
             PaletteAction::EditSelected
             | PaletteAction::OpenSelectedInApp
             | PaletteAction::OpenFolder => {
@@ -4600,7 +4601,11 @@ impl App {
                         "w",
                         PaletteAction::BranchDiffToggleWrap,
                     ),
-                    make_entry("Branch Diff: Close", "Esc, q", PaletteAction::BranchDiffClose),
+                    make_entry(
+                        "Branch Diff: Close",
+                        "Esc, q",
+                        PaletteAction::BranchDiffClose,
+                    ),
                 ],
                 BranchDiffModalMode::SelectTarget { .. } => vec![
                     make_entry(
@@ -5016,8 +5021,11 @@ impl App {
                         selected,
                     } = &m.mode
                     {
-                        let filtered = BranchDiffModalState::filtered_target_branches(query, branches);
-                        filtered.get((*selected).min(filtered.len().saturating_sub(1))).map(|s| (*s).clone())
+                        let filtered =
+                            BranchDiffModalState::filtered_target_branches(query, branches);
+                        filtered
+                            .get((*selected).min(filtered.len().saturating_sub(1)))
+                            .map(|s| (*s).clone())
                     } else {
                         None
                     }
@@ -6071,7 +6079,11 @@ impl App {
     }
 
     fn refresh_branch_diff_modal(&mut self) {
-        let Some(target) = self.branch_diff_modal.as_ref().map(|m| m.target_branch.clone()) else {
+        let Some(target) = self
+            .branch_diff_modal
+            .as_ref()
+            .map(|m| m.target_branch.clone())
+        else {
             return;
         };
         self.set_branch_diff_target(target);
@@ -7897,21 +7909,17 @@ fn list_git_branches_for_diff(repo: &Repository) -> Vec<String> {
     let mut local_branches = Vec::new();
     let mut remote_branches = Vec::new();
     if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
-        for branch_res in branches {
-            if let Ok((branch, _)) = branch_res {
-                if let Ok(Some(name)) = branch.name() {
-                    local_branches.push(name.to_string());
-                }
+        for (branch, _) in branches.flatten() {
+            if let Ok(Some(name)) = branch.name() {
+                local_branches.push(name.to_string());
             }
         }
     }
     if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
-        for branch_res in branches {
-            if let Ok((branch, _)) = branch_res {
-                if let Ok(Some(name)) = branch.name() {
-                    if !name.ends_with("/HEAD") {
-                        remote_branches.push(name.to_string());
-                    }
+        for (branch, _) in branches.flatten() {
+            if let Ok(Some(name)) = branch.name() {
+                if !name.ends_with("/HEAD") {
+                    remote_branches.push(name.to_string());
                 }
             }
         }
@@ -13790,7 +13798,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             modal.focus = BranchDiffFocus::Files;
                                             if branch_diff_list_area.contains(pos) {
                                                 let clicked = modal.files_list_state.offset()
-                                                    + (mouse.row - branch_diff_list_area.y) as usize;
+                                                    + (mouse.row - branch_diff_list_area.y)
+                                                        as usize;
                                                 if clicked < modal.files.len()
                                                     && clicked != modal.selected_file
                                                 {
@@ -13810,7 +13819,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         } else if branch_diff_files_area.contains(pos)
                                             && !modal.files.is_empty()
                                         {
-                                            modal.selected_file = modal.selected_file.saturating_sub(1);
+                                            modal.selected_file =
+                                                modal.selected_file.saturating_sub(1);
                                             modal.diff_scroll_y = 0;
                                             modal.diff_scroll_x = 0;
                                         }
@@ -14407,7 +14417,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 KeyCode::PageUp => {
                                     if let Some(ref mut modal) = app.branch_diff_modal {
-                                        modal.diff_scroll_y = modal.diff_scroll_y.saturating_sub(10);
+                                        modal.diff_scroll_y =
+                                            modal.diff_scroll_y.saturating_sub(10);
                                     }
                                 }
                                 KeyCode::Left => {
@@ -14447,8 +14458,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                             BranchDiffFocus::Diff => {
                                                 let max_y = modal.max_diff_vertical_scroll();
-                                                modal.diff_scroll_y =
-                                                    modal.diff_scroll_y.saturating_add(1).min(max_y);
+                                                modal.diff_scroll_y = modal
+                                                    .diff_scroll_y
+                                                    .saturating_add(1)
+                                                    .min(max_y);
                                             }
                                         }
                                     }
@@ -14459,8 +14472,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             BranchDiffFocus::Files => {
                                                 let len = modal.files.len();
                                                 if len > 0 {
-                                                    modal.selected_file =
-                                                        cycle_index(modal.selected_file, len, false);
+                                                    modal.selected_file = cycle_index(
+                                                        modal.selected_file,
+                                                        len,
+                                                        false,
+                                                    );
                                                     modal.diff_scroll_y = 0;
                                                     modal.diff_scroll_x = 0;
                                                 }
@@ -14490,10 +14506,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             ref mut selected,
                                         } = modal.mode
                                         {
-                                            let len = BranchDiffModalState::filtered_target_branches(
-                                                query, branches,
-                                            )
-                                            .len();
+                                            let len =
+                                                BranchDiffModalState::filtered_target_branches(
+                                                    query, branches,
+                                                )
+                                                .len();
                                             *selected = cycle_index(*selected, len, true);
                                         }
                                     }
@@ -14506,10 +14523,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             ref mut selected,
                                         } = modal.mode
                                         {
-                                            let len = BranchDiffModalState::filtered_target_branches(
-                                                query, branches,
-                                            )
-                                            .len();
+                                            let len =
+                                                BranchDiffModalState::filtered_target_branches(
+                                                    query, branches,
+                                                )
+                                                .len();
                                             *selected = cycle_index(*selected, len, false);
                                         }
                                     }
@@ -14527,7 +14545,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     query, branches,
                                                 );
                                             filtered
-                                                .get((*selected).min(filtered.len().saturating_sub(1)))
+                                                .get(
+                                                    (*selected)
+                                                        .min(filtered.len().saturating_sub(1)),
+                                                )
                                                 .map(|s| (*s).clone())
                                         } else {
                                             None
@@ -20378,10 +20399,8 @@ Host *.internal !excluded
 
     #[test]
     fn build_branch_diff_modal_state_groups_commits_and_switches_target() {
-        let dir = std::env::temp_dir().join(format!(
-            "micro-ide-branch-diff-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-branch-diff-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -20447,23 +20466,39 @@ Host *.internal !excluded
         assert_eq!(vs_main.current_branch, "feature");
         assert_eq!(vs_main.target_branch, "main");
         assert_eq!(vs_main.files.len(), 3);
-        assert!(vs_main.files.iter().any(|f| f.path == "base.txt" && f.badge == 'M'));
-        assert!(vs_main.files.iter().any(|f| f.path == "dev.txt" && f.badge == 'A'));
-        assert!(vs_main.files.iter().any(|f| f.path == "feat.txt" && f.badge == 'A'));
+        assert!(vs_main
+            .files
+            .iter()
+            .any(|f| f.path == "base.txt" && f.badge == 'M'));
+        assert!(vs_main
+            .files
+            .iter()
+            .any(|f| f.path == "dev.txt" && f.badge == 'A'));
+        assert!(vs_main
+            .files
+            .iter()
+            .any(|f| f.path == "feat.txt" && f.badge == 'A'));
         assert!(vs_main.total_insertions >= 4);
 
         // Switch target to dev: should only include base.txt (M) and feat.txt (A)
         // Add a whitespace-only change to verify parity with compute_parent_diff_stats.
         std::fs::write(dir.join("base.txt"), "line1 \nline2\n").unwrap();
         let parent_stats = super::compute_parent_diff_stats(&repo).unwrap();
-        let vs_dev = super::build_branch_diff_modal_state(&repo, &parent_stats.base_branch, &settings);
+        let vs_dev =
+            super::build_branch_diff_modal_state(&repo, &parent_stats.base_branch, &settings);
         assert!(vs_dev.error.is_none());
         assert_eq!(vs_dev.target_branch, "dev");
         assert_eq!(vs_dev.files.len(), parent_stats.files_changed);
         assert_eq!(vs_dev.total_insertions, parent_stats.stats.insertions);
         assert_eq!(vs_dev.total_deletions, parent_stats.stats.deletions);
-        assert!(vs_dev.files.iter().any(|f| f.path == "base.txt" && f.badge == 'M'));
-        assert!(vs_dev.files.iter().any(|f| f.path == "feat.txt" && f.badge == 'A'));
+        assert!(vs_dev
+            .files
+            .iter()
+            .any(|f| f.path == "base.txt" && f.badge == 'M'));
+        assert!(vs_dev
+            .files
+            .iter()
+            .any(|f| f.path == "feat.txt" && f.badge == 'A'));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
