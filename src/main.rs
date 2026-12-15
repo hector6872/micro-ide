@@ -122,6 +122,57 @@ fn format_terminal_title(root: &Path) -> String {
     format!("micro-ide — {name}")
 }
 
+fn is_apple_terminal() -> bool {
+    std::env::var("TERM_PROGRAM").is_ok_and(|tp| tp == "Apple_Terminal")
+}
+
+fn percent_encode_osc7_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if matches!(
+            byte,
+            b'/' | b'.' | b'_' | b'~' | b'-' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+        ) {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn format_osc7_sequence(root: &Path, host: &str) -> String {
+    let encoded = percent_encode_osc7_path(root);
+    format!("\x1b]7;file://{host}{encoded}\x07")
+}
+
+fn apply_terminal_title(root: &Path, last_title: &mut String) {
+    let apple_terminal = is_apple_terminal();
+    let next = if apple_terminal {
+        let host = std::env::var("HOST")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "localhost".to_string());
+        format_osc7_sequence(root, &host)
+    } else {
+        format_terminal_title(root)
+    };
+    if next == *last_title {
+        return;
+    }
+    *last_title = next;
+    let mut stdout = std::io::stdout();
+    if apple_terminal {
+        let _ = execute!(stdout, SetTitle(""));
+        let _ = stdout.write_all(last_title.as_bytes());
+        let _ = stdout.flush();
+    } else {
+        let _ = execute!(stdout, SetTitle(last_title.as_str()));
+    }
+}
+
 fn expand_project_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed
@@ -11001,8 +11052,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste)?;
     let mut last_title_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut last_terminal_title = format_terminal_title(&resolve_repo_root_from(&last_title_dir));
-    let _ = execute!(std::io::stdout(), SetTitle(&last_terminal_title));
+    let mut last_terminal_title = String::new();
+    apply_terminal_title(
+        &resolve_repo_root_from(&last_title_dir),
+        &mut last_terminal_title,
+    );
     if app.mouse_enabled {
         execute!(std::io::stdout(), EnableMouseCapture)?;
     }
@@ -11407,11 +11461,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if current_dir != last_title_dir {
                 last_title_dir = current_dir;
-                let new_title = format_terminal_title(&resolve_repo_root_from(&last_title_dir));
-                if new_title != last_terminal_title {
-                    last_terminal_title = new_title;
-                    let _ = execute!(std::io::stdout(), SetTitle(&last_terminal_title));
-                }
+                apply_terminal_title(
+                    &resolve_repo_root_from(&last_title_dir),
+                    &mut last_terminal_title,
+                );
             }
             terminal.draw(|f| {
             let base_style = Style::default()
@@ -20674,6 +20727,14 @@ Host *.internal !excluded
         assert_eq!(
             super::format_terminal_title(Path::new("/")),
             "micro-ide — /"
+        );
+    }
+
+    #[test]
+    fn format_osc7_sequence_percent_encodes_path() {
+        assert_eq!(
+            super::format_osc7_sequence(Path::new("/Users/test/my repo"), "localhost"),
+            "\x1b]7;file://localhost/Users/test/my%20repo\x07"
         );
     }
 }
