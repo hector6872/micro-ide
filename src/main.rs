@@ -16646,20 +16646,22 @@ mod tests {
                 || file_spec_default.args[0].ends_with("src\\main.rs")
         );
 
-        let file_spec_custom = build_open_file_spec(Some("code ."), root, Path::new("src/main.rs"));
         #[cfg(not(windows))]
-        assert!(
-            file_spec_custom.args[1].contains("code . ")
-                && file_spec_custom.args[1].contains("src/main.rs")
-        );
+        {
+            let file_spec_custom =
+                build_open_file_spec(Some("code ."), root, Path::new("src/main.rs"));
+            assert!(
+                file_spec_custom.args[1].contains("code . ")
+                    && file_spec_custom.args[1].contains("src/main.rs")
+            );
 
-        let file_spec_templated =
-            build_open_file_spec(Some("code {path}"), root, Path::new("src/main.rs"));
-        #[cfg(not(windows))]
-        assert!(
-            file_spec_templated.args[1].starts_with("code '")
-                && file_spec_templated.args[1].contains("src/main.rs")
-        );
+            let file_spec_templated =
+                build_open_file_spec(Some("code {path}"), root, Path::new("src/main.rs"));
+            assert!(
+                file_spec_templated.args[1].starts_with("code '")
+                    && file_spec_templated.args[1].contains("src/main.rs")
+            );
+        }
 
         let repo_root = resolve_repo_root();
         assert!(repo_root.is_dir());
