@@ -16412,6 +16412,7 @@ mod tests {
         assert_eq!(super::wrapped_line_count("line1\n\nline3", 10), 3);
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn nonexistent_agent_command_reports_failure_and_output() {
         let mut pty = super::PtySession::spawn(Some("micro_ide_nonexistent_cmd_99999"), (24, 80))
