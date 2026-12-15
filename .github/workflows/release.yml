@@ -48,6 +48,10 @@ jobs:
       - name: Build release binary
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Ad-hoc sign binary (macOS)
+        if: runner.os == 'macOS'
+        run: codesign --force --sign - "target/${{ matrix.target }}/release/micro-ide"
+
       - name: Package binary (Unix)
         if: runner.os != 'Windows'
         run: |

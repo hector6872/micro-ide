@@ -37,6 +37,37 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 
 ---
 
+## Pre-built Binaries
+
+Download the latest binary from [GitHub Releases](https://github.com/hector6872/micro-ide/releases/latest), or install via terminal:
+
+**macOS (Apple Silicon):**
+```bash
+curl -fsSL https://github.com/hector6872/micro-ide/releases/latest/download/micro-ide-macos-arm64.tar.gz | tar -xz
+sudo mv micro-ide /usr/local/bin/
+```
+
+**macOS (Intel):**
+```bash
+curl -fsSL https://github.com/hector6872/micro-ide/releases/latest/download/micro-ide-macos-x86_64.tar.gz | tar -xz
+sudo mv micro-ide /usr/local/bin/
+```
+
+**Linux (x86_64):**
+```bash
+curl -fsSL https://github.com/hector6872/micro-ide/releases/latest/download/micro-ide-linux-x86_64.tar.gz | tar -xz
+sudo mv micro-ide /usr/local/bin/
+```
+
+> [!NOTE]
+> **macOS Gatekeeper (`Apple could not verify "micro-ide"...`):** Installing with `curl` above avoids macOS quarantine attributes. If you downloaded the archive through a web browser instead, macOS will block the unsigned binary on first launch. Remove the quarantine attribute or allow it in System Settings:
+> ```bash
+> xattr -d com.apple.quarantine /path/to/micro-ide
+> ```
+> Or go to **System Settings → Privacy & Security** and click **Open Anyway**.
+
+---
+
 ## Requirements & Installing Rust
 
 You need **Rust** (`cargo` and `rustc`) and a C compiler (to statically compile `libgit2` into the binary).
