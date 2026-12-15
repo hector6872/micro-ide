@@ -11,6 +11,12 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 > [!NOTE]
 > **Pre-built binaries** for macOS, Linux, and Windows are available on the [GitHub Releases](https://github.com/hector6872/micro-ide/releases) page ([latest release](https://github.com/hector6872/micro-ide/releases/latest)) — download and run the binary directly without installing Rust or building from source.
 
+![micro-ide workspace](docs/images/micro-ide-main.png)
+
+![micro-ide Command Palette](docs/images/micro-ide-palette.png)
+
+<p align="center"><sub>Screenshots from version <code>1.0.0</code>.</sub></p>
+
 ## Features
 
 - **Modified files (`git status`)**: navigable list with per-file diff stats (`+N -M`) to open any changed file in the floating quick editor (`Enter`/`e`) or in your configured app (`o`), open the repo folder (`F9`), or revert changes (single file or all, with confirmation).
