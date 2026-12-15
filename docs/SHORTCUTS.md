@@ -31,7 +31,7 @@
 | `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
 | *(unbound — via Command Palette)* | Open the **Terminal: Favorite Commands** modal (type to filter, `Enter`: run in `Local Terminal`, `Ctrl+A`: add, `Ctrl+E`: edit, `Del`/`Ctrl+D`: delete with confirmation, `Shift+↑`/`↓`: reorder, `Esc`: close; or bind `"terminal_commands"` in `keybindings.json`) |
 | `a`/`+`/`n`, `e`, `d`/`Del`/`Backspace`, `Alt+X`, `Enter`, `1`–`9`, `Alt+Enter`/`s`, `c`, `j`/`k` / `Shift+↑`/`↓` / `Alt+↑`/`↓` (in `Agent Queue`) | Add, edit, remove (with confirmation), clear all (with confirmation), insert into agent input (`Enter` or `1`–`9`), send to agent and focus it (`Alt+Enter`/`s`), copy, or reorder queued messages in `LOCAL QUEUE` (`j` = up, `k` = down) |
-| `Enter` | Open the floating quick editor (in `Files`, also `e`), open the commit in the web browser (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
+| `Enter` | Open the floating quick editor (in `Files` / `Diff`, also `e`), open the commit in the web browser (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+S` (in Editor) | Save changes and close the floating editor |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |

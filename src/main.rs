@@ -4268,10 +4268,11 @@ impl App {
 
     fn contextual_palette_shortcut(&self, action: PaletteAction, fallback: &str) -> String {
         let local_shortcut_active = match action {
-            PaletteAction::EditSelected
-            | PaletteAction::RevertSelectedFile
+            PaletteAction::RevertSelectedFile
             | PaletteAction::RevertAllChanges => self.focus == Focus::Files,
-            PaletteAction::OpenSelectedInApp | PaletteAction::OpenFolder => {
+            PaletteAction::EditSelected
+            | PaletteAction::OpenSelectedInApp
+            | PaletteAction::OpenFolder => {
                 matches!(self.focus, Focus::Files | Focus::Diff)
             }
             PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
@@ -4608,8 +4609,9 @@ impl App {
                 PaletteAction::OpenRepoInBrowser,
             ],
             Focus::Diff => &[
-                PaletteAction::ToggleDiffWrap,
+                PaletteAction::EditSelected,
                 PaletteAction::OpenSelectedInApp,
+                PaletteAction::ToggleDiffWrap,
                 PaletteAction::OpenFolder,
                 PaletteAction::GitRefresh,
             ],
@@ -14183,6 +14185,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     KeyCode::Right | KeyCode::Char('l') => app.scroll_diff_right(4),
                                     KeyCode::Left | KeyCode::Char('h') => app.scroll_diff_left(4),
+                                    KeyCode::Enter => app.open_selected_file(),
+                                    KeyCode::Char('e')
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.open_selected_file();
+                                    }
                                     KeyCode::Char('o')
                                         if !key.modifiers.intersects(
                                             KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -17158,12 +17168,17 @@ prunable gitdir file points to non-existent location
         // In Diff: Diff-local shortcuts and shared Files/Diff shortcuts appear
         app.focus = Focus::Diff;
         let diff_entries = app.context_palette_entries();
+        assert_eq!(diff_entries[0].action, PaletteAction::EditSelected);
+        assert_eq!(diff_entries[1].action, PaletteAction::OpenSelectedInApp);
+        assert_eq!(
+            shortcut_for(&diff_entries, PaletteAction::EditSelected),
+            "Enter, e"
+        );
         assert_eq!(
             shortcut_for(&diff_entries, PaletteAction::OpenSelectedInApp),
             "o"
         );
         assert_eq!(shortcut_for(&diff_entries, PaletteAction::OpenFolder), "F9");
-        assert_eq!(shortcut_for(&diff_entries, PaletteAction::EditSelected), "");
 
         // In History: History-local shortcuts appear, Files-local ones do not
         app.focus = Focus::History;
