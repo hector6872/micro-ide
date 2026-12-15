@@ -746,6 +746,7 @@ dependencies = [
  "notify",
  "portable-pty",
  "ratatui",
+ "signal-hook",
  "tui-term",
  "vt100",
 ]

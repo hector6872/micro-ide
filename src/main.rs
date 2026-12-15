@@ -10243,6 +10243,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_worktree_sync: Option<PathBuf> = None;
 
     let mut terminal = ratatui::init();
+    struct TerminalCleanupGuard;
+    impl Drop for TerminalCleanupGuard {
+        fn drop(&mut self) {
+            let mut stdout = std::io::stdout();
+            let _ = execute!(
+                stdout,
+                DisableMouseCapture,
+                DisableFocusChange,
+                DisableBracketedPaste
+            );
+            ratatui::restore();
+            let _ = stdout.flush();
+        }
+    }
+    let _cleanup_guard = TerminalCleanupGuard;
+    let term_signal = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        for sig in [
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGHUP,
+        ] {
+            let _ = signal_hook::flag::register(sig, Arc::clone(&term_signal));
+        }
+    }
     execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste)?;
     if app.mouse_enabled {
         execute!(std::io::stdout(), EnableMouseCapture)?;
@@ -10284,7 +10310,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_editor_cursor_visible: Option<bool> = None;
     let mut last_agent_done_blink = false;
     loop {
-        if main_pty.has_exited() {
+        if term_signal.load(Ordering::Relaxed) || main_pty.has_exited() {
             break;
         }
         let main_seq = main_pty.output_seq();
@@ -12844,7 +12870,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Duration::from_millis(30)
         };
-        if event::poll(poll_timeout)? {
+        let polled = match event::poll(poll_timeout) {
+            Ok(ready) => ready,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                if term_signal.load(Ordering::Relaxed) {
+                    break;
+                }
+                false
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if polled {
             match event::read()? {
                 Event::Mouse(mouse) => {
                     if !matches!(mouse.kind, MouseEventKind::Moved) {
@@ -14371,13 +14407,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _ = execute!(
-        std::io::stdout(),
-        DisableMouseCapture,
-        DisableFocusChange,
-        DisableBracketedPaste
-    );
-    ratatui::restore();
+    drop(_cleanup_guard);
     Ok(())
 }
 
