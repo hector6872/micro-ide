@@ -3707,7 +3707,7 @@ impl App {
     fn toggle_agent_panel(&mut self) {
         self.agent_panel_open = !self.agent_panel_open;
         if self.agent_panel_open {
-            self.focus = Focus::Agent;
+            self.set_focus(Focus::Agent);
             self.status_msg = "Agent panel opened (F8 to hide)".into();
         } else {
             self.agent_passthrough = false;
@@ -3757,7 +3757,7 @@ impl App {
         };
         if !self.agent_panel_open {
             self.agent_panel_open = true;
-            self.focus = Focus::Agent;
+            self.set_focus(Focus::Agent);
             self.persist_agent_panel_open();
         }
         self.persist_agent_panel_position();
@@ -3774,7 +3774,7 @@ impl App {
                 self.agent_panel_open = true;
                 self.persist_agent_panel_open();
             }
-            self.focus = Focus::Agent;
+            self.set_focus(Focus::Agent);
             self.agent_selected_launcher = index;
             self.agent_pending_launch = Some((index, resume_override));
             self.agent_error = None;
@@ -3932,7 +3932,7 @@ impl App {
     }
 
     fn start_agent_queue_add(&mut self) {
-        self.focus = Focus::AgentQueue;
+        self.set_focus(Focus::AgentQueue);
         self.agent_queue_editing = Some(AgentQueueEditMode::Adding);
         self.agent_queue_input.clear();
         self.agent_queue_cursor = 0;
@@ -3944,7 +3944,7 @@ impl App {
         }
         let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
         let msg = self.agent_queue[idx].clone();
-        self.focus = Focus::AgentQueue;
+        self.set_focus(Focus::AgentQueue);
         self.agent_queue_editing = Some(AgentQueueEditMode::Editing(idx));
         self.agent_queue_cursor = msg.len();
         self.agent_queue_input = msg;
@@ -3994,6 +3994,9 @@ impl App {
     }
 
     fn on_focus_changed(&mut self, prev_focus: Focus) {
+        if prev_focus != self.focus {
+            self.status_msg.clear();
+        }
         if prev_focus == Focus::AgentQueue
             && self.focus != Focus::AgentQueue
             && self.agent_queue_editing.is_some()
@@ -4887,7 +4890,7 @@ impl App {
             self.terminal_maximized = TerminalMaximized::None;
             self.persist_terminal_maximized();
         }
-        self.focus = Focus::Term;
+        self.set_focus(Focus::Term);
     }
 
     fn focus_remote_term(&mut self) {
@@ -4895,7 +4898,7 @@ impl App {
             self.terminal_maximized = TerminalMaximized::None;
             self.persist_terminal_maximized();
         }
-        self.focus = Focus::RemoteTerm;
+        self.set_focus(Focus::RemoteTerm);
     }
 
     fn focus_agent_panel(&mut self) {
@@ -4903,7 +4906,7 @@ impl App {
             self.agent_panel_open = true;
             self.persist_agent_panel_open();
         }
-        self.focus = Focus::Agent;
+        self.set_focus(Focus::Agent);
     }
 
     fn focus_agent_queue_panel(&mut self) {
@@ -4911,7 +4914,7 @@ impl App {
             self.agent_panel_open = true;
             self.persist_agent_panel_open();
         }
-        self.focus = Focus::AgentQueue;
+        self.set_focus(Focus::AgentQueue);
     }
 
     fn handle_global_focus_shortcut(&mut self, key: &KeyEvent) -> bool {
@@ -4924,16 +4927,16 @@ impl App {
             return true;
         }
         if self.settings.shortcuts.focus_files.matches(key) {
-            self.focus = Focus::Files;
+            self.set_focus(Focus::Files);
             return true;
         }
         if self.settings.shortcuts.focus_history.matches(key) {
-            self.focus = Focus::History;
+            self.set_focus(Focus::History);
             self.update_history_status();
             return true;
         }
         if self.settings.shortcuts.focus_diff.matches(key) {
-            self.focus = Focus::Diff;
+            self.set_focus(Focus::Diff);
             return true;
         }
         if self.settings.shortcuts.focus_agent.matches(key) {
@@ -5059,12 +5062,12 @@ impl App {
             PaletteAction::TerminalCommandMoveDown => self.move_selected_terminal_command(false),
             PaletteAction::TerminalCommandClose => self.terminal_commands_modal = None,
             PaletteAction::Projects => self.open_project_modal(),
-            PaletteAction::FocusFiles => self.focus = Focus::Files,
+            PaletteAction::FocusFiles => self.set_focus(Focus::Files),
             PaletteAction::FocusHistory => {
-                self.focus = Focus::History;
+                self.set_focus(Focus::History);
                 self.update_history_status();
             }
-            PaletteAction::FocusDiff => self.focus = Focus::Diff,
+            PaletteAction::FocusDiff => self.set_focus(Focus::Diff),
             PaletteAction::FocusTerm => self.focus_local_term(),
             PaletteAction::FocusRemoteTerm => self.focus_remote_term(),
             PaletteAction::OpenExternalTerminal => self.open_external_terminal(),
@@ -6046,11 +6049,19 @@ impl App {
             });
             return;
         };
-        let default_target = resolve_default_base_branch(&repo)
+        self.open_branch_diff_modal_for_repo(&repo);
+    }
+
+    fn open_branch_diff_modal_for_repo(&mut self, repo: &Repository) {
+        let default_target = resolve_default_base_branch(repo)
             .map(|(name, _)| name)
-            .or_else(|| list_git_branches_for_diff(&repo).into_iter().next())
+            .or_else(|| list_git_branches_for_diff(repo).into_iter().next())
             .unwrap_or_else(|| "HEAD".to_string());
-        let mut modal = build_branch_diff_modal_state(&repo, &default_target, &self.settings);
+        let mut modal = build_branch_diff_modal_state(repo, &default_target, &self.settings);
+        if modal.error.is_none() && modal.files.is_empty() {
+            self.status_msg = format!("No changes vs {}", modal.target_branch);
+            return;
+        }
         modal.diff_wrap = self.settings.diff_wrap;
         self.branch_diff_modal = Some(modal);
     }
@@ -6559,7 +6570,7 @@ impl App {
 
     fn focus_prev(&mut self) {
         let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
-        self.focus = match self.focus {
+        let next = match self.focus {
             Focus::Files => {
                 if self.agent_panel_open {
                     Focus::AgentQueue
@@ -6582,12 +6593,13 @@ impl App {
             }
             Focus::AgentQueue => Focus::Agent,
         };
+        self.set_focus(next);
         self.normalize_focus_side_effects();
     }
 
     fn focus_next(&mut self) {
         let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
-        self.focus = match self.focus {
+        let next = match self.focus {
             Focus::Files => Focus::History,
             Focus::History => Focus::Diff,
             Focus::Diff => Focus::Term,
@@ -6610,6 +6622,7 @@ impl App {
             Focus::Agent => Focus::AgentQueue,
             Focus::AgentQueue => Focus::Files,
         };
+        self.set_focus(next);
         self.normalize_focus_side_effects();
     }
 
@@ -13889,13 +13902,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
                                 let mut selection_rect: Option<Rect> = None;
-                                let prev_focus = app.focus;
                                 if agent_passthrough_hit.contains(pos)
                                     || status_passthrough_hit.contains(pos)
                                 {
                                     app.toggle_agent_passthrough();
                                 } else if agent_queue_area.contains(pos) {
-                                    app.focus = Focus::AgentQueue;
+                                    app.set_focus(Focus::AgentQueue);
                                     if agent_queue_list_area.contains(pos) {
                                         selection_rect = Some(agent_queue_list_area);
                                         let rel_row = mouse.row - agent_queue_list_area.y;
@@ -13910,21 +13922,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if let Some((_, action)) =
                                     agent_quick_hits.iter().find(|(r, _)| r.contains(pos))
                                 {
-                                    app.focus = Focus::Agent;
+                                    app.set_focus(Focus::Agent);
                                     match action {
                                         Some(idx) => app.request_launch_agent(*idx),
                                         None => app.agent_pending_stop = true,
                                     }
                                 } else if agent_area.contains(pos) {
-                                    app.focus = Focus::Agent;
+                                    app.set_focus(Focus::Agent);
                                     if agent_body_area.contains(pos) {
                                         selection_rect = Some(agent_body_area);
                                     }
                                 } else if files_open_hit.contains(pos) {
-                                    app.focus = Focus::Files;
+                                    app.set_focus(Focus::Files);
                                     app.open_repo_folder();
                                 } else if files_area.contains(pos) {
-                                    app.focus = Focus::Files;
+                                    app.set_focus(Focus::Files);
                                     if files_list_area.contains(pos) {
                                         selection_rect = Some(files_list_area);
                                         let idx = app.files_list_state.offset()
@@ -13934,10 +13946,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                 } else if history_open_hit.contains(pos) {
-                                    app.focus = Focus::History;
+                                    app.set_focus(Focus::History);
                                     app.open_repo_in_browser();
                                 } else if history_area.contains(pos) {
-                                    app.focus = Focus::History;
+                                    app.set_focus(Focus::History);
                                     if history_list_area.contains(pos) {
                                         selection_rect = Some(history_list_area);
                                         let rel_row = (mouse.row - history_list_area.y) as usize;
@@ -13950,7 +13962,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.update_history_status();
                                     }
                                 } else if diff_area.contains(pos) {
-                                    app.focus = Focus::Diff;
+                                    app.set_focus(Focus::Diff);
                                     if diff_body_area.contains(pos) {
                                         selection_rect = Some(diff_body_area);
                                     }
@@ -13961,14 +13973,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         TerminalMaximized::None => {}
                                     }
                                 } else if term_area.contains(pos) {
-                                    app.focus = Focus::Term;
+                                    app.set_focus(Focus::Term);
                                     if local_term_external_hit.contains(pos) {
                                         app.open_external_terminal();
                                     } else if term_body_area.contains(pos) {
                                         selection_rect = Some(term_body_area);
                                     }
                                 } else if remote_term_area.contains(pos) {
-                                    app.focus = Focus::RemoteTerm;
+                                    app.set_focus(Focus::RemoteTerm);
                                     let mut triggered_hit = false;
                                     if app.remote_term_state == RemoteTermState::Local
                                         && remote_exit_hit.contains(pos)
@@ -14018,7 +14030,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         cursor: clamped,
                                     });
                                 }
-                                app.on_focus_changed(prev_focus);
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
                                 if let Some(ref mut sel) = app.panel_selection {
@@ -20436,5 +20447,93 @@ Host *.internal !excluded
         assert!(vs_dev.files.iter().any(|f| f.path == "feat.txt" && f.badge == 'A'));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_branch_diff_modal_skips_modal_and_sets_status_when_no_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_branch_diff_empty_{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+        std::fs::write(dir.join("base.txt"), "line1\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("base.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        repo.branch("main", &c1, true).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+
+        let mut app = test_app();
+        app.open_branch_diff_modal_for_repo(&repo);
+        assert!(app.branch_diff_modal.is_none());
+        assert_eq!(app.status_msg, "No changes vs main");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changing_panel_clears_status_msg() {
+        let mut app = test_app();
+        app.focus = Focus::Files;
+        app.status_msg = "Copied something".into();
+
+        // Focusing the same panel preserves status_msg.
+        app.set_focus(Focus::Files);
+        assert_eq!(app.status_msg, "Copied something");
+
+        // Changing panel clears status_msg.
+        app.set_focus(Focus::Diff);
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.status_msg, "");
+
+        // focus_next / focus_prev clear status_msg on panel change.
+        app.status_msg = "Diff wrap: ON".into();
+        app.focus_next();
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.status_msg, "");
+
+        app.status_msg = "Ran in local terminal".into();
+        app.focus_prev();
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.status_msg, "");
+
+        // Global focus shortcut clears status_msg when switching panels.
+        app.status_msg = "Stale message".into();
+        let f1 = KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE);
+        assert!(app.handle_global_focus_shortcut(&f1));
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.status_msg, "");
+
+        // Switching to History shows commit status, and leaving History clears it.
+        app.history.push(super::HistoryEntry {
+            hash: "1234567890abcdef".into(),
+            summary: "feat: test commit".into(),
+            branch: "main".into(),
+            date: "2026-01-01".into(),
+            author: "Tester".into(),
+            location: super::CommitLocation::Both,
+            on_current_branch: true,
+        });
+        app.selected_history = 0;
+        app.status_msg = "Old terminal message".into();
+        let f4 = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
+        assert!(app.handle_global_focus_shortcut(&f4));
+        assert_eq!(app.focus, Focus::History);
+        assert_eq!(app.status_msg, "main · 2026-01-01 · Tester");
+
+        app.focus_next();
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.status_msg, "");
     }
 }
