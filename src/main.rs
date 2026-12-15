@@ -12037,17 +12037,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     TerminalMaximized::None => String::new(),
                 };
                 let tab_line = Line::from(vec![
+                    Span::styled(" ▾ ", Style::default().fg(app.settings.theme.muted_color)),
                     Span::styled(
-                        " ▾ ",
-                        Style::default()
-                            .fg(app.settings.theme.accent_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!(" {min_label} "),
-                        Style::default()
-                            .fg(app.settings.theme.accent_color)
-                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                        min_label,
+                        Style::default().fg(app.settings.theme.muted_color),
                     ),
                 ]);
                 f.render_widget(Paragraph::new(tab_line), tab_rect);
