@@ -10336,7 +10336,7 @@ impl PtySession {
             #[cfg(windows)]
             {
                 let mut c = CommandBuilder::new("cmd.exe");
-                c.args(["/C", command_str]);
+                c.args(["/D", "/C", command_str]);
                 c
             }
             #[cfg(not(windows))]
@@ -16424,7 +16424,8 @@ mod tests {
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for nonexistent command to exit"
+                "timed out waiting for nonexistent command to exit; output: {:?}",
+                pty.collect_output_summary()
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         };
