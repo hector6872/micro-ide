@@ -11,15 +11,16 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 > [!NOTE]
 > **Pre-built binaries** for macOS, Linux, and Windows are available on the [GitHub Releases](https://github.com/hector6872/micro-ide/releases) page ([latest release](https://github.com/hector6872/micro-ide/releases/latest)) — download and run the binary directly without installing Rust or building from source.
 
-![micro-ide workspace](docs/images/micro-ide-main.png)
-
-![micro-ide Command Palette](docs/images/micro-ide-palette.png)
+<p align="center">
+  <img src="docs/images/micro-ide-main.png" alt="micro-ide workspace" width="49%" />
+  <img src="docs/images/micro-ide-palette.png" alt="micro-ide Command Palette" width="49%" />
+</p>
 
 <p align="center"><sub>Screenshots from version <code>1.0.0</code>.</sub></p>
 
 ## Features
 
-- **Modified files (`git status`)**: navigable list with per-file diff stats (`+N -M`) to open any changed file in the floating quick editor (`Enter`/`e`) or in your configured app (`o`), open the repo folder (`F9`), or revert changes (single file or all, with confirmation).
+- **Modified files (`git status`)**: navigable list with per-file diff stats (`+N -M`) to open any changed file in the floating quick editor or in your configured app, open the repo folder, or revert changes (single file or all, with confirmation).
 - **Commit history (`git log`)**: navigable and paginated commit list with local/remote indicators (`↑` local only, `↓` remote only, `✓` synced) on the current branch, branch-only filter, bottom info bar details (branch, date, author), commit hash copy, and opening the repo or commits in the browser.
 - **Live Git Diff**: displays the diff for the selected file in `FILES` (including staged vs `HEAD` and untracked file contents) with aligned line numbers, vertical/horizontal scrolling, optional line wrap, `[ignore-ws]` / `[wrap]` title indicators, and syntax coloring.
 - **Branch Diff / PR Preview (`Git: Branch Diff / PR Preview` in Command Palette)**: contextual modal (prioritized when `Files`, `History`, or `Diff` is focused) to review all changed files and diffs of the current branch against a selectable target branch (defaulting to `main`) with per-file `+N -M` stats, live branch search, and line wrap toggle.
