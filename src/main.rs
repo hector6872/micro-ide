@@ -9007,6 +9007,15 @@ fn render_pty_widget(
     );
 }
 
+fn diff_panel_title(ignore_whitespace: bool, diff_wrap: bool) -> &'static str {
+    match (ignore_whitespace, diff_wrap) {
+        (true, true) => "GIT DIFF [ignore-ws, wrap]",
+        (true, false) => "GIT DIFF [ignore-ws]",
+        (false, true) => "GIT DIFF [wrap]",
+        (false, false) => "GIT DIFF",
+    }
+}
+
 fn split_panel_with_header(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -11579,11 +11588,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             // Git Diff panel
-            let diff_title = if app.diff_wrap {
-                "GIT DIFF [wrap]"
-            } else {
-                "GIT DIFF"
-            };
+            let diff_title = diff_panel_title(app.settings.diff_ignore_whitespace, app.diff_wrap);
             let diff_body = split_panel_with_header(
                 f,
                 diff_inner,
@@ -17257,6 +17262,17 @@ struct App {"
 
         app.execute_palette_action(PaletteAction::ToggleDiffWrap);
         assert!(!app.diff_wrap);
+    }
+
+    #[test]
+    fn diff_panel_title_formats_whitespace_and_wrap_flags() {
+        assert_eq!(super::diff_panel_title(false, false), "GIT DIFF");
+        assert_eq!(super::diff_panel_title(false, true), "GIT DIFF [wrap]");
+        assert_eq!(super::diff_panel_title(true, false), "GIT DIFF [ignore-ws]");
+        assert_eq!(
+            super::diff_panel_title(true, true),
+            "GIT DIFF [ignore-ws, wrap]"
+        );
     }
 
     #[test]
