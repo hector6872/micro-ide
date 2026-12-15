@@ -42,10 +42,11 @@
 | `Alt+L` | Run `git pull` |
 | *(unbound — via Command Palette)* | Toggle mouse capture ON/OFF (`View: Toggle Mouse Capture` — disable to select/copy text natively without holding `Fn`/`Option`/`Shift`, or bind `"toggle_mouse"` in `keybindings.json`) |
 | `F8` | Show or hide the Agent panel (persisted to `settings.json`) |
-| `Alt+A` | Toggle **Agent Passthrough Mode** ON/OFF (disables all other `micro-ide` global shortcuts so keys pass straight to the agent; also clickable via `Passthrough` in the Agent header or `PASSTHROUGH ON` in the status bar) |
+| `Alt+A` | Toggle **Agent Passthrough Mode** ON/OFF (disables all other `micro-ide` global shortcuts while the `Agent` panel is focused so keys pass straight to the agent; also clickable via `Passthrough` in the Agent header or `PASSTHROUGH ON` in the status bar) |
 | `o` (in `Files` / `Diff`) | Open the selected file with the configured app (`open_folder_command` from `settings.json`, or the OS default app) |
 | `F9` (in `Files` / `Diff`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
+| *(unbound — via Command Palette)* | Open the **Branch Diff / PR Preview** modal (`Git: Branch Diff / PR Preview`, prioritized when `Files`, `History`, or `Diff` is focused) to review changes between the current branch and a target branch (`Tab`: switch between Files and Diff panes, `t`: change target branch with live filter, `r`: refresh, `w`: toggle line wrap, `↑`/`↓` or `j`/`k`: navigate files or scroll diff, `←`/`→` or `PageUp`/`PageDown`: scroll diff, `Esc`/`q`: close; mouse click & wheel also supported) |
 | `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
 | *(unbound — via Command Palette)* | Open the current `Local Terminal` working directory in an external OS terminal (`Terminal: Open External`, or click `↗ External` in the `Local Terminal` header) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
