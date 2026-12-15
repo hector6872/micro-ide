@@ -11,3 +11,6 @@ portable-pty = "0.9"
 vt100 = "0.16"
 tui-term = "0.3"
 notify = "9.0.0"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"

@@ -543,6 +543,14 @@ enum PaletteAction {
     RevertCancel,
     PushConfirm,
     PushCancel,
+    BranchDiffPreview,
+    BranchDiffChangeTarget,
+    BranchDiffRefresh,
+    BranchDiffToggleFocus,
+    BranchDiffToggleWrap,
+    BranchDiffClose,
+    BranchDiffTargetConfirm,
+    BranchDiffTargetCancel,
 }
 
 struct PaletteItem {
@@ -635,6 +643,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Toggle Branch-Only History",
         shortcut: "b",
         action: PaletteAction::ToggleHistoryBranchOnly,
+    },
+    PaletteItem {
+        label: "Git: Branch Diff / PR Preview",
+        shortcut: "",
+        action: PaletteAction::BranchDiffPreview,
     },
     PaletteItem {
         label: "File: Edit Selected",
@@ -940,7 +953,7 @@ fn format_status_bar_right(
     agent_running: bool,
     agent_queue_editing: bool,
 ) -> Line<'static> {
-    if !agent_passthrough {
+    if !(agent_passthrough && focus == Focus::Agent) {
         let mut items: Vec<(&str, &str)> = Vec::new();
         match focus {
             Focus::Files => {
@@ -2664,6 +2677,7 @@ enum FileStatus {
 struct FileEntry {
     path: String,
     status: FileStatus,
+    stats: DiffStats,
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -2944,6 +2958,98 @@ enum AgentQueueDeleteTarget {
     All(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BranchDiffFocus {
+    Files,
+    Diff,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum BranchDiffModalMode {
+    View,
+    SelectTarget {
+        query: String,
+        branches: Vec<String>,
+        selected: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct BranchDiffFileEntry {
+    path: String,
+    badge: char,
+    insertions: usize,
+    deletions: usize,
+    diff_lines: Vec<Line<'static>>,
+}
+
+#[derive(Clone, Debug)]
+struct BranchDiffModalState {
+    current_branch: String,
+    target_branch: String,
+    files: Vec<BranchDiffFileEntry>,
+    selected_file: usize,
+    focus: BranchDiffFocus,
+    diff_scroll_y: u16,
+    diff_scroll_x: u16,
+    diff_wrap: bool,
+    total_insertions: usize,
+    total_deletions: usize,
+    diff_viewport_height: u16,
+    diff_viewport_width: u16,
+    files_list_state: ListState,
+    error: Option<String>,
+    mode: BranchDiffModalMode,
+}
+
+impl BranchDiffModalState {
+    fn selected_entry(&self) -> Option<&BranchDiffFileEntry> {
+        self.files.get(self.selected_file)
+    }
+
+    fn rendered_diff_line_count(&self) -> usize {
+        let Some(entry) = self.selected_entry() else {
+            return 0;
+        };
+        if self.diff_wrap && self.diff_viewport_width > 0 {
+            wrapped_lines_row_count(&entry.diff_lines, self.diff_viewport_width)
+        } else {
+            entry.diff_lines.len()
+        }
+    }
+
+    fn max_diff_vertical_scroll(&self) -> u16 {
+        max_vertical_scroll(self.rendered_diff_line_count(), self.diff_viewport_height)
+    }
+
+    fn max_diff_horizontal_scroll(&self) -> u16 {
+        if self.diff_wrap {
+            return 0;
+        }
+        let Some(entry) = self.selected_entry() else {
+            return 0;
+        };
+        max_horizontal_scroll(&entry.diff_lines, self.diff_viewport_width)
+    }
+
+    fn clamp_diff_scroll(&mut self) {
+        self.diff_scroll_y = self.diff_scroll_y.min(self.max_diff_vertical_scroll());
+        self.diff_scroll_x = self.diff_scroll_x.min(self.max_diff_horizontal_scroll());
+    }
+
+    fn filtered_target_branches<'a>(query: &str, branches: &'a [String]) -> Vec<&'a String> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            branches.iter().collect()
+        } else {
+            branches
+                .iter()
+                .filter(|b| b.to_lowercase().contains(&q))
+                .collect()
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum ProjectModalMode {
     List,
@@ -3143,6 +3249,7 @@ struct App {
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
+    branch_diff_modal: Option<BranchDiffModalState>,
     pending_worktree_cd: Option<PathBuf>,
     pending_worktree_refresh: Option<String>,
     editing_file: Option<String>,
@@ -3263,6 +3370,7 @@ impl App {
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
+            branch_diff_modal: None,
             pending_worktree_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
@@ -3599,7 +3707,7 @@ impl App {
     fn toggle_agent_panel(&mut self) {
         self.agent_panel_open = !self.agent_panel_open;
         if self.agent_panel_open {
-            self.focus = Focus::Agent;
+            self.set_focus(Focus::Agent);
             self.status_msg = "Agent panel opened (F8 to hide)".into();
         } else {
             self.agent_passthrough = false;
@@ -3609,6 +3717,10 @@ impl App {
             self.status_msg = "Agent panel hidden (F8 to show)".into();
         }
         self.persist_agent_panel_open();
+    }
+
+    fn is_agent_passthrough_active(&self) -> bool {
+        self.agent_passthrough && self.focus == Focus::Agent
     }
 
     fn toggle_agent_passthrough(&mut self) {
@@ -3649,7 +3761,7 @@ impl App {
         };
         if !self.agent_panel_open {
             self.agent_panel_open = true;
-            self.focus = Focus::Agent;
+            self.set_focus(Focus::Agent);
             self.persist_agent_panel_open();
         }
         self.persist_agent_panel_position();
@@ -3666,7 +3778,7 @@ impl App {
                 self.agent_panel_open = true;
                 self.persist_agent_panel_open();
             }
-            self.focus = Focus::Agent;
+            self.set_focus(Focus::Agent);
             self.agent_selected_launcher = index;
             self.agent_pending_launch = Some((index, resume_override));
             self.agent_error = None;
@@ -3824,7 +3936,7 @@ impl App {
     }
 
     fn start_agent_queue_add(&mut self) {
-        self.focus = Focus::AgentQueue;
+        self.set_focus(Focus::AgentQueue);
         self.agent_queue_editing = Some(AgentQueueEditMode::Adding);
         self.agent_queue_input.clear();
         self.agent_queue_cursor = 0;
@@ -3836,7 +3948,7 @@ impl App {
         }
         let idx = self.agent_queue_selected.min(self.agent_queue.len() - 1);
         let msg = self.agent_queue[idx].clone();
-        self.focus = Focus::AgentQueue;
+        self.set_focus(Focus::AgentQueue);
         self.agent_queue_editing = Some(AgentQueueEditMode::Editing(idx));
         self.agent_queue_cursor = msg.len();
         self.agent_queue_input = msg;
@@ -3886,6 +3998,9 @@ impl App {
     }
 
     fn on_focus_changed(&mut self, prev_focus: Focus) {
+        if prev_focus != self.focus {
+            self.status_msg.clear();
+        }
         if prev_focus == Focus::AgentQueue
             && self.focus != Focus::AgentQueue
             && self.agent_queue_editing.is_some()
@@ -4268,10 +4383,12 @@ impl App {
 
     fn contextual_palette_shortcut(&self, action: PaletteAction, fallback: &str) -> String {
         let local_shortcut_active = match action {
+            PaletteAction::RevertSelectedFile | PaletteAction::RevertAllChanges => {
+                self.focus == Focus::Files
+            }
             PaletteAction::EditSelected
-            | PaletteAction::RevertSelectedFile
-            | PaletteAction::RevertAllChanges => self.focus == Focus::Files,
-            PaletteAction::OpenSelectedInApp | PaletteAction::OpenFolder => {
+            | PaletteAction::OpenSelectedInApp
+            | PaletteAction::OpenFolder => {
                 matches!(self.focus, Focus::Files | Focus::Diff)
             }
             PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
@@ -4458,6 +4575,53 @@ impl App {
             };
         }
 
+        if let Some(ref modal) = self.branch_diff_modal {
+            return match &modal.mode {
+                BranchDiffModalMode::View => vec![
+                    make_entry(
+                        "Branch Diff: Change Target Branch",
+                        "t, Ctrl+T",
+                        PaletteAction::BranchDiffChangeTarget,
+                    ),
+                    make_entry(
+                        "Branch Diff: Refresh",
+                        "r, Ctrl+R",
+                        PaletteAction::BranchDiffRefresh,
+                    ),
+                    make_entry(
+                        "Branch Diff: Switch Pane (Files / Diff)",
+                        "Tab",
+                        PaletteAction::BranchDiffToggleFocus,
+                    ),
+                    make_entry(
+                        &format!(
+                            "Branch Diff: Toggle Wrap ({})",
+                            if modal.diff_wrap { "ON" } else { "OFF" }
+                        ),
+                        "w",
+                        PaletteAction::BranchDiffToggleWrap,
+                    ),
+                    make_entry(
+                        "Branch Diff: Close",
+                        "Esc, q",
+                        PaletteAction::BranchDiffClose,
+                    ),
+                ],
+                BranchDiffModalMode::SelectTarget { .. } => vec![
+                    make_entry(
+                        "Branch Diff: Select Target Branch",
+                        "Enter",
+                        PaletteAction::BranchDiffTargetConfirm,
+                    ),
+                    make_entry(
+                        "Branch Diff: Back to Diff",
+                        "Esc",
+                        PaletteAction::BranchDiffTargetCancel,
+                    ),
+                ],
+            };
+        }
+
         if let Some(ref modal) = self.project_modal {
             return match &modal.mode {
                 ProjectModalMode::List => vec![
@@ -4599,6 +4763,7 @@ impl App {
                 PaletteAction::OpenFolder,
                 PaletteAction::RevertSelectedFile,
                 PaletteAction::RevertAllChanges,
+                PaletteAction::BranchDiffPreview,
             ],
             Focus::History => &[
                 PaletteAction::CopyCommitHash,
@@ -4606,12 +4771,15 @@ impl App {
                 PaletteAction::ToggleHistoryBranchOnly,
                 PaletteAction::GitRefresh,
                 PaletteAction::OpenRepoInBrowser,
+                PaletteAction::BranchDiffPreview,
             ],
             Focus::Diff => &[
-                PaletteAction::ToggleDiffWrap,
+                PaletteAction::EditSelected,
                 PaletteAction::OpenSelectedInApp,
+                PaletteAction::ToggleDiffWrap,
                 PaletteAction::OpenFolder,
                 PaletteAction::GitRefresh,
+                PaletteAction::BranchDiffPreview,
             ],
             Focus::Agent => &[
                 PaletteAction::LaunchSelectedAgent,
@@ -4731,7 +4899,7 @@ impl App {
             self.terminal_maximized = TerminalMaximized::None;
             self.persist_terminal_maximized();
         }
-        self.focus = Focus::Term;
+        self.set_focus(Focus::Term);
     }
 
     fn focus_remote_term(&mut self) {
@@ -4739,7 +4907,7 @@ impl App {
             self.terminal_maximized = TerminalMaximized::None;
             self.persist_terminal_maximized();
         }
-        self.focus = Focus::RemoteTerm;
+        self.set_focus(Focus::RemoteTerm);
     }
 
     fn focus_agent_panel(&mut self) {
@@ -4747,7 +4915,7 @@ impl App {
             self.agent_panel_open = true;
             self.persist_agent_panel_open();
         }
-        self.focus = Focus::Agent;
+        self.set_focus(Focus::Agent);
     }
 
     fn focus_agent_queue_panel(&mut self) {
@@ -4755,7 +4923,7 @@ impl App {
             self.agent_panel_open = true;
             self.persist_agent_panel_open();
         }
-        self.focus = Focus::AgentQueue;
+        self.set_focus(Focus::AgentQueue);
     }
 
     fn handle_global_focus_shortcut(&mut self, key: &KeyEvent) -> bool {
@@ -4768,16 +4936,16 @@ impl App {
             return true;
         }
         if self.settings.shortcuts.focus_files.matches(key) {
-            self.focus = Focus::Files;
+            self.set_focus(Focus::Files);
             return true;
         }
         if self.settings.shortcuts.focus_history.matches(key) {
-            self.focus = Focus::History;
+            self.set_focus(Focus::History);
             self.update_history_status();
             return true;
         }
         if self.settings.shortcuts.focus_diff.matches(key) {
-            self.focus = Focus::Diff;
+            self.set_focus(Focus::Diff);
             return true;
         }
         if self.settings.shortcuts.focus_agent.matches(key) {
@@ -4796,6 +4964,7 @@ impl App {
             || self.worktree_modal.is_some()
             || self.project_modal.is_some()
             || self.terminal_commands_modal.is_some()
+            || self.branch_diff_modal.is_some()
             || self.editing_file.is_some()
             || self.commit_popup
             || self.confirm_revert.is_some()
@@ -4826,6 +4995,51 @@ impl App {
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
             PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
+            PaletteAction::BranchDiffPreview => self.open_branch_diff_modal(),
+            PaletteAction::BranchDiffChangeTarget => self.open_branch_diff_target_picker(),
+            PaletteAction::BranchDiffRefresh => self.refresh_branch_diff_modal(),
+            PaletteAction::BranchDiffToggleFocus => {
+                if let Some(ref mut modal) = self.branch_diff_modal {
+                    modal.focus = match modal.focus {
+                        BranchDiffFocus::Files => BranchDiffFocus::Diff,
+                        BranchDiffFocus::Diff => BranchDiffFocus::Files,
+                    };
+                }
+            }
+            PaletteAction::BranchDiffToggleWrap => {
+                if let Some(ref mut modal) = self.branch_diff_modal {
+                    modal.diff_wrap = !modal.diff_wrap;
+                    modal.diff_scroll_x = 0;
+                }
+            }
+            PaletteAction::BranchDiffClose => self.branch_diff_modal = None,
+            PaletteAction::BranchDiffTargetConfirm => {
+                let chosen = self.branch_diff_modal.as_ref().and_then(|m| {
+                    if let BranchDiffModalMode::SelectTarget {
+                        query,
+                        branches,
+                        selected,
+                    } = &m.mode
+                    {
+                        let filtered =
+                            BranchDiffModalState::filtered_target_branches(query, branches);
+                        filtered
+                            .get((*selected).min(filtered.len().saturating_sub(1)))
+                            .map(|s| (*s).clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(target) = chosen {
+                    self.set_branch_diff_target(target);
+                }
+            }
+            PaletteAction::BranchDiffTargetCancel => {
+                if let Some(ref mut modal) = self.branch_diff_modal {
+                    modal.mode = BranchDiffModalMode::View;
+                    modal.error = None;
+                }
+            }
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::OpenSelectedInApp => self.open_selected_file_in_app(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
@@ -4860,12 +5074,12 @@ impl App {
             PaletteAction::TerminalCommandMoveDown => self.move_selected_terminal_command(false),
             PaletteAction::TerminalCommandClose => self.terminal_commands_modal = None,
             PaletteAction::Projects => self.open_project_modal(),
-            PaletteAction::FocusFiles => self.focus = Focus::Files,
+            PaletteAction::FocusFiles => self.set_focus(Focus::Files),
             PaletteAction::FocusHistory => {
-                self.focus = Focus::History;
+                self.set_focus(Focus::History);
                 self.update_history_status();
             }
-            PaletteAction::FocusDiff => self.focus = Focus::Diff,
+            PaletteAction::FocusDiff => self.set_focus(Focus::Diff),
             PaletteAction::FocusTerm => self.focus_local_term(),
             PaletteAction::FocusRemoteTerm => self.focus_remote_term(),
             PaletteAction::OpenExternalTerminal => self.open_external_terminal(),
@@ -5826,6 +6040,100 @@ impl App {
         true
     }
 
+    fn open_branch_diff_modal(&mut self) {
+        let Ok(repo) = Repository::open(".") else {
+            self.branch_diff_modal = Some(BranchDiffModalState {
+                current_branch: "HEAD".to_string(),
+                target_branch: "main".to_string(),
+                files: Vec::new(),
+                selected_file: 0,
+                focus: BranchDiffFocus::Files,
+                diff_scroll_y: 0,
+                diff_scroll_x: 0,
+                diff_wrap: self.settings.diff_wrap,
+                total_insertions: 0,
+                total_deletions: 0,
+                error: Some("Not a Git repository".to_string()),
+                diff_viewport_height: 0,
+                diff_viewport_width: 0,
+                files_list_state: ListState::default(),
+                mode: BranchDiffModalMode::View,
+            });
+            return;
+        };
+        self.open_branch_diff_modal_for_repo(&repo);
+    }
+
+    fn open_branch_diff_modal_for_repo(&mut self, repo: &Repository) {
+        let default_target = resolve_default_base_branch(repo)
+            .map(|(name, _)| name)
+            .or_else(|| list_git_branches_for_diff(repo).into_iter().next())
+            .unwrap_or_else(|| "HEAD".to_string());
+        let mut modal = build_branch_diff_modal_state(repo, &default_target, &self.settings);
+        if modal.error.is_none() && modal.files.is_empty() {
+            self.status_msg = format!("No changes vs {}", modal.target_branch);
+            return;
+        }
+        modal.diff_wrap = self.settings.diff_wrap;
+        self.branch_diff_modal = Some(modal);
+    }
+
+    fn refresh_branch_diff_modal(&mut self) {
+        let Some(target) = self
+            .branch_diff_modal
+            .as_ref()
+            .map(|m| m.target_branch.clone())
+        else {
+            return;
+        };
+        self.set_branch_diff_target(target);
+    }
+
+    fn set_branch_diff_target(&mut self, target_branch: String) {
+        let prev_wrap = self
+            .branch_diff_modal
+            .as_ref()
+            .map(|m| m.diff_wrap)
+            .unwrap_or(self.settings.diff_wrap);
+        let prev_selected_path = self
+            .branch_diff_modal
+            .as_ref()
+            .and_then(|m| m.selected_entry().map(|e| e.path.clone()));
+        let Ok(repo) = Repository::open(".") else {
+            if let Some(ref mut modal) = self.branch_diff_modal {
+                modal.error = Some("Not a Git repository".to_string());
+                modal.mode = BranchDiffModalMode::View;
+            }
+            return;
+        };
+        let mut next = build_branch_diff_modal_state(&repo, &target_branch, &self.settings);
+        next.diff_wrap = prev_wrap;
+        if let Some(prev_path) = prev_selected_path {
+            if let Some(idx) = next.files.iter().position(|f| f.path == prev_path) {
+                next.selected_file = idx;
+            }
+        }
+        self.branch_diff_modal = Some(next);
+    }
+
+    fn open_branch_diff_target_picker(&mut self) {
+        let branches = Repository::open(".")
+            .map(|repo| list_git_branches_for_diff(&repo))
+            .unwrap_or_default();
+        if let Some(ref mut modal) = self.branch_diff_modal {
+            let selected = branches
+                .iter()
+                .position(|b| b == &modal.target_branch)
+                .unwrap_or(0);
+            modal.mode = BranchDiffModalMode::SelectTarget {
+                query: String::new(),
+                branches,
+                selected,
+            };
+            modal.error = None;
+        }
+    }
+
     fn open_worktree_modal(&mut self) {
         self.worktree_modal = Some(WorktreeModalState {
             entries: Vec::new(),
@@ -6278,7 +6586,7 @@ impl App {
 
     fn focus_prev(&mut self) {
         let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
-        self.focus = match self.focus {
+        let next = match self.focus {
             Focus::Files => {
                 if self.agent_panel_open {
                     Focus::AgentQueue
@@ -6301,12 +6609,13 @@ impl App {
             }
             Focus::AgentQueue => Focus::Agent,
         };
+        self.set_focus(next);
         self.normalize_focus_side_effects();
     }
 
     fn focus_next(&mut self) {
         let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
-        self.focus = match self.focus {
+        let next = match self.focus {
             Focus::Files => Focus::History,
             Focus::History => Focus::Diff,
             Focus::Diff => Focus::Term,
@@ -6329,6 +6638,7 @@ impl App {
             Focus::Agent => Focus::AgentQueue,
             Focus::AgentQueue => Focus::Files,
         };
+        self.set_focus(next);
         self.normalize_focus_side_effects();
     }
 
@@ -7123,6 +7433,43 @@ fn remove_git_worktree(
     }
 }
 
+fn compute_per_file_diff_stats(repo: &Repository) -> std::collections::HashMap<String, DiffStats> {
+    let mut map = std::collections::HashMap::new();
+    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true);
+    let Ok(mut diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
+    else {
+        return map;
+    };
+    let _ = diff.find_similar(None);
+    for (idx, delta) in diff.deltas().enumerate() {
+        let Some(path) = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path())
+            .map(|p| p.to_string_lossy().to_string())
+        else {
+            continue;
+        };
+        if let Ok(Some(patch)) = git2::Patch::from_diff(&diff, idx) {
+            if let Ok((_, ins, del)) = patch.line_stats() {
+                map.insert(
+                    path,
+                    DiffStats {
+                        insertions: ins,
+                        deletions: del,
+                    },
+                );
+            }
+        }
+    }
+    map
+}
+
 fn get_modified_files() -> Vec<FileEntry> {
     let Ok(repo) = Repository::open(".") else {
         return vec![];
@@ -7132,6 +7479,7 @@ fn get_modified_files() -> Vec<FileEntry> {
     let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
         return vec![];
     };
+    let per_file_stats = compute_per_file_diff_stats(&repo);
     statuses
         .iter()
         .filter_map(|entry| {
@@ -7139,9 +7487,11 @@ fn get_modified_files() -> Vec<FileEntry> {
             if path.ends_with('/') || Path::new(path).is_dir() {
                 return None;
             }
+            let stats = per_file_stats.get(path).copied().unwrap_or_default();
             Some(FileEntry {
                 path: path.to_string(),
                 status: FileStatus::from_git2(entry.status()),
+                stats,
             })
         })
         .collect()
@@ -7553,6 +7903,273 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
         return vec![Line::from("Not a Git repository")];
     };
     compute_git_diff(&repo, settings, selected_path)
+}
+
+fn list_git_branches_for_diff(repo: &Repository) -> Vec<String> {
+    let mut local_branches = Vec::new();
+    let mut remote_branches = Vec::new();
+    if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
+        for (branch, _) in branches.flatten() {
+            if let Ok(Some(name)) = branch.name() {
+                local_branches.push(name.to_string());
+            }
+        }
+    }
+    if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
+        for (branch, _) in branches.flatten() {
+            if let Ok(Some(name)) = branch.name() {
+                if !name.ends_with("/HEAD") {
+                    remote_branches.push(name.to_string());
+                }
+            }
+        }
+    }
+    local_branches.sort();
+    remote_branches.sort();
+
+    let default_name = resolve_default_base_branch(repo).map(|(n, _)| n);
+    let mut result = Vec::new();
+    if let Some(ref def) = default_name {
+        result.push(def.clone());
+    }
+    for b in local_branches {
+        if !result.contains(&b) {
+            result.push(b);
+        }
+    }
+    for b in remote_branches {
+        if !result.contains(&b) {
+            result.push(b);
+        }
+    }
+    result
+}
+
+fn resolve_branch_target_oid(repo: &Repository, target: &str) -> Result<git2::Oid, String> {
+    if let Ok(branch) = repo.find_branch(target, git2::BranchType::Local) {
+        if let Ok(commit) = branch.get().peel_to_commit() {
+            return Ok(commit.id());
+        }
+    }
+    if let Ok(branch) = repo.find_branch(target, git2::BranchType::Remote) {
+        if let Ok(commit) = branch.get().peel_to_commit() {
+            return Ok(commit.id());
+        }
+    }
+    repo.revparse_single(target)
+        .and_then(|obj| obj.peel_to_commit())
+        .map(|c| c.id())
+        .map_err(|e| format!("Could not resolve target '{target}': {}", e.message()))
+}
+
+fn build_branch_diff_modal_state(
+    repo: &Repository,
+    target_branch: &str,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let head = match repo.head() {
+        Ok(h) => h,
+        Err(e) => {
+            return BranchDiffModalState {
+                current_branch: "HEAD".to_string(),
+                target_branch: target_branch.to_string(),
+                files: Vec::new(),
+                selected_file: 0,
+                focus: BranchDiffFocus::Files,
+                diff_scroll_y: 0,
+                diff_scroll_x: 0,
+                diff_wrap: settings.diff_wrap,
+                total_insertions: 0,
+                total_deletions: 0,
+                error: Some(format!("No HEAD commit: {}", e.message())),
+                diff_viewport_height: 0,
+                diff_viewport_width: 0,
+                files_list_state: ListState::default(),
+                mode: BranchDiffModalMode::View,
+            };
+        }
+    };
+    let head_commit = match head.peel_to_commit() {
+        Ok(c) => c,
+        Err(e) => {
+            return BranchDiffModalState {
+                current_branch: "HEAD".to_string(),
+                target_branch: target_branch.to_string(),
+                files: Vec::new(),
+                selected_file: 0,
+                focus: BranchDiffFocus::Files,
+                diff_scroll_y: 0,
+                diff_scroll_x: 0,
+                diff_wrap: settings.diff_wrap,
+                total_insertions: 0,
+                total_deletions: 0,
+                error: Some(format!("Could not read HEAD: {}", e.message())),
+                diff_viewport_height: 0,
+                diff_viewport_width: 0,
+                files_list_state: ListState::default(),
+                mode: BranchDiffModalMode::View,
+            };
+        }
+    };
+    let head_oid = head_commit.id();
+    let current_branch = if head.is_branch() {
+        head.shorthand().unwrap_or("HEAD").to_string()
+    } else {
+        format!("{:.7}", head_oid)
+    };
+
+    let target_oid = match resolve_branch_target_oid(repo, target_branch) {
+        Ok(oid) => oid,
+        Err(err) => {
+            return BranchDiffModalState {
+                current_branch,
+                target_branch: target_branch.to_string(),
+                files: Vec::new(),
+                selected_file: 0,
+                focus: BranchDiffFocus::Files,
+                diff_scroll_y: 0,
+                diff_scroll_x: 0,
+                diff_wrap: settings.diff_wrap,
+                total_insertions: 0,
+                total_deletions: 0,
+                error: Some(err),
+                diff_viewport_height: 0,
+                diff_viewport_width: 0,
+                files_list_state: ListState::default(),
+                mode: BranchDiffModalMode::View,
+            };
+        }
+    };
+
+    let base_oid = repo.merge_base(head_oid, target_oid).unwrap_or(target_oid);
+    let base_tree = match repo.find_commit(base_oid).and_then(|c| c.tree()) {
+        Ok(t) => t,
+        Err(e) => {
+            return BranchDiffModalState {
+                current_branch,
+                target_branch: target_branch.to_string(),
+                files: Vec::new(),
+                selected_file: 0,
+                focus: BranchDiffFocus::Files,
+                diff_scroll_y: 0,
+                diff_scroll_x: 0,
+                diff_wrap: settings.diff_wrap,
+                total_insertions: 0,
+                total_deletions: 0,
+                error: Some(format!("Could not read base tree: {}", e.message())),
+                diff_viewport_height: 0,
+                diff_viewport_width: 0,
+                files_list_state: ListState::default(),
+                mode: BranchDiffModalMode::View,
+            };
+        }
+    };
+
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true)
+        .context_lines(settings.diff_context_lines);
+
+    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts)) {
+        Ok(d) => d,
+        Err(e) => {
+            return BranchDiffModalState {
+                current_branch,
+                target_branch: target_branch.to_string(),
+                files: Vec::new(),
+                selected_file: 0,
+                focus: BranchDiffFocus::Files,
+                diff_scroll_y: 0,
+                diff_scroll_x: 0,
+                diff_wrap: settings.diff_wrap,
+                total_insertions: 0,
+                total_deletions: 0,
+                error: Some(format!("Diff failed: {}", e.message())),
+                diff_viewport_height: 0,
+                diff_viewport_width: 0,
+                files_list_state: ListState::default(),
+                mode: BranchDiffModalMode::View,
+            };
+        }
+    };
+    let _ = diff.find_similar(None);
+
+    let mut files = Vec::new();
+    let mut total_insertions = 0usize;
+    let mut total_deletions = 0usize;
+
+    for (idx, delta) in diff.deltas().enumerate() {
+        let path = delta
+            .new_file()
+            .path()
+            .or_else(|| delta.old_file().path())
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let badge = match delta.status() {
+            git2::Delta::Added | git2::Delta::Untracked => 'A',
+            git2::Delta::Deleted => 'D',
+            git2::Delta::Modified => 'M',
+            git2::Delta::Renamed => 'R',
+            git2::Delta::Copied => 'C',
+            git2::Delta::Typechange => 'T',
+            _ => '?',
+        };
+
+        let mut insertions = 0usize;
+        let mut deletions = 0usize;
+        let mut raw_lines = Vec::new();
+        if let Ok(Some(mut patch)) = git2::Patch::from_diff(&diff, idx) {
+            if let Ok((_, ins, del)) = patch.line_stats() {
+                insertions = ins;
+                deletions = del;
+            }
+            let _ = patch.print(&mut |_, _, line| {
+                let text = String::from_utf8_lossy(line.content())
+                    .trim_end()
+                    .to_string();
+                raw_lines.push((line.origin(), line.old_lineno(), line.new_lineno(), text));
+                true
+            });
+        }
+        total_insertions += insertions;
+        total_deletions += deletions;
+
+        let mut diff_lines = format_diff_lines(&raw_lines, settings.tab_size, &settings.theme);
+        if diff_lines.is_empty() {
+            diff_lines.push(Line::from(Span::styled(
+                "Binary file or no text diff",
+                Style::default().fg(settings.theme.muted_color),
+            )));
+        }
+
+        files.push(BranchDiffFileEntry {
+            path,
+            badge,
+            insertions,
+            deletions,
+            diff_lines,
+        });
+    }
+
+    BranchDiffModalState {
+        current_branch,
+        target_branch: target_branch.to_string(),
+        files,
+        selected_file: 0,
+        focus: BranchDiffFocus::Files,
+        diff_scroll_y: 0,
+        diff_scroll_x: 0,
+        diff_wrap: settings.diff_wrap,
+        total_insertions,
+        total_deletions,
+        diff_viewport_height: 0,
+        diff_viewport_width: 0,
+        files_list_state: ListState::default(),
+        error: None,
+        mode: BranchDiffModalMode::View,
+    }
 }
 
 const HISTORY_PAGE_SIZE: usize = 25;
@@ -8413,6 +9030,15 @@ fn render_pty_widget(
         allow_real_cursor,
         unfocused_cursor_bg,
     );
+}
+
+fn diff_panel_title(ignore_whitespace: bool, diff_wrap: bool) -> &'static str {
+    match (ignore_whitespace, diff_wrap) {
+        (true, true) => "GIT DIFF [ignore-ws, wrap]",
+        (true, false) => "GIT DIFF [ignore-ws]",
+        (false, true) => "GIT DIFF [wrap]",
+        (false, false) => "GIT DIFF",
+    }
 }
 
 fn split_panel_with_header(
@@ -10243,12 +10869,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut pending_worktree_sync: Option<PathBuf> = None;
 
     let mut terminal = ratatui::init();
+    struct TerminalCleanupGuard;
+    impl Drop for TerminalCleanupGuard {
+        fn drop(&mut self) {
+            let mut stdout = std::io::stdout();
+            let _ = execute!(
+                stdout,
+                DisableMouseCapture,
+                DisableFocusChange,
+                DisableBracketedPaste
+            );
+            ratatui::restore();
+            let _ = stdout.flush();
+        }
+    }
+    let _cleanup_guard = TerminalCleanupGuard;
+    let term_signal = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        for sig in [
+            signal_hook::consts::SIGINT,
+            signal_hook::consts::SIGTERM,
+            signal_hook::consts::SIGHUP,
+        ] {
+            let _ = signal_hook::flag::register(sig, Arc::clone(&term_signal));
+        }
+    }
     execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste)?;
     if app.mouse_enabled {
         execute!(std::io::stdout(), EnableMouseCapture)?;
     }
     let mut files_area = Rect::default();
     let mut files_list_area = Rect::default();
+    let mut branch_diff_files_area = Rect::default();
+    let mut branch_diff_list_area = Rect::default();
+    let mut branch_diff_pane_area = Rect::default();
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut history_list_area = Rect::default();
@@ -10284,7 +10939,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_editor_cursor_visible: Option<bool> = None;
     let mut last_agent_done_blink = false;
     loop {
-        if main_pty.has_exited() {
+        if term_signal.load(Ordering::Relaxed) || main_pty.has_exited() {
             break;
         }
         let main_seq = main_pty.output_seq();
@@ -10785,23 +11440,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
-                    "  (No changes)",
+                    "  No changes",
                     Style::default().fg(app.settings.theme.muted_color),
                 ))]
             } else {
                 app.files
                     .iter()
-                    .map(|entry| {
-                        ListItem::new(Line::from(vec![
-                            Span::styled(
+                    .enumerate()
+                    .map(|(idx, entry)| {
+                        let is_active_sel = app.focus == Focus::Files && idx == app.selected_file;
+                        if is_active_sel {
+                            ListItem::new(Line::from(format!(
+                                "{} {} · +{} -{}",
                                 entry.status.badge(),
-                                Style::default()
-                                    .fg(entry.status.color(&app.settings.theme))
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::raw(" "),
-                            Span::raw(entry.path.as_str()),
-                        ]))
+                                entry.path,
+                                entry.stats.insertions,
+                                entry.stats.deletions
+                            )))
+                        } else {
+                            let mut spans = vec![
+                                Span::styled(
+                                    entry.status.badge(),
+                                    Style::default()
+                                        .fg(entry.status.color(&app.settings.theme))
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(" "),
+                                Span::raw(entry.path.as_str()),
+                            ];
+                            spans.extend(diff_stat_spans(entry.stats, &app.settings.theme));
+                            ListItem::new(Line::from(spans))
+                        }
                     })
                     .collect()
             };
@@ -10944,11 +11613,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
 
             // Git Diff panel
-            let diff_title = if app.diff_wrap {
-                "GIT DIFF [wrap]"
-            } else {
-                "GIT DIFF"
-            };
+            let diff_title = diff_panel_title(app.settings.diff_ignore_whitespace, app.diff_wrap);
             let diff_body = split_panel_with_header(
                 f,
                 diff_inner,
@@ -11529,7 +12194,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if app.settings.agent_launchers.is_empty() {
                         f.render_widget(
                             Paragraph::new(Span::styled(
-                                "  (No agent_launchers configured in settings.json)",
+                                "  No agent_launchers configured in settings.json",
                                 Style::default().fg(app.settings.theme.muted_color),
                             )),
                             list_area,
@@ -11655,7 +12320,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if app.agent_queue.is_empty() {
                                 f.render_widget(
                                     Paragraph::new(Span::styled(
-                                        "  (Empty)",
+                                        "  Empty",
                                         Style::default().fg(app.settings.theme.muted_color),
                                     )),
                                     q_list_area,
@@ -11778,7 +12443,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
-            if app.agent_passthrough {
+            if app.is_agent_passthrough_active() {
                 status_passthrough_hit = status_cols[1];
             }
 
@@ -11790,6 +12455,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || app.worktree_modal.is_some()
                 || app.project_modal.is_some()
                 || app.terminal_commands_modal.is_some()
+                || app.branch_diff_modal.is_some()
                 || app.palette_open
             {
                 dim_background(f);
@@ -12133,7 +12799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 if modal.entries.is_empty() && app.pending_worktree_list.is_some() {
                                     "  Loading worktrees..."
                                 } else {
-                                    "  (No matching worktrees)"
+                                    "  No matching worktrees"
                                 };
                             vec![ListItem::new(Span::styled(
                                 empty_label,
@@ -12322,6 +12988,262 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            // Branch diff (PR preview) modal popup
+            branch_diff_files_area = Rect::default();
+            branch_diff_list_area = Rect::default();
+            branch_diff_pane_area = Rect::default();
+            if let Some(ref mut modal) = app.branch_diff_modal {
+                match &modal.mode {
+                    BranchDiffModalMode::View => {
+                        let area = centered_rect(90, 82, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let title = format!(
+                            "BRANCH DIFF: {} vs {}",
+                            modal.current_branch, modal.target_branch
+                        );
+                        let block = popup_block(
+                            &title,
+                            Some("Tab: pane | t: target branch | r: refresh | w: wrap"),
+                            app.settings.theme.accent_color,
+                            app.settings.theme.muted_color,
+                        );
+                        let inner = block.inner(area);
+                        f.render_widget(block, area);
+
+                        let body_area = if let Some(ref err) = modal.error {
+                            let vchunks = Layout::default()
+                                .direction(Direction::Vertical)
+                                .constraints([Constraint::Fill(1), Constraint::Length(2)])
+                                .split(inner);
+                            f.render_widget(
+                                Paragraph::new(Span::styled(
+                                    err.as_str(),
+                                    Style::default().fg(app.settings.theme.stop_color),
+                                ))
+                                .wrap(Wrap { trim: false }),
+                                vchunks[1],
+                            );
+                            vchunks[0]
+                        } else {
+                            inner
+                        };
+
+                        let panes = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
+                            .split(body_area);
+                        branch_diff_files_area = panes[0];
+                        branch_diff_pane_area = panes[1];
+
+                        // Left pane: changed files list (minimalist, right divider only)
+                        let left_container = Block::default()
+                            .borders(Borders::RIGHT)
+                            .border_style(Style::default().fg(app.settings.theme.divider_color))
+                            .padding(Padding::new(0, 1, 0, 0));
+                        let left_inner = left_container.inner(panes[0]);
+                        f.render_widget(left_container, panes[0]);
+
+                        let left_chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                            .split(left_inner);
+                        branch_diff_list_area = left_chunks[1];
+
+                        f.render_widget(
+                            Paragraph::new(files_summary_line(
+                                modal.files.len(),
+                                DiffStats {
+                                    insertions: modal.total_insertions,
+                                    deletions: modal.total_deletions,
+                                },
+                                &app.settings.theme,
+                            )),
+                            left_chunks[0],
+                        );
+
+                        let file_items: Vec<ListItem> = if modal.files.is_empty() {
+                            vec![ListItem::new(Span::styled(
+                                "  No changes vs target branch",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ))]
+                        } else {
+                            modal
+                                .files
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, entry)| {
+                                    let is_active_sel = modal.focus == BranchDiffFocus::Files
+                                        && idx == modal.selected_file.min(modal.files.len() - 1);
+                                    if is_active_sel {
+                                        ListItem::new(Line::from(format!(
+                                            "{} {} · +{} -{}",
+                                            entry.badge,
+                                            entry.path,
+                                            entry.insertions,
+                                            entry.deletions
+                                        )))
+                                    } else {
+                                        let badge_color = match entry.badge {
+                                            'A' => app.settings.theme.diff_add_color,
+                                            'D' => app.settings.theme.diff_del_color,
+                                            'M' => app.settings.theme.accent_color,
+                                            _ => app.settings.theme.diff_hunk_color,
+                                        };
+                                        let mut spans = vec![
+                                            Span::styled(
+                                                format!("{} ", entry.badge),
+                                                Style::default()
+                                                    .fg(badge_color)
+                                                    .add_modifier(Modifier::BOLD),
+                                            ),
+                                            Span::raw(entry.path.clone()),
+                                        ];
+                                        spans.extend(diff_stat_spans(
+                                            DiffStats {
+                                                insertions: entry.insertions,
+                                                deletions: entry.deletions,
+                                            },
+                                            &app.settings.theme,
+                                        ));
+                                        ListItem::new(Line::from(spans))
+                                    }
+                                })
+                                .collect()
+                        };
+                        let files_list = List::new(file_items)
+                            .highlight_style(if modal.focus == BranchDiffFocus::Files {
+                                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                            } else {
+                                Style::default().add_modifier(Modifier::BOLD)
+                            })
+                            .highlight_symbol("› ");
+                        if !modal.files.is_empty() {
+                            modal
+                                .files_list_state
+                                .select(Some(modal.selected_file.min(modal.files.len() - 1)));
+                        } else {
+                            modal.files_list_state.select(None);
+                        }
+                        f.render_stateful_widget(
+                            files_list,
+                            left_chunks[1],
+                            &mut modal.files_list_state,
+                        );
+
+                        // Right pane: selected file diff (minimalist, no box border or duplicate header)
+                        let right_container = Block::default().padding(Padding::new(1, 0, 0, 0));
+                        let right_inner = right_container.inner(panes[1]);
+                        f.render_widget(right_container, panes[1]);
+                        modal.diff_viewport_height = right_inner.height;
+                        modal.diff_viewport_width = right_inner.width;
+                        modal.clamp_diff_scroll();
+
+                        let diff_lines = modal
+                            .selected_entry()
+                            .map(|e| e.diff_lines.clone())
+                            .unwrap_or_else(|| {
+                                vec![Line::from(Span::styled(
+                                    "Select a file to inspect its diff",
+                                    Style::default().fg(app.settings.theme.muted_color),
+                                ))]
+                            });
+                        let mut diff_para = Paragraph::new(diff_lines)
+                            .scroll((modal.diff_scroll_y, modal.diff_scroll_x));
+                        if modal.diff_wrap {
+                            diff_para = diff_para.wrap(Wrap { trim: false });
+                        }
+                        f.render_widget(diff_para, right_inner);
+                    }
+                    BranchDiffModalMode::SelectTarget {
+                        query,
+                        branches,
+                        selected,
+                    } => {
+                        let area = centered_rect(60, 55, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let title = format!(
+                            "SELECT TARGET BRANCH (current: {})",
+                            modal.current_branch
+                        );
+                        let block = popup_block(
+                            &title,
+                            Some("Enter: compare against branch | Esc: back"),
+                            app.settings.theme.accent_color,
+                            app.settings.theme.muted_color,
+                        );
+                        let inner = block.inner(area);
+                        f.render_widget(block, area);
+
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Length(2), Constraint::Fill(1)])
+                            .split(inner);
+
+                        let query_widget = Paragraph::new(Line::from(vec![
+                            Span::styled(
+                                "› ",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            Span::raw(query.as_str()),
+                        ]))
+                        .block(
+                            Block::default().borders(Borders::BOTTOM).border_style(
+                                Style::default().fg(app.settings.theme.divider_color),
+                            ),
+                        );
+                        f.render_widget(query_widget, chunks[0]);
+
+                        let filtered =
+                            BranchDiffModalState::filtered_target_branches(query, branches);
+                        let items: Vec<ListItem> = if filtered.is_empty() {
+                            vec![ListItem::new(Span::styled(
+                                "  No matching branches",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            ))]
+                        } else {
+                            filtered
+                                .iter()
+                                .map(|b| {
+                                    let mut spans = vec![Span::raw((*b).clone())];
+                                    if *b == &modal.target_branch {
+                                        spans.push(Span::styled(
+                                            "  [ACTIVE]",
+                                            Style::default()
+                                                .fg(app.settings.theme.accent_color)
+                                                .add_modifier(Modifier::BOLD),
+                                        ));
+                                    }
+                                    ListItem::new(Line::from(spans))
+                                })
+                                .collect()
+                        };
+                        let list = List::new(items).highlight_style(
+                            Style::default()
+                                .bg(app.settings.theme.palette_select_bg)
+                                .fg(app.settings.theme.palette_select_fg)
+                                .add_modifier(Modifier::BOLD),
+                        );
+                        let mut state = ListState::default();
+                        if !filtered.is_empty() {
+                            state.select(Some((*selected).min(filtered.len() - 1)));
+                        }
+                        f.render_stateful_widget(list, chunks[1], &mut state);
+                    }
+                }
+            }
+
             // Projects modal popup
             if let Some(ref modal) = app.project_modal {
                 match &modal.mode {
@@ -12375,9 +13297,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let filtered = filtered_project_entries(modal);
                         let items: Vec<ListItem> = if filtered.is_empty() {
                             let empty_msg = if modal.entries.is_empty() {
-                                "  (No projects saved yet — press Ctrl+A to add current path)"
+                                "  No projects saved yet — press Ctrl+A to add current path"
                             } else {
-                                "  (No matching projects)"
+                                "  No matching projects"
                             };
                             vec![ListItem::new(Span::styled(
                                 empty_msg,
@@ -12572,9 +13494,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         let items: Vec<ListItem> = if filtered.is_empty() {
                             let empty_msg = if app.settings.terminal_commands.is_empty() {
-                                "  (No favorite commands yet — press Ctrl+A to add one)"
+                                "  No favorite commands yet — press Ctrl+A to add one"
                             } else {
-                                "  (No matching commands)"
+                                "  No matching commands"
                             };
                             vec![ListItem::new(Span::styled(
                                 empty_msg,
@@ -12792,7 +13714,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let matches = app.filtered_context_palette_entries();
                 let items: Vec<ListItem> = if matches.is_empty() {
                     vec![ListItem::new(Span::styled(
-                        "  (No matching commands)",
+                        "  No matching commands",
                         Style::default().fg(app.settings.theme.muted_color),
                     ))]
                 } else {
@@ -12844,18 +13766,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             Duration::from_millis(30)
         };
-        if event::poll(poll_timeout)? {
+        let polled = match event::poll(poll_timeout) {
+            Ok(ready) => ready,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                if term_signal.load(Ordering::Relaxed) {
+                    break;
+                }
+                false
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if polled {
             match event::read()? {
                 Event::Mouse(mouse) => {
                     if !matches!(mouse.kind, MouseEventKind::Moved) {
                         needs_redraw = true;
                     }
-                    if app.editing_file.is_some()
+                    if app.branch_diff_modal.is_some()
                         && !app.commit_popup
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
                         && app.terminal_commands_modal.is_none()
+                    {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        if let Some(ref mut modal) = app.branch_diff_modal {
+                            if matches!(modal.mode, BranchDiffModalMode::View) {
+                                match mouse.kind {
+                                    MouseEventKind::Down(MouseButton::Left) => {
+                                        if branch_diff_files_area.contains(pos) {
+                                            modal.focus = BranchDiffFocus::Files;
+                                            if branch_diff_list_area.contains(pos) {
+                                                let clicked = modal.files_list_state.offset()
+                                                    + (mouse.row - branch_diff_list_area.y)
+                                                        as usize;
+                                                if clicked < modal.files.len()
+                                                    && clicked != modal.selected_file
+                                                {
+                                                    modal.selected_file = clicked;
+                                                    modal.diff_scroll_y = 0;
+                                                    modal.diff_scroll_x = 0;
+                                                }
+                                            }
+                                        } else if branch_diff_pane_area.contains(pos) {
+                                            modal.focus = BranchDiffFocus::Diff;
+                                        }
+                                    }
+                                    MouseEventKind::ScrollUp => {
+                                        if branch_diff_pane_area.contains(pos) {
+                                            modal.diff_scroll_y =
+                                                modal.diff_scroll_y.saturating_sub(3);
+                                        } else if branch_diff_files_area.contains(pos)
+                                            && !modal.files.is_empty()
+                                        {
+                                            modal.selected_file =
+                                                modal.selected_file.saturating_sub(1);
+                                            modal.diff_scroll_y = 0;
+                                            modal.diff_scroll_x = 0;
+                                        }
+                                    }
+                                    MouseEventKind::ScrollDown => {
+                                        if branch_diff_pane_area.contains(pos) {
+                                            let max_y = modal.max_diff_vertical_scroll();
+                                            modal.diff_scroll_y =
+                                                modal.diff_scroll_y.saturating_add(3).min(max_y);
+                                        } else if branch_diff_files_area.contains(pos)
+                                            && !modal.files.is_empty()
+                                        {
+                                            modal.selected_file = (modal.selected_file + 1)
+                                                .min(modal.files.len().saturating_sub(1));
+                                            modal.diff_scroll_y = 0;
+                                            modal.diff_scroll_x = 0;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    } else if app.editing_file.is_some()
+                        && !app.commit_popup
+                        && !app.palette_open
+                        && app.worktree_modal.is_none()
+                        && app.project_modal.is_none()
+                        && app.terminal_commands_modal.is_none()
+                        && app.branch_diff_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -12915,19 +13909,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
                         && app.terminal_commands_modal.is_none()
+                        && app.branch_diff_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
                                 let mut selection_rect: Option<Rect> = None;
-                                let prev_focus = app.focus;
                                 if agent_passthrough_hit.contains(pos)
                                     || status_passthrough_hit.contains(pos)
                                 {
                                     app.toggle_agent_passthrough();
                                 } else if agent_queue_area.contains(pos) {
-                                    app.focus = Focus::AgentQueue;
+                                    app.set_focus(Focus::AgentQueue);
                                     if agent_queue_list_area.contains(pos) {
                                         selection_rect = Some(agent_queue_list_area);
                                         let rel_row = mouse.row - agent_queue_list_area.y;
@@ -12942,21 +13936,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if let Some((_, action)) =
                                     agent_quick_hits.iter().find(|(r, _)| r.contains(pos))
                                 {
-                                    app.focus = Focus::Agent;
+                                    app.set_focus(Focus::Agent);
                                     match action {
                                         Some(idx) => app.request_launch_agent(*idx),
                                         None => app.agent_pending_stop = true,
                                     }
                                 } else if agent_area.contains(pos) {
-                                    app.focus = Focus::Agent;
+                                    app.set_focus(Focus::Agent);
                                     if agent_body_area.contains(pos) {
                                         selection_rect = Some(agent_body_area);
                                     }
                                 } else if files_open_hit.contains(pos) {
-                                    app.focus = Focus::Files;
+                                    app.set_focus(Focus::Files);
                                     app.open_repo_folder();
                                 } else if files_area.contains(pos) {
-                                    app.focus = Focus::Files;
+                                    app.set_focus(Focus::Files);
                                     if files_list_area.contains(pos) {
                                         selection_rect = Some(files_list_area);
                                         let idx = app.files_list_state.offset()
@@ -12966,10 +13960,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                 } else if history_open_hit.contains(pos) {
-                                    app.focus = Focus::History;
+                                    app.set_focus(Focus::History);
                                     app.open_repo_in_browser();
                                 } else if history_area.contains(pos) {
-                                    app.focus = Focus::History;
+                                    app.set_focus(Focus::History);
                                     if history_list_area.contains(pos) {
                                         selection_rect = Some(history_list_area);
                                         let rel_row = (mouse.row - history_list_area.y) as usize;
@@ -12982,7 +13976,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.update_history_status();
                                     }
                                 } else if diff_area.contains(pos) {
-                                    app.focus = Focus::Diff;
+                                    app.set_focus(Focus::Diff);
                                     if diff_body_area.contains(pos) {
                                         selection_rect = Some(diff_body_area);
                                     }
@@ -12993,14 +13987,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         TerminalMaximized::None => {}
                                     }
                                 } else if term_area.contains(pos) {
-                                    app.focus = Focus::Term;
+                                    app.set_focus(Focus::Term);
                                     if local_term_external_hit.contains(pos) {
                                         app.open_external_terminal();
                                     } else if term_body_area.contains(pos) {
                                         selection_rect = Some(term_body_area);
                                     }
                                 } else if remote_term_area.contains(pos) {
-                                    app.focus = Focus::RemoteTerm;
+                                    app.set_focus(Focus::RemoteTerm);
                                     let mut triggered_hit = false;
                                     if app.remote_term_state == RemoteTermState::Local
                                         && remote_exit_hit.contains(pos)
@@ -13050,7 +14044,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         cursor: clamped,
                                     });
                                 }
-                                app.on_focus_changed(prev_focus);
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
                                 if let Some(ref mut sel) = app.panel_selection {
@@ -13187,6 +14180,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     && app.worktree_modal.is_none()
                                     && app.project_modal.is_none()
                                     && app.terminal_commands_modal.is_none()
+                                    && app.branch_diff_modal.is_none()
                                     && app.editing_file.is_none()
                                     && !app.commit_popup
                                     && app.confirm_revert.is_none()
@@ -13225,7 +14219,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
-                    if !app.agent_passthrough && app.settings.shortcuts.palette.matches(&key) {
+                    if !app.is_agent_passthrough_active()
+                        && app.settings.shortcuts.palette.matches(&key)
+                    {
                         app.palette_open = true;
                         app.palette_query.clear();
                         app.palette_selected = 0;
@@ -13381,6 +14377,221 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     _ => {}
                                 }
                             }
+                        }
+                        continue;
+                    }
+                    // 0c. If the branch diff modal is open
+                    if let Some(mode) = app.branch_diff_modal.as_ref().map(|m| m.mode.clone()) {
+                        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                        match mode {
+                            BranchDiffModalMode::View => match key.code {
+                                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                    app.branch_diff_modal = None;
+                                }
+                                KeyCode::Tab | KeyCode::BackTab => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        modal.focus = match modal.focus {
+                                            BranchDiffFocus::Files => BranchDiffFocus::Diff,
+                                            BranchDiffFocus::Diff => BranchDiffFocus::Files,
+                                        };
+                                    }
+                                }
+                                KeyCode::Char('t') | KeyCode::Char('T') => {
+                                    app.open_branch_diff_target_picker();
+                                }
+                                KeyCode::Char('r') | KeyCode::Char('R') => {
+                                    app.refresh_branch_diff_modal();
+                                }
+                                KeyCode::Char('w') | KeyCode::Char('W') => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        modal.diff_wrap = !modal.diff_wrap;
+                                        modal.diff_scroll_x = 0;
+                                    }
+                                }
+                                KeyCode::PageDown => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        let max_y = modal.max_diff_vertical_scroll();
+                                        modal.diff_scroll_y =
+                                            modal.diff_scroll_y.saturating_add(10).min(max_y);
+                                    }
+                                }
+                                KeyCode::PageUp => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        modal.diff_scroll_y =
+                                            modal.diff_scroll_y.saturating_sub(10);
+                                    }
+                                }
+                                KeyCode::Left => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if modal.focus == BranchDiffFocus::Diff {
+                                            modal.diff_scroll_x =
+                                                modal.diff_scroll_x.saturating_sub(4);
+                                        } else {
+                                            modal.focus = BranchDiffFocus::Files;
+                                        }
+                                    }
+                                }
+                                KeyCode::Right | KeyCode::Enter => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if modal.focus == BranchDiffFocus::Diff
+                                            && key.code == KeyCode::Right
+                                        {
+                                            let max_x = modal.max_diff_horizontal_scroll();
+                                            modal.diff_scroll_x =
+                                                modal.diff_scroll_x.saturating_add(4).min(max_x);
+                                        } else {
+                                            modal.focus = BranchDiffFocus::Diff;
+                                        }
+                                    }
+                                }
+                                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        match modal.focus {
+                                            BranchDiffFocus::Files => {
+                                                let len = modal.files.len();
+                                                if len > 0 {
+                                                    modal.selected_file =
+                                                        cycle_index(modal.selected_file, len, true);
+                                                    modal.diff_scroll_y = 0;
+                                                    modal.diff_scroll_x = 0;
+                                                }
+                                            }
+                                            BranchDiffFocus::Diff => {
+                                                let max_y = modal.max_diff_vertical_scroll();
+                                                modal.diff_scroll_y = modal
+                                                    .diff_scroll_y
+                                                    .saturating_add(1)
+                                                    .min(max_y);
+                                            }
+                                        }
+                                    }
+                                }
+                                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        match modal.focus {
+                                            BranchDiffFocus::Files => {
+                                                let len = modal.files.len();
+                                                if len > 0 {
+                                                    modal.selected_file = cycle_index(
+                                                        modal.selected_file,
+                                                        len,
+                                                        false,
+                                                    );
+                                                    modal.diff_scroll_y = 0;
+                                                    modal.diff_scroll_x = 0;
+                                                }
+                                            }
+                                            BranchDiffFocus::Diff => {
+                                                modal.diff_scroll_y =
+                                                    modal.diff_scroll_y.saturating_sub(1);
+                                            }
+                                        }
+                                    }
+                                }
+                                _ if ctrl => {}
+                                _ => {}
+                            },
+                            BranchDiffModalMode::SelectTarget { .. } => match key.code {
+                                KeyCode::Esc => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        modal.mode = BranchDiffModalMode::View;
+                                        modal.error = None;
+                                    }
+                                }
+                                KeyCode::Down => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if let BranchDiffModalMode::SelectTarget {
+                                            ref query,
+                                            ref branches,
+                                            ref mut selected,
+                                        } = modal.mode
+                                        {
+                                            let len =
+                                                BranchDiffModalState::filtered_target_branches(
+                                                    query, branches,
+                                                )
+                                                .len();
+                                            *selected = cycle_index(*selected, len, true);
+                                        }
+                                    }
+                                }
+                                KeyCode::Up => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if let BranchDiffModalMode::SelectTarget {
+                                            ref query,
+                                            ref branches,
+                                            ref mut selected,
+                                        } = modal.mode
+                                        {
+                                            let len =
+                                                BranchDiffModalState::filtered_target_branches(
+                                                    query, branches,
+                                                )
+                                                .len();
+                                            *selected = cycle_index(*selected, len, false);
+                                        }
+                                    }
+                                }
+                                KeyCode::Enter => {
+                                    let chosen = app.branch_diff_modal.as_ref().and_then(|m| {
+                                        if let BranchDiffModalMode::SelectTarget {
+                                            query,
+                                            branches,
+                                            selected,
+                                        } = &m.mode
+                                        {
+                                            let filtered =
+                                                BranchDiffModalState::filtered_target_branches(
+                                                    query, branches,
+                                                );
+                                            filtered
+                                                .get(
+                                                    (*selected)
+                                                        .min(filtered.len().saturating_sub(1)),
+                                                )
+                                                .map(|s| (*s).clone())
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                    if let Some(target) = chosen {
+                                        app.set_branch_diff_target(target);
+                                    }
+                                }
+                                KeyCode::Backspace => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if let BranchDiffModalMode::SelectTarget {
+                                            ref mut query,
+                                            ref mut selected,
+                                            ..
+                                        } = modal.mode
+                                        {
+                                            query.pop();
+                                            *selected = 0;
+                                        }
+                                    }
+                                }
+                                KeyCode::Char(c)
+                                    if !key.modifiers.intersects(
+                                        KeyModifiers::CONTROL
+                                            | KeyModifiers::SUPER
+                                            | KeyModifiers::ALT,
+                                    ) =>
+                                {
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if let BranchDiffModalMode::SelectTarget {
+                                            ref mut query,
+                                            ref mut selected,
+                                            ..
+                                        } = modal.mode
+                                        {
+                                            query.push(c);
+                                            *selected = 0;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            },
                         }
                         continue;
                     }
@@ -14025,8 +15236,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    // 4. Global shortcuts (disabled while agent passthrough is active)
-                    if !app.agent_passthrough {
+                    // 4. Global shortcuts (disabled while agent passthrough is active on the Agent panel)
+                    if !app.is_agent_passthrough_active() {
                         if app.focus == Focus::AgentQueue
                             && matches!(key.code, KeyCode::Up | KeyCode::Down)
                             && key.modifiers.intersects(
@@ -14147,6 +15358,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                     KeyCode::Right | KeyCode::Char('l') => app.scroll_diff_right(4),
                                     KeyCode::Left | KeyCode::Char('h') => app.scroll_diff_left(4),
+                                    KeyCode::Enter => app.open_selected_file(),
+                                    KeyCode::Char('e')
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.open_selected_file();
+                                    }
                                     KeyCode::Char('o')
                                         if !key.modifiers.intersects(
                                             KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -14371,13 +15590,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _ = execute!(
-        std::io::stdout(),
-        DisableMouseCapture,
-        DisableFocusChange,
-        DisableBracketedPaste
-    );
-    ratatui::restore();
+    drop(_cleanup_guard);
     Ok(())
 }
 
@@ -14445,6 +15658,7 @@ mod tests {
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
+            branch_diff_modal: None,
             pending_worktree_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
@@ -14809,10 +16023,12 @@ mod tests {
             FileEntry {
                 path: "target/".into(),
                 status: FileStatus::New,
+                stats: DiffStats::default(),
             },
             FileEntry {
                 path: "src".into(),
                 status: FileStatus::Modified,
+                stats: DiffStats::default(),
             },
         ];
 
@@ -14834,10 +16050,12 @@ mod tests {
             FileEntry {
                 path: "src/main.rs".into(),
                 status: FileStatus::Modified,
+                stats: DiffStats::default(),
             },
             FileEntry {
                 path: "README.md".into(),
                 status: FileStatus::Modified,
+                stats: DiffStats::default(),
             },
         ];
         app.diff_scroll = 12;
@@ -16085,6 +17303,17 @@ struct App {"
     }
 
     #[test]
+    fn diff_panel_title_formats_whitespace_and_wrap_flags() {
+        assert_eq!(super::diff_panel_title(false, false), "GIT DIFF");
+        assert_eq!(super::diff_panel_title(false, true), "GIT DIFF [wrap]");
+        assert_eq!(super::diff_panel_title(true, false), "GIT DIFF [ignore-ws]");
+        assert_eq!(
+            super::diff_panel_title(true, true),
+            "GIT DIFF [ignore-ws, wrap]"
+        );
+    }
+
+    #[test]
     fn editor_scroll_clamps_to_last_visible_line() {
         let mut app = test_app();
         app.editor_buf = (0..20)
@@ -17128,12 +18357,17 @@ prunable gitdir file points to non-existent location
         // In Diff: Diff-local shortcuts and shared Files/Diff shortcuts appear
         app.focus = Focus::Diff;
         let diff_entries = app.context_palette_entries();
+        assert_eq!(diff_entries[0].action, PaletteAction::EditSelected);
+        assert_eq!(diff_entries[1].action, PaletteAction::OpenSelectedInApp);
+        assert_eq!(
+            shortcut_for(&diff_entries, PaletteAction::EditSelected),
+            "Enter, e"
+        );
         assert_eq!(
             shortcut_for(&diff_entries, PaletteAction::OpenSelectedInApp),
             "o"
         );
         assert_eq!(shortcut_for(&diff_entries, PaletteAction::OpenFolder), "F9");
-        assert_eq!(shortcut_for(&diff_entries, PaletteAction::EditSelected), "");
 
         // In History: History-local shortcuts appear, Files-local ones do not
         app.focus = Focus::History;
@@ -18727,6 +19961,19 @@ Host *.internal !excluded
         let pass_text = line_text(Focus::Agent, true, true, false);
         assert!(pass_text.contains("PASSTHROUGH ON"));
         assert!(pass_text.contains(&format!("{}+A Exit", super::ALT_MOD_LABEL)));
+
+        // When passthrough is enabled but another panel has focus, IDE shortcuts & status bar remain active.
+        let unfocused_pass = line_text(Focus::Files, true, true, false);
+        assert!(!unfocused_pass.contains("PASSTHROUGH ON"));
+        assert!(unfocused_pass.contains("Palette"));
+
+        let mut app = test_app();
+        app.agent_passthrough = true;
+        app.focus = Focus::Agent;
+        assert!(app.is_agent_passthrough_active());
+        app.set_focus(Focus::Files);
+        assert!(!app.is_agent_passthrough_active());
+        assert!(app.agent_passthrough);
     }
 
     #[test]
@@ -19068,5 +20315,279 @@ Host *.internal !excluded
         assert!(!pending.submit);
         assert_eq!(app.agent_queue, vec!["first".to_string()]);
         assert_eq!(app.focus, Focus::Agent);
+    }
+
+    #[test]
+    fn branch_diff_preview_in_files_and_history_context_palette() {
+        use super::{BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState};
+        let mut app = test_app();
+
+        app.focus = Focus::Files;
+        let files_entries = app.context_palette_entries();
+        assert!(
+            files_entries
+                .iter()
+                .take(8)
+                .any(|e| e.action == PaletteAction::BranchDiffPreview),
+            "BranchDiffPreview should be prioritized in Files context palette"
+        );
+
+        app.focus = Focus::History;
+        let history_entries = app.context_palette_entries();
+        assert!(
+            history_entries
+                .iter()
+                .take(8)
+                .any(|e| e.action == PaletteAction::BranchDiffPreview),
+            "BranchDiffPreview should be prioritized in History context palette"
+        );
+
+        app.focus = Focus::Diff;
+        let diff_entries = app.context_palette_entries();
+        assert!(
+            diff_entries
+                .iter()
+                .take(8)
+                .any(|e| e.action == PaletteAction::BranchDiffPreview),
+            "BranchDiffPreview should be prioritized in Diff context palette"
+        );
+
+        app.branch_diff_modal = Some(BranchDiffModalState {
+            current_branch: "feature".to_string(),
+            target_branch: "main".to_string(),
+            files: Vec::new(),
+            selected_file: 0,
+            focus: BranchDiffFocus::Files,
+            diff_scroll_y: 0,
+            diff_scroll_x: 0,
+            diff_wrap: false,
+            total_insertions: 0,
+            total_deletions: 0,
+            diff_viewport_height: 0,
+            diff_viewport_width: 0,
+            files_list_state: ratatui::widgets::ListState::default(),
+            error: None,
+            mode: BranchDiffModalMode::View,
+        });
+        let modal_entries = app.context_palette_entries();
+        assert!(modal_entries
+            .iter()
+            .any(|e| e.action == PaletteAction::BranchDiffChangeTarget));
+        assert!(modal_entries
+            .iter()
+            .any(|e| e.action == PaletteAction::BranchDiffClose));
+
+        if let Some(ref mut modal) = app.branch_diff_modal {
+            modal.mode = BranchDiffModalMode::SelectTarget {
+                query: "ma".to_string(),
+                branches: vec!["main".to_string(), "dev".to_string()],
+                selected: 0,
+            };
+        }
+        let target_entries = app.context_palette_entries();
+        assert!(target_entries
+            .iter()
+            .any(|e| e.action == PaletteAction::BranchDiffTargetConfirm));
+        assert_eq!(
+            BranchDiffModalState::filtered_target_branches(
+                "ma",
+                &["main".to_string(), "dev".to_string()]
+            ),
+            vec![&"main".to_string()]
+        );
+    }
+
+    #[test]
+    fn build_branch_diff_modal_state_groups_commits_and_switches_target() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-branch-diff-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        // Commit 1 on main
+        std::fs::write(dir.join("base.txt"), "line1\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("base.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        repo.branch("main", &c1, true).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+
+        // Create branch 'dev' at c1 + one extra file 'dev.txt'
+        repo.branch("dev", &c1, false).unwrap();
+        repo.set_head("refs/heads/dev").unwrap();
+        std::fs::write(dir.join("dev.txt"), "dev\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("dev.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let c_dev_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "dev commit", &tree, &[&c1])
+            .unwrap();
+        let c_dev = repo.find_commit(c_dev_oid).unwrap();
+
+        // Create 'feature' from 'dev' with 2 commits
+        repo.branch("feature", &c_dev, false).unwrap();
+        repo.set_head("refs/heads/feature").unwrap();
+        std::fs::write(dir.join("feat.txt"), "hello\nworld\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("feat.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let c_f1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "feat 1", &tree, &[&c_dev])
+            .unwrap();
+        let c_f1 = repo.find_commit(c_f1_oid).unwrap();
+
+        std::fs::write(dir.join("base.txt"), "line1\nline2\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("base.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "feat 2", &tree, &[&c_f1])
+            .unwrap();
+
+        let settings = Settings::default();
+
+        // Compare feature vs main: should include base.txt (M), dev.txt (A), feat.txt (A)
+        let vs_main = super::build_branch_diff_modal_state(&repo, "main", &settings);
+        assert!(vs_main.error.is_none());
+        assert_eq!(vs_main.current_branch, "feature");
+        assert_eq!(vs_main.target_branch, "main");
+        assert_eq!(vs_main.files.len(), 3);
+        assert!(vs_main
+            .files
+            .iter()
+            .any(|f| f.path == "base.txt" && f.badge == 'M'));
+        assert!(vs_main
+            .files
+            .iter()
+            .any(|f| f.path == "dev.txt" && f.badge == 'A'));
+        assert!(vs_main
+            .files
+            .iter()
+            .any(|f| f.path == "feat.txt" && f.badge == 'A'));
+        assert!(vs_main.total_insertions >= 4);
+
+        // Switch target to dev: should only include base.txt (M) and feat.txt (A)
+        // Add a whitespace-only change to verify parity with compute_parent_diff_stats.
+        std::fs::write(dir.join("base.txt"), "line1 \nline2\n").unwrap();
+        let parent_stats = super::compute_parent_diff_stats(&repo).unwrap();
+        let vs_dev =
+            super::build_branch_diff_modal_state(&repo, &parent_stats.base_branch, &settings);
+        assert!(vs_dev.error.is_none());
+        assert_eq!(vs_dev.target_branch, "dev");
+        assert_eq!(vs_dev.files.len(), parent_stats.files_changed);
+        assert_eq!(vs_dev.total_insertions, parent_stats.stats.insertions);
+        assert_eq!(vs_dev.total_deletions, parent_stats.stats.deletions);
+        assert!(vs_dev
+            .files
+            .iter()
+            .any(|f| f.path == "base.txt" && f.badge == 'M'));
+        assert!(vs_dev
+            .files
+            .iter()
+            .any(|f| f.path == "feat.txt" && f.badge == 'A'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_branch_diff_modal_skips_modal_and_sets_status_when_no_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_branch_diff_empty_{nanos}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+        std::fs::write(dir.join("base.txt"), "line1\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("base.txt")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        repo.branch("main", &c1, true).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+
+        let mut app = test_app();
+        app.open_branch_diff_modal_for_repo(&repo);
+        assert!(app.branch_diff_modal.is_none());
+        assert_eq!(app.status_msg, "No changes vs main");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn changing_panel_clears_status_msg() {
+        let mut app = test_app();
+        app.focus = Focus::Files;
+        app.status_msg = "Copied something".into();
+
+        // Focusing the same panel preserves status_msg.
+        app.set_focus(Focus::Files);
+        assert_eq!(app.status_msg, "Copied something");
+
+        // Changing panel clears status_msg.
+        app.set_focus(Focus::Diff);
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.status_msg, "");
+
+        // focus_next / focus_prev clear status_msg on panel change.
+        app.status_msg = "Diff wrap: ON".into();
+        app.focus_next();
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.status_msg, "");
+
+        app.status_msg = "Ran in local terminal".into();
+        app.focus_prev();
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.status_msg, "");
+
+        // Global focus shortcut clears status_msg when switching panels.
+        app.status_msg = "Stale message".into();
+        let f1 = KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE);
+        assert!(app.handle_global_focus_shortcut(&f1));
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.status_msg, "");
+
+        // Switching to History shows commit status, and leaving History clears it.
+        app.history.push(super::HistoryEntry {
+            hash: "1234567890abcdef".into(),
+            summary: "feat: test commit".into(),
+            branch: "main".into(),
+            date: "2026-01-01".into(),
+            author: "Tester".into(),
+            location: super::CommitLocation::Both,
+            on_current_branch: true,
+        });
+        app.selected_history = 0;
+        app.status_msg = "Old terminal message".into();
+        let f4 = KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE);
+        assert!(app.handle_global_focus_shortcut(&f4));
+        assert_eq!(app.focus, Focus::History);
+        assert_eq!(app.status_msg, "main · 2026-01-01 · Tester");
+
+        app.focus_next();
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.status_msg, "");
     }
 }
