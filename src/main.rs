@@ -2327,7 +2327,7 @@ fn parse_optional_path(val: &str) -> Result<Option<String>, String> {
     if val == "null" {
         return Ok(None);
     }
-    let raw_path = unquote_json(val)?.trim().to_string();
+    let raw_path = parse_json_string(val)?.trim().to_string();
     Ok(if raw_path.is_empty() {
         None
     } else {
@@ -23821,6 +23821,14 @@ Host *.internal !excluded
         assert_eq!(
             parsed_set.terminal_default_dir.as_deref(),
             Some("~/Developer")
+        );
+        let parsed_win = Settings::from_json_str(
+            r#"{ "terminal_default_dir": "C:\\Users\\dev\\workspace" }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed_win.terminal_default_dir.as_deref(),
+            Some(r"C:\Users\dev\workspace")
         );
         let parsed_empty = Settings::from_json_str(r#"{ "terminal_default_dir": "  " }"#).unwrap();
         assert_eq!(parsed_empty.terminal_default_dir, None);
