@@ -527,6 +527,7 @@ enum PaletteAction {
     FocusTerm,
     FocusRemoteTerm,
     OpenExternalTerminal,
+    TerminalGoToDefaultDir,
     ToggleTermMaximize,
     DisconnectRemoteTerm,
     BackToRemoteList,
@@ -765,6 +766,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Terminal: Open External",
         shortcut: "",
         action: PaletteAction::OpenExternalTerminal,
+    },
+    PaletteItem {
+        label: "Terminal: Go to Default Folder",
+        shortcut: "",
+        action: PaletteAction::TerminalGoToDefaultDir,
     },
     PaletteItem {
         label: "Terminal: Maximize / Restore Active",
@@ -1683,6 +1689,7 @@ struct Settings {
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
     terminal_maximized: TerminalMaximized,
+    terminal_default_dir: Option<String>,
     agent_resume_last_conversation: bool,
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
@@ -1721,6 +1728,7 @@ impl Default for Settings {
             agent_panel_width_percent: 32,
             agent_panel_position: AgentPanelPosition::Right,
             terminal_maximized: TerminalMaximized::None,
+            terminal_default_dir: None,
             agent_resume_last_conversation: true,
             agent_launchers: vec![
                 AgentLauncher {
@@ -1773,6 +1781,7 @@ impl Settings {
   "agent_panel_width_percent": 32,
   "agent_panel_position": "right",
   "terminal_maximized": "none",
+  "terminal_default_dir": null,
   "agent_resume_last_conversation": true,
   "agent_launchers": [
     { "name": "Claude", "command": "claude" },
@@ -1819,6 +1828,7 @@ const KNOWN_SETTING_KEYS: &[&str] = &[
     "agent_panel_width_percent",
     "agent_panel_position",
     "terminal_maximized",
+    "terminal_default_dir",
     "agent_resume_last_conversation",
     "agent_launchers",
     "terminal_commands",
@@ -2075,6 +2085,9 @@ impl Settings {
                     }
                     "terminal_commands" => {
                         self.terminal_commands = parse_terminal_commands(val)?;
+                    }
+                    "terminal_default_dir" => {
+                        self.terminal_default_dir = parse_optional_path(val)?;
                     }
                     "open_folder_command" => {
                         if val == "null" {
@@ -3622,6 +3635,7 @@ struct App {
     terminal_commands_modal: Option<TerminalCommandsModalState>,
     branch_diff_modal: Option<BranchDiffModalState>,
     pending_worktree_cd: Option<PathBuf>,
+    pending_terminal_cd: Option<PathBuf>,
     pending_worktree_refresh: Option<String>,
     editing_file: Option<String>,
     editor_buf: String,
@@ -3744,6 +3758,7 @@ impl App {
             terminal_commands_modal: None,
             branch_diff_modal: None,
             pending_worktree_cd: None,
+            pending_terminal_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
             editor_buf: String::new(),
@@ -5206,6 +5221,7 @@ impl App {
             ],
             Focus::Term => &[
                 PaletteAction::TerminalCommands,
+                PaletteAction::TerminalGoToDefaultDir,
                 PaletteAction::OpenExternalTerminal,
                 PaletteAction::ToggleTermMaximize,
                 PaletteAction::FocusRemoteTerm,
@@ -5213,6 +5229,7 @@ impl App {
             Focus::RemoteTerm => match self.remote_term_state {
                 RemoteTermState::Local => &[
                     PaletteAction::BackToRemoteList,
+                    PaletteAction::TerminalGoToDefaultDir,
                     PaletteAction::ToggleTermMaximize,
                     PaletteAction::FocusTerm,
                 ],
@@ -5480,6 +5497,7 @@ impl App {
             PaletteAction::FocusTerm => self.focus_local_term(),
             PaletteAction::FocusRemoteTerm => self.focus_remote_term(),
             PaletteAction::OpenExternalTerminal => self.open_external_terminal(),
+            PaletteAction::TerminalGoToDefaultDir => self.go_to_terminal_default_dir(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize(),
             PaletteAction::DisconnectRemoteTerm | PaletteAction::BackToRemoteList => {
                 self.remote_pending_disconnect = true;
@@ -5832,6 +5850,20 @@ impl App {
                 self.status_msg = format!("Failed to launch new instance: {err}");
             }
         }
+    }
+
+    fn go_to_terminal_default_dir(&mut self) {
+        let Some(raw) = self.settings.terminal_default_dir.as_deref() else {
+            self.status_msg = "No terminal_default_dir configured in settings".into();
+            return;
+        };
+        let repo_root = resolve_repo_root();
+        let dir = resolve_terminal_default_dir(raw, Some(&repo_root));
+        if !dir.is_dir() {
+            self.status_msg = format!("Default folder not found: {}", dir.display());
+            return;
+        }
+        self.pending_terminal_cd = Some(dir);
     }
 
     fn open_external_terminal(&mut self) {
@@ -11330,21 +11362,83 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
         .max(1)
 }
 
-fn apply_startup_dir() {
+fn resolve_terminal_default_dir(spec: &str, base_dir: Option<&Path>) -> PathBuf {
+    let trimmed = spec.trim();
+    if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or({
+        #[cfg(windows)]
+        {
+            trimmed.strip_prefix("~\\")
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }) && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        return path;
+    }
+    if let Some(base) = base_dir {
+        return base.join(path);
+    }
+    path
+}
+
+fn apply_global_terminal_default_dir() -> Option<String> {
+    let global_path = global_settings_file_path()?;
+    if !global_path.exists() {
+        return None;
+    }
+    let (settings, _) = Settings::load_from_file(&global_path).ok()?;
+    let raw = settings.terminal_default_dir?;
+    let dir = resolve_terminal_default_dir(&raw, None);
+    if !dir.is_dir() {
+        return Some(format!(
+            "Warning: terminal_default_dir not found: {}",
+            dir.display()
+        ));
+    }
+    if let Err(err) = std::env::set_current_dir(&dir) {
+        return Some(format!(
+            "Warning: failed to open terminal_default_dir {}: {err}",
+            dir.display()
+        ));
+    }
+    None
+}
+
+fn apply_startup_dir() -> bool {
     let arg_dir = std::env::args_os().nth(1).map(PathBuf::from);
     let env_dir = std::env::var_os("MICRO_IDE_CWD").map(PathBuf::from);
     // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::remove_var("MICRO_IDE_CWD") };
     for candidate in [arg_dir, env_dir].into_iter().flatten() {
         if candidate.is_dir() && std::env::set_current_dir(&candidate).is_ok() {
-            break;
+            return true;
         }
     }
+    false
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    apply_startup_dir();
+    let startup_warning = if apply_startup_dir() {
+        None
+    } else {
+        apply_global_terminal_default_dir()
+    };
     let mut app = App::new();
+    if let Some(warn) = startup_warning
+        && app.status_msg == "Ready"
+    {
+        app.status_msg = warn;
+    }
 
     // Start PTY with the system's default shell
     let shell_cmd = default_shell();
@@ -11754,6 +11848,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pending_git_refresh = None;
             if let Some(status_msg) = app.pending_worktree_refresh.take() {
                 app.start_git_refresh_async(true, Some(status_msg));
+            }
+            needs_redraw = true;
+        }
+        if let Some(target_dir) = app.pending_terminal_cd.take() {
+            if app.focus == Focus::RemoteTerm
+                && app.remote_term_state == RemoteTermState::Local
+                && let Some(ref mut pty) = remote_pty
+            {
+                pty.send_cd(&target_dir);
+                app.status_msg =
+                    format!("Changed auxiliary terminal to {}", target_dir.display());
+            } else {
+                main_pty.send_cd(&target_dir);
+                app.local_term_cwd = Some(target_dir.clone());
+                pending_worktree_sync = Some(target_dir.clone());
+                app.status_msg = format!("Changed terminal to {}", target_dir.display());
             }
             needs_redraw = true;
         }
@@ -16089,6 +16199,7 @@ mod tests {
             terminal_commands_modal: None,
             branch_diff_modal: None,
             pending_worktree_cd: None,
+            pending_terminal_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
             editor_buf: String::new(),
@@ -21254,5 +21365,107 @@ Host *.internal !excluded
         let content = std::fs::read_to_string(&local_path).unwrap();
         assert_eq!(content, "{\n}\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_default_dir_layers_local_over_global_and_palette_action() {
+        let parsed_default = Settings::from_json_str(Settings::default_json()).unwrap();
+        assert_eq!(parsed_default.terminal_default_dir, None);
+
+        let parsed_set =
+            Settings::from_json_str(r#"{ "terminal_default_dir": " ~/Developer " }"#).unwrap();
+        assert_eq!(
+            parsed_set.terminal_default_dir.as_deref(),
+            Some("~/Developer")
+        );
+        let parsed_empty = Settings::from_json_str(r#"{ "terminal_default_dir": "  " }"#).unwrap();
+        assert_eq!(parsed_empty.terminal_default_dir, None);
+        assert!(Settings::from_json_str(r#"{ "terminal_default_dir": 123 }"#).is_err());
+
+        // Local settings override global terminal_default_dir; absent local falls back to global.
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-term-default-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target_dir = dir.join("workspace");
+        let other_dir = dir.join("other");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let global_path = dir.join("global.json");
+        let local_path = dir.join("local.json");
+        std::fs::write(
+            &global_path,
+            format!(
+                r#"{{ "terminal_default_dir": "{}" }}"#,
+                target_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        std::fs::write(&local_path, "{}\n").unwrap();
+
+        let (inherited, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(
+            inherited.terminal_default_dir.as_deref(),
+            Some(target_dir.to_string_lossy().as_ref())
+        );
+
+        std::fs::write(
+            &local_path,
+            format!(
+                r#"{{ "terminal_default_dir": "{}" }}"#,
+                other_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let (overridden, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(
+            overridden.terminal_default_dir.as_deref(),
+            Some(other_dir.to_string_lossy().as_ref())
+        );
+
+        let mut app = test_app();
+        app.execute_palette_action(PaletteAction::TerminalGoToDefaultDir);
+        assert_eq!(app.pending_terminal_cd, None);
+        assert!(app.status_msg.contains("No terminal_default_dir"));
+
+        app.settings.terminal_default_dir = Some(target_dir.to_string_lossy().to_string());
+        app.execute_palette_action(PaletteAction::TerminalGoToDefaultDir);
+        assert_eq!(app.pending_terminal_cd.as_deref(), Some(target_dir.as_path()));
+
+        let missing = dir.join("does-not-exist");
+        app.pending_terminal_cd = None;
+        app.settings.terminal_default_dir = Some(missing.to_string_lossy().to_string());
+        app.execute_palette_action(PaletteAction::TerminalGoToDefaultDir);
+        assert_eq!(app.pending_terminal_cd, None);
+        assert!(app.status_msg.contains("Default folder not found"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_terminal_default_dir_expands_tilde_and_relative_base() {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if let Some(home_dir) = home {
+            assert_eq!(super::resolve_terminal_default_dir("~", None), home_dir);
+            assert_eq!(
+                super::resolve_terminal_default_dir("~/projects", None),
+                home_dir.join("projects")
+            );
+        }
+        let abs = std::env::temp_dir();
+        assert_eq!(
+            super::resolve_terminal_default_dir(abs.to_string_lossy().as_ref(), None),
+            abs
+        );
+        assert_eq!(
+            super::resolve_terminal_default_dir("apps/web", Some(abs.as_path())),
+            abs.join("apps/web")
+        );
     }
 }
