@@ -7392,7 +7392,7 @@ impl App {
             date: entry.date.clone(),
             branch: entry.branch.clone(),
             message,
-            wrap: false,
+            wrap: true,
             scroll_y: 0,
             scroll_x: 0,
             max_scroll_y: 0,
@@ -21853,7 +21853,7 @@ Host *.internal !excluded
         let modal = app.commit_detail_modal.as_ref().expect("modal opened");
         assert_eq!(modal.message, full_msg);
         assert_eq!(modal.author, "Tester");
-        assert!(!modal.wrap);
+        assert!(modal.wrap);
         assert_eq!(modal.scroll_y, 0);
         assert_eq!(modal.scroll_x, 0);
 
