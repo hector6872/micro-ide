@@ -29,6 +29,7 @@
 | `o` or `Enter` (in `History`) | Open the selected commit in the web browser (when present on remote) |
 | `F9` (in `History`) | Open the repository in the web browser |
 | `b` (in `History`) | Toggle between current branch commits only and all commits |
+| *(unbound — via Command Palette)* | Soft reset (`Git: Soft Reset to Commit`) or hard reset (`Git: Hard Reset to Commit`) `HEAD` to the selected commit in `History` (with confirmation) |
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running (uses `agent_resume_last_conversation`) |
 | `n` / `r` (in `Agent`) | Launch the selected agent forcing a **new** session (`n`, without `--continue` / `resume --last`) or **resume** (`r`, with `--continue` / `resume --last`), ignoring `agent_resume_last_conversation` |
 | `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |

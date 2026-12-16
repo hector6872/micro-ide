@@ -606,6 +606,8 @@ enum PaletteAction {
     RevertCancel,
     PushConfirm,
     PushCancel,
+    HistoryResetConfirm,
+    HistoryResetCancel,
     BranchDiffPreview,
     BranchDiffChangeTarget,
     BranchDiffRefresh,
@@ -617,6 +619,8 @@ enum PaletteAction {
     CommitDiffPreview,
     CommitCompareWorkingTree,
     ViewCommitMessage,
+    SoftResetCommit,
+    HardResetCommit,
 }
 
 struct PaletteItem {
@@ -729,6 +733,16 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: View Commit Message",
         shortcut: "i",
         action: PaletteAction::ViewCommitMessage,
+    },
+    PaletteItem {
+        label: "Git: Soft Reset to Commit",
+        shortcut: "",
+        action: PaletteAction::SoftResetCommit,
+    },
+    PaletteItem {
+        label: "Git: Hard Reset to Commit",
+        shortcut: "",
+        action: PaletteAction::HardResetCommit,
     },
     PaletteItem {
         label: "File: Edit Selected",
@@ -3252,6 +3266,19 @@ enum RevertTarget {
     All,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistoryResetMode {
+    Soft,
+    Hard,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HistoryResetTarget {
+    hash: String,
+    summary: String,
+    mode: HistoryResetMode,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct WorktreeEntry {
     path: PathBuf,
@@ -3692,6 +3719,7 @@ struct App {
     commit_msg: String,
     confirm_revert: Option<RevertTarget>,
     confirm_push: Option<String>,
+    confirm_history_reset: Option<HistoryResetTarget>,
     confirm_agent_queue_delete: Option<AgentQueueDeleteTarget>,
     pending_git_cmd: Option<(
         String,
@@ -3707,6 +3735,7 @@ struct App {
     diff_load_gen: u64,
     pending_git_commit: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pending_git_revert: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pending_git_reset: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
@@ -3819,6 +3848,7 @@ impl App {
             commit_msg: String::new(),
             confirm_revert: None,
             confirm_push: None,
+            confirm_history_reset: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
             pending_worktree_delete: None,
@@ -3831,6 +3861,7 @@ impl App {
             diff_load_gen: 0,
             pending_git_commit: None,
             pending_git_revert: None,
+            pending_git_reset: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -4892,7 +4923,9 @@ impl App {
             | PaletteAction::ToggleHistoryBranchOnly
             | PaletteAction::CommitDiffPreview
             | PaletteAction::CommitCompareWorkingTree
-            | PaletteAction::ViewCommitMessage => self.focus == Focus::History,
+            | PaletteAction::ViewCommitMessage
+            | PaletteAction::SoftResetCommit
+            | PaletteAction::HardResetCommit => self.focus == Focus::History,
             PaletteAction::ReloadSshHosts => {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
@@ -5245,6 +5278,17 @@ impl App {
             ];
         }
 
+        if self.confirm_history_reset.is_some() {
+            return vec![
+                make_entry(
+                    "Reset: Confirm",
+                    "y, Enter",
+                    PaletteAction::HistoryResetConfirm,
+                ),
+                make_entry("Reset: Cancel", "n, Esc", PaletteAction::HistoryResetCancel),
+            ];
+        }
+
         if self.confirm_agent_queue_delete.is_some() {
             return vec![
                 make_entry(
@@ -5280,6 +5324,8 @@ impl App {
                 PaletteAction::CommitCompareWorkingTree,
                 PaletteAction::BranchDiffPreview,
                 PaletteAction::ViewCommitMessage,
+                PaletteAction::SoftResetCommit,
+                PaletteAction::HardResetCommit,
             ],
             Focus::Diff => &[
                 PaletteAction::EditSelected,
@@ -5480,6 +5526,7 @@ impl App {
             || self.commit_popup
             || self.confirm_revert.is_some()
             || self.confirm_push.is_some()
+            || self.confirm_history_reset.is_some()
             || self.confirm_agent_queue_delete.is_some()
     }
 
@@ -5504,6 +5551,8 @@ impl App {
             PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
             PaletteAction::ViewCommitMessage => self.open_commit_detail_modal(),
+            PaletteAction::SoftResetCommit => self.request_history_reset(HistoryResetMode::Soft),
+            PaletteAction::HardResetCommit => self.request_history_reset(HistoryResetMode::Hard),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
             PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
@@ -5931,6 +5980,15 @@ impl App {
             PaletteAction::PushCancel => {
                 self.confirm_push = None;
                 self.status_msg = "Push canceled".into();
+            }
+            PaletteAction::HistoryResetConfirm => {
+                if let Some(target) = self.confirm_history_reset.take() {
+                    self.execute_history_reset(target);
+                }
+            }
+            PaletteAction::HistoryResetCancel => {
+                self.confirm_history_reset = None;
+                self.status_msg = "Reset canceled".into();
             }
         }
     }
@@ -7138,6 +7196,65 @@ impl App {
         }
     }
 
+    fn request_history_reset(&mut self, mode: HistoryResetMode) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        self.confirm_history_reset = Some(HistoryResetTarget {
+            hash: entry.hash.clone(),
+            summary: entry.summary.clone(),
+            mode,
+        });
+    }
+
+    fn execute_history_reset(&mut self, target: HistoryResetTarget) {
+        if self.pending_git_reset.is_some() {
+            self.status_msg = "Reset already in progress...".into();
+            return;
+        }
+        let short = &target.hash[..target.hash.len().min(7)];
+        let (label, reset_type) = match target.mode {
+            HistoryResetMode::Soft => ("Soft", git2::ResetType::Soft),
+            HistoryResetMode::Hard => ("Hard", git2::ResetType::Hard),
+        };
+        self.status_msg = format!("{label} resetting to {short}...");
+        let hash = target.hash.clone();
+        let done_msg = format!("{label} reset to {short}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_reset = Some(rx);
+        std::thread::spawn(move || {
+            let res = reset_to_commit(&hash, reset_type).map(|()| done_msg);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_pending_git_reset(&mut self) -> bool {
+        let Some(rx) = self.pending_git_reset.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.selected_history = 0;
+                self.status_msg = msg.clone();
+                self.start_git_refresh_async(true, Some(msg));
+                true
+            }
+            Ok(Err(err)) => {
+                self.status_msg = format!("Reset error: {err}");
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_reset = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "Reset aborted".into();
+                true
+            }
+        }
+    }
+
     fn open_selected_file(&mut self) {
         let Some(path) = self.files.get(self.selected_file).map(|f| f.path.clone()) else {
             self.status_msg = "No modified file selected".into();
@@ -8216,6 +8333,22 @@ fn revert_all_in_repo(repo: &Repository) -> Result<(), String> {
         remove_worktree_entry(workdir, &path)?;
     }
     Ok(())
+}
+
+fn reset_to_commit(hash: &str, reset_type: git2::ResetType) -> Result<(), String> {
+    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
+    reset_to_commit_in_repo(&repo, hash, reset_type)
+}
+
+fn reset_to_commit_in_repo(
+    repo: &Repository,
+    hash: &str,
+    reset_type: git2::ResetType,
+) -> Result<(), String> {
+    let oid = git2::Oid::from_str(hash).map_err(|e| e.message().to_string())?;
+    let commit = repo.find_commit(oid).map_err(|e| e.message().to_string())?;
+    repo.reset(commit.as_object(), reset_type, None)
+        .map_err(|e| e.message().to_string())
 }
 
 fn compute_repo_diff_stats(repo: &Repository) -> DiffStats {
@@ -12394,6 +12527,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if app.poll_pending_git_revert() {
             needs_redraw = true;
         }
+        if app.poll_pending_git_reset() {
+            needs_redraw = true;
+        }
         if app.poll_pending_worktree_delete() {
             needs_redraw = true;
         }
@@ -13806,6 +13942,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || app.commit_popup
                 || app.confirm_revert.is_some()
                 || app.confirm_push.is_some()
+                || app.confirm_history_reset.is_some()
                 || app.confirm_agent_queue_delete.is_some()
                 || app.worktree_modal.is_some()
                 || app.project_modal.is_some()
@@ -14075,6 +14212,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(confirm_box, area);
             }
 
+            // History reset confirmation popup
+            if let Some(ref target) = app.confirm_history_reset {
+                let area = centered_fixed_rect(60, 6, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let short = &target.hash[..target.hash.len().min(7)];
+                let (title, border_color, prompt_text) = match target.mode {
+                    HistoryResetMode::Soft => (
+                        "GIT SOFT RESET",
+                        app.settings.theme.accent_color,
+                        format!(
+                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
+                            target.summary
+                        ),
+                    ),
+                    HistoryResetMode::Hard => (
+                        "GIT HARD RESET",
+                        app.settings.theme.stop_color,
+                        format!(
+                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
+                            target.summary
+                        ),
+                    ),
+                };
+                let confirm_box = Paragraph::new(prompt_text)
+                    .wrap(Wrap { trim: false })
+                    .block(popup_block(
+                        title,
+                        Some("y / Enter: confirm | n / Esc: cancel"),
+                        border_color,
+                        app.settings.theme.muted_color,
+                    ));
+                f.render_widget(confirm_box, area);
+            }
+
             // Push confirmation popup
             if let Some(ref prompt_text) = app.confirm_push {
                 let area = centered_fixed_rect(56, 5, f.area());
@@ -14090,6 +14266,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "GIT PUSH",
                         Some("y / Enter: confirm | n / Esc: cancel"),
                         app.settings.theme.accent_color,
+                        app.settings.theme.muted_color,
+                    ));
+                f.render_widget(confirm_box, area);
+            }
+
+            // History reset confirmation popup
+            if let Some(ref target) = app.confirm_history_reset {
+                let area = centered_fixed_rect(60, 6, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let short = &target.hash[..target.hash.len().min(7)];
+                let (title, border_color, prompt_text) = match target.mode {
+                    HistoryResetMode::Soft => (
+                        "GIT SOFT RESET",
+                        app.settings.theme.accent_color,
+                        format!(
+                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
+                            target.summary
+                        ),
+                    ),
+                    HistoryResetMode::Hard => (
+                        "GIT HARD RESET",
+                        app.settings.theme.stop_color,
+                        format!(
+                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
+                            target.summary
+                        ),
+                    ),
+                };
+                let confirm_box = Paragraph::new(prompt_text)
+                    .wrap(Wrap { trim: false })
+                    .block(popup_block(
+                        title,
+                        Some("y / Enter: confirm | n / Esc: cancel"),
+                        border_color,
                         app.settings.theme.muted_color,
                     ));
                 f.render_widget(confirm_box, area);
@@ -14132,6 +14347,45 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         title,
                         Some("y / Enter: confirm | n / Esc: cancel"),
                         app.settings.theme.stop_color,
+                        app.settings.theme.muted_color,
+                    ));
+                f.render_widget(confirm_box, area);
+            }
+
+            // History reset confirmation popup
+            if let Some(ref target) = app.confirm_history_reset {
+                let area = centered_fixed_rect(60, 6, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let short = &target.hash[..target.hash.len().min(7)];
+                let (title, border_color, prompt_text) = match target.mode {
+                    HistoryResetMode::Soft => (
+                        "GIT SOFT RESET",
+                        app.settings.theme.accent_color,
+                        format!(
+                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
+                            target.summary
+                        ),
+                    ),
+                    HistoryResetMode::Hard => (
+                        "GIT HARD RESET",
+                        app.settings.theme.stop_color,
+                        format!(
+                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
+                            target.summary
+                        ),
+                    ),
+                };
+                let confirm_box = Paragraph::new(prompt_text)
+                    .wrap(Wrap { trim: false })
+                    .block(popup_block(
+                        title,
+                        Some("y / Enter: confirm | n / Esc: cancel"),
+                        border_color,
                         app.settings.theme.muted_color,
                     ));
                 f.render_widget(confirm_box, area);
@@ -15863,6 +16117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     && !app.commit_popup
                                     && app.confirm_revert.is_none()
                                     && app.confirm_push.is_none()
+                                    && app.confirm_history_reset.is_none()
                                     && app.confirm_agent_queue_delete.is_none()
                                     && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
                                     && !key.modifiers.intersects(
@@ -16946,6 +17201,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    // 2b-reset. If the history reset confirmation popup is open
+                    if let Some(target) = app.confirm_history_reset.clone() {
+                        match key.code {
+                            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                app.confirm_history_reset = None;
+                                app.execute_history_reset(target);
+                            }
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                app.confirm_history_reset = None;
+                                app.status_msg = "Reset canceled".into();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     // 2c. If the agent queue delete/clear confirmation popup is open
                     if let Some(target) = app.confirm_agent_queue_delete.clone() {
                         match key.code {
@@ -17387,6 +17658,7 @@ mod tests {
             commit_msg: String::new(),
             confirm_revert: None,
             confirm_push: None,
+            confirm_history_reset: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
             pending_worktree_delete: None,
@@ -17399,6 +17671,7 @@ mod tests {
             diff_load_gen: 0,
             pending_git_commit: None,
             pending_git_revert: None,
+            pending_git_reset: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -18938,6 +19211,19 @@ enum RevertTarget {
     All,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistoryResetMode {
+    Soft,
+    Hard,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HistoryResetTarget {
+    hash: String,
+    summary: String,
+    mode: HistoryResetMode,
+}
+
 struct PendingAgentQueueSend {
     text: String,
     submit: bool,
@@ -18955,6 +19241,19 @@ struct App {",
 enum RevertTarget {
     File(String),
     All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistoryResetMode {
+    Soft,
+    Hard,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HistoryResetTarget {
+    hash: String,
+    summary: String,
+    mode: HistoryResetMode,
 }
 
 struct PendingAgentQueueSend {
@@ -19705,6 +20004,105 @@ struct App {"
         assert!(!dir.join("d.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_to_commit_soft_and_hard_behave_as_expected() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-reset-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        let c1 = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
+                .unwrap()
+        };
+
+        std::fs::write(dir.join("a.txt"), "v2\n").unwrap();
+        let c2 = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            let parent = repo.find_commit(c1).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "second", &tree, &[&parent])
+                .unwrap()
+        };
+        assert_eq!(repo.head().unwrap().target().unwrap(), c2);
+
+        // Soft reset to c1: HEAD moves to c1, working tree & index retain v2
+        super::reset_to_commit_in_repo(&repo, &c1.to_string(), git2::ResetType::Soft).unwrap();
+        assert_eq!(repo.head().unwrap().target().unwrap(), c1);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v2\n");
+        let status = repo.status_file(Path::new("a.txt")).unwrap();
+        assert!(status.contains(Status::INDEX_MODIFIED));
+
+        // Hard reset to c1: working tree & index are restored to v1
+        super::reset_to_commit_in_repo(&repo, &c1.to_string(), git2::ResetType::Hard).unwrap();
+        assert_eq!(repo.head().unwrap().target().unwrap(), c1);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1\n");
+        assert!(repo.statuses(None).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_reset_palette_and_confirm_state() {
+        let mut app = test_app();
+        app.focus = Focus::History;
+
+        app.request_history_reset(super::HistoryResetMode::Soft);
+        assert!(app.confirm_history_reset.is_none());
+        assert_eq!(app.status_msg, "No commit selected");
+
+        app.history.push(super::HistoryEntry {
+            hash: "1234567890abcdef".to_string(),
+            summary: "test commit".to_string(),
+            has_body: false,
+            branch: "main".to_string(),
+            date: "today".to_string(),
+            author: "dev".to_string(),
+            location: CommitLocation::LocalOnly,
+            on_current_branch: true,
+        });
+
+        app.execute_palette_action(PaletteAction::SoftResetCommit);
+        assert_eq!(
+            app.confirm_history_reset,
+            Some(super::HistoryResetTarget {
+                hash: "1234567890abcdef".to_string(),
+                summary: "test commit".to_string(),
+                mode: super::HistoryResetMode::Soft,
+            })
+        );
+        let confirm_entries = app.context_palette_entries();
+        assert_eq!(confirm_entries.len(), 2);
+        assert_eq!(confirm_entries[0].action, PaletteAction::HistoryResetConfirm);
+        assert_eq!(confirm_entries[1].action, PaletteAction::HistoryResetCancel);
+
+        app.execute_palette_action(PaletteAction::HistoryResetCancel);
+        assert!(app.confirm_history_reset.is_none());
+        assert_eq!(app.status_msg, "Reset canceled");
+
+        app.execute_palette_action(PaletteAction::HardResetCommit);
+        assert_eq!(
+            app.confirm_history_reset.as_ref().map(|t| t.mode),
+            Some(super::HistoryResetMode::Hard)
+        );
     }
 
     #[test]
