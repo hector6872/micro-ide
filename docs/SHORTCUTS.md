@@ -22,6 +22,7 @@
 | `←` / `→` or `h` / `l` (in `Diff`) | Scroll the Git Diff horizontally (when line wrap is off) |
 | `w` (in `Diff`) | Toggle line wrap ON/OFF in `Git Diff` (off by default; also available as `Diff: Toggle Line Wrap` in the Command Palette) |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
+| `i` (in `History`) | Open the **Commit Message** modal to view the full commit message on demand (`↑`/`↓`/`j`/`k`/`PageUp`/`PageDown` or mouse wheel: scroll vertically, `w`: toggle line wrap [on by default], `←`/`→`/`h`/`l` or `Shift + Mouse Wheel` when wrap is off: scroll horizontally, `c`: copy hash, `Esc`/`q`: close) |
 | `c` (in `History`) | Copy the selected commit's full hash to the clipboard |
 | `o` or `Enter` (in `History`) | Open the selected commit in the web browser (when present on remote) |
 | `F9` (in `History`) | Open the repository in the web browser |
