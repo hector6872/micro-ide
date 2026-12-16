@@ -601,6 +601,7 @@ enum PaletteAction {
     EditorClose,
     EditorCancelPrompt,
     CommitConfirm,
+    CommitTogglePush,
     CommitCancel,
     RevertConfirm,
     RevertCancel,
@@ -3717,6 +3718,8 @@ struct App {
     status_msg: String,
     commit_popup: bool,
     commit_msg: String,
+    commit_and_push: bool,
+    pending_commit_push: bool,
     confirm_revert: Option<RevertTarget>,
     confirm_push: Option<String>,
     confirm_history_reset: Option<HistoryResetTarget>,
@@ -3846,6 +3849,8 @@ impl App {
             status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
+            commit_and_push: false,
+            pending_commit_push: false,
             confirm_revert: None,
             confirm_push: None,
             confirm_history_reset: None,
@@ -5260,6 +5265,11 @@ impl App {
                     "Enter",
                     PaletteAction::CommitConfirm,
                 ),
+                make_entry(
+                    "Commit: Toggle Push After Commit",
+                    "F8",
+                    PaletteAction::CommitTogglePush,
+                ),
                 make_entry("Commit: Cancel", "Esc", PaletteAction::CommitCancel),
             ];
         }
@@ -5955,10 +5965,10 @@ impl App {
                 self.editor_prompt_input.clear();
             }
             PaletteAction::CommitConfirm => {
-                self.commit_popup = false;
-                if !self.commit_msg.trim().is_empty() {
-                    self.git_commit_all();
-                }
+                self.submit_commit_popup();
+            }
+            PaletteAction::CommitTogglePush => {
+                self.commit_and_push = !self.commit_and_push;
             }
             PaletteAction::CommitCancel => {
                 self.commit_popup = false;
@@ -7859,12 +7869,23 @@ impl App {
         Ok(oid.to_string()[..7].to_string())
     }
 
+    fn submit_commit_popup(&mut self) {
+        self.commit_popup = false;
+        if self.commit_msg.trim().is_empty() {
+            self.commit_msg.clear();
+            self.status_msg = "Commit message cannot be empty".into();
+            return;
+        }
+        self.git_commit_all();
+    }
+
     fn git_commit_all(&mut self) {
         if self.pending_git_commit.is_some() {
             self.status_msg = "Commit already in progress...".into();
             return;
         }
         let msg = self.commit_msg.clone();
+        self.pending_commit_push = self.commit_and_push;
         self.status_msg = "Creating commit...".into();
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_git_commit = Some(rx);
@@ -7880,12 +7901,20 @@ impl App {
         };
         match rx.try_recv() {
             Ok(Ok(hash)) => {
-                self.status_msg = format!("Commit {hash} created");
+                let push_after = self.pending_commit_push;
+                self.pending_commit_push = false;
                 self.commit_msg.clear();
                 self.start_git_refresh_async(true, None);
+                if push_after {
+                    self.status_msg = format!("Commit {hash} created — pushing...");
+                    self.run_git_cmd(&["push"]);
+                } else {
+                    self.status_msg = format!("Commit {hash} created");
+                }
                 true
             }
             Ok(Err(err)) => {
+                self.pending_commit_push = false;
                 self.status_msg = format!("Commit error: {err}");
                 true
             }
@@ -7894,6 +7923,7 @@ impl App {
                 false
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_commit_push = false;
                 self.status_msg = "Commit aborted".into();
                 true
             }
@@ -12511,6 +12541,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_body_area = Rect::default();
     let mut agent_passthrough_hit = Rect::default();
     let mut status_passthrough_hit = Rect::default();
+    let mut commit_push_checkbox_hit = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
@@ -13548,6 +13579,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent_quick_hits.clear();
             agent_passthrough_hit = Rect::default();
             status_passthrough_hit = Rect::default();
+            commit_push_checkbox_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
             agent_queue_item_heights.clear();
@@ -14173,24 +14205,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Commit popup
             if app.commit_popup {
-                let area = centered_rect(
+                let mut area = centered_rect(
                     app.settings.commit_width_percent,
                     app.settings.commit_height_percent,
                     f.area(),
                 );
+                area.height = area.height.max(5).min(f.area().height);
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
-                let input = Paragraph::new(app.commit_msg.as_str()).block(popup_block(
+                let block = popup_block(
                     "COMMIT MESSAGE",
-                    Some("Enter: confirm | Esc: cancel"),
+                    Some("F8: push after commit | Enter: commit | Esc: cancel"),
                     app.settings.theme.accent_color,
                     app.settings.theme.muted_color,
-                ));
-                f.render_widget(input, area);
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                if inner.width > 0 && inner.height > 0 {
+                    let (input_area, opt_checkbox_area) = if inner.height >= 2 {
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Min(1), Constraint::Length(1)])
+                            .split(inner);
+                        (chunks[0], Some(chunks[1]))
+                    } else {
+                        (inner, None)
+                    };
+
+                    let w = input_area.width.max(1) as usize;
+                    let h = input_area.height.max(1) as usize;
+                    let char_count = app.commit_msg.chars().count();
+                    let cur_row = char_count / w;
+                    let cur_col = char_count % w;
+                    let scroll_y = cur_row.saturating_sub(h.saturating_sub(1));
+
+                    let input = Paragraph::new(app.commit_msg.as_str())
+                        .wrap(Wrap { trim: false })
+                        .scroll((scroll_y as u16, 0));
+                    f.render_widget(input, input_area);
+
+                    if !app.palette_open {
+                        let cx = input_area.x + cur_col as u16;
+                        let cy = input_area.y + (cur_row - scroll_y) as u16;
+                        if cx < input_area.right() && cy < input_area.bottom() {
+                            f.set_cursor_position(Position::new(cx, cy));
+                        }
+                    }
+
+                    if let Some(cb_area) = opt_checkbox_area {
+                        commit_push_checkbox_hit = cb_area;
+                        let (mark, style) = if app.commit_and_push {
+                            (
+                                "[x] Push after commit",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            (
+                                "[ ] Push after commit",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )
+                        };
+                        f.render_widget(Paragraph::new(Line::from(Span::styled(mark, style))), cb_area);
+                    }
+                }
             }
 
             // Revert confirmation popup
@@ -15813,6 +15897,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             _ => {}
                         }
+                    } else if app.commit_popup && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+                            && commit_push_checkbox_hit.contains(pos)
+                        {
+                            app.commit_and_push = !app.commit_and_push;
+                        }
                     } else if app.editing_file.is_none()
                         && !app.commit_popup
                         && !app.palette_open
@@ -17164,18 +17255,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if app.commit_popup {
                         match key.code {
                             KeyCode::Enter => {
-                                app.commit_popup = false;
-                                if !app.commit_msg.trim().is_empty() {
-                                    app.git_commit_all();
-                                }
+                                app.submit_commit_popup();
+                            }
+                            KeyCode::F(8) => {
+                                app.commit_and_push = !app.commit_and_push;
                             }
                             KeyCode::Esc => {
                                 app.commit_popup = false;
                                 app.commit_msg.clear();
                             }
-                            KeyCode::Char(c) => app.commit_msg.push(c),
+                            KeyCode::Char(c) => {
+                                app.commit_msg.push(c);
+                                app.editor_cursor_blink = std::time::Instant::now();
+                            }
                             KeyCode::Backspace => {
                                 app.commit_msg.pop();
+                                app.editor_cursor_blink = std::time::Instant::now();
                             }
                             _ => {}
                         }
@@ -17669,6 +17764,8 @@ mod tests {
             status_msg: String::new(),
             commit_popup: false,
             commit_msg: String::new(),
+            commit_and_push: false,
+            pending_commit_push: false,
             confirm_revert: None,
             confirm_push: None,
             confirm_history_reset: None,
@@ -20638,7 +20735,7 @@ prunable gitdir file points to non-existent location
         // Commit popup modal
         app.commit_popup = true;
         let commit_entries = app.context_palette_entries();
-        assert_eq!(commit_entries.len(), 2);
+        assert_eq!(commit_entries.len(), 3);
         assert!(
             commit_entries
                 .iter()
@@ -23595,5 +23692,45 @@ Host *.internal !excluded
         assert!(head_oid.to_string().starts_with(&short_hash));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_popup_blocks_empty_submit_and_pushes_only_on_success() {
+        let mut app = test_app();
+        app.commit_popup = true;
+        app.commit_msg = "   ".into();
+        app.submit_commit_popup();
+        assert!(!app.commit_popup);
+        assert!(app.commit_msg.is_empty());
+        assert_eq!(app.status_msg, "Commit message cannot be empty");
+        assert!(app.pending_git_commit.is_none());
+
+        assert!(!app.commit_and_push);
+        app.execute_palette_action(PaletteAction::CommitTogglePush);
+        assert!(app.commit_and_push);
+
+        // Failed commit must not trigger push
+        let (tx_err, rx_err) = std::sync::mpsc::channel();
+        app.pending_git_commit = Some(rx_err);
+        app.pending_commit_push = true;
+        tx_err.send(Err("Nothing to commit".into())).unwrap();
+        assert!(app.poll_pending_git_commit());
+        assert!(!app.pending_commit_push);
+        assert!(app.pending_git_cmd.is_none());
+        assert_eq!(app.status_msg, "Commit error: Nothing to commit");
+
+        // Successful commit with pending_commit_push=true must trigger git push
+        let (tx_ok, rx_ok) = std::sync::mpsc::channel();
+        app.pending_git_commit = Some(rx_ok);
+        app.pending_commit_push = true;
+        app.commit_msg = "feat: test".into();
+        tx_ok.send(Ok("abc1234".into())).unwrap();
+        assert!(app.poll_pending_git_commit());
+        assert!(!app.pending_commit_push);
+        assert!(app.commit_msg.is_empty());
+        assert_eq!(
+            app.pending_git_cmd.as_ref().map(|(label, _)| label.as_str()),
+            Some("push")
+        );
     }
 }
