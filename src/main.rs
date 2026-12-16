@@ -1793,212 +1793,400 @@ impl Settings {
 }
 "#
     }
+}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SettingsValidationError {
+    line: usize,
+    message: String,
+    is_unknown_key: bool,
+}
+
+const KNOWN_SETTING_KEYS: &[&str] = &[
+    "theme",
+    "keybindings",
+    "top_height_percent",
+    "sidebar_width_percent",
+    "files_height_percent",
+    "status_left_width_percent",
+    "editor_width_percent",
+    "editor_height_percent",
+    "commit_width_percent",
+    "commit_height_percent",
+    "palette_width_percent",
+    "palette_height_percent",
+    "agent_panel_open",
+    "agent_panel_width_percent",
+    "agent_panel_position",
+    "terminal_maximized",
+    "agent_resume_last_conversation",
+    "agent_launchers",
+    "terminal_commands",
+    "open_folder_command",
+    "git_repo_url",
+    "git_commit_url",
+    "projects",
+    "last_project",
+    "tab_size",
+    "insert_spaces",
+    "diff_ignore_whitespace",
+    "diff_context_lines",
+    "diff_wrap",
+    "auto_copy_selection",
+    "mouse_capture",
+];
+
+fn line_number_at_offset(raw: &str, offset: usize) -> usize {
+    raw[..offset.min(raw.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn suggest_setting_key(unknown: &str) -> Option<&'static str> {
+    let lower = unknown.to_ascii_lowercase();
+    KNOWN_SETTING_KEYS
+        .iter()
+        .filter_map(|&k| {
+            let d = levenshtein_distance(&lower, k);
+            (d <= 3).then_some((d, k))
+        })
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, k)| k)
+}
+
+impl Settings {
     fn from_json_str(raw: &str) -> Result<Self, String> {
-        let mut s = Self::default();
-        let trimmed = raw.trim();
-        let inner = trimmed
-            .strip_prefix('{')
-            .and_then(|v| v.strip_suffix('}'))
-            .ok_or_else(|| "Expected JSON object".to_string())?;
+        let (settings, errors) = Self::parse_settings_json(raw);
+        if let Some(err) = errors.into_iter().find(|e| !e.is_unknown_key) {
+            return Err(format!("L{}: {}", err.line, err.message));
+        }
+        Ok(settings)
+    }
 
-        for entry in split_json_top_level(inner, ',')? {
-            let entry = entry.trim();
+    fn validate_json_str(raw: &str) -> Vec<SettingsValidationError> {
+        Self::parse_settings_json(raw).1
+    }
+
+    fn parse_settings_json(raw: &str) -> (Self, Vec<SettingsValidationError>) {
+        let mut s = Self::default();
+        let mut errors = Vec::new();
+        let leading_ws = raw.len() - raw.trim_start().len();
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') {
+            errors.push(SettingsValidationError {
+                line: line_number_at_offset(raw, leading_ws),
+                message: "Expected JSON object".to_string(),
+                is_unknown_key: false,
+            });
+            return (s, errors);
+        }
+        if !trimmed.ends_with('}') {
+            let end_offset = leading_ws + trimmed.len().saturating_sub(1);
+            errors.push(SettingsValidationError {
+                line: line_number_at_offset(raw, end_offset),
+                message: "Expected JSON object".to_string(),
+                is_unknown_key: false,
+            });
+            return (s, errors);
+        }
+
+        let inner_offset = leading_ws + 1;
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let entries = match split_json_top_level_with_offsets(inner, ',') {
+            Ok(v) => v,
+            Err((rel_off, message)) => {
+                errors.push(SettingsValidationError {
+                    line: line_number_at_offset(raw, inner_offset + rel_off),
+                    message,
+                    is_unknown_key: false,
+                });
+                return (s, errors);
+            }
+        };
+
+        for (rel_entry_off, entry_raw) in entries {
+            let entry_ws = entry_raw.len() - entry_raw.trim_start().len();
+            let entry = entry_raw.trim();
             if entry.is_empty() {
                 continue;
             }
-            let (k_raw, v_raw) = split_json_key_value(entry)?;
-            let key = unquote_json(k_raw.trim())?;
+            let entry_abs = inner_offset + rel_entry_off + entry_ws;
+            let entry_line = line_number_at_offset(raw, entry_abs);
+            let (k_raw, v_raw) = match split_json_key_value(entry) {
+                Ok(kv) => kv,
+                Err(message) => {
+                    errors.push(SettingsValidationError {
+                        line: entry_line,
+                        message,
+                        is_unknown_key: false,
+                    });
+                    continue;
+                }
+            };
+            let key = match unquote_json(k_raw.trim()) {
+                Ok(k) => k,
+                Err(message) => {
+                    errors.push(SettingsValidationError {
+                        line: entry_line,
+                        message,
+                        is_unknown_key: false,
+                    });
+                    continue;
+                }
+            };
+            let val_ws = v_raw.len() - v_raw.trim_start().len();
             let val = v_raw.trim();
+            let val_abs = entry_abs + k_raw.len() + 1 + val_ws;
+            let val_line = line_number_at_offset(raw, val_abs);
 
-            match key {
-                "theme" => {
-                    s.theme_path = parse_optional_path(val)?;
-                }
-                "keybindings" => {
-                    s.keybindings_path = parse_optional_path(val)?;
-                }
-                "top_height_percent" => {
-                    s.top_height_percent = parse_percent(val, "top_height_percent")?;
-                }
-                "sidebar_width_percent" => {
-                    s.sidebar_width_percent = parse_percent(val, "sidebar_width_percent")?;
-                }
-                "files_height_percent" => {
-                    s.files_height_percent = parse_percent(val, "files_height_percent")?;
-                }
-                "status_left_width_percent" => {
-                    s.status_left_width_percent = parse_percent(val, "status_left_width_percent")?;
-                }
-                "editor_width_percent" => {
-                    s.editor_width_percent =
-                        parse_percent_range(val, "editor_width_percent", 10, 95)?;
-                }
-                "editor_height_percent" => {
-                    s.editor_height_percent =
-                        parse_percent_range(val, "editor_height_percent", 10, 95)?;
-                }
-                "commit_width_percent" => {
-                    s.commit_width_percent =
-                        parse_percent_range(val, "commit_width_percent", 10, 95)?;
-                }
-                "commit_height_percent" => {
-                    s.commit_height_percent =
-                        parse_percent_range(val, "commit_height_percent", 10, 95)?;
-                }
-                "palette_width_percent" => {
-                    s.palette_width_percent =
-                        parse_percent_range(val, "palette_width_percent", 10, 95)?;
-                }
-                "palette_height_percent" => {
-                    s.palette_height_percent =
-                        parse_percent_range(val, "palette_height_percent", 10, 95)?;
-                }
-                "agent_panel_open" => {
-                    s.agent_panel_open = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for agent_panel_open: {val}")),
-                    };
-                }
-                "agent_panel_width_percent" => {
-                    s.agent_panel_width_percent = parse_percent(val, "agent_panel_width_percent")?;
-                }
-                "agent_panel_position" => {
-                    s.agent_panel_position = match unquote_json(val)?.trim().to_lowercase().as_str()
-                    {
-                        "left" => AgentPanelPosition::Left,
-                        "right" => AgentPanelPosition::Right,
-                        other => {
-                            return Err(format!(
-                                "Invalid agent_panel_position: {other} (expected left or right)"
-                            ));
-                        }
-                    };
-                }
-                "terminal_maximized" => {
-                    s.terminal_maximized = match unquote_json(val)?.trim().to_lowercase().as_str() {
-                        "none" => TerminalMaximized::None,
-                        "local" => TerminalMaximized::Local,
-                        "remote" => TerminalMaximized::Remote,
-                        other => {
-                            return Err(format!(
-                                "Invalid terminal_maximized: {other} (expected none, local or remote)"
-                            ));
-                        }
-                    };
-                }
-                "agent_resume_last_conversation" => {
-                    s.agent_resume_last_conversation = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(format!(
-                                "Invalid boolean for agent_resume_last_conversation: {val}"
-                            ));
-                        }
-                    };
-                }
-                "agent_launchers" => {
-                    s.agent_launchers = parse_agent_launchers(val)?;
-                }
-                "terminal_commands" => {
-                    s.terminal_commands = parse_terminal_commands(val)?;
-                }
-                "open_folder_command" => {
-                    if val == "null" {
-                        s.open_folder_command = None;
-                    } else {
-                        let raw_cmd = parse_json_string(val)?.trim().to_string();
-                        s.open_folder_command = if raw_cmd.is_empty() {
-                            None
-                        } else {
-                            Some(raw_cmd)
+            let apply_res: Result<(), String> = (|| {
+                match key {
+                    "theme" => {
+                        s.theme_path = parse_optional_path(val)?;
+                    }
+                    "keybindings" => {
+                        s.keybindings_path = parse_optional_path(val)?;
+                    }
+                    "top_height_percent" => {
+                        s.top_height_percent = parse_percent(val, "top_height_percent")?;
+                    }
+                    "sidebar_width_percent" => {
+                        s.sidebar_width_percent = parse_percent(val, "sidebar_width_percent")?;
+                    }
+                    "files_height_percent" => {
+                        s.files_height_percent = parse_percent(val, "files_height_percent")?;
+                    }
+                    "status_left_width_percent" => {
+                        s.status_left_width_percent =
+                            parse_percent(val, "status_left_width_percent")?;
+                    }
+                    "editor_width_percent" => {
+                        s.editor_width_percent =
+                            parse_percent_range(val, "editor_width_percent", 10, 95)?;
+                    }
+                    "editor_height_percent" => {
+                        s.editor_height_percent =
+                            parse_percent_range(val, "editor_height_percent", 10, 95)?;
+                    }
+                    "commit_width_percent" => {
+                        s.commit_width_percent =
+                            parse_percent_range(val, "commit_width_percent", 10, 95)?;
+                    }
+                    "commit_height_percent" => {
+                        s.commit_height_percent =
+                            parse_percent_range(val, "commit_height_percent", 10, 95)?;
+                    }
+                    "palette_width_percent" => {
+                        s.palette_width_percent =
+                            parse_percent_range(val, "palette_width_percent", 10, 95)?;
+                    }
+                    "palette_height_percent" => {
+                        s.palette_height_percent =
+                            parse_percent_range(val, "palette_height_percent", 10, 95)?;
+                    }
+                    "agent_panel_open" => {
+                        s.agent_panel_open = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!("Invalid boolean for agent_panel_open: {val}"));
+                            }
                         };
                     }
-                }
-                "git_repo_url" => {
-                    s.git_repo_url = parse_optional_path(val)?;
-                }
-                "git_commit_url" => {
-                    s.git_commit_url = parse_optional_path(val)?;
-                }
-                "projects" => {
-                    s.projects = parse_string_array(val, "projects")?;
-                }
-                "last_project" => {
-                    if val == "null" {
-                        s.last_project = None;
-                    } else {
-                        let raw_path = parse_json_string(val)?.trim().to_string();
-                        s.last_project = if raw_path.is_empty() {
-                            None
-                        } else {
-                            Some(raw_path)
+                    "agent_panel_width_percent" => {
+                        s.agent_panel_width_percent =
+                            parse_percent(val, "agent_panel_width_percent")?;
+                    }
+                    "agent_panel_position" => {
+                        s.agent_panel_position =
+                            match unquote_json(val)?.trim().to_lowercase().as_str() {
+                                "left" => AgentPanelPosition::Left,
+                                "right" => AgentPanelPosition::Right,
+                                other => {
+                                    return Err(format!(
+                                        "Invalid agent_panel_position: {other} (expected left or right)"
+                                    ));
+                                }
+                            };
+                    }
+                    "terminal_maximized" => {
+                        s.terminal_maximized =
+                            match unquote_json(val)?.trim().to_lowercase().as_str() {
+                                "none" => TerminalMaximized::None,
+                                "local" => TerminalMaximized::Local,
+                                "remote" => TerminalMaximized::Remote,
+                                other => {
+                                    return Err(format!(
+                                        "Invalid terminal_maximized: {other} (expected none, local or remote)"
+                                    ));
+                                }
+                            };
+                    }
+                    "agent_resume_last_conversation" => {
+                        s.agent_resume_last_conversation = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for agent_resume_last_conversation: {val}"
+                                ));
+                            }
                         };
                     }
-                }
-                "tab_size" => {
-                    let n: usize = val
-                        .parse()
-                        .map_err(|_| format!("Invalid number for tab_size: {val}"))?;
-                    s.tab_size = n.clamp(1, 16);
-                }
-                "insert_spaces" => {
-                    s.insert_spaces = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
-                    };
-                }
-                "diff_ignore_whitespace" => {
-                    s.diff_ignore_whitespace = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(format!(
-                                "Invalid boolean for diff_ignore_whitespace: {val}"
-                            ));
+                    "agent_launchers" => {
+                        s.agent_launchers = parse_agent_launchers(val)?;
+                    }
+                    "terminal_commands" => {
+                        s.terminal_commands = parse_terminal_commands(val)?;
+                    }
+                    "open_folder_command" => {
+                        if val == "null" {
+                            s.open_folder_command = None;
+                        } else {
+                            let raw_cmd = parse_json_string(val)?.trim().to_string();
+                            s.open_folder_command = if raw_cmd.is_empty() {
+                                None
+                            } else {
+                                Some(raw_cmd)
+                            };
                         }
-                    };
+                    }
+                    "git_repo_url" => {
+                        s.git_repo_url = parse_optional_path(val)?;
+                    }
+                    "git_commit_url" => {
+                        s.git_commit_url = parse_optional_path(val)?;
+                    }
+                    "projects" => {
+                        s.projects = parse_string_array(val, "projects")?;
+                    }
+                    "last_project" => {
+                        if val == "null" {
+                            s.last_project = None;
+                        } else {
+                            let raw_path = parse_json_string(val)?.trim().to_string();
+                            s.last_project = if raw_path.is_empty() {
+                                None
+                            } else {
+                                Some(raw_path)
+                            };
+                        }
+                    }
+                    "tab_size" => {
+                        let n: usize = val
+                            .parse()
+                            .map_err(|_| format!("Invalid number for tab_size: {val}"))?;
+                        s.tab_size = n.clamp(1, 16);
+                    }
+                    "insert_spaces" => {
+                        s.insert_spaces = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
+                        };
+                    }
+                    "diff_ignore_whitespace" => {
+                        s.diff_ignore_whitespace = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for diff_ignore_whitespace: {val}"
+                                ));
+                            }
+                        };
+                    }
+                    "diff_context_lines" => {
+                        let n: u32 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
+                        s.diff_context_lines = n.min(100);
+                    }
+                    "diff_wrap" => {
+                        s.diff_wrap = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
+                        };
+                    }
+                    "auto_copy_selection" => {
+                        s.auto_copy_selection = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for auto_copy_selection: {val}"
+                                ));
+                            }
+                        };
+                    }
+                    "mouse_capture" => {
+                        s.mouse_capture = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(format!("Invalid boolean for mouse_capture: {val}")),
+                        };
+                    }
+                    _ => {
+                        let message = match suggest_setting_key(key) {
+                            Some(suggestion) => {
+                                format!(
+                                    "Unknown setting \"{key}\" (did you mean \"{suggestion}\"?)"
+                                )
+                            }
+                            None => format!("Unknown setting \"{key}\""),
+                        };
+                        errors.push(SettingsValidationError {
+                            line: entry_line,
+                            message,
+                            is_unknown_key: true,
+                        });
+                    }
                 }
-                "diff_context_lines" => {
-                    let n: u32 = val
-                        .parse()
-                        .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
-                    s.diff_context_lines = n.min(100);
-                }
-                "diff_wrap" => {
-                    s.diff_wrap = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
-                    };
-                }
-                "auto_copy_selection" => {
-                    s.auto_copy_selection = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for auto_copy_selection: {val}")),
-                    };
-                }
-                "mouse_capture" => {
-                    s.mouse_capture = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for mouse_capture: {val}")),
-                    };
-                }
-                _ => {}
+                Ok(())
+            })();
+            if let Err(message) = apply_res {
+                errors.push(SettingsValidationError {
+                    line: val_line,
+                    message,
+                    is_unknown_key: false,
+                });
             }
         }
-        Ok(s)
+        (s, errors)
     }
 
     fn load_from_file(settings_path: &Path) -> Result<(Self, Option<String>), String> {
         let raw = fs::read_to_string(settings_path).map_err(|e| e.to_string())?;
         let mut s = Self::from_json_str(&raw)?;
         let mut warnings = Vec::new();
+        if let Some(first_unknown) = Self::validate_json_str(&raw)
+            .into_iter()
+            .find(|e| e.is_unknown_key)
+        {
+            warnings.push(format!(
+                "Settings warning: L{}: {}",
+                first_unknown.line, first_unknown.message
+            ));
+        }
         if let Some(ref theme_spec) = s.theme_path {
             let resolved = resolve_config_path(settings_path, theme_spec);
             match fs::read_to_string(&resolved)
@@ -2073,13 +2261,19 @@ fn resolve_config_path(settings_path: &Path, spec: &str) -> PathBuf {
     expanded
 }
 
-/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays).
-fn split_json_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, String> {
+/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays),
+/// returning `(byte_offset, slice)` for each part or `(byte_offset, error_message)` on syntax errors.
+fn split_json_top_level_with_offsets(
+    input: &str,
+    delimiter: char,
+) -> Result<Vec<(usize, &str)>, (usize, String)> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     let mut start = 0usize;
+    let mut last_open_string = 0usize;
+    let mut last_open_bracket = 0usize;
 
     for (idx, ch) in input.char_indices() {
         if in_string {
@@ -2093,25 +2287,46 @@ fn split_json_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, Strin
             continue;
         }
         match ch {
-            '"' => in_string = true,
-            '{' | '[' => depth += 1,
+            '"' => {
+                in_string = true;
+                last_open_string = idx;
+            }
+            '{' | '[' => {
+                if depth == 0 {
+                    last_open_bracket = idx;
+                }
+                depth += 1;
+            }
             '}' | ']' => {
                 depth = depth
                     .checked_sub(1)
-                    .ok_or_else(|| "Unexpected closing bracket in JSON".to_string())?;
+                    .ok_or_else(|| (idx, "Unexpected closing bracket in JSON".to_string()))?;
             }
             c if c == delimiter && depth == 0 => {
-                parts.push(&input[start..idx]);
+                parts.push((start, &input[start..idx]));
                 start = idx + ch.len_utf8();
             }
             _ => {}
         }
     }
-    if in_string || depth != 0 {
-        return Err("Unterminated string or bracket in JSON".to_string());
+    if in_string {
+        return Err((last_open_string, "Unterminated string in JSON".to_string()));
     }
-    parts.push(&input[start..]);
+    if depth != 0 {
+        return Err((
+            last_open_bracket,
+            "Unterminated bracket in JSON".to_string(),
+        ));
+    }
+    parts.push((start, &input[start..]));
     Ok(parts)
+}
+
+/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays).
+fn split_json_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, String> {
+    split_json_top_level_with_offsets(input, delimiter)
+        .map(|parts| parts.into_iter().map(|(_, s)| s).collect())
+        .map_err(|(_, msg)| msg)
 }
 
 fn split_json_key_value(entry: &str) -> Result<(&str, &str), String> {
@@ -3315,6 +3530,7 @@ struct App {
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
+    editor_validation_errors: Vec<SettingsValidationError>,
     editor_cursor: usize,
     editor_scroll: (u16, u16),
     editor_prompt: EditorPrompt,
@@ -3436,6 +3652,7 @@ impl App {
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
+            editor_validation_errors: Vec::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
@@ -3545,6 +3762,16 @@ impl App {
         }
     }
 
+    fn refresh_editor_validation(&mut self) {
+        if let Some(ref path) = self.editing_file
+            && self.is_settings_file_path(Path::new(path))
+        {
+            self.editor_validation_errors = Settings::validate_json_str(&self.editor_buf);
+        } else {
+            self.editor_validation_errors.clear();
+        }
+    }
+
     fn open_editor(&mut self, path: String, content: String) {
         self.editor_buf = content.replace("\r\n", "\n");
         self.editor_orig_buf = self.editor_buf.clone();
@@ -3554,15 +3781,26 @@ impl App {
         self.editor_prompt_input.clear();
         self.editor_cursor_blink = std::time::Instant::now();
         self.editing_file = Some(path);
+        self.refresh_editor_validation();
     }
 
     fn save_and_close_editor(&mut self, path: &str) {
+        if self.is_settings_file_path(Path::new(path)) {
+            self.editor_validation_errors = Settings::validate_json_str(&self.editor_buf);
+            if let Some(first) = self.editor_validation_errors.first() {
+                self.editor_prompt = EditorPrompt::None;
+                self.editor_prompt_input.clear();
+                self.status_msg = format!("Settings error: L{}: {}", first.line, first.message);
+                return;
+            }
+        }
         if let Err(err) = fs::write(path, &self.editor_buf) {
             self.status_msg = format!("Failed to save {path}: {err}");
         } else {
             self.editing_file = None;
             self.editor_prompt = EditorPrompt::None;
             self.editor_prompt_input.clear();
+            self.editor_validation_errors.clear();
             if self.is_settings_file_path(Path::new(path)) {
                 self.reload_settings();
             } else {
@@ -12553,6 +12791,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cur_row + 1,
                     cur_col + 1
                 );
+                let is_settings_file = app.is_settings_file_path(Path::new(path));
+                let active_err = app
+                    .editor_validation_errors
+                    .iter()
+                    .find(|e| e.line == cur_row + 1)
+                    .or_else(|| app.editor_validation_errors.first());
+                let (bottom_left_text, bottom_left_style) = if let Some(err) = active_err {
+                    let extra = app.editor_validation_errors.len().saturating_sub(1);
+                    let suffix = if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    (
+                        format!(" L{}: {}{} ", err.line, err.message, suffix),
+                        Style::default()
+                            .fg(app.settings.theme.stop_color)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else if is_settings_file {
+                    (
+                        " Settings OK · Ctrl+S: save | Ctrl+F: find | Ctrl+G: line ".to_string(),
+                        Style::default().fg(app.settings.theme.muted_color),
+                    )
+                } else {
+                    (
+                        " Ctrl+F: find | F3: next | Ctrl+G: line ".to_string(),
+                        Style::default().fg(app.settings.theme.muted_color),
+                    )
+                };
                 let block = popup_block(
                     &title,
                     None,
@@ -12560,11 +12828,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.settings.theme.muted_color,
                 )
                 .title_bottom(
-                    Line::from(Span::styled(
-                        " Ctrl+F: find | F3: next | Ctrl+G: line ",
-                        Style::default().fg(app.settings.theme.muted_color),
-                    ))
-                    .alignment(Alignment::Left),
+                    Line::from(Span::styled(bottom_left_text, bottom_left_style))
+                        .alignment(Alignment::Left),
                 )
                 .title_bottom(
                     Line::from(Span::styled(
@@ -12603,7 +12868,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let gutter_lines: Vec<Line> = (0..total_lines)
                     .map(|idx| {
-                        let style = if idx == cur_row {
+                        let has_error = app
+                            .editor_validation_errors
+                            .iter()
+                            .any(|e| e.line == idx + 1);
+                        let style = if has_error {
+                            Style::default()
+                                .fg(app.settings.theme.stop_color)
+                                .add_modifier(Modifier::BOLD)
+                        } else if idx == cur_row {
                             Style::default()
                                 .fg(app.settings.theme.accent_color)
                                 .add_modifier(Modifier::BOLD)
@@ -12622,13 +12895,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let editor_lines: Vec<Line> = app
                     .editor_buf
                     .split('\n')
-                    .map(|line| {
-                        highlight_editor_line(
+                    .enumerate()
+                    .map(|(idx, line)| {
+                        let has_error = app
+                            .editor_validation_errors
+                            .iter()
+                            .any(|e| e.line == idx + 1);
+                        let rendered = highlight_editor_line(
                             line,
                             &app.editor_search_query,
                             tab_size,
                             &app.settings.theme,
-                        )
+                        );
+                        if has_error {
+                            rendered.style(Style::default().fg(app.settings.theme.stop_color))
+                        } else {
+                            rendered
+                        }
                     })
                     .collect();
                 let editor = Paragraph::new(editor_lines).scroll(app.editor_scroll);
@@ -15182,6 +15465,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             if moved_or_edited {
+                                app.refresh_editor_validation();
                                 ensure_editor_cursor_visible(
                                     &app.editor_buf,
                                     app.editor_cursor,
@@ -15707,6 +15991,7 @@ mod tests {
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
+            editor_validation_errors: Vec::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
@@ -20736,5 +21021,67 @@ Host *.internal !excluded
             super::format_osc7_sequence(Path::new("/Users/test/my repo"), "localhost"),
             "\x1b]7;file://localhost/Users/test/my%20repo\x07"
         );
+    }
+
+    #[test]
+    fn settings_validation_reports_line_numbers_and_unknown_keys() {
+        let json = "{\n  \"tab_size\": 4,\n  \"agent_panel_opn\": true,\n  \"insert_spaces\": \"yes\"\n}";
+        let errs = Settings::validate_json_str(json);
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].line, 3);
+        assert!(errs[0].is_unknown_key);
+        assert!(errs[0].message.contains("agent_panel_open"));
+        assert_eq!(errs[1].line, 4);
+        assert!(!errs[1].is_unknown_key);
+
+        let parse_err = Settings::from_json_str(json).err().unwrap();
+        assert!(parse_err.starts_with("L4:"), "got: {parse_err}");
+    }
+
+    #[test]
+    fn settings_load_from_file_warns_with_line_number_for_unknown_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-settings-warn-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{\n  \"tab_size\": 2,\n  \"unknown_opt\": 1\n}").unwrap();
+        let (settings, warn) = Settings::load_from_file(&path).unwrap();
+        assert_eq!(settings.tab_size, 2);
+        let warn_msg = warn.expect("expected warning for unknown key");
+        assert!(warn_msg.contains("L3:"), "got: {warn_msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_editor_validates_live_and_blocks_invalid_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-settings-editor-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let settings_path = dir.join("settings.json");
+        let original = "{\n  \"tab_size\": 2\n}\n";
+        std::fs::write(&settings_path, original).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        app.open_editor(
+            settings_path.to_string_lossy().to_string(),
+            "{\n  \"tab_size\": 2,\n  \"tab_sze\": 4\n}\n".to_string(),
+        );
+        assert_eq!(app.editor_validation_errors.len(), 1);
+        assert_eq!(app.editor_validation_errors[0].line, 3);
+
+        app.save_and_close_editor(&settings_path.to_string_lossy());
+        assert!(app.editing_file.is_some(), "should stay open on error");
+        assert!(app.status_msg.contains("L3:"), "got: {}", app.status_msg);
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
+
+        app.editor_buf = "{\n  \"tab_size\": 4\n}\n".to_string();
+        app.refresh_editor_validation();
+        assert!(app.editor_validation_errors.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
