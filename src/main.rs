@@ -614,6 +614,8 @@ enum PaletteAction {
     BranchDiffClose,
     BranchDiffTargetConfirm,
     BranchDiffTargetCancel,
+    CommitDiffPreview,
+    CommitCompareWorkingTree,
     ViewCommitMessage,
 }
 
@@ -712,6 +714,16 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Branch Diff / PR Preview",
         shortcut: "",
         action: PaletteAction::BranchDiffPreview,
+    },
+    PaletteItem {
+        label: "Git: Commit Diff (vs Parent)",
+        shortcut: "d",
+        action: PaletteAction::CommitDiffPreview,
+    },
+    PaletteItem {
+        label: "Git: Compare Commit with Working Tree",
+        shortcut: "w",
+        action: PaletteAction::CommitCompareWorkingTree,
     },
     PaletteItem {
         label: "Git: View Commit Message",
@@ -1036,6 +1048,8 @@ fn format_status_bar_right(
             }
             Focus::History => {
                 items.push(("i", "Msg"));
+                items.push(("d", "Diff"));
+                items.push(("w", "vs Tree"));
                 items.push(("c", "Copy"));
                 items.push(("o", "Open"));
                 items.push(("b", "Branch"));
@@ -3389,8 +3403,16 @@ struct CommitDetailModalState {
     max_scroll_x: u16,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum DiffPreviewSource {
+    BranchVsTarget,
+    CommitVsParent { hash: String },
+    CommitVsWorkingTree { hash: String },
+}
+
 #[derive(Clone, Debug)]
 struct BranchDiffModalState {
+    source: DiffPreviewSource,
     current_branch: String,
     target_branch: String,
     files: Vec<BranchDiffFileEntry>,
@@ -3409,6 +3431,33 @@ struct BranchDiffModalState {
 }
 
 impl BranchDiffModalState {
+    fn with_error(
+        source: DiffPreviewSource,
+        current_branch: impl Into<String>,
+        target_branch: impl Into<String>,
+        diff_wrap: bool,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            source,
+            current_branch: current_branch.into(),
+            target_branch: target_branch.into(),
+            files: Vec::new(),
+            selected_file: 0,
+            focus: BranchDiffFocus::Files,
+            diff_scroll_y: 0,
+            diff_scroll_x: 0,
+            diff_wrap,
+            total_insertions: 0,
+            total_deletions: 0,
+            diff_viewport_height: 0,
+            diff_viewport_width: 0,
+            files_list_state: ListState::default(),
+            error: Some(error.into()),
+            mode: BranchDiffModalMode::View,
+        }
+    }
+
     fn selected_entry(&self) -> Option<&BranchDiffFileEntry> {
         self.files.get(self.selected_file)
     }
@@ -4835,6 +4884,8 @@ impl App {
             | PaletteAction::OpenCommitInBrowser
             | PaletteAction::OpenRepoInBrowser
             | PaletteAction::ToggleHistoryBranchOnly
+            | PaletteAction::CommitDiffPreview
+            | PaletteAction::CommitCompareWorkingTree
             | PaletteAction::ViewCommitMessage => self.focus == Focus::History,
             PaletteAction::ReloadSshHosts => {
                 self.focus == Focus::RemoteTerm
@@ -5016,36 +5067,45 @@ impl App {
 
         if let Some(ref modal) = self.branch_diff_modal {
             return match &modal.mode {
-                BranchDiffModalMode::View => vec![
-                    make_entry(
-                        "Branch Diff: Change Target Branch",
-                        "t, Ctrl+T",
-                        PaletteAction::BranchDiffChangeTarget,
-                    ),
-                    make_entry(
-                        "Branch Diff: Refresh",
+                BranchDiffModalMode::View => {
+                    let mut entries = Vec::new();
+                    if modal.source == DiffPreviewSource::BranchVsTarget {
+                        entries.push(make_entry(
+                            "Branch Diff: Change Target Branch",
+                            "t, Ctrl+T",
+                            PaletteAction::BranchDiffChangeTarget,
+                        ));
+                    }
+                    let prefix = match modal.source {
+                        DiffPreviewSource::BranchVsTarget => "Branch Diff",
+                        DiffPreviewSource::CommitVsParent { .. }
+                        | DiffPreviewSource::CommitVsWorkingTree { .. } => "Commit Diff",
+                    };
+                    entries.push(make_entry(
+                        &format!("{prefix}: Refresh"),
                         "r, Ctrl+R",
                         PaletteAction::BranchDiffRefresh,
-                    ),
-                    make_entry(
-                        "Branch Diff: Switch Pane (Files / Diff)",
+                    ));
+                    entries.push(make_entry(
+                        &format!("{prefix}: Switch Pane (Files / Diff)"),
                         "Tab",
                         PaletteAction::BranchDiffToggleFocus,
-                    ),
-                    make_entry(
+                    ));
+                    entries.push(make_entry(
                         &format!(
-                            "Branch Diff: Toggle Wrap ({})",
+                            "{prefix}: Toggle Wrap ({})",
                             if modal.diff_wrap { "ON" } else { "OFF" }
                         ),
                         "w",
                         PaletteAction::BranchDiffToggleWrap,
-                    ),
-                    make_entry(
-                        "Branch Diff: Close",
+                    ));
+                    entries.push(make_entry(
+                        &format!("{prefix}: Close"),
                         "Esc, q",
                         PaletteAction::BranchDiffClose,
-                    ),
-                ],
+                    ));
+                    entries
+                }
                 BranchDiffModalMode::SelectTarget { .. } => vec![
                     make_entry(
                         "Branch Diff: Select Target Branch",
@@ -5210,6 +5270,8 @@ impl App {
                 PaletteAction::ToggleHistoryBranchOnly,
                 PaletteAction::GitRefresh,
                 PaletteAction::OpenRepoInBrowser,
+                PaletteAction::CommitDiffPreview,
+                PaletteAction::CommitCompareWorkingTree,
                 PaletteAction::BranchDiffPreview,
                 PaletteAction::ViewCommitMessage,
             ],
@@ -5440,7 +5502,17 @@ impl App {
             PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::BranchDiffPreview => self.open_branch_diff_modal(),
-            PaletteAction::BranchDiffChangeTarget => self.open_branch_diff_target_picker(),
+            PaletteAction::CommitDiffPreview => self.open_commit_diff_modal(),
+            PaletteAction::CommitCompareWorkingTree => self.open_commit_working_tree_diff_modal(),
+            PaletteAction::BranchDiffChangeTarget => {
+                if self
+                    .branch_diff_modal
+                    .as_ref()
+                    .is_some_and(|m| m.source == DiffPreviewSource::BranchVsTarget)
+                {
+                    self.open_branch_diff_target_picker();
+                }
+            }
             PaletteAction::BranchDiffRefresh => self.refresh_branch_diff_modal(),
             PaletteAction::BranchDiffToggleFocus => {
                 if let Some(ref mut modal) = self.branch_diff_modal {
@@ -6498,23 +6570,13 @@ impl App {
 
     fn open_branch_diff_modal(&mut self) {
         let Ok(repo) = Repository::open(".") else {
-            self.branch_diff_modal = Some(BranchDiffModalState {
-                current_branch: "HEAD".to_string(),
-                target_branch: "main".to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: self.settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some("Not a Git repository".to_string()),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            });
+            self.branch_diff_modal = Some(BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                "HEAD",
+                "main",
+                self.settings.diff_wrap,
+                "Not a Git repository",
+            ));
             return;
         };
         self.open_branch_diff_modal_for_repo(&repo);
@@ -6530,22 +6592,72 @@ impl App {
             self.status_msg = format!("No changes vs {}", modal.target_branch);
             return;
         }
-        modal.diff_wrap = self.settings.diff_wrap;
+        modal.diff_wrap = self.diff_wrap;
+        self.branch_diff_modal = Some(modal);
+    }
+
+    fn open_commit_diff_modal(&mut self) {
+        let Ok(repo) = Repository::open(".") else {
+            self.status_msg = "Not a git repository".into();
+            return;
+        };
+        self.open_commit_diff_modal_for_repo(&repo);
+    }
+
+    fn open_commit_diff_modal_for_repo(&mut self, repo: &Repository) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let hash = entry.hash.clone();
+        let mut modal = build_commit_parent_diff_modal_state(repo, &hash, &self.settings);
+        if modal.error.is_none() && modal.files.is_empty() {
+            self.status_msg = format!("No changes in commit {:.7}", hash);
+            return;
+        }
+        modal.diff_wrap = self.diff_wrap;
+        self.branch_diff_modal = Some(modal);
+    }
+
+    fn open_commit_working_tree_diff_modal(&mut self) {
+        let Ok(repo) = Repository::open(".") else {
+            self.status_msg = "Not a git repository".into();
+            return;
+        };
+        self.open_commit_working_tree_diff_modal_for_repo(&repo);
+    }
+
+    fn open_commit_working_tree_diff_modal_for_repo(&mut self, repo: &Repository) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let hash = entry.hash.clone();
+        let mut modal = build_commit_working_tree_diff_modal_state(repo, &hash, &self.settings);
+        if modal.error.is_none() && modal.files.is_empty() {
+            self.status_msg = format!("No changes vs working tree (from {:.7})", hash);
+            return;
+        }
+        modal.diff_wrap = self.diff_wrap;
         self.branch_diff_modal = Some(modal);
     }
 
     fn refresh_branch_diff_modal(&mut self) {
-        let Some(target) = self
+        let Some((source, target_branch)) = self
             .branch_diff_modal
             .as_ref()
-            .map(|m| m.target_branch.clone())
+            .map(|m| (m.source.clone(), m.target_branch.clone()))
         else {
             return;
         };
-        self.set_branch_diff_target(target);
+        self.rebuild_branch_diff_modal(source, target_branch);
     }
 
     fn set_branch_diff_target(&mut self, target_branch: String) {
+        self.rebuild_branch_diff_modal(DiffPreviewSource::BranchVsTarget, target_branch);
+    }
+
+    fn rebuild_branch_diff_modal(&mut self, source: DiffPreviewSource, target_branch: String) {
         let prev_wrap = self
             .branch_diff_modal
             .as_ref()
@@ -6562,7 +6674,17 @@ impl App {
             }
             return;
         };
-        let mut next = build_branch_diff_modal_state(&repo, &target_branch, &self.settings);
+        let mut next = match source {
+            DiffPreviewSource::BranchVsTarget => {
+                build_branch_diff_modal_state(&repo, &target_branch, &self.settings)
+            }
+            DiffPreviewSource::CommitVsParent { hash } => {
+                build_commit_parent_diff_modal_state(&repo, &hash, &self.settings)
+            }
+            DiffPreviewSource::CommitVsWorkingTree { hash } => {
+                build_commit_working_tree_diff_modal_state(&repo, &hash, &self.settings)
+            }
+        };
         next.diff_wrap = prev_wrap;
         if let Some(prev_path) = prev_selected_path
             && let Some(idx) = next.files.iter().position(|f| f.path == prev_path)
@@ -8468,140 +8590,10 @@ fn resolve_branch_target_oid(repo: &Repository, target: &str) -> Result<git2::Oi
         .map_err(|e| format!("Could not resolve target '{target}': {}", e.message()))
 }
 
-fn build_branch_diff_modal_state(
-    repo: &Repository,
-    target_branch: &str,
+fn collect_branch_diff_files(
+    diff: &git2::Diff,
     settings: &Settings,
-) -> BranchDiffModalState {
-    let head = match repo.head() {
-        Ok(h) => h,
-        Err(e) => {
-            return BranchDiffModalState {
-                current_branch: "HEAD".to_string(),
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(format!("No HEAD commit: {}", e.message())),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-    let head_commit = match head.peel_to_commit() {
-        Ok(c) => c,
-        Err(e) => {
-            return BranchDiffModalState {
-                current_branch: "HEAD".to_string(),
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(format!("Could not read HEAD: {}", e.message())),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-    let head_oid = head_commit.id();
-    let current_branch = if head.is_branch() {
-        head.shorthand().unwrap_or("HEAD").to_string()
-    } else {
-        format!("{:.7}", head_oid)
-    };
-
-    let target_oid = match resolve_branch_target_oid(repo, target_branch) {
-        Ok(oid) => oid,
-        Err(err) => {
-            return BranchDiffModalState {
-                current_branch,
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(err),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-
-    let base_oid = repo.merge_base(head_oid, target_oid).unwrap_or(target_oid);
-    let base_tree = match repo.find_commit(base_oid).and_then(|c| c.tree()) {
-        Ok(t) => t,
-        Err(e) => {
-            return BranchDiffModalState {
-                current_branch,
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(format!("Could not read base tree: {}", e.message())),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .ignore_submodules(true)
-        .context_lines(settings.diff_context_lines);
-
-    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts)) {
-        Ok(d) => d,
-        Err(e) => {
-            return BranchDiffModalState {
-                current_branch,
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(format!("Diff failed: {}", e.message())),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-    let _ = diff.find_similar(None);
-
+) -> (Vec<BranchDiffFileEntry>, usize, usize) {
     let mut files = Vec::new();
     let mut total_insertions = 0usize;
     let mut total_deletions = 0usize;
@@ -8626,7 +8618,7 @@ fn build_branch_diff_modal_state(
         let mut insertions = 0usize;
         let mut deletions = 0usize;
         let mut raw_lines = Vec::new();
-        if let Ok(Some(mut patch)) = git2::Patch::from_diff(&diff, idx) {
+        if let Ok(Some(mut patch)) = git2::Patch::from_diff(diff, idx) {
             if let Ok((_, ins, del)) = patch.line_stats() {
                 insertions = ins;
                 deletions = del;
@@ -8659,9 +8651,22 @@ fn build_branch_diff_modal_state(
         });
     }
 
+    (files, total_insertions, total_deletions)
+}
+
+fn build_diff_modal_from_diff(
+    source: DiffPreviewSource,
+    current_branch: impl Into<String>,
+    target_branch: impl Into<String>,
+    diff: &mut git2::Diff,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let _ = diff.find_similar(None);
+    let (files, total_insertions, total_deletions) = collect_branch_diff_files(diff, settings);
     BranchDiffModalState {
-        current_branch,
-        target_branch: target_branch.to_string(),
+        source,
+        current_branch: current_branch.into(),
+        target_branch: target_branch.into(),
         files,
         selected_file: 0,
         focus: BranchDiffFocus::Files,
@@ -8676,6 +8681,250 @@ fn build_branch_diff_modal_state(
         error: None,
         mode: BranchDiffModalMode::View,
     }
+}
+
+fn build_branch_diff_modal_state(
+    repo: &Repository,
+    target_branch: &str,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let head = match repo.head() {
+        Ok(h) => h,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                "HEAD",
+                target_branch,
+                settings.diff_wrap,
+                format!("No HEAD commit: {}", e.message()),
+            );
+        }
+    };
+    let head_commit = match head.peel_to_commit() {
+        Ok(c) => c,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                "HEAD",
+                target_branch,
+                settings.diff_wrap,
+                format!("Could not read HEAD: {}", e.message()),
+            );
+        }
+    };
+    let head_oid = head_commit.id();
+    let current_branch = if head.is_branch() {
+        head.shorthand().unwrap_or("HEAD").to_string()
+    } else {
+        format!("{:.7}", head_oid)
+    };
+
+    let target_oid = match resolve_branch_target_oid(repo, target_branch) {
+        Ok(oid) => oid,
+        Err(err) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                current_branch,
+                target_branch,
+                settings.diff_wrap,
+                err,
+            );
+        }
+    };
+
+    let base_oid = repo.merge_base(head_oid, target_oid).unwrap_or(target_oid);
+    let base_tree = match repo.find_commit(base_oid).and_then(|c| c.tree()) {
+        Ok(t) => t,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                current_branch,
+                target_branch,
+                settings.diff_wrap,
+                format!("Could not read base tree: {}", e.message()),
+            );
+        }
+    };
+
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true)
+        .context_lines(settings.diff_context_lines);
+
+    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts)) {
+        Ok(d) => d,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                current_branch,
+                target_branch,
+                settings.diff_wrap,
+                format!("Diff failed: {}", e.message()),
+            );
+        }
+    };
+
+    build_diff_modal_from_diff(
+        DiffPreviewSource::BranchVsTarget,
+        current_branch,
+        target_branch,
+        &mut diff,
+        settings,
+    )
+}
+
+fn build_commit_parent_diff_modal_state(
+    repo: &Repository,
+    hash: &str,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let source = DiffPreviewSource::CommitVsParent {
+        hash: hash.to_string(),
+    };
+    let short_hash: String = hash.chars().take(7).collect();
+    let oid = match git2::Oid::from_str(hash) {
+        Ok(oid) => oid,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "parent",
+                settings.diff_wrap,
+                format!("Invalid commit hash: {}", e.message()),
+            );
+        }
+    };
+    let commit = match repo.find_commit(oid) {
+        Ok(c) => c,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "parent",
+                settings.diff_wrap,
+                format!("Could not load commit: {}", e.message()),
+            );
+        }
+    };
+    let commit_tree = match commit.tree() {
+        Ok(t) => t,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "parent",
+                settings.diff_wrap,
+                format!("Could not read commit tree: {}", e.message()),
+            );
+        }
+    };
+    let parent_tree = match commit.parent(0) {
+        Ok(parent) => match parent.tree() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                return BranchDiffModalState::with_error(
+                    source,
+                    short_hash,
+                    "parent",
+                    settings.diff_wrap,
+                    format!("Could not read parent tree: {}", e.message()),
+                );
+            }
+        },
+        Err(_) => None,
+    };
+
+    let mut opts = DiffOptions::new();
+    opts.ignore_submodules(true)
+        .ignore_whitespace(settings.diff_ignore_whitespace)
+        .context_lines(settings.diff_context_lines);
+
+    let mut diff = match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), Some(&mut opts)) {
+        Ok(d) => d,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "parent",
+                settings.diff_wrap,
+                format!("Diff failed: {}", e.message()),
+            );
+        }
+    };
+
+    build_diff_modal_from_diff(source, short_hash, "parent", &mut diff, settings)
+}
+
+fn build_commit_working_tree_diff_modal_state(
+    repo: &Repository,
+    hash: &str,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let source = DiffPreviewSource::CommitVsWorkingTree {
+        hash: hash.to_string(),
+    };
+    let short_hash: String = hash.chars().take(7).collect();
+    let oid = match git2::Oid::from_str(hash) {
+        Ok(oid) => oid,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "working tree",
+                settings.diff_wrap,
+                format!("Invalid commit hash: {}", e.message()),
+            );
+        }
+    };
+    let commit = match repo.find_commit(oid) {
+        Ok(c) => c,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "working tree",
+                settings.diff_wrap,
+                format!("Could not load commit: {}", e.message()),
+            );
+        }
+    };
+    let commit_tree = match commit.tree() {
+        Ok(t) => t,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "working tree",
+                settings.diff_wrap,
+                format!("Could not read commit tree: {}", e.message()),
+            );
+        }
+    };
+
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true)
+        .ignore_whitespace(settings.diff_ignore_whitespace)
+        .context_lines(settings.diff_context_lines);
+
+    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&commit_tree), Some(&mut opts)) {
+        Ok(d) => d,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "working tree",
+                settings.diff_wrap,
+                format!("Diff failed: {}", e.message()),
+            );
+        }
+    };
+
+    build_diff_modal_from_diff(source, short_hash, "working tree", &mut diff, settings)
 }
 
 const HISTORY_PAGE_SIZE: usize = 25;
@@ -10035,6 +10284,33 @@ fn diff_panel_title(ignore_whitespace: bool, diff_wrap: bool) -> &'static str {
         (true, false) => "GIT DIFF [ignore-ws]",
         (false, true) => "GIT DIFF [wrap]",
         (false, false) => "GIT DIFF",
+    }
+}
+
+fn diff_modal_title(
+    source: &DiffPreviewSource,
+    current_branch: &str,
+    target_branch: &str,
+    ignore_whitespace: bool,
+) -> String {
+    match source {
+        DiffPreviewSource::BranchVsTarget => {
+            format!("BRANCH DIFF: {current_branch} vs {target_branch}")
+        }
+        DiffPreviewSource::CommitVsParent { .. } => {
+            if ignore_whitespace {
+                format!("COMMIT DIFF: {current_branch} vs parent [ignore-ws]")
+            } else {
+                format!("COMMIT DIFF: {current_branch} vs parent")
+            }
+        }
+        DiffPreviewSource::CommitVsWorkingTree { .. } => {
+            if ignore_whitespace {
+                format!("COMMIT DIFF: {current_branch} vs working tree [ignore-ws]")
+            } else {
+                format!("COMMIT DIFF: {current_branch} vs working tree")
+            }
+        }
     }
 }
 
@@ -14119,13 +14395,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
-                        let title = format!(
-                            "BRANCH DIFF: {} vs {}",
-                            modal.current_branch, modal.target_branch
+                        let title = diff_modal_title(
+                            &modal.source,
+                            &modal.current_branch,
+                            &modal.target_branch,
+                            app.settings.diff_ignore_whitespace,
                         );
+                        let wrap_hint = if modal.diff_wrap {
+                            "w: wrap [on]"
+                        } else {
+                            "w: wrap [off]"
+                        };
+                        let (hints, empty_msg) = match modal.source {
+                            DiffPreviewSource::BranchVsTarget => (
+                                format!("Tab: pane | t: target branch | r: refresh | {wrap_hint}"),
+                                "  No changes vs target branch",
+                            ),
+                            DiffPreviewSource::CommitVsParent { .. } => (
+                                format!("Tab: pane | r: refresh | {wrap_hint}"),
+                                "  No changes in commit",
+                            ),
+                            DiffPreviewSource::CommitVsWorkingTree { .. } => (
+                                format!("Tab: pane | r: refresh | {wrap_hint}"),
+                                "  No changes vs working tree",
+                            ),
+                        };
                         let block = popup_block(
                             &title,
-                            Some("Tab: pane | t: target branch | r: refresh | w: wrap"),
+                            Some(&hints),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
                         );
@@ -14185,7 +14482,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         let file_items: Vec<ListItem> = if modal.files.is_empty() {
                             vec![ListItem::new(Span::styled(
-                                "  No changes vs target branch",
+                                empty_msg,
                                 Style::default().fg(app.settings.theme.muted_color),
                             ))]
                         } else {
@@ -14373,9 +14670,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let short_hash = &modal.hash[..modal.hash.len().min(7)];
                 let title = format!("COMMIT {short_hash}");
                 let hint = if modal.wrap {
-                    "w: wrap [on] | c: copy hash"
+                    "c: copy hash | w: wrap [on]"
                 } else {
-                    "w: wrap [off] | c: copy hash"
+                    "c: copy hash | w: wrap [off]"
                 };
                 let block = popup_block(
                     &title,
@@ -15100,7 +15397,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 MouseEventKind::ScrollUp => {
                                     if branch_diff_pane_area.contains(pos) {
-                                        modal.diff_scroll_y = modal.diff_scroll_y.saturating_sub(3);
+                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                            if !modal.diff_wrap {
+                                                modal.diff_scroll_x =
+                                                    modal.diff_scroll_x.saturating_sub(4);
+                                            }
+                                        } else {
+                                            modal.diff_scroll_y =
+                                                modal.diff_scroll_y.saturating_sub(3);
+                                        }
                                     } else if branch_diff_files_area.contains(pos)
                                         && !modal.files.is_empty()
                                     {
@@ -15111,9 +15416,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 MouseEventKind::ScrollDown => {
                                     if branch_diff_pane_area.contains(pos) {
-                                        let max_y = modal.max_diff_vertical_scroll();
-                                        modal.diff_scroll_y =
-                                            modal.diff_scroll_y.saturating_add(3).min(max_y);
+                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                            if !modal.diff_wrap {
+                                                let max_x = modal.max_diff_horizontal_scroll();
+                                                modal.diff_scroll_x = modal
+                                                    .diff_scroll_x
+                                                    .saturating_add(4)
+                                                    .min(max_x);
+                                            }
+                                        } else {
+                                            let max_y = modal.max_diff_vertical_scroll();
+                                            modal.diff_scroll_y =
+                                                modal.diff_scroll_y.saturating_add(3).min(max_y);
+                                        }
                                     } else if branch_diff_files_area.contains(pos)
                                         && !modal.files.is_empty()
                                     {
@@ -15122,6 +15437,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         modal.diff_scroll_y = 0;
                                         modal.diff_scroll_x = 0;
                                     }
+                                }
+                                MouseEventKind::ScrollLeft
+                                    if branch_diff_pane_area.contains(pos) && !modal.diff_wrap =>
+                                {
+                                    modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
+                                }
+                                MouseEventKind::ScrollRight
+                                    if branch_diff_pane_area.contains(pos) && !modal.diff_wrap =>
+                                {
+                                    let max_x = modal.max_diff_horizontal_scroll();
+                                    modal.diff_scroll_x =
+                                        modal.diff_scroll_x.saturating_add(4).min(max_x);
                                 }
                                 _ => {}
                             }
@@ -15801,7 +16128,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 KeyCode::Char('t') | KeyCode::Char('T') => {
-                                    app.open_branch_diff_target_picker();
+                                    if app
+                                        .branch_diff_modal
+                                        .as_ref()
+                                        .is_some_and(|m| m.source == DiffPreviewSource::BranchVsTarget)
+                                    {
+                                        app.open_branch_diff_target_picker();
+                                    }
                                 }
                                 KeyCode::Char('r') | KeyCode::Char('R') => {
                                     app.refresh_branch_diff_modal();
@@ -15826,26 +16159,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 KeyCode::Left => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        if modal.focus == BranchDiffFocus::Diff {
-                                            modal.diff_scroll_x =
-                                                modal.diff_scroll_x.saturating_sub(4);
-                                        } else {
-                                            modal.focus = BranchDiffFocus::Files;
-                                        }
+                                    if let Some(ref mut modal) = app.branch_diff_modal
+                                        && modal.focus == BranchDiffFocus::Diff
+                                    {
+                                        modal.diff_scroll_x =
+                                            modal.diff_scroll_x.saturating_sub(4);
                                     }
                                 }
-                                KeyCode::Right | KeyCode::Enter => {
+                                KeyCode::Right => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal
+                                        && modal.focus == BranchDiffFocus::Diff
+                                    {
+                                        let max_x = modal.max_diff_horizontal_scroll();
+                                        modal.diff_scroll_x =
+                                            modal.diff_scroll_x.saturating_add(4).min(max_x);
+                                    }
+                                }
+                                KeyCode::Enter => {
                                     if let Some(ref mut modal) = app.branch_diff_modal {
-                                        if modal.focus == BranchDiffFocus::Diff
-                                            && key.code == KeyCode::Right
-                                        {
-                                            let max_x = modal.max_diff_horizontal_scroll();
-                                            modal.diff_scroll_x =
-                                                modal.diff_scroll_x.saturating_add(4).min(max_x);
-                                        } else {
-                                            modal.focus = BranchDiffFocus::Diff;
-                                        }
+                                        modal.focus = BranchDiffFocus::Diff;
                                     }
                                 }
                                 KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
@@ -16922,6 +17254,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
                             KeyCode::Char('i') => app.open_commit_detail_modal(),
+                            KeyCode::Char('d') => app.open_commit_diff_modal(),
+                            KeyCode::Char('w') => app.open_commit_working_tree_diff_modal(),
                             KeyCode::Char('c') => {
                                 app.copy_selected_history_hash();
                             }
@@ -21851,7 +22185,7 @@ Host *.internal !excluded
 
     #[test]
     fn branch_diff_preview_in_files_and_history_context_palette() {
-        use super::{BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState};
+        use super::{BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState, DiffPreviewSource};
         let mut app = test_app();
 
         app.focus = Focus::Files;
@@ -21885,6 +22219,7 @@ Host *.internal !excluded
         );
 
         app.branch_diff_modal = Some(BranchDiffModalState {
+            source: DiffPreviewSource::BranchVsTarget,
             current_branch: "feature".to_string(),
             target_branch: "main".to_string(),
             files: Vec::new(),
@@ -22457,6 +22792,300 @@ Host *.internal !excluded
         assert!(modal.wrap);
         assert_eq!(modal.scroll_y, 0);
         assert_eq!(modal.scroll_x, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_diff_vs_parent_and_root_commit() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_commit_parent_diff_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let tree1_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("a.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree1 = repo.find_tree(tree1_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree1, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "new file\n").unwrap();
+        let tree2_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("a.txt")).unwrap();
+            idx.add_path(std::path::Path::new("b.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree2 = repo.find_tree(tree2_oid).unwrap();
+        let c2_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "update a and add b", &tree2, &[&c1])
+            .unwrap();
+
+        let settings = Settings::default();
+
+        // Second commit vs its parent
+        let c2_modal =
+            super::build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
+        assert!(c2_modal.error.is_none());
+        assert_eq!(
+            c2_modal.source,
+            super::DiffPreviewSource::CommitVsParent {
+                hash: c2_oid.to_string()
+            }
+        );
+        assert_eq!(c2_modal.files.len(), 2);
+        assert!(c2_modal.files.iter().any(|f| f.path == "a.txt" && f.badge == 'M'));
+        assert!(c2_modal.files.iter().any(|f| f.path == "b.txt" && f.badge == 'A'));
+
+        // Root commit (no parent)
+        let c1_modal =
+            super::build_commit_parent_diff_modal_state(&repo, &c1_oid.to_string(), &settings);
+        assert!(c1_modal.error.is_none());
+        assert_eq!(c1_modal.files.len(), 1);
+        assert_eq!(c1_modal.files[0].path, "a.txt");
+        assert_eq!(c1_modal.files[0].badge, 'A');
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_compare_with_working_tree_includes_later_commits_and_uncommitted_edits() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_commit_wt_diff_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        let tree1_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("a.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree1 = repo.find_tree(tree1_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "c1", &tree1, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+
+        std::fs::write(dir.join("b.txt"), "from c2\n").unwrap();
+        let tree2_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("b.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree2 = repo.find_tree(tree2_oid).unwrap();
+        let c2_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "c2", &tree2, &[&c1])
+            .unwrap();
+
+        // Clean working tree vs HEAD (c2) has no changes
+        let mut app = App::new();
+        app.history = vec![
+            super::HistoryEntry {
+                hash: c2_oid.to_string(),
+                summary: "c2".into(),
+                has_body: false,
+                branch: "main".into(),
+                date: "2026-01-01 00:00".into(),
+                author: "Tester".into(),
+                location: super::CommitLocation::LocalOnly,
+                on_current_branch: true,
+            },
+            super::HistoryEntry {
+                hash: c1_oid.to_string(),
+                summary: "c1".into(),
+                has_body: false,
+                branch: "main".into(),
+                date: "2026-01-01 00:00".into(),
+                author: "Tester".into(),
+                location: super::CommitLocation::LocalOnly,
+                on_current_branch: true,
+            },
+        ];
+        app.selected_history = 0;
+        app.open_commit_working_tree_diff_modal_for_repo(&repo);
+        assert!(app.branch_diff_modal.is_none());
+        assert!(app.status_msg.contains("No changes vs working tree"));
+
+        // Add uncommitted modification to a.txt and untracked c.txt, then compare c1 vs working tree
+        std::fs::write(dir.join("a.txt"), "v1\nedited\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "untracked\n").unwrap();
+
+        app.selected_history = 1;
+        app.open_commit_working_tree_diff_modal_for_repo(&repo);
+        let modal = app.branch_diff_modal.as_ref().expect("modal opened");
+        assert!(modal.error.is_none());
+        assert_eq!(
+            modal.source,
+            super::DiffPreviewSource::CommitVsWorkingTree {
+                hash: c1_oid.to_string()
+            }
+        );
+        assert_eq!(modal.files.len(), 3);
+        assert!(modal.files.iter().any(|f| f.path == "a.txt" && f.badge == 'M'));
+        assert!(modal.files.iter().any(|f| f.path == "b.txt" && f.badge == 'A'));
+        assert!(modal.files.iter().any(|f| f.path == "c.txt" && f.badge == 'A'));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_context_palette_includes_commit_diff_actions_and_hides_target_picker() {
+        use super::{BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState, DiffPreviewSource};
+
+        let mut app = App::new();
+        app.focus = Focus::History;
+        let history_entries = app.context_palette_entries();
+        assert!(
+            history_entries
+                .iter()
+                .take(10)
+                .any(|e| e.action == PaletteAction::CommitDiffPreview)
+        );
+        assert!(
+            history_entries
+                .iter()
+                .take(10)
+                .any(|e| e.action == PaletteAction::CommitCompareWorkingTree)
+        );
+
+        app.branch_diff_modal = Some(BranchDiffModalState {
+            source: DiffPreviewSource::CommitVsParent {
+                hash: "abcdef1234567".to_string(),
+            },
+            current_branch: "abcdef1".to_string(),
+            target_branch: "parent".to_string(),
+            files: Vec::new(),
+            selected_file: 0,
+            focus: BranchDiffFocus::Files,
+            diff_scroll_y: 0,
+            diff_scroll_x: 0,
+            diff_wrap: false,
+            total_insertions: 0,
+            total_deletions: 0,
+            diff_viewport_height: 0,
+            diff_viewport_width: 0,
+            files_list_state: ratatui::widgets::ListState::default(),
+            error: None,
+            mode: BranchDiffModalMode::View,
+        });
+        let modal_entries = app.context_palette_entries();
+        assert!(
+            !modal_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::BranchDiffChangeTarget)
+        );
+        assert!(
+            modal_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::BranchDiffRefresh)
+        );
+    }
+
+    #[test]
+    fn commit_diff_and_compare_inherit_ignore_whitespace_and_title_indicator() {
+        assert_eq!(
+            super::diff_modal_title(
+                &super::DiffPreviewSource::CommitVsParent {
+                    hash: "1234567".into(),
+                },
+                "1234567",
+                "parent",
+                true,
+            ),
+            "COMMIT DIFF: 1234567 vs parent [ignore-ws]"
+        );
+        assert_eq!(
+            super::diff_modal_title(
+                &super::DiffPreviewSource::CommitVsWorkingTree {
+                    hash: "1234567".into(),
+                },
+                "1234567",
+                "working tree",
+                false,
+            ),
+            "COMMIT DIFF: 1234567 vs working tree"
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_commit_ws_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(dir.join("ws.txt"), "hello world\n").unwrap();
+        let tree1_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("ws.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree1 = repo.find_tree(tree1_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "c1", &tree1, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+
+        // Whitespace-only change in c2
+        std::fs::write(dir.join("ws.txt"), "hello   world\n").unwrap();
+        let tree2_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("ws.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree2 = repo.find_tree(tree2_oid).unwrap();
+        let c2_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "ws only", &tree2, &[&c1])
+            .unwrap();
+
+        let mut settings = Settings::default();
+        settings.diff_ignore_whitespace = true;
+        let parent_ignored =
+            super::build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
+        assert!(parent_ignored.error.is_none());
+        assert_eq!(parent_ignored.total_insertions, 0);
+        assert_eq!(parent_ignored.total_deletions, 0);
+
+        let wt_ignored = super::build_commit_working_tree_diff_modal_state(
+            &repo,
+            &c1_oid.to_string(),
+            &settings,
+        );
+        assert!(wt_ignored.error.is_none());
+        assert_eq!(wt_ignored.total_insertions, 0);
+        assert_eq!(wt_ignored.total_deletions, 0);
+
+        settings.diff_ignore_whitespace = false;
+        let parent_shown =
+            super::build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
+        assert!(parent_shown.total_insertions > 0 || parent_shown.total_deletions > 0);
+
+        let wt_shown = super::build_commit_working_tree_diff_modal_state(
+            &repo,
+            &c1_oid.to_string(),
+            &settings,
+        );
+        assert!(wt_shown.total_insertions > 0 || wt_shown.total_deletions > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
