@@ -1890,6 +1890,7 @@ fn suggest_setting_key(unknown: &str) -> Option<&'static str> {
 }
 
 impl Settings {
+    #[cfg(test)]
     fn from_json_str(raw: &str) -> Result<Self, String> {
         let (settings, errors) = Self::parse_settings_json(raw);
         if let Some(err) = errors.into_iter().find(|e| !e.is_unknown_key) {
