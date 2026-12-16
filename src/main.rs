@@ -7834,6 +7834,31 @@ impl App {
         self.editor_scroll.0 = self.editor_scroll.0.saturating_add(lines).min(max_scroll);
     }
 
+    fn create_commit_all_in_repo(repo_path: &Path, msg: &str) -> Result<String, String> {
+        let repo = Repository::open(repo_path).map_err(|e| e.message().to_string())?;
+        let mut index = repo.index().map_err(|e| e.message().to_string())?;
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .map_err(|e| e.message().to_string())?;
+        index.write().map_err(|e| e.message().to_string())?;
+        let tree_id = index.write_tree().map_err(|e| e.message().to_string())?;
+        let parent = repo
+            .head()
+            .and_then(|h| h.peel_to_commit())
+            .map_err(|e| e.message().to_string())?;
+        if tree_id == parent.tree_id() {
+            return Err("Nothing to commit".to_string());
+        }
+        let tree = repo
+            .find_tree(tree_id)
+            .map_err(|e| e.message().to_string())?;
+        let sig = repo.signature().map_err(|e| e.message().to_string())?;
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
+            .map_err(|e| e.message().to_string())?;
+        Ok(oid.to_string()[..7].to_string())
+    }
+
     fn git_commit_all(&mut self) {
         if self.pending_git_commit.is_some() {
             self.status_msg = "Commit already in progress...".into();
@@ -7844,19 +7869,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_git_commit = Some(rx);
         std::thread::spawn(move || {
-            let res = (|| -> Result<String, git2::Error> {
-                let repo = Repository::open(".")?;
-                let mut index = repo.index()?;
-                index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
-                index.write()?;
-                let tree_id = index.write_tree()?;
-                let tree = repo.find_tree(tree_id)?;
-                let sig = repo.signature()?;
-                let parent = repo.head()?.peel_to_commit()?;
-                let oid = repo.commit(Some("HEAD"), &sig, &sig, &msg, &tree, &[&parent])?;
-                Ok(oid.to_string()[..7].to_string())
-            })()
-            .map_err(|e| e.message().to_string());
+            let res = Self::create_commit_all_in_repo(Path::new("."), &msg);
             let _ = tx.send(res);
         });
     }
@@ -23539,6 +23552,47 @@ Host *.internal !excluded
             &settings,
         );
         assert!(wt_shown.total_insertions > 0 || wt_shown.total_deletions > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_commit_all_rejects_empty_commit_and_commits_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_empty_commit_guard_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Test").unwrap();
+        cfg.set_str("user.email", "test@example.com").unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+
+        std::fs::write(dir.join("file.txt"), "initial\n").unwrap();
+        let tree_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("file.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+            .unwrap();
+
+        // No pending changes: must fail without creating a new commit
+        let err = App::create_commit_all_in_repo(&dir, "empty").unwrap_err();
+        assert_eq!(err, "Nothing to commit");
+        assert_eq!(repo.head().unwrap().target().unwrap(), c1_oid);
+
+        // With a change: must create a new commit
+        std::fs::write(dir.join("file.txt"), "updated\n").unwrap();
+        let short_hash = App::create_commit_all_in_repo(&dir, "update file").unwrap();
+        assert_eq!(short_hash.len(), 7);
+        let head_oid = repo.head().unwrap().target().unwrap();
+        assert_ne!(head_oid, c1_oid);
+        assert!(head_oid.to_string().starts_with(&short_hash));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
