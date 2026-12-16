@@ -5,7 +5,7 @@
 | Shortcut / Action | Description |
 | --- | --- |
 | `Left Click` (on any panel) | Switch focus to the clicked panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, or `Agent`), select a file in `Files` or a commit in `History`, connect to an SSH host or `AUX` local shell in `Remote Terminal`, click the minimized terminal tab at the bottom to restore the 50/50 split, click `↗ External` in the `Local Terminal` header to open the current working directory in an external OS terminal, click `↗ Finder` / `↗ Explorer` / `↗ Open` in the `Files` header to open the repo folder, click `↗ Open` in the `History` header to open the repo in the browser, click `Passthrough` in the `Agent` header (or `PASSTHROUGH ON` in the status bar) to toggle Passthrough Mode, or launch/stop an agent in `Agent` |
-| `Left Drag` (in any panel or Editor) / `Alt+C` | Select text scoped to that panel. Copies automatically on release when `auto_copy_selection` is `true` (default); when `false`, keeps the selection highlighted until you press `Alt+C` (toggle via `View: Toggle Auto-Copy Selection` in the Command Palette) |
+| `Left Drag` (in any panel or Editor) / `Alt+C` | Select text scoped to that panel (drag past the top/bottom edge or scroll with the mouse wheel to extend across off-screen lines in Editor, Diff, and terminal/agent panels). Copies automatically on release when `auto_copy_selection` is `true` (default); when `false`, keeps the selection highlighted until you press `Alt+C` (toggle via `View: Toggle Auto-Copy Selection` in the Command Palette) |
 | `Mouse Wheel` (in `Diff` / `Files` / `History` / `Local Terminal` / `Remote Terminal` / `Agent`) | Scroll the Git Diff vertically (or horizontally via `ScrollLeft`/`ScrollRight` or `Shift + Mouse Wheel`), move through `Files` / `History` (automatically paginating `History` at the bottom), or scroll back/forward through PTY history in `Local Terminal`, `Remote Terminal`, and `Agent` |
 | `Ctrl+P` | Open or close the Command Palette (works from any panel, including Terminal and Agent) |
 | `Alt+K` | Switch focus to the next panel (`Files` → `History` → `Diff` → `Local Terminal` → `Remote Terminal` → `Agent` → `Agent Queue` if open) |
@@ -22,10 +22,14 @@
 | `←` / `→` or `h` / `l` (in `Diff`) | Scroll the Git Diff horizontally (when line wrap is off) |
 | `w` (in `Diff`) | Toggle line wrap ON/OFF in `Git Diff` (off by default; also available as `Diff: Toggle Line Wrap` in the Command Palette) |
 | `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
+| `i` (in `History`) | Open the **Commit Message** modal to view the full commit message on demand (`↑`/`↓`/`j`/`k`/`PageUp`/`PageDown` or mouse wheel: scroll vertically, `c`: copy hash, `w`: toggle line wrap [on by default], `←`/`→`/`h`/`l` or `Shift + Mouse Wheel` when wrap is off: scroll horizontally, `Esc`/`q`: close) |
+| `d` (in `History`) | Open **Commit Diff (vs Parent)** modal (`Git: Commit Diff (vs Parent)`) to inspect the selected commit's changes against its parent (or empty tree for root commits); inherits `diff_ignore_whitespace` (`[ignore-ws]` in title) and `diff_wrap` |
+| `w` (in `History`) | Open **Compare Commit with Working Tree** modal (`Git: Compare Commit with Working Tree`) to diff the selected commit against your current working tree + index; inherits `diff_ignore_whitespace` (`[ignore-ws]` in title) and `diff_wrap` |
 | `c` (in `History`) | Copy the selected commit's full hash to the clipboard |
 | `o` or `Enter` (in `History`) | Open the selected commit in the web browser (when present on remote) |
 | `F9` (in `History`) | Open the repository in the web browser |
 | `b` (in `History`) | Toggle between current branch commits only and all commits |
+| *(unbound — via Command Palette)* | Soft reset (`Git: Soft Reset to Commit`) or hard reset (`Git: Hard Reset to Commit`) `HEAD` to the selected commit in `History` (with confirmation) |
 | `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running (uses `agent_resume_last_conversation`) |
 | `n` / `r` (in `Agent`) | Launch the selected agent forcing a **new** session (`n`, without `--continue` / `resume --last`) or **resume** (`r`, with `--continue` / `resume --last`), ignoring `agent_resume_last_conversation` |
 | `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
@@ -36,7 +40,7 @@
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
-| `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, Worktrees or Projects modal, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent/Remote error |
+| `Esc` | Close the floating editor (prompts `y`/`Enter`: yes, `n`: no, `Esc`: cancel if modified), Command Palette, Worktrees or Projects modal, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent/Remote error |
 | `Alt+C` | Open the `Commit All` message popup |
 | `Alt+P` | Run `git push` (with confirmation) |
 | `Alt+L` | Run `git pull` |
@@ -46,7 +50,7 @@
 | `o` (in `Files` / `Diff`) | Open the selected file with the configured app (`open_folder_command` from `settings.json`, or the OS default app) |
 | `F9` (in `Files` / `Diff`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
-| *(unbound — via Command Palette)* | Open the **Branch Diff / PR Preview** modal (`Git: Branch Diff / PR Preview`, prioritized when `Files`, `History`, or `Diff` is focused) to review changes between the current branch and a target branch (`Tab`: switch between Files and Diff panes, `t`: change target branch with live filter, `r`: refresh, `w`: toggle line wrap, `↑`/`↓` or `j`/`k`: navigate files or scroll diff, `←`/`→` or `PageUp`/`PageDown`: scroll diff, `Esc`/`q`: close; mouse click & wheel also supported) |
+| *(unbound — via Command Palette)* | Open the **Branch Diff / PR Preview** modal (`Git: Branch Diff / PR Preview`, prioritized when `Files`, `History`, or `Diff` is focused) to review changes between the current branch and a target branch (`Tab` or `Enter`: switch to/between Files and Diff panes, `t`: change target branch with live filter, `r`: refresh, `w`: toggle line wrap `[on]`/`[off]` inherited from `diff_wrap`, `↑`/`↓` or `j`/`k`: navigate files or scroll diff, `PageUp`/`PageDown`: scroll diff, `←`/`→` when Diff pane is focused or `Shift + Mouse Wheel` / `ScrollLeft` / `ScrollRight` over Diff pane when wrap is off: scroll horizontally, `Esc`/`q`: close; mouse click & wheel also supported) |
 | `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab) |
 | *(unbound — via Command Palette)* | Open the current `Local Terminal` working directory in an external OS terminal (`Terminal: Open External`, or click `↗ External` in the `Local Terminal` header) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |

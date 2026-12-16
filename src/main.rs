@@ -122,6 +122,57 @@ fn format_terminal_title(root: &Path) -> String {
     format!("micro-ide — {name}")
 }
 
+fn is_apple_terminal() -> bool {
+    std::env::var("TERM_PROGRAM").is_ok_and(|tp| tp == "Apple_Terminal")
+}
+
+fn percent_encode_osc7_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if matches!(
+            byte,
+            b'/' | b'.' | b'_' | b'~' | b'-' | b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9'
+        ) {
+            out.push(*byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn format_osc7_sequence(root: &Path, host: &str) -> String {
+    let encoded = percent_encode_osc7_path(root);
+    format!("\x1b]7;file://{host}{encoded}\x07")
+}
+
+fn apply_terminal_title(root: &Path, last_title: &mut String) {
+    let apple_terminal = is_apple_terminal();
+    let next = if apple_terminal {
+        let host = std::env::var("HOST")
+            .ok()
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "localhost".to_string());
+        format_osc7_sequence(root, &host)
+    } else {
+        format_terminal_title(root)
+    };
+    if next == *last_title {
+        return;
+    }
+    *last_title = next;
+    let mut stdout = std::io::stdout();
+    if apple_terminal {
+        let _ = execute!(stdout, SetTitle(""));
+        let _ = stdout.write_all(last_title.as_bytes());
+        let _ = stdout.flush();
+    } else {
+        let _ = execute!(stdout, SetTitle(last_title.as_str()));
+    }
+}
+
 fn expand_project_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed
@@ -476,6 +527,7 @@ enum PaletteAction {
     FocusTerm,
     FocusRemoteTerm,
     OpenExternalTerminal,
+    TerminalGoToDefaultDir,
     ToggleTermMaximize,
     DisconnectRemoteTerm,
     BackToRemoteList,
@@ -549,11 +601,15 @@ enum PaletteAction {
     EditorClose,
     EditorCancelPrompt,
     CommitConfirm,
+    CommitTogglePush,
     CommitCancel,
     RevertConfirm,
     RevertCancel,
     PushConfirm,
+    PushToggleForce,
     PushCancel,
+    HistoryResetConfirm,
+    HistoryResetCancel,
     BranchDiffPreview,
     BranchDiffChangeTarget,
     BranchDiffRefresh,
@@ -562,6 +618,15 @@ enum PaletteAction {
     BranchDiffClose,
     BranchDiffTargetConfirm,
     BranchDiffTargetCancel,
+    CommitDiffPreview,
+    CommitCompareWorkingTree,
+    ViewCommitMessage,
+    SoftResetCommit,
+    HardResetCommit,
+    TagCommit,
+    TagConfirm,
+    TagTogglePush,
+    TagCancel,
 }
 
 struct PaletteItem {
@@ -661,6 +726,36 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::BranchDiffPreview,
     },
     PaletteItem {
+        label: "Git: Commit Diff (vs Parent)",
+        shortcut: "d",
+        action: PaletteAction::CommitDiffPreview,
+    },
+    PaletteItem {
+        label: "Git: Compare Commit with Working Tree",
+        shortcut: "w",
+        action: PaletteAction::CommitCompareWorkingTree,
+    },
+    PaletteItem {
+        label: "Git: View Commit Message",
+        shortcut: "i",
+        action: PaletteAction::ViewCommitMessage,
+    },
+    PaletteItem {
+        label: "Git: Soft Reset to Commit",
+        shortcut: "",
+        action: PaletteAction::SoftResetCommit,
+    },
+    PaletteItem {
+        label: "Git: Hard Reset to Commit",
+        shortcut: "",
+        action: PaletteAction::HardResetCommit,
+    },
+    PaletteItem {
+        label: "Git: Add Tag to Commit",
+        shortcut: "t",
+        action: PaletteAction::TagCommit,
+    },
+    PaletteItem {
         label: "File: Edit Selected",
         shortcut: "Enter, e",
         action: PaletteAction::EditSelected,
@@ -714,6 +809,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Terminal: Open External",
         shortcut: "",
         action: PaletteAction::OpenExternalTerminal,
+    },
+    PaletteItem {
+        label: "Terminal: Go to Default Folder",
+        shortcut: "",
+        action: PaletteAction::TerminalGoToDefaultDir,
     },
     PaletteItem {
         label: "Terminal: Maximize / Restore Active",
@@ -972,6 +1072,7 @@ fn format_status_bar_right(
                 items.push((REVERT_ALL_SHORTCUT, "Revert All"));
             }
             Focus::History => {
+                items.push(("i", "Msg"));
                 items.push(("c", "Copy"));
                 items.push(("o", "Open"));
                 items.push(("b", "Branch"));
@@ -1632,6 +1733,7 @@ struct Settings {
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
     terminal_maximized: TerminalMaximized,
+    terminal_default_dir: Option<String>,
     agent_resume_last_conversation: bool,
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
@@ -1670,6 +1772,7 @@ impl Default for Settings {
             agent_panel_width_percent: 32,
             agent_panel_position: AgentPanelPosition::Right,
             terminal_maximized: TerminalMaximized::None,
+            terminal_default_dir: None,
             agent_resume_last_conversation: true,
             agent_launchers: vec![
                 AgentLauncher {
@@ -1722,6 +1825,7 @@ impl Settings {
   "agent_panel_width_percent": 32,
   "agent_panel_position": "right",
   "terminal_maximized": "none",
+  "terminal_default_dir": null,
   "agent_resume_last_conversation": true,
   "agent_launchers": [
     { "name": "Claude", "command": "claude" },
@@ -1742,244 +1846,474 @@ impl Settings {
 }
 "#
     }
+}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SettingsValidationError {
+    line: usize,
+    message: String,
+    is_unknown_key: bool,
+}
+
+const KNOWN_SETTING_KEYS: &[&str] = &[
+    "theme",
+    "keybindings",
+    "top_height_percent",
+    "sidebar_width_percent",
+    "files_height_percent",
+    "status_left_width_percent",
+    "editor_width_percent",
+    "editor_height_percent",
+    "commit_width_percent",
+    "commit_height_percent",
+    "palette_width_percent",
+    "palette_height_percent",
+    "agent_panel_open",
+    "agent_panel_width_percent",
+    "agent_panel_position",
+    "terminal_maximized",
+    "terminal_default_dir",
+    "agent_resume_last_conversation",
+    "agent_launchers",
+    "terminal_commands",
+    "open_folder_command",
+    "git_repo_url",
+    "git_commit_url",
+    "projects",
+    "last_project",
+    "tab_size",
+    "insert_spaces",
+    "diff_ignore_whitespace",
+    "diff_context_lines",
+    "diff_wrap",
+    "auto_copy_selection",
+    "mouse_capture",
+];
+
+fn line_number_at_offset(raw: &str, offset: usize) -> usize {
+    raw[..offset.min(raw.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+        + 1
+}
+
+fn levenshtein_distance(a: &str, b: &str) -> usize {
+    let a_chars: Vec<char> = a.chars().collect();
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, &ac) in a_chars.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b_chars.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
+fn suggest_setting_key(unknown: &str) -> Option<&'static str> {
+    let lower = unknown.to_ascii_lowercase();
+    KNOWN_SETTING_KEYS
+        .iter()
+        .filter_map(|&k| {
+            let d = levenshtein_distance(&lower, k);
+            (d <= 3).then_some((d, k))
+        })
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, k)| k)
+}
+
+impl Settings {
+    #[cfg(test)]
     fn from_json_str(raw: &str) -> Result<Self, String> {
-        let mut s = Self::default();
-        let trimmed = raw.trim();
-        let inner = trimmed
-            .strip_prefix('{')
-            .and_then(|v| v.strip_suffix('}'))
-            .ok_or_else(|| "Expected JSON object".to_string())?;
+        let (settings, errors) = Self::parse_settings_json(raw);
+        if let Some(err) = errors.into_iter().find(|e| !e.is_unknown_key) {
+            return Err(format!("L{}: {}", err.line, err.message));
+        }
+        Ok(settings)
+    }
 
-        for entry in split_json_top_level(inner, ',')? {
-            let entry = entry.trim();
+    fn validate_json_str(raw: &str) -> Vec<SettingsValidationError> {
+        Self::parse_settings_json(raw).1
+    }
+
+    fn apply_json_str(&mut self, raw: &str) -> Result<Option<String>, String> {
+        let errs = self.apply_json_into(raw);
+        if let Some(err) = errs.iter().find(|e| !e.is_unknown_key) {
+            return Err(format!("L{}: {}", err.line, err.message));
+        }
+        if let Some(first_unknown) = errs.into_iter().find(|e| e.is_unknown_key) {
+            return Ok(Some(format!(
+                "L{}: {}",
+                first_unknown.line, first_unknown.message
+            )));
+        }
+        Ok(None)
+    }
+
+    fn parse_settings_json(raw: &str) -> (Self, Vec<SettingsValidationError>) {
+        let mut s = Self::default();
+        let errors = s.apply_json_into(raw);
+        (s, errors)
+    }
+
+    fn apply_json_into(&mut self, raw: &str) -> Vec<SettingsValidationError> {
+        let mut errors = Vec::new();
+        let leading_ws = raw.len() - raw.trim_start().len();
+        let trimmed = raw.trim();
+        if !trimmed.starts_with('{') {
+            errors.push(SettingsValidationError {
+                line: line_number_at_offset(raw, leading_ws),
+                message: "Expected JSON object".to_string(),
+                is_unknown_key: false,
+            });
+            return errors;
+        }
+        if !trimmed.ends_with('}') {
+            let end_offset = leading_ws + trimmed.len().saturating_sub(1);
+            errors.push(SettingsValidationError {
+                line: line_number_at_offset(raw, end_offset),
+                message: "Expected JSON object".to_string(),
+                is_unknown_key: false,
+            });
+            return errors;
+        }
+
+        let inner_offset = leading_ws + 1;
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let entries = match split_json_top_level_with_offsets(inner, ',') {
+            Ok(v) => v,
+            Err((rel_off, message)) => {
+                errors.push(SettingsValidationError {
+                    line: line_number_at_offset(raw, inner_offset + rel_off),
+                    message,
+                    is_unknown_key: false,
+                });
+                return errors;
+            }
+        };
+
+        for (rel_entry_off, entry_raw) in entries {
+            let entry_ws = entry_raw.len() - entry_raw.trim_start().len();
+            let entry = entry_raw.trim();
             if entry.is_empty() {
                 continue;
             }
-            let (k_raw, v_raw) = split_json_key_value(entry)?;
-            let key = unquote_json(k_raw.trim())?;
+            let entry_abs = inner_offset + rel_entry_off + entry_ws;
+            let entry_line = line_number_at_offset(raw, entry_abs);
+            let (k_raw, v_raw) = match split_json_key_value(entry) {
+                Ok(kv) => kv,
+                Err(message) => {
+                    errors.push(SettingsValidationError {
+                        line: entry_line,
+                        message,
+                        is_unknown_key: false,
+                    });
+                    continue;
+                }
+            };
+            let key = match unquote_json(k_raw.trim()) {
+                Ok(k) => k,
+                Err(message) => {
+                    errors.push(SettingsValidationError {
+                        line: entry_line,
+                        message,
+                        is_unknown_key: false,
+                    });
+                    continue;
+                }
+            };
+            let val_ws = v_raw.len() - v_raw.trim_start().len();
             let val = v_raw.trim();
+            let val_abs = entry_abs + k_raw.len() + 1 + val_ws;
+            let val_line = line_number_at_offset(raw, val_abs);
 
-            match key {
-                "theme" => {
-                    s.theme_path = parse_optional_path(val)?;
-                }
-                "keybindings" => {
-                    s.keybindings_path = parse_optional_path(val)?;
-                }
-                "top_height_percent" => {
-                    s.top_height_percent = parse_percent(val, "top_height_percent")?;
-                }
-                "sidebar_width_percent" => {
-                    s.sidebar_width_percent = parse_percent(val, "sidebar_width_percent")?;
-                }
-                "files_height_percent" => {
-                    s.files_height_percent = parse_percent(val, "files_height_percent")?;
-                }
-                "status_left_width_percent" => {
-                    s.status_left_width_percent = parse_percent(val, "status_left_width_percent")?;
-                }
-                "editor_width_percent" => {
-                    s.editor_width_percent =
-                        parse_percent_range(val, "editor_width_percent", 10, 95)?;
-                }
-                "editor_height_percent" => {
-                    s.editor_height_percent =
-                        parse_percent_range(val, "editor_height_percent", 10, 95)?;
-                }
-                "commit_width_percent" => {
-                    s.commit_width_percent =
-                        parse_percent_range(val, "commit_width_percent", 10, 95)?;
-                }
-                "commit_height_percent" => {
-                    s.commit_height_percent =
-                        parse_percent_range(val, "commit_height_percent", 10, 95)?;
-                }
-                "palette_width_percent" => {
-                    s.palette_width_percent =
-                        parse_percent_range(val, "palette_width_percent", 10, 95)?;
-                }
-                "palette_height_percent" => {
-                    s.palette_height_percent =
-                        parse_percent_range(val, "palette_height_percent", 10, 95)?;
-                }
-                "agent_panel_open" => {
-                    s.agent_panel_open = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for agent_panel_open: {val}")),
-                    };
-                }
-                "agent_panel_width_percent" => {
-                    s.agent_panel_width_percent = parse_percent(val, "agent_panel_width_percent")?;
-                }
-                "agent_panel_position" => {
-                    s.agent_panel_position = match unquote_json(val)?.trim().to_lowercase().as_str()
-                    {
-                        "left" => AgentPanelPosition::Left,
-                        "right" => AgentPanelPosition::Right,
-                        other => {
-                            return Err(format!(
-                                "Invalid agent_panel_position: {other} (expected left or right)"
-                            ));
-                        }
-                    };
-                }
-                "terminal_maximized" => {
-                    s.terminal_maximized = match unquote_json(val)?.trim().to_lowercase().as_str() {
-                        "none" => TerminalMaximized::None,
-                        "local" => TerminalMaximized::Local,
-                        "remote" => TerminalMaximized::Remote,
-                        other => {
-                            return Err(format!(
-                                "Invalid terminal_maximized: {other} (expected none, local or remote)"
-                            ));
-                        }
-                    };
-                }
-                "agent_resume_last_conversation" => {
-                    s.agent_resume_last_conversation = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(format!(
-                                "Invalid boolean for agent_resume_last_conversation: {val}"
-                            ));
-                        }
-                    };
-                }
-                "agent_launchers" => {
-                    s.agent_launchers = parse_agent_launchers(val)?;
-                }
-                "terminal_commands" => {
-                    s.terminal_commands = parse_terminal_commands(val)?;
-                }
-                "open_folder_command" => {
-                    if val == "null" {
-                        s.open_folder_command = None;
-                    } else {
-                        let raw_cmd = parse_json_string(val)?.trim().to_string();
-                        s.open_folder_command = if raw_cmd.is_empty() {
-                            None
-                        } else {
-                            Some(raw_cmd)
+            let apply_res: Result<(), String> = (|| {
+                match key {
+                    "theme" => {
+                        self.theme_path = parse_optional_path(val)?;
+                    }
+                    "keybindings" => {
+                        self.keybindings_path = parse_optional_path(val)?;
+                    }
+                    "top_height_percent" => {
+                        self.top_height_percent = parse_percent(val, "top_height_percent")?;
+                    }
+                    "sidebar_width_percent" => {
+                        self.sidebar_width_percent = parse_percent(val, "sidebar_width_percent")?;
+                    }
+                    "files_height_percent" => {
+                        self.files_height_percent = parse_percent(val, "files_height_percent")?;
+                    }
+                    "status_left_width_percent" => {
+                        self.status_left_width_percent =
+                            parse_percent(val, "status_left_width_percent")?;
+                    }
+                    "editor_width_percent" => {
+                        self.editor_width_percent =
+                            parse_percent_range(val, "editor_width_percent", 10, 95)?;
+                    }
+                    "editor_height_percent" => {
+                        self.editor_height_percent =
+                            parse_percent_range(val, "editor_height_percent", 10, 95)?;
+                    }
+                    "commit_width_percent" => {
+                        self.commit_width_percent =
+                            parse_percent_range(val, "commit_width_percent", 10, 95)?;
+                    }
+                    "commit_height_percent" => {
+                        self.commit_height_percent =
+                            parse_percent_range(val, "commit_height_percent", 10, 95)?;
+                    }
+                    "palette_width_percent" => {
+                        self.palette_width_percent =
+                            parse_percent_range(val, "palette_width_percent", 10, 95)?;
+                    }
+                    "palette_height_percent" => {
+                        self.palette_height_percent =
+                            parse_percent_range(val, "palette_height_percent", 10, 95)?;
+                    }
+                    "agent_panel_open" => {
+                        self.agent_panel_open = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!("Invalid boolean for agent_panel_open: {val}"));
+                            }
                         };
                     }
-                }
-                "git_repo_url" => {
-                    s.git_repo_url = parse_optional_path(val)?;
-                }
-                "git_commit_url" => {
-                    s.git_commit_url = parse_optional_path(val)?;
-                }
-                "projects" => {
-                    s.projects = parse_string_array(val, "projects")?;
-                }
-                "last_project" => {
-                    if val == "null" {
-                        s.last_project = None;
-                    } else {
-                        let raw_path = parse_json_string(val)?.trim().to_string();
-                        s.last_project = if raw_path.is_empty() {
-                            None
-                        } else {
-                            Some(raw_path)
+                    "agent_panel_width_percent" => {
+                        self.agent_panel_width_percent =
+                            parse_percent(val, "agent_panel_width_percent")?;
+                    }
+                    "agent_panel_position" => {
+                        self.agent_panel_position = match unquote_json(val)?
+                            .trim()
+                            .to_lowercase()
+                            .as_str()
+                        {
+                            "left" => AgentPanelPosition::Left,
+                            "right" => AgentPanelPosition::Right,
+                            other => {
+                                return Err(format!(
+                                    "Invalid agent_panel_position: {other} (expected left or right)"
+                                ));
+                            }
                         };
                     }
-                }
-                "tab_size" => {
-                    let n: usize = val
-                        .parse()
-                        .map_err(|_| format!("Invalid number for tab_size: {val}"))?;
-                    s.tab_size = n.clamp(1, 16);
-                }
-                "insert_spaces" => {
-                    s.insert_spaces = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
-                    };
-                }
-                "diff_ignore_whitespace" => {
-                    s.diff_ignore_whitespace = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => {
-                            return Err(format!(
-                                "Invalid boolean for diff_ignore_whitespace: {val}"
-                            ));
+                    "terminal_maximized" => {
+                        self.terminal_maximized = match unquote_json(val)?
+                            .trim()
+                            .to_lowercase()
+                            .as_str()
+                        {
+                            "none" => TerminalMaximized::None,
+                            "local" => TerminalMaximized::Local,
+                            "remote" => TerminalMaximized::Remote,
+                            other => {
+                                return Err(format!(
+                                    "Invalid terminal_maximized: {other} (expected none, local or remote)"
+                                ));
+                            }
+                        };
+                    }
+                    "agent_resume_last_conversation" => {
+                        self.agent_resume_last_conversation = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for agent_resume_last_conversation: {val}"
+                                ));
+                            }
+                        };
+                    }
+                    "agent_launchers" => {
+                        self.agent_launchers = parse_agent_launchers(val)?;
+                    }
+                    "terminal_commands" => {
+                        self.terminal_commands = parse_terminal_commands(val)?;
+                    }
+                    "terminal_default_dir" => {
+                        self.terminal_default_dir = parse_optional_path(val)?;
+                    }
+                    "open_folder_command" => {
+                        if val == "null" {
+                            self.open_folder_command = None;
+                        } else {
+                            let raw_cmd = parse_json_string(val)?.trim().to_string();
+                            self.open_folder_command = if raw_cmd.is_empty() {
+                                None
+                            } else {
+                                Some(raw_cmd)
+                            };
                         }
-                    };
+                    }
+                    "git_repo_url" => {
+                        self.git_repo_url = parse_optional_path(val)?;
+                    }
+                    "git_commit_url" => {
+                        self.git_commit_url = parse_optional_path(val)?;
+                    }
+                    "projects" => {
+                        self.projects = parse_string_array(val, "projects")?;
+                    }
+                    "last_project" => {
+                        if val == "null" {
+                            self.last_project = None;
+                        } else {
+                            let raw_path = parse_json_string(val)?.trim().to_string();
+                            self.last_project = if raw_path.is_empty() {
+                                None
+                            } else {
+                                Some(raw_path)
+                            };
+                        }
+                    }
+                    "tab_size" => {
+                        let n: usize = val
+                            .parse()
+                            .map_err(|_| format!("Invalid number for tab_size: {val}"))?;
+                        self.tab_size = n.clamp(1, 16);
+                    }
+                    "insert_spaces" => {
+                        self.insert_spaces = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
+                        };
+                    }
+                    "diff_ignore_whitespace" => {
+                        self.diff_ignore_whitespace = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for diff_ignore_whitespace: {val}"
+                                ));
+                            }
+                        };
+                    }
+                    "diff_context_lines" => {
+                        let n: u32 = val
+                            .parse()
+                            .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
+                        self.diff_context_lines = n.min(100);
+                    }
+                    "diff_wrap" => {
+                        self.diff_wrap = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
+                        };
+                    }
+                    "auto_copy_selection" => {
+                        self.auto_copy_selection = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for auto_copy_selection: {val}"
+                                ));
+                            }
+                        };
+                    }
+                    "mouse_capture" => {
+                        self.mouse_capture = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => return Err(format!("Invalid boolean for mouse_capture: {val}")),
+                        };
+                    }
+                    _ => {
+                        let message = match suggest_setting_key(key) {
+                            Some(suggestion) => {
+                                format!(
+                                    "Unknown setting \"{key}\" (did you mean \"{suggestion}\"?)"
+                                )
+                            }
+                            None => format!("Unknown setting \"{key}\""),
+                        };
+                        errors.push(SettingsValidationError {
+                            line: entry_line,
+                            message,
+                            is_unknown_key: true,
+                        });
+                    }
                 }
-                "diff_context_lines" => {
-                    let n: u32 = val
-                        .parse()
-                        .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
-                    s.diff_context_lines = n.min(100);
-                }
-                "diff_wrap" => {
-                    s.diff_wrap = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
-                    };
-                }
-                "auto_copy_selection" => {
-                    s.auto_copy_selection = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for auto_copy_selection: {val}")),
-                    };
-                }
-                "mouse_capture" => {
-                    s.mouse_capture = match val {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err(format!("Invalid boolean for mouse_capture: {val}")),
-                    };
-                }
-                _ => {}
+                Ok(())
+            })();
+            if let Err(message) = apply_res {
+                errors.push(SettingsValidationError {
+                    line: val_line,
+                    message,
+                    is_unknown_key: false,
+                });
             }
         }
-        Ok(s)
+        errors
+    }
+
+    fn apply_theme_and_keybindings(
+        &mut self,
+        settings_path: &Path,
+        load_theme: bool,
+        load_kb: bool,
+        warnings: &mut Vec<String>,
+    ) {
+        if load_theme {
+            if let Some(ref theme_spec) = self.theme_path {
+                let resolved = resolve_config_path(settings_path, theme_spec);
+                match fs::read_to_string(&resolved)
+                    .map_err(|e| e.to_string())
+                    .and_then(|theme_raw| Theme::from_json_str(&theme_raw))
+                {
+                    Ok(theme) => self.theme = theme,
+                    Err(e) => {
+                        self.theme = Theme::default();
+                        warnings.push(format!(
+                            "Theme error ({}): {e} (using defaults)",
+                            resolved.display()
+                        ));
+                    }
+                }
+            } else {
+                self.theme = Theme::default();
+            }
+        }
+        if load_kb {
+            if let Some(ref kb_spec) = self.keybindings_path {
+                let resolved = resolve_config_path(settings_path, kb_spec);
+                match fs::read_to_string(&resolved)
+                    .map_err(|e| e.to_string())
+                    .and_then(|kb_raw| ShortcutsConfig::from_json_val(&kb_raw))
+                {
+                    Ok(shortcuts) => self.shortcuts = shortcuts,
+                    Err(e) => {
+                        self.shortcuts = ShortcutsConfig::default();
+                        warnings.push(format!(
+                            "Keybindings error ({}): {e} (using defaults)",
+                            resolved.display()
+                        ));
+                    }
+                }
+            } else {
+                self.shortcuts = ShortcutsConfig::default();
+            }
+        }
     }
 
     fn load_from_file(settings_path: &Path) -> Result<(Self, Option<String>), String> {
         let raw = fs::read_to_string(settings_path).map_err(|e| e.to_string())?;
-        let mut s = Self::from_json_str(&raw)?;
+        let mut s = Self::default();
         let mut warnings = Vec::new();
-        if let Some(ref theme_spec) = s.theme_path {
-            let resolved = resolve_config_path(settings_path, theme_spec);
-            match fs::read_to_string(&resolved)
-                .map_err(|e| e.to_string())
-                .and_then(|theme_raw| Theme::from_json_str(&theme_raw))
-            {
-                Ok(theme) => s.theme = theme,
-                Err(e) => {
-                    s.theme = Theme::default();
-                    warnings.push(format!(
-                        "Theme error ({}): {e} (using defaults)",
-                        resolved.display()
-                    ));
-                }
-            }
+        if let Some(unknown_warn) = s.apply_json_str(&raw)? {
+            warnings.push(format!("Settings warning: {unknown_warn}"));
         }
-        if let Some(ref kb_spec) = s.keybindings_path {
-            let resolved = resolve_config_path(settings_path, kb_spec);
-            match fs::read_to_string(&resolved)
-                .map_err(|e| e.to_string())
-                .and_then(|kb_raw| ShortcutsConfig::from_json_val(&kb_raw))
-            {
-                Ok(shortcuts) => s.shortcuts = shortcuts,
-                Err(e) => {
-                    s.shortcuts = ShortcutsConfig::default();
-                    warnings.push(format!(
-                        "Keybindings error ({}): {e} (using defaults)",
-                        resolved.display()
-                    ));
-                }
-            }
-        }
+        s.apply_theme_and_keybindings(settings_path, true, true, &mut warnings);
         let warning = if warnings.is_empty() {
             None
         } else {
@@ -1993,7 +2327,7 @@ fn parse_optional_path(val: &str) -> Result<Option<String>, String> {
     if val == "null" {
         return Ok(None);
     }
-    let raw_path = unquote_json(val)?.trim().to_string();
+    let raw_path = parse_json_string(val)?.trim().to_string();
     Ok(if raw_path.is_empty() {
         None
     } else {
@@ -2022,13 +2356,19 @@ fn resolve_config_path(settings_path: &Path, spec: &str) -> PathBuf {
     expanded
 }
 
-/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays).
-fn split_json_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, String> {
+/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays),
+/// returning `(byte_offset, slice)` for each part or `(byte_offset, error_message)` on syntax errors.
+fn split_json_top_level_with_offsets(
+    input: &str,
+    delimiter: char,
+) -> Result<Vec<(usize, &str)>, (usize, String)> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     let mut start = 0usize;
+    let mut last_open_string = 0usize;
+    let mut last_open_bracket = 0usize;
 
     for (idx, ch) in input.char_indices() {
         if in_string {
@@ -2042,25 +2382,46 @@ fn split_json_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, Strin
             continue;
         }
         match ch {
-            '"' => in_string = true,
-            '{' | '[' => depth += 1,
+            '"' => {
+                in_string = true;
+                last_open_string = idx;
+            }
+            '{' | '[' => {
+                if depth == 0 {
+                    last_open_bracket = idx;
+                }
+                depth += 1;
+            }
             '}' | ']' => {
                 depth = depth
                     .checked_sub(1)
-                    .ok_or_else(|| "Unexpected closing bracket in JSON".to_string())?;
+                    .ok_or_else(|| (idx, "Unexpected closing bracket in JSON".to_string()))?;
             }
             c if c == delimiter && depth == 0 => {
-                parts.push(&input[start..idx]);
+                parts.push((start, &input[start..idx]));
                 start = idx + ch.len_utf8();
             }
             _ => {}
         }
     }
-    if in_string || depth != 0 {
-        return Err("Unterminated string or bracket in JSON".to_string());
+    if in_string {
+        return Err((last_open_string, "Unterminated string in JSON".to_string()));
     }
-    parts.push(&input[start..]);
+    if depth != 0 {
+        return Err((
+            last_open_bracket,
+            "Unterminated bracket in JSON".to_string(),
+        ));
+    }
+    parts.push((start, &input[start..]));
     Ok(parts)
+}
+
+/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays).
+fn split_json_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, String> {
+    split_json_top_level_with_offsets(input, delimiter)
+        .map(|parts| parts.into_iter().map(|(_, s)| s).collect())
+        .map_err(|(_, msg)| msg)
 }
 
 fn split_json_key_value(entry: &str) -> Result<(&str, &str), String> {
@@ -2583,22 +2944,78 @@ fn load_settings_with_global_projects(
     settings_path: &Path,
     global_settings_path: &Path,
 ) -> Result<(Settings, Option<String>), String> {
-    ensure_settings_file(settings_path);
-    let (mut settings, warn) = Settings::load_from_file(settings_path)?;
-    if !global_settings_path.as_os_str().is_empty() && global_settings_path != settings_path {
-        ensure_settings_file(global_settings_path);
-        match Settings::load_from_file(global_settings_path) {
-            Ok((global, _)) => {
-                settings.projects = global.projects;
-                settings.last_project = global.last_project;
+    let has_distinct_global =
+        !global_settings_path.as_os_str().is_empty() && global_settings_path != settings_path;
+    if !has_distinct_global {
+        ensure_settings_file(settings_path);
+        return match Settings::load_from_file(settings_path) {
+            Ok((s, Some(warn))) => Ok((s, Some(format!("[global] {warn}")))),
+            Ok((s, None)) => Ok((s, None)),
+            Err(e) => Err(format!("[global] {e}")),
+        };
+    }
+
+    ensure_settings_file(global_settings_path);
+    let mut warnings = Vec::new();
+    let mut global_err: Option<String> = None;
+    let mut settings = match Settings::load_from_file(global_settings_path) {
+        Ok((global, g_warn)) => {
+            if let Some(w) = g_warn {
+                warnings.push(format!("[global] {w}"));
             }
-            Err(_) => {
-                settings.projects = Vec::new();
-                settings.last_project = None;
+            global
+        }
+        Err(ge) => {
+            global_err = Some(format!("[global] {ge}"));
+            Settings::default()
+        }
+    };
+
+    if settings_path.exists() {
+        let local_raw = fs::read_to_string(settings_path).map_err(|e| format!("[local] {e}"))?;
+        let global_theme_spec = settings.theme_path.clone();
+        let global_kb_spec = settings.keybindings_path.clone();
+        let global_projects = settings.projects.clone();
+        let global_last_project = settings.last_project.clone();
+
+        match settings.apply_json_str(&local_raw) {
+            Ok(Some(l_warn)) => warnings.push(format!("Settings warning [local]: {l_warn}")),
+            Ok(None) => {}
+            Err(le) => {
+                return Err(match global_err {
+                    Some(ge) => format!("{ge}; [local] {le}"),
+                    None => format!("[local] {le}"),
+                });
             }
         }
+
+        settings.projects = global_projects;
+        settings.last_project = global_last_project;
+
+        let mut local_asset_warns = Vec::new();
+        let load_local_theme = settings.theme_path != global_theme_spec;
+        let load_local_kb = settings.keybindings_path != global_kb_spec;
+        settings.apply_theme_and_keybindings(
+            settings_path,
+            load_local_theme,
+            load_local_kb,
+            &mut local_asset_warns,
+        );
+        for w in local_asset_warns {
+            warnings.push(format!("[local] {w}"));
+        }
     }
-    Ok((settings, warn))
+
+    if let Some(ge) = global_err {
+        warnings.insert(0, format!("Settings error {ge} (using local/defaults)"));
+    }
+
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
+    };
+    Ok((settings, warning))
 }
 
 fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<String> {
@@ -2648,6 +3065,15 @@ fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<Stri
     out.push('\n');
     out.push_str(&raw[close_brace..]);
     Some(out)
+}
+
+fn ensure_local_settings_file(path: &Path) {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, "{\n}\n");
+    }
 }
 
 fn ensure_settings_file(path: &Path) {
@@ -2849,6 +3275,36 @@ enum RevertTarget {
     All,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistoryResetMode {
+    Soft,
+    Hard,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HistoryResetTarget {
+    hash: String,
+    summary: String,
+    mode: HistoryResetMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TagModalField {
+    Name,
+    Message,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TagModalState {
+    hash: String,
+    summary: String,
+    tag_name: String,
+    tag_message: String,
+    active_field: TagModalField,
+    last_annotated_tag: Option<String>,
+    push_tag: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct WorktreeEntry {
     path: PathBuf,
@@ -2993,7 +3449,29 @@ struct BranchDiffFileEntry {
 }
 
 #[derive(Clone, Debug)]
+struct CommitDetailModalState {
+    hash: String,
+    author: String,
+    date: String,
+    branch: String,
+    message: String,
+    wrap: bool,
+    scroll_y: u16,
+    scroll_x: u16,
+    max_scroll_y: u16,
+    max_scroll_x: u16,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum DiffPreviewSource {
+    BranchVsTarget,
+    CommitVsParent { hash: String },
+    CommitVsWorkingTree { hash: String },
+}
+
+#[derive(Clone, Debug)]
 struct BranchDiffModalState {
+    source: DiffPreviewSource,
     current_branch: String,
     target_branch: String,
     files: Vec<BranchDiffFileEntry>,
@@ -3012,6 +3490,33 @@ struct BranchDiffModalState {
 }
 
 impl BranchDiffModalState {
+    fn with_error(
+        source: DiffPreviewSource,
+        current_branch: impl Into<String>,
+        target_branch: impl Into<String>,
+        diff_wrap: bool,
+        error: impl Into<String>,
+    ) -> Self {
+        Self {
+            source,
+            current_branch: current_branch.into(),
+            target_branch: target_branch.into(),
+            files: Vec::new(),
+            selected_file: 0,
+            focus: BranchDiffFocus::Files,
+            diff_scroll_y: 0,
+            diff_scroll_x: 0,
+            diff_wrap,
+            total_insertions: 0,
+            total_deletions: 0,
+            diff_viewport_height: 0,
+            diff_viewport_width: 0,
+            files_list_state: ListState::default(),
+            error: Some(error.into()),
+            mode: BranchDiffModalMode::View,
+        }
+    }
+
     fn selected_entry(&self) -> Option<&BranchDiffFileEntry> {
         self.files.get(self.selected_file)
     }
@@ -3220,6 +3725,8 @@ struct PendingAgentQueueSend {
     submit: bool,
 }
 
+type GitTagResult = Result<(String, Option<String>), String>;
+
 struct App {
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
@@ -3238,8 +3745,13 @@ struct App {
     status_msg: String,
     commit_popup: bool,
     commit_msg: String,
+    commit_and_push: bool,
+    pending_commit_push: bool,
     confirm_revert: Option<RevertTarget>,
     confirm_push: Option<String>,
+    push_force_with_lease: bool,
+    confirm_history_reset: Option<HistoryResetTarget>,
+    tag_modal: Option<TagModalState>,
     confirm_agent_queue_delete: Option<AgentQueueDeleteTarget>,
     pending_git_cmd: Option<(
         String,
@@ -3255,15 +3767,20 @@ struct App {
     diff_load_gen: u64,
     pending_git_commit: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pending_git_revert: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pending_git_reset: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pending_git_tag: Option<std::sync::mpsc::Receiver<GitTagResult>>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
     branch_diff_modal: Option<BranchDiffModalState>,
+    commit_detail_modal: Option<CommitDetailModalState>,
     pending_worktree_cd: Option<PathBuf>,
+    pending_terminal_cd: Option<PathBuf>,
     pending_worktree_refresh: Option<String>,
     editing_file: Option<String>,
     editor_buf: String,
     editor_orig_buf: String,
+    editor_validation_errors: Vec<SettingsValidationError>,
     editor_cursor: usize,
     editor_scroll: (u16, u16),
     editor_prompt: EditorPrompt,
@@ -3362,8 +3879,13 @@ impl App {
             status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
+            commit_and_push: false,
+            pending_commit_push: false,
             confirm_revert: None,
             confirm_push: None,
+            push_force_with_lease: false,
+            confirm_history_reset: None,
+            tag_modal: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
             pending_worktree_delete: None,
@@ -3376,15 +3898,20 @@ impl App {
             diff_load_gen: 0,
             pending_git_commit: None,
             pending_git_revert: None,
+            pending_git_reset: None,
+            pending_git_tag: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
             branch_diff_modal: None,
+            commit_detail_modal: None,
             pending_worktree_cd: None,
+            pending_terminal_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
+            editor_validation_errors: Vec::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
@@ -3494,6 +4021,16 @@ impl App {
         }
     }
 
+    fn refresh_editor_validation(&mut self) {
+        if let Some(ref path) = self.editing_file
+            && self.is_settings_file_path(Path::new(path))
+        {
+            self.editor_validation_errors = Settings::validate_json_str(&self.editor_buf);
+        } else {
+            self.editor_validation_errors.clear();
+        }
+    }
+
     fn open_editor(&mut self, path: String, content: String) {
         self.editor_buf = content.replace("\r\n", "\n");
         self.editor_orig_buf = self.editor_buf.clone();
@@ -3503,15 +4040,26 @@ impl App {
         self.editor_prompt_input.clear();
         self.editor_cursor_blink = std::time::Instant::now();
         self.editing_file = Some(path);
+        self.refresh_editor_validation();
     }
 
     fn save_and_close_editor(&mut self, path: &str) {
+        if self.is_settings_file_path(Path::new(path)) {
+            self.editor_validation_errors = Settings::validate_json_str(&self.editor_buf);
+            if let Some(first) = self.editor_validation_errors.first() {
+                self.editor_prompt = EditorPrompt::None;
+                self.editor_prompt_input.clear();
+                self.status_msg = format!("Settings error: L{}: {}", first.line, first.message);
+                return;
+            }
+        }
         if let Err(err) = fs::write(path, &self.editor_buf) {
             self.status_msg = format!("Failed to save {path}: {err}");
         } else {
             self.editing_file = None;
             self.editor_prompt = EditorPrompt::None;
             self.editor_prompt_input.clear();
+            self.editor_validation_errors.clear();
             if self.is_settings_file_path(Path::new(path)) {
                 self.reload_settings();
             } else {
@@ -3605,7 +4153,10 @@ impl App {
 
     fn open_local_settings_editor(&mut self) {
         let path = self.local_settings_file_path();
-        self.open_settings_editor_for(path);
+        ensure_local_settings_file(&path);
+        let path_str = path.to_string_lossy().to_string();
+        let content = fs::read_to_string(&path).unwrap_or_else(|_| "{\n}\n".to_string());
+        self.open_editor(path_str, content);
     }
 
     fn toggle_mouse(&mut self) {
@@ -3657,6 +4208,8 @@ impl App {
             if let Some(text) = last_selected_text.take() {
                 self.status_msg = copy_panel_selection_status(&text);
             }
+        } else if let Some(ref mut sel) = self.panel_selection {
+            sel.is_dragging = false;
         }
     }
 
@@ -4405,7 +4958,13 @@ impl App {
             PaletteAction::CopyCommitHash
             | PaletteAction::OpenCommitInBrowser
             | PaletteAction::OpenRepoInBrowser
-            | PaletteAction::ToggleHistoryBranchOnly => self.focus == Focus::History,
+            | PaletteAction::ToggleHistoryBranchOnly
+            | PaletteAction::CommitDiffPreview
+            | PaletteAction::CommitCompareWorkingTree
+            | PaletteAction::ViewCommitMessage
+            | PaletteAction::SoftResetCommit
+            | PaletteAction::HardResetCommit
+            | PaletteAction::TagCommit => self.focus == Focus::History,
             PaletteAction::ReloadSshHosts => {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
@@ -4586,36 +5145,45 @@ impl App {
 
         if let Some(ref modal) = self.branch_diff_modal {
             return match &modal.mode {
-                BranchDiffModalMode::View => vec![
-                    make_entry(
-                        "Branch Diff: Change Target Branch",
-                        "t, Ctrl+T",
-                        PaletteAction::BranchDiffChangeTarget,
-                    ),
-                    make_entry(
-                        "Branch Diff: Refresh",
+                BranchDiffModalMode::View => {
+                    let mut entries = Vec::new();
+                    if modal.source == DiffPreviewSource::BranchVsTarget {
+                        entries.push(make_entry(
+                            "Branch Diff: Change Target Branch",
+                            "t, Ctrl+T",
+                            PaletteAction::BranchDiffChangeTarget,
+                        ));
+                    }
+                    let prefix = match modal.source {
+                        DiffPreviewSource::BranchVsTarget => "Branch Diff",
+                        DiffPreviewSource::CommitVsParent { .. }
+                        | DiffPreviewSource::CommitVsWorkingTree { .. } => "Commit Diff",
+                    };
+                    entries.push(make_entry(
+                        &format!("{prefix}: Refresh"),
                         "r, Ctrl+R",
                         PaletteAction::BranchDiffRefresh,
-                    ),
-                    make_entry(
-                        "Branch Diff: Switch Pane (Files / Diff)",
+                    ));
+                    entries.push(make_entry(
+                        &format!("{prefix}: Switch Pane (Files / Diff)"),
                         "Tab",
                         PaletteAction::BranchDiffToggleFocus,
-                    ),
-                    make_entry(
+                    ));
+                    entries.push(make_entry(
                         &format!(
-                            "Branch Diff: Toggle Wrap ({})",
+                            "{prefix}: Toggle Wrap ({})",
                             if modal.diff_wrap { "ON" } else { "OFF" }
                         ),
                         "w",
                         PaletteAction::BranchDiffToggleWrap,
-                    ),
-                    make_entry(
-                        "Branch Diff: Close",
+                    ));
+                    entries.push(make_entry(
+                        &format!("{prefix}: Close"),
                         "Esc, q",
                         PaletteAction::BranchDiffClose,
-                    ),
-                ],
+                    ));
+                    entries
+                }
                 BranchDiffModalMode::SelectTarget { .. } => vec![
                     make_entry(
                         "Branch Diff: Select Target Branch",
@@ -4731,6 +5299,11 @@ impl App {
                     "Enter",
                     PaletteAction::CommitConfirm,
                 ),
+                make_entry(
+                    "Commit: Toggle Push After Commit",
+                    "F8",
+                    PaletteAction::CommitTogglePush,
+                ),
                 make_entry("Commit: Cancel", "Esc", PaletteAction::CommitCancel),
             ];
         }
@@ -4745,7 +5318,31 @@ impl App {
         if self.confirm_push.is_some() {
             return vec![
                 make_entry("Push: Confirm", "y, Enter", PaletteAction::PushConfirm),
+                make_entry(
+                    "Push: Toggle Force (--force-with-lease)",
+                    "F8",
+                    PaletteAction::PushToggleForce,
+                ),
                 make_entry("Push: Cancel", "n, Esc", PaletteAction::PushCancel),
+            ];
+        }
+
+        if self.confirm_history_reset.is_some() {
+            return vec![
+                make_entry(
+                    "Reset: Confirm",
+                    "y, Enter",
+                    PaletteAction::HistoryResetConfirm,
+                ),
+                make_entry("Reset: Cancel", "n, Esc", PaletteAction::HistoryResetCancel),
+            ];
+        }
+
+        if self.tag_modal.is_some() {
+            return vec![
+                make_entry("Tag: Confirm", "Enter", PaletteAction::TagConfirm),
+                make_entry("Tag: Toggle Push Tag", "F8", PaletteAction::TagTogglePush),
+                make_entry("Tag: Cancel", "Esc", PaletteAction::TagCancel),
             ];
         }
 
@@ -4780,7 +5377,13 @@ impl App {
                 PaletteAction::ToggleHistoryBranchOnly,
                 PaletteAction::GitRefresh,
                 PaletteAction::OpenRepoInBrowser,
+                PaletteAction::CommitDiffPreview,
+                PaletteAction::CommitCompareWorkingTree,
                 PaletteAction::BranchDiffPreview,
+                PaletteAction::ViewCommitMessage,
+                PaletteAction::SoftResetCommit,
+                PaletteAction::HardResetCommit,
+                PaletteAction::TagCommit,
             ],
             Focus::Diff => &[
                 PaletteAction::EditSelected,
@@ -4818,6 +5421,7 @@ impl App {
             ],
             Focus::Term => &[
                 PaletteAction::TerminalCommands,
+                PaletteAction::TerminalGoToDefaultDir,
                 PaletteAction::OpenExternalTerminal,
                 PaletteAction::ToggleTermMaximize,
                 PaletteAction::FocusRemoteTerm,
@@ -4825,6 +5429,7 @@ impl App {
             Focus::RemoteTerm => match self.remote_term_state {
                 RemoteTermState::Local => &[
                     PaletteAction::BackToRemoteList,
+                    PaletteAction::TerminalGoToDefaultDir,
                     PaletteAction::ToggleTermMaximize,
                     PaletteAction::FocusTerm,
                 ],
@@ -4974,10 +5579,13 @@ impl App {
             || self.project_modal.is_some()
             || self.terminal_commands_modal.is_some()
             || self.branch_diff_modal.is_some()
+            || self.commit_detail_modal.is_some()
             || self.editing_file.is_some()
             || self.commit_popup
             || self.confirm_revert.is_some()
             || self.confirm_push.is_some()
+            || self.confirm_history_reset.is_some()
+            || self.tag_modal.is_some()
             || self.confirm_agent_queue_delete.is_some()
     }
 
@@ -5001,11 +5609,25 @@ impl App {
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
+            PaletteAction::ViewCommitMessage => self.open_commit_detail_modal(),
+            PaletteAction::SoftResetCommit => self.request_history_reset(HistoryResetMode::Soft),
+            PaletteAction::HardResetCommit => self.request_history_reset(HistoryResetMode::Hard),
+            PaletteAction::TagCommit => self.request_tag_commit(),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
             PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
             PaletteAction::BranchDiffPreview => self.open_branch_diff_modal(),
-            PaletteAction::BranchDiffChangeTarget => self.open_branch_diff_target_picker(),
+            PaletteAction::CommitDiffPreview => self.open_commit_diff_modal(),
+            PaletteAction::CommitCompareWorkingTree => self.open_commit_working_tree_diff_modal(),
+            PaletteAction::BranchDiffChangeTarget => {
+                if self
+                    .branch_diff_modal
+                    .as_ref()
+                    .is_some_and(|m| m.source == DiffPreviewSource::BranchVsTarget)
+                {
+                    self.open_branch_diff_target_picker();
+                }
+            }
             PaletteAction::BranchDiffRefresh => self.refresh_branch_diff_modal(),
             PaletteAction::BranchDiffToggleFocus => {
                 if let Some(ref mut modal) = self.branch_diff_modal {
@@ -5092,6 +5714,7 @@ impl App {
             PaletteAction::FocusTerm => self.focus_local_term(),
             PaletteAction::FocusRemoteTerm => self.focus_remote_term(),
             PaletteAction::OpenExternalTerminal => self.open_external_terminal(),
+            PaletteAction::TerminalGoToDefaultDir => self.go_to_terminal_default_dir(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize(),
             PaletteAction::DisconnectRemoteTerm | PaletteAction::BackToRemoteList => {
                 self.remote_pending_disconnect = true;
@@ -5392,10 +6015,10 @@ impl App {
                 self.editor_prompt_input.clear();
             }
             PaletteAction::CommitConfirm => {
-                self.commit_popup = false;
-                if !self.commit_msg.trim().is_empty() {
-                    self.git_commit_all();
-                }
+                self.submit_commit_popup();
+            }
+            PaletteAction::CommitTogglePush => {
+                self.commit_and_push = !self.commit_and_push;
             }
             PaletteAction::CommitCancel => {
                 self.commit_popup = false;
@@ -5411,12 +6034,33 @@ impl App {
                 self.status_msg = "Revert canceled".into();
             }
             PaletteAction::PushConfirm => {
-                self.confirm_push = None;
-                self.run_git_cmd(&["push"]);
+                self.execute_confirm_push();
+            }
+            PaletteAction::PushToggleForce => {
+                self.push_force_with_lease = !self.push_force_with_lease;
             }
             PaletteAction::PushCancel => {
-                self.confirm_push = None;
-                self.status_msg = "Push canceled".into();
+                self.cancel_confirm_push();
+            }
+            PaletteAction::HistoryResetConfirm => {
+                if let Some(target) = self.confirm_history_reset.take() {
+                    self.execute_history_reset(target);
+                }
+            }
+            PaletteAction::HistoryResetCancel => {
+                self.confirm_history_reset = None;
+                self.status_msg = "Reset canceled".into();
+            }
+            PaletteAction::TagConfirm => {
+                self.submit_tag_modal();
+            }
+            PaletteAction::TagTogglePush => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    modal.push_tag = !modal.push_tag;
+                }
+            }
+            PaletteAction::TagCancel => {
+                self.cancel_tag_modal();
             }
         }
     }
@@ -5444,6 +6088,20 @@ impl App {
                 self.status_msg = format!("Failed to launch new instance: {err}");
             }
         }
+    }
+
+    fn go_to_terminal_default_dir(&mut self) {
+        let Some(raw) = self.settings.terminal_default_dir.as_deref() else {
+            self.status_msg = "No terminal_default_dir configured in settings".into();
+            return;
+        };
+        let repo_root = resolve_repo_root();
+        let dir = resolve_terminal_default_dir(raw, Some(&repo_root));
+        if !dir.is_dir() {
+            self.status_msg = format!("Default folder not found: {}", dir.display());
+            return;
+        }
+        self.pending_terminal_cd = Some(dir);
     }
 
     fn open_external_terminal(&mut self) {
@@ -6048,23 +6706,13 @@ impl App {
 
     fn open_branch_diff_modal(&mut self) {
         let Ok(repo) = Repository::open(".") else {
-            self.branch_diff_modal = Some(BranchDiffModalState {
-                current_branch: "HEAD".to_string(),
-                target_branch: "main".to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: self.settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some("Not a Git repository".to_string()),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            });
+            self.branch_diff_modal = Some(BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                "HEAD",
+                "main",
+                self.settings.diff_wrap,
+                "Not a Git repository",
+            ));
             return;
         };
         self.open_branch_diff_modal_for_repo(&repo);
@@ -6080,22 +6728,72 @@ impl App {
             self.status_msg = format!("No changes vs {}", modal.target_branch);
             return;
         }
-        modal.diff_wrap = self.settings.diff_wrap;
+        modal.diff_wrap = self.diff_wrap;
+        self.branch_diff_modal = Some(modal);
+    }
+
+    fn open_commit_diff_modal(&mut self) {
+        let Ok(repo) = Repository::open(".") else {
+            self.status_msg = "Not a git repository".into();
+            return;
+        };
+        self.open_commit_diff_modal_for_repo(&repo);
+    }
+
+    fn open_commit_diff_modal_for_repo(&mut self, repo: &Repository) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let hash = entry.hash.clone();
+        let mut modal = build_commit_parent_diff_modal_state(repo, &hash, &self.settings);
+        if modal.error.is_none() && modal.files.is_empty() {
+            self.status_msg = format!("No changes in commit {:.7}", hash);
+            return;
+        }
+        modal.diff_wrap = self.diff_wrap;
+        self.branch_diff_modal = Some(modal);
+    }
+
+    fn open_commit_working_tree_diff_modal(&mut self) {
+        let Ok(repo) = Repository::open(".") else {
+            self.status_msg = "Not a git repository".into();
+            return;
+        };
+        self.open_commit_working_tree_diff_modal_for_repo(&repo);
+    }
+
+    fn open_commit_working_tree_diff_modal_for_repo(&mut self, repo: &Repository) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let hash = entry.hash.clone();
+        let mut modal = build_commit_working_tree_diff_modal_state(repo, &hash, &self.settings);
+        if modal.error.is_none() && modal.files.is_empty() {
+            self.status_msg = format!("No changes vs working tree (from {:.7})", hash);
+            return;
+        }
+        modal.diff_wrap = self.diff_wrap;
         self.branch_diff_modal = Some(modal);
     }
 
     fn refresh_branch_diff_modal(&mut self) {
-        let Some(target) = self
+        let Some((source, target_branch)) = self
             .branch_diff_modal
             .as_ref()
-            .map(|m| m.target_branch.clone())
+            .map(|m| (m.source.clone(), m.target_branch.clone()))
         else {
             return;
         };
-        self.set_branch_diff_target(target);
+        self.rebuild_branch_diff_modal(source, target_branch);
     }
 
     fn set_branch_diff_target(&mut self, target_branch: String) {
+        self.rebuild_branch_diff_modal(DiffPreviewSource::BranchVsTarget, target_branch);
+    }
+
+    fn rebuild_branch_diff_modal(&mut self, source: DiffPreviewSource, target_branch: String) {
         let prev_wrap = self
             .branch_diff_modal
             .as_ref()
@@ -6112,7 +6810,17 @@ impl App {
             }
             return;
         };
-        let mut next = build_branch_diff_modal_state(&repo, &target_branch, &self.settings);
+        let mut next = match source {
+            DiffPreviewSource::BranchVsTarget => {
+                build_branch_diff_modal_state(&repo, &target_branch, &self.settings)
+            }
+            DiffPreviewSource::CommitVsParent { hash } => {
+                build_commit_parent_diff_modal_state(&repo, &hash, &self.settings)
+            }
+            DiffPreviewSource::CommitVsWorkingTree { hash } => {
+                build_commit_working_tree_diff_modal_state(&repo, &hash, &self.settings)
+            }
+        };
         next.diff_wrap = prev_wrap;
         if let Some(prev_path) = prev_selected_path
             && let Some(idx) = next.files.iter().position(|f| f.path == prev_path)
@@ -6496,7 +7204,21 @@ impl App {
             }
             _ => "Push commits to remote?".to_string(),
         };
+        self.push_force_with_lease = false;
         self.confirm_push = Some(prompt);
+    }
+
+    fn execute_confirm_push(&mut self) {
+        self.confirm_push = None;
+        let force = self.push_force_with_lease;
+        self.push_force_with_lease = false;
+        self.run_git_cmd(push_git_args(force));
+    }
+
+    fn cancel_confirm_push(&mut self) {
+        self.confirm_push = None;
+        self.push_force_with_lease = false;
+        self.status_msg = "Push canceled".into();
     }
 
     fn request_revert_selected(&mut self) {
@@ -6555,6 +7277,154 @@ impl App {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.status_msg = "Revert aborted".into();
+                true
+            }
+        }
+    }
+
+    fn request_history_reset(&mut self, mode: HistoryResetMode) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        self.confirm_history_reset = Some(HistoryResetTarget {
+            hash: entry.hash.clone(),
+            summary: entry.summary.clone(),
+            mode,
+        });
+    }
+
+    fn execute_history_reset(&mut self, target: HistoryResetTarget) {
+        if self.pending_git_reset.is_some() {
+            self.status_msg = "Reset already in progress...".into();
+            return;
+        }
+        let short = &target.hash[..target.hash.len().min(7)];
+        let (label, reset_type) = match target.mode {
+            HistoryResetMode::Soft => ("Soft", git2::ResetType::Soft),
+            HistoryResetMode::Hard => ("Hard", git2::ResetType::Hard),
+        };
+        self.status_msg = format!("{label} resetting to {short}...");
+        let hash = target.hash.clone();
+        let done_msg = format!("{label} reset to {short}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_reset = Some(rx);
+        std::thread::spawn(move || {
+            let res = reset_to_commit(&hash, reset_type).map(|()| done_msg);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_pending_git_reset(&mut self) -> bool {
+        let Some(rx) = self.pending_git_reset.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.selected_history = 0;
+                self.status_msg = msg.clone();
+                self.start_git_refresh_async(true, Some(msg));
+                true
+            }
+            Ok(Err(err)) => {
+                self.status_msg = format!("Reset error: {err}");
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_reset = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "Reset aborted".into();
+                true
+            }
+        }
+    }
+
+    fn request_tag_commit(&mut self) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let last_annotated_tag = find_last_annotated_tag(Path::new("."));
+        self.tag_modal = Some(TagModalState {
+            hash: entry.hash.clone(),
+            summary: entry.summary.clone(),
+            tag_name: String::new(),
+            tag_message: String::new(),
+            active_field: TagModalField::Name,
+            last_annotated_tag,
+            push_tag: false,
+        });
+        self.editor_cursor_blink = std::time::Instant::now();
+    }
+
+    fn cancel_tag_modal(&mut self) {
+        self.tag_modal = None;
+        self.status_msg = "Tag canceled".into();
+    }
+
+    fn submit_tag_modal(&mut self) {
+        let Some(modal) = self.tag_modal.take() else {
+            return;
+        };
+        let tag_name = modal.tag_name.trim().to_string();
+        if tag_name.is_empty() {
+            self.status_msg = "Tag name cannot be empty".into();
+            return;
+        }
+        if self.pending_git_tag.is_some() {
+            self.status_msg = "Tag creation already in progress...".into();
+            return;
+        }
+        self.status_msg = format!("Creating tag {tag_name}...");
+        let hash = modal.hash;
+        let tag_message = modal.tag_message;
+        let push_tag = modal.push_tag;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_tag = Some(rx);
+        std::thread::spawn(move || {
+            let res = create_tag_in_repo(Path::new("."), &hash, &tag_name, Some(&tag_message)).map(
+                |()| {
+                    (
+                        tag_name.clone(),
+                        if push_tag { Some(tag_name) } else { None },
+                    )
+                },
+            );
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_pending_git_tag(&mut self) -> bool {
+        let Some(rx) = self.pending_git_tag.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok((tag_name, Some(push_tag)))) => {
+                let remote = resolve_git_remote(Path::new("."));
+                self.start_git_refresh_async(true, None);
+                self.status_msg = format!("Tag {tag_name} created — pushing...");
+                let refspec = format!("refs/tags/{push_tag}");
+                self.run_git_cmd(&["push", &remote, &refspec]);
+                true
+            }
+            Ok(Ok((tag_name, None))) => {
+                let msg = format!("Tag {tag_name} created");
+                self.status_msg = msg.clone();
+                self.start_git_refresh_async(true, Some(msg));
+                true
+            }
+            Ok(Err(err)) => {
+                self.status_msg = format!("Tag error: {err}");
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_tag = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "Tag creation aborted".into();
                 true
             }
         }
@@ -6907,6 +7777,52 @@ impl App {
         }
     }
 
+    fn open_commit_detail_modal(&mut self) {
+        let Ok(repo) = Repository::open(".") else {
+            self.status_msg = "Not a git repository".into();
+            return;
+        };
+        self.open_commit_detail_modal_from_repo(&repo);
+    }
+
+    fn open_commit_detail_modal_from_repo(&mut self, repo: &Repository) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let oid = match git2::Oid::from_str(&entry.hash) {
+            Ok(oid) => oid,
+            Err(err) => {
+                self.status_msg = format!("Invalid commit hash: {err}");
+                return;
+            }
+        };
+        let commit = match repo.find_commit(oid) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_msg = format!("Could not load commit: {err}");
+                return;
+            }
+        };
+        let message = commit
+            .message()
+            .unwrap_or(entry.summary.as_str())
+            .trim_end()
+            .to_string();
+        self.commit_detail_modal = Some(CommitDetailModalState {
+            hash: entry.hash.clone(),
+            author: entry.author.clone(),
+            date: entry.date.clone(),
+            branch: entry.branch.clone(),
+            message,
+            wrap: true,
+            scroll_y: 0,
+            scroll_x: 0,
+            max_scroll_y: 0,
+            max_scroll_x: 0,
+        });
+    }
+
     fn open_repo_in_browser(&mut self) {
         let result = resolve_repo_web_url(self.settings.git_repo_url.as_deref(), get_repo_web_url)
             .and_then(|url| open_url(&url).map(|()| url));
@@ -7093,29 +8009,53 @@ impl App {
         self.editor_scroll.0 = self.editor_scroll.0.saturating_add(lines).min(max_scroll);
     }
 
+    fn create_commit_all_in_repo(repo_path: &Path, msg: &str) -> Result<String, String> {
+        let repo = Repository::open(repo_path).map_err(|e| e.message().to_string())?;
+        let mut index = repo.index().map_err(|e| e.message().to_string())?;
+        index
+            .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+            .map_err(|e| e.message().to_string())?;
+        index.write().map_err(|e| e.message().to_string())?;
+        let tree_id = index.write_tree().map_err(|e| e.message().to_string())?;
+        let parent = repo
+            .head()
+            .and_then(|h| h.peel_to_commit())
+            .map_err(|e| e.message().to_string())?;
+        if tree_id == parent.tree_id() {
+            return Err("Nothing to commit".to_string());
+        }
+        let tree = repo
+            .find_tree(tree_id)
+            .map_err(|e| e.message().to_string())?;
+        let sig = repo.signature().map_err(|e| e.message().to_string())?;
+        let oid = repo
+            .commit(Some("HEAD"), &sig, &sig, msg, &tree, &[&parent])
+            .map_err(|e| e.message().to_string())?;
+        Ok(oid.to_string()[..7].to_string())
+    }
+
+    fn submit_commit_popup(&mut self) {
+        self.commit_popup = false;
+        if self.commit_msg.trim().is_empty() {
+            self.commit_msg.clear();
+            self.status_msg = "Commit message cannot be empty".into();
+            return;
+        }
+        self.git_commit_all();
+    }
+
     fn git_commit_all(&mut self) {
         if self.pending_git_commit.is_some() {
             self.status_msg = "Commit already in progress...".into();
             return;
         }
         let msg = self.commit_msg.clone();
+        self.pending_commit_push = self.commit_and_push;
         self.status_msg = "Creating commit...".into();
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_git_commit = Some(rx);
         std::thread::spawn(move || {
-            let res = (|| -> Result<String, git2::Error> {
-                let repo = Repository::open(".")?;
-                let mut index = repo.index()?;
-                index.add_all(["*"].iter(), IndexAddOption::DEFAULT, None)?;
-                index.write()?;
-                let tree_id = index.write_tree()?;
-                let tree = repo.find_tree(tree_id)?;
-                let sig = repo.signature()?;
-                let parent = repo.head()?.peel_to_commit()?;
-                let oid = repo.commit(Some("HEAD"), &sig, &sig, &msg, &tree, &[&parent])?;
-                Ok(oid.to_string()[..7].to_string())
-            })()
-            .map_err(|e| e.message().to_string());
+            let res = Self::create_commit_all_in_repo(Path::new("."), &msg);
             let _ = tx.send(res);
         });
     }
@@ -7126,12 +8066,20 @@ impl App {
         };
         match rx.try_recv() {
             Ok(Ok(hash)) => {
-                self.status_msg = format!("Commit {hash} created");
+                let push_after = self.pending_commit_push;
+                self.pending_commit_push = false;
                 self.commit_msg.clear();
                 self.start_git_refresh_async(true, None);
+                if push_after {
+                    self.status_msg = format!("Commit {hash} created — pushing...");
+                    self.run_git_cmd(&["push"]);
+                } else {
+                    self.status_msg = format!("Commit {hash} created");
+                }
                 true
             }
             Ok(Err(err)) => {
+                self.pending_commit_push = false;
                 self.status_msg = format!("Commit error: {err}");
                 true
             }
@@ -7140,6 +8088,7 @@ impl App {
                 false
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_commit_push = false;
                 self.status_msg = "Commit aborted".into();
                 true
             }
@@ -7594,6 +8543,103 @@ fn revert_all_in_repo(repo: &Repository) -> Result<(), String> {
     Ok(())
 }
 
+fn reset_to_commit(hash: &str, reset_type: git2::ResetType) -> Result<(), String> {
+    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
+    reset_to_commit_in_repo(&repo, hash, reset_type)
+}
+
+fn reset_to_commit_in_repo(
+    repo: &Repository,
+    hash: &str,
+    reset_type: git2::ResetType,
+) -> Result<(), String> {
+    let oid = git2::Oid::from_str(hash).map_err(|e| e.message().to_string())?;
+    let commit = repo.find_commit(oid).map_err(|e| e.message().to_string())?;
+    repo.reset(commit.as_object(), reset_type, None)
+        .map_err(|e| e.message().to_string())
+}
+
+fn create_tag_in_repo(
+    repo_path: &Path,
+    hash: &str,
+    tag_name: &str,
+    tag_message: Option<&str>,
+) -> Result<(), String> {
+    let repo = Repository::open(repo_path).map_err(|e| e.message().to_string())?;
+    let oid = git2::Oid::from_str(hash).map_err(|e| e.message().to_string())?;
+    let obj = repo
+        .find_object(oid, None)
+        .map_err(|e| e.message().to_string())?;
+    let msg = tag_message.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(message) = msg {
+        let sig = repo.signature().map_err(|e| e.message().to_string())?;
+        repo.tag(tag_name, &obj, &sig, message, false)
+            .map_err(|e| e.message().to_string())?;
+    } else {
+        repo.tag_lightweight(tag_name, &obj, false)
+            .map_err(|e| e.message().to_string())?;
+    }
+    Ok(())
+}
+
+fn find_last_annotated_tag(repo_path: &Path) -> Option<String> {
+    let repo = Repository::open(repo_path).ok()?;
+    let opts = git2::DescribeOptions::new();
+    if let Ok(desc) = repo.describe(&opts) {
+        let mut fmt = git2::DescribeFormatOptions::new();
+        fmt.abbreviated_size(0);
+        if let Ok(name) = desc.format(Some(&fmt))
+            && !name.is_empty()
+        {
+            return Some(name);
+        }
+    }
+    let refs = repo.references_glob("refs/tags/*").ok()?;
+    let mut best: Option<(i64, String)> = None;
+    for r in refs.flatten() {
+        let Ok(obj) = r.peel(git2::ObjectType::Tag) else {
+            continue;
+        };
+        let Some(tag) = obj.as_tag() else {
+            continue;
+        };
+        let Ok(name) = tag.name() else {
+            continue;
+        };
+        let ts = tag.tagger().map(|t| t.when().seconds()).unwrap_or(0);
+        if best.as_ref().is_none_or(|(best_ts, _)| ts > *best_ts) {
+            best = Some((ts, name.to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+fn resolve_git_remote(repo_path: &Path) -> String {
+    let Ok(repo) = Repository::open(repo_path) else {
+        return "origin".to_string();
+    };
+    if let Ok(head) = repo.head()
+        && let Ok(branch_ref) = head.name()
+        && let Ok(remote_buf) = repo.branch_upstream_remote(branch_ref)
+        && let Ok(remote) = remote_buf.as_str()
+        && !remote.is_empty()
+    {
+        return remote.to_string();
+    }
+    if let Ok(remotes) = repo.remotes() {
+        let names: Vec<&str> = (0..remotes.len())
+            .filter_map(|i| remotes.get(i).ok().flatten())
+            .collect();
+        if names.contains(&"origin") {
+            return "origin".to_string();
+        }
+        if let Some(first) = names.first() {
+            return (*first).to_string();
+        }
+    }
+    "origin".to_string()
+}
+
 fn compute_repo_diff_stats(repo: &Repository) -> DiffStats {
     let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
     let mut opts = DiffOptions::new();
@@ -7972,140 +9018,10 @@ fn resolve_branch_target_oid(repo: &Repository, target: &str) -> Result<git2::Oi
         .map_err(|e| format!("Could not resolve target '{target}': {}", e.message()))
 }
 
-fn build_branch_diff_modal_state(
-    repo: &Repository,
-    target_branch: &str,
+fn collect_branch_diff_files(
+    diff: &git2::Diff,
     settings: &Settings,
-) -> BranchDiffModalState {
-    let head = match repo.head() {
-        Ok(h) => h,
-        Err(e) => {
-            return BranchDiffModalState {
-                current_branch: "HEAD".to_string(),
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(format!("No HEAD commit: {}", e.message())),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-    let head_commit = match head.peel_to_commit() {
-        Ok(c) => c,
-        Err(e) => {
-            return BranchDiffModalState {
-                current_branch: "HEAD".to_string(),
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(format!("Could not read HEAD: {}", e.message())),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-    let head_oid = head_commit.id();
-    let current_branch = if head.is_branch() {
-        head.shorthand().unwrap_or("HEAD").to_string()
-    } else {
-        format!("{:.7}", head_oid)
-    };
-
-    let target_oid = match resolve_branch_target_oid(repo, target_branch) {
-        Ok(oid) => oid,
-        Err(err) => {
-            return BranchDiffModalState {
-                current_branch,
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(err),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-
-    let base_oid = repo.merge_base(head_oid, target_oid).unwrap_or(target_oid);
-    let base_tree = match repo.find_commit(base_oid).and_then(|c| c.tree()) {
-        Ok(t) => t,
-        Err(e) => {
-            return BranchDiffModalState {
-                current_branch,
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(format!("Could not read base tree: {}", e.message())),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .ignore_submodules(true)
-        .context_lines(settings.diff_context_lines);
-
-    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts)) {
-        Ok(d) => d,
-        Err(e) => {
-            return BranchDiffModalState {
-                current_branch,
-                target_branch: target_branch.to_string(),
-                files: Vec::new(),
-                selected_file: 0,
-                focus: BranchDiffFocus::Files,
-                diff_scroll_y: 0,
-                diff_scroll_x: 0,
-                diff_wrap: settings.diff_wrap,
-                total_insertions: 0,
-                total_deletions: 0,
-                error: Some(format!("Diff failed: {}", e.message())),
-                diff_viewport_height: 0,
-                diff_viewport_width: 0,
-                files_list_state: ListState::default(),
-                mode: BranchDiffModalMode::View,
-            };
-        }
-    };
-    let _ = diff.find_similar(None);
-
+) -> (Vec<BranchDiffFileEntry>, usize, usize) {
     let mut files = Vec::new();
     let mut total_insertions = 0usize;
     let mut total_deletions = 0usize;
@@ -8130,7 +9046,7 @@ fn build_branch_diff_modal_state(
         let mut insertions = 0usize;
         let mut deletions = 0usize;
         let mut raw_lines = Vec::new();
-        if let Ok(Some(mut patch)) = git2::Patch::from_diff(&diff, idx) {
+        if let Ok(Some(mut patch)) = git2::Patch::from_diff(diff, idx) {
             if let Ok((_, ins, del)) = patch.line_stats() {
                 insertions = ins;
                 deletions = del;
@@ -8163,9 +9079,22 @@ fn build_branch_diff_modal_state(
         });
     }
 
+    (files, total_insertions, total_deletions)
+}
+
+fn build_diff_modal_from_diff(
+    source: DiffPreviewSource,
+    current_branch: impl Into<String>,
+    target_branch: impl Into<String>,
+    diff: &mut git2::Diff,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let _ = diff.find_similar(None);
+    let (files, total_insertions, total_deletions) = collect_branch_diff_files(diff, settings);
     BranchDiffModalState {
-        current_branch,
-        target_branch: target_branch.to_string(),
+        source,
+        current_branch: current_branch.into(),
+        target_branch: target_branch.into(),
         files,
         selected_file: 0,
         focus: BranchDiffFocus::Files,
@@ -8182,6 +9111,251 @@ fn build_branch_diff_modal_state(
     }
 }
 
+fn build_branch_diff_modal_state(
+    repo: &Repository,
+    target_branch: &str,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let head = match repo.head() {
+        Ok(h) => h,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                "HEAD",
+                target_branch,
+                settings.diff_wrap,
+                format!("No HEAD commit: {}", e.message()),
+            );
+        }
+    };
+    let head_commit = match head.peel_to_commit() {
+        Ok(c) => c,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                "HEAD",
+                target_branch,
+                settings.diff_wrap,
+                format!("Could not read HEAD: {}", e.message()),
+            );
+        }
+    };
+    let head_oid = head_commit.id();
+    let current_branch = if head.is_branch() {
+        head.shorthand().unwrap_or("HEAD").to_string()
+    } else {
+        format!("{:.7}", head_oid)
+    };
+
+    let target_oid = match resolve_branch_target_oid(repo, target_branch) {
+        Ok(oid) => oid,
+        Err(err) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                current_branch,
+                target_branch,
+                settings.diff_wrap,
+                err,
+            );
+        }
+    };
+
+    let base_oid = repo.merge_base(head_oid, target_oid).unwrap_or(target_oid);
+    let base_tree = match repo.find_commit(base_oid).and_then(|c| c.tree()) {
+        Ok(t) => t,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                current_branch,
+                target_branch,
+                settings.diff_wrap,
+                format!("Could not read base tree: {}", e.message()),
+            );
+        }
+    };
+
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true)
+        .context_lines(settings.diff_context_lines);
+
+    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts)) {
+        Ok(d) => d,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                DiffPreviewSource::BranchVsTarget,
+                current_branch,
+                target_branch,
+                settings.diff_wrap,
+                format!("Diff failed: {}", e.message()),
+            );
+        }
+    };
+
+    build_diff_modal_from_diff(
+        DiffPreviewSource::BranchVsTarget,
+        current_branch,
+        target_branch,
+        &mut diff,
+        settings,
+    )
+}
+
+fn build_commit_parent_diff_modal_state(
+    repo: &Repository,
+    hash: &str,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let source = DiffPreviewSource::CommitVsParent {
+        hash: hash.to_string(),
+    };
+    let short_hash: String = hash.chars().take(7).collect();
+    let oid = match git2::Oid::from_str(hash) {
+        Ok(oid) => oid,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "parent",
+                settings.diff_wrap,
+                format!("Invalid commit hash: {}", e.message()),
+            );
+        }
+    };
+    let commit = match repo.find_commit(oid) {
+        Ok(c) => c,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "parent",
+                settings.diff_wrap,
+                format!("Could not load commit: {}", e.message()),
+            );
+        }
+    };
+    let commit_tree = match commit.tree() {
+        Ok(t) => t,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "parent",
+                settings.diff_wrap,
+                format!("Could not read commit tree: {}", e.message()),
+            );
+        }
+    };
+    let parent_tree = match commit.parent(0) {
+        Ok(parent) => match parent.tree() {
+            Ok(t) => Some(t),
+            Err(e) => {
+                return BranchDiffModalState::with_error(
+                    source,
+                    short_hash,
+                    "parent",
+                    settings.diff_wrap,
+                    format!("Could not read parent tree: {}", e.message()),
+                );
+            }
+        },
+        Err(_) => None,
+    };
+
+    let mut opts = DiffOptions::new();
+    opts.ignore_submodules(true)
+        .ignore_whitespace(settings.diff_ignore_whitespace)
+        .context_lines(settings.diff_context_lines);
+
+    let mut diff =
+        match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), Some(&mut opts)) {
+            Ok(d) => d,
+            Err(e) => {
+                return BranchDiffModalState::with_error(
+                    source,
+                    short_hash,
+                    "parent",
+                    settings.diff_wrap,
+                    format!("Diff failed: {}", e.message()),
+                );
+            }
+        };
+
+    build_diff_modal_from_diff(source, short_hash, "parent", &mut diff, settings)
+}
+
+fn build_commit_working_tree_diff_modal_state(
+    repo: &Repository,
+    hash: &str,
+    settings: &Settings,
+) -> BranchDiffModalState {
+    let source = DiffPreviewSource::CommitVsWorkingTree {
+        hash: hash.to_string(),
+    };
+    let short_hash: String = hash.chars().take(7).collect();
+    let oid = match git2::Oid::from_str(hash) {
+        Ok(oid) => oid,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "working tree",
+                settings.diff_wrap,
+                format!("Invalid commit hash: {}", e.message()),
+            );
+        }
+    };
+    let commit = match repo.find_commit(oid) {
+        Ok(c) => c,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "working tree",
+                settings.diff_wrap,
+                format!("Could not load commit: {}", e.message()),
+            );
+        }
+    };
+    let commit_tree = match commit.tree() {
+        Ok(t) => t,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "working tree",
+                settings.diff_wrap,
+                format!("Could not read commit tree: {}", e.message()),
+            );
+        }
+    };
+
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .ignore_submodules(true)
+        .ignore_whitespace(settings.diff_ignore_whitespace)
+        .context_lines(settings.diff_context_lines);
+
+    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&commit_tree), Some(&mut opts)) {
+        Ok(d) => d,
+        Err(e) => {
+            return BranchDiffModalState::with_error(
+                source,
+                short_hash,
+                "working tree",
+                settings.diff_wrap,
+                format!("Diff failed: {}", e.message()),
+            );
+        }
+    };
+
+    build_diff_modal_from_diff(source, short_hash, "working tree", &mut diff, settings)
+}
+
 const HISTORY_PAGE_SIZE: usize = 25;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -8195,6 +9369,7 @@ enum CommitLocation {
 struct HistoryEntry {
     hash: String,
     summary: String,
+    has_body: bool,
     branch: String,
     date: String,
     author: String,
@@ -8518,10 +9693,57 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionTarget {
+    ScreenOnly,
+    Editor,
+    Diff,
+    LocalPty,
+    RemotePty,
+    AgentPty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PanelSelection {
     panel_rect: Rect,
-    anchor: (u16, u16),
-    cursor: (u16, u16),
+    target: SelectionTarget,
+    /// Anchor in content coordinates `(scroll_x + rel_col, scroll_y + rel_row)`.
+    anchor: (isize, isize),
+    /// Cursor in content coordinates `(scroll_x + rel_col, scroll_y + rel_row)`.
+    cursor: (isize, isize),
+    is_dragging: bool,
+}
+
+impl PanelSelection {
+    #[cfg(test)]
+    fn screen_only(panel_rect: Rect, anchor: (u16, u16), cursor: (u16, u16)) -> Self {
+        let a = clamp_pos_to_rect(anchor.0, anchor.1, panel_rect);
+        let c = clamp_pos_to_rect(cursor.0, cursor.1, panel_rect);
+        Self {
+            panel_rect,
+            target: SelectionTarget::ScreenOnly,
+            anchor: screen_to_content(a, panel_rect, (0, 0)),
+            cursor: screen_to_content(c, panel_rect, (0, 0)),
+            is_dragging: false,
+        }
+    }
+
+    fn start(
+        panel_rect: Rect,
+        target: SelectionTarget,
+        col: u16,
+        row: u16,
+        scroll: (isize, isize),
+    ) -> Self {
+        let clamped = clamp_pos_to_rect(col, row, panel_rect);
+        let content_pos = screen_to_content(clamped, panel_rect, scroll);
+        Self {
+            panel_rect,
+            target,
+            anchor: content_pos,
+            cursor: content_pos,
+            is_dragging: true,
+        }
+    }
 }
 
 fn clamp_pos_to_rect(col: u16, row: u16, rect: Rect) -> (u16, u16) {
@@ -8533,47 +9755,83 @@ fn clamp_pos_to_rect(col: u16, row: u16, rect: Rect) -> (u16, u16) {
     (col.clamp(rect.x, max_x), row.clamp(rect.y, max_y))
 }
 
-fn normalized_selection_bounds(sel: &PanelSelection) -> ((u16, u16), (u16, u16)) {
-    let a = clamp_pos_to_rect(sel.anchor.0, sel.anchor.1, sel.panel_rect);
-    let b = clamp_pos_to_rect(sel.cursor.0, sel.cursor.1, sel.panel_rect);
-    if (a.1, a.0) <= (b.1, b.0) {
-        (a, b)
+fn screen_to_content(pos: (u16, u16), rect: Rect, scroll: (isize, isize)) -> (isize, isize) {
+    (
+        scroll.0 + (pos.0 as isize - rect.x as isize),
+        scroll.1 + (pos.1 as isize - rect.y as isize),
+    )
+}
+
+fn content_to_screen(pos: (isize, isize), rect: Rect, scroll: (isize, isize)) -> (isize, isize) {
+    (
+        rect.x as isize + (pos.0 - scroll.0),
+        rect.y as isize + (pos.1 - scroll.1),
+    )
+}
+
+fn normalized_content_bounds(sel: &PanelSelection) -> ((isize, isize), (isize, isize)) {
+    if (sel.anchor.1, sel.anchor.0) <= (sel.cursor.1, sel.cursor.0) {
+        (sel.anchor, sel.cursor)
     } else {
-        (b, a)
+        (sel.cursor, sel.anchor)
     }
 }
 
 fn selection_col_range_for_row(
     rect: Rect,
-    start: (u16, u16),
-    end: (u16, u16),
+    start: (isize, isize),
+    end: (isize, isize),
     row: u16,
 ) -> Option<(u16, u16)> {
-    if rect.width == 0 || rect.height == 0 || row < start.1 || row > end.1 {
+    let row_i = row as isize;
+    if rect.width == 0 || rect.height == 0 || row_i < start.1 || row_i > end.1 {
         return None;
     }
-    let max_x = rect.right().saturating_sub(1);
-    let c_start = if row == start.1 { start.0 } else { rect.x };
-    let c_end = if row == end.1 { end.0 } else { max_x };
-    if c_start <= c_end {
-        Some((c_start, c_end))
+    let min_x = rect.x as isize;
+    let max_x = rect.right().saturating_sub(1) as isize;
+    let c_start = if row_i == start.1 {
+        start.0.max(min_x)
+    } else {
+        min_x
+    };
+    let c_end = if row_i == end.1 {
+        end.0.min(max_x)
+    } else {
+        max_x
+    };
+    if c_start <= c_end && c_start <= max_x && c_end >= min_x {
+        Some((c_start as u16, c_end as u16))
     } else {
         None
     }
 }
 
-fn highlight_panel_selection(buf: &mut ratatui::buffer::Buffer, sel: &PanelSelection) {
+fn highlight_panel_selection(
+    buf: &mut ratatui::buffer::Buffer,
+    sel: &PanelSelection,
+    scroll: (isize, isize),
+) {
     if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return;
     }
-    let (start, end) = normalized_selection_bounds(sel);
+    let (c_start, c_end) = normalized_content_bounds(sel);
+    let start = content_to_screen(c_start, sel.panel_rect, scroll);
+    let end = content_to_screen(c_end, sel.panel_rect, scroll);
     let buf_area = buf.area;
-    let y_start = start.1.max(buf_area.top());
-    let y_end = end.1.min(buf_area.bottom().saturating_sub(1));
-    for y in y_start..=y_end {
-        if let Some((c_start, c_end)) = selection_col_range_for_row(sel.panel_rect, start, end, y) {
-            let x_start = c_start.max(buf_area.left());
-            let x_end = c_end.min(buf_area.right().saturating_sub(1));
+    let y_min = (sel.panel_rect.top() as isize).max(buf_area.top() as isize);
+    let y_max = (sel.panel_rect.bottom().saturating_sub(1) as isize)
+        .min(buf_area.bottom().saturating_sub(1) as isize);
+    let y_start = start.1.max(y_min);
+    let y_end = end.1.min(y_max);
+    if y_start > y_end {
+        return;
+    }
+    for y in (y_start as u16)..=(y_end as u16) {
+        if let Some((col_start, col_end)) =
+            selection_col_range_for_row(sel.panel_rect, start, end, y)
+        {
+            let x_start = col_start.max(buf_area.left());
+            let x_end = col_end.min(buf_area.right().saturating_sub(1));
             for x in x_start..=x_end {
                 buf[(x, y)].modifier.insert(Modifier::REVERSED);
             }
@@ -8581,19 +9839,33 @@ fn highlight_panel_selection(buf: &mut ratatui::buffer::Buffer, sel: &PanelSelec
     }
 }
 
-fn extract_panel_selection_text(buf: &ratatui::buffer::Buffer, sel: &PanelSelection) -> String {
+fn extract_panel_selection_text(
+    buf: &ratatui::buffer::Buffer,
+    sel: &PanelSelection,
+    scroll: (isize, isize),
+) -> String {
     if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return String::new();
     }
-    let (start, end) = normalized_selection_bounds(sel);
+    let (c_start, c_end) = normalized_content_bounds(sel);
+    let start = content_to_screen(c_start, sel.panel_rect, scroll);
+    let end = content_to_screen(c_end, sel.panel_rect, scroll);
     let buf_area = buf.area;
-    let y_start = start.1.max(buf_area.top());
-    let y_end = end.1.min(buf_area.bottom().saturating_sub(1));
+    let y_min = (sel.panel_rect.top() as isize).max(buf_area.top() as isize);
+    let y_max = (sel.panel_rect.bottom().saturating_sub(1) as isize)
+        .min(buf_area.bottom().saturating_sub(1) as isize);
+    let y_start = start.1.max(y_min);
+    let y_end = end.1.min(y_max);
+    if y_start > y_end {
+        return String::new();
+    }
     let mut lines = Vec::new();
-    for y in y_start..=y_end {
-        if let Some((c_start, c_end)) = selection_col_range_for_row(sel.panel_rect, start, end, y) {
-            let x_start = c_start.max(buf_area.left());
-            let x_end = c_end.min(buf_area.right().saturating_sub(1));
+    for y in (y_start as u16)..=(y_end as u16) {
+        if let Some((col_start, col_end)) =
+            selection_col_range_for_row(sel.panel_rect, start, end, y)
+        {
+            let x_start = col_start.max(buf_area.left());
+            let x_end = col_end.min(buf_area.right().saturating_sub(1));
             let mut line = String::new();
             for x in x_start..=x_end {
                 line.push_str(buf[(x, y)].symbol());
@@ -8602,6 +9874,383 @@ fn extract_panel_selection_text(buf: &ratatui::buffer::Buffer, sel: &PanelSelect
         }
     }
     lines.join("\n")
+}
+
+fn slice_str_by_cols(s: &str, start_col: usize, end_col: Option<usize>) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx < start_col {
+            continue;
+        }
+        if let Some(end) = end_col
+            && idx > end
+        {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim_end_matches(' ').to_string()
+}
+
+fn extract_line_range_selection_text<I, S>(
+    lines_iter: I,
+    start: (isize, isize),
+    end: (isize, isize),
+) -> String
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let start_row = start.1.max(0) as usize;
+    let end_row = end.1.max(0) as usize;
+    if end.1 < 0 || start_row > end_row {
+        return String::new();
+    }
+    let start_col = start.0.max(0) as usize;
+    let end_col = end.0.max(0) as usize;
+    let mut out = Vec::new();
+    for (row_idx, line) in lines_iter.enumerate().skip(start_row) {
+        if row_idx > end_row {
+            break;
+        }
+        let s = line.as_ref();
+        let c_start = if row_idx == start_row { start_col } else { 0 };
+        let c_end = if row_idx == end_row {
+            Some(end_col)
+        } else {
+            None
+        };
+        out.push(slice_str_by_cols(s, c_start, c_end));
+    }
+    out.join("\n")
+}
+
+fn extract_editor_selection_text(
+    editor_buf: &str,
+    tab_size: usize,
+    sel: &PanelSelection,
+) -> String {
+    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_content_bounds(sel);
+    let tab_spaces = " ".repeat(tab_size);
+    extract_line_range_selection_text(
+        editor_buf.split('\n').map(|l| l.replace('\t', &tab_spaces)),
+        start,
+        end,
+    )
+}
+
+fn extract_diff_selection_text(
+    diff_lines: &[Line<'static>],
+    diff_wrap: bool,
+    sel: &PanelSelection,
+) -> String {
+    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_content_bounds(sel);
+    if !diff_wrap {
+        return extract_line_range_selection_text(
+            diff_lines.iter().map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            }),
+            start,
+            end,
+        );
+    }
+    let start_row = start.1.max(0) as usize;
+    let end_row = end.1.max(0) as usize;
+    if end.1 < 0 || start_row > end_row {
+        return String::new();
+    }
+    let total_rows = (end_row - start_row + 1).min(4096) as u16;
+    let tmp_area = Rect::new(0, 0, sel.panel_rect.width, total_rows);
+    let mut tmp_buf = ratatui::buffer::Buffer::empty(tmp_area);
+    let widget = Paragraph::new(diff_lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .scroll((start_row.min(u16::MAX as usize) as u16, 0));
+    ratatui::widgets::Widget::render(widget, tmp_area, &mut tmp_buf);
+    let mut out = Vec::new();
+    for rel_y in 0..total_rows {
+        let abs_y = start_row + rel_y as usize;
+        let c_start = if abs_y == start_row {
+            (start.0.max(0) as u16).min(sel.panel_rect.width.saturating_sub(1))
+        } else {
+            0
+        };
+        let c_end = if abs_y == end_row {
+            (end.0.max(0) as u16).min(sel.panel_rect.width.saturating_sub(1))
+        } else {
+            sel.panel_rect.width.saturating_sub(1)
+        };
+        if c_start <= c_end {
+            let mut line = String::new();
+            for x in c_start..=c_end {
+                line.push_str(tmp_buf[(x, rel_y)].symbol());
+            }
+            out.push(line.trim_end_matches(' ').to_string());
+        }
+    }
+    out.join("\n")
+}
+
+fn extract_pty_selection_text(parser: &Arc<Mutex<Parser>>, sel: &PanelSelection) -> String {
+    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_content_bounds(sel);
+    let mut parser = parser.lock().unwrap();
+    let orig_sb = parser.screen().scrollback();
+    let (rows, cols) = parser.screen().size();
+    if rows == 0 || cols == 0 {
+        return String::new();
+    }
+    let max_col = cols.saturating_sub(1);
+    let start_y = start.1;
+    let end_y = end.1;
+    let mut out = Vec::new();
+    for cy in start_y..=end_y {
+        let cur_sb = parser.screen().scrollback() as isize;
+        let mut r = cy + cur_sb;
+        if r < 0 || r >= rows as isize {
+            let target_sb = if cy < 0 { (-cy) as usize } else { 0 };
+            parser.screen_mut().set_scrollback(target_sb);
+            let actual_sb = parser.screen().scrollback() as isize;
+            r = cy + actual_sb;
+        }
+        if r >= 0 && (r as u16) < rows {
+            let c_start = if cy == start_y {
+                (start.0.max(0) as u16).min(max_col)
+            } else {
+                0
+            };
+            let c_end = if cy == end_y {
+                (end.0.max(0) as u16).min(max_col)
+            } else {
+                max_col
+            };
+            if c_start <= c_end {
+                let mut line = String::new();
+                for c in c_start..=c_end {
+                    if let Some(cell) = parser.screen().cell(r as u16, c) {
+                        if cell.is_wide_continuation() {
+                            continue;
+                        }
+                        let text = cell.contents();
+                        if text.is_empty() {
+                            line.push(' ');
+                        } else {
+                            line.push_str(text);
+                        }
+                    } else {
+                        line.push(' ');
+                    }
+                }
+                out.push(line.trim_end_matches(' ').to_string());
+            }
+        }
+    }
+    parser.screen_mut().set_scrollback(orig_sb);
+    out.join("\n")
+}
+
+fn selection_scroll_offset(
+    target: SelectionTarget,
+    app: &App,
+    main_pty: &PtySession,
+    remote_pty: Option<&PtySession>,
+    agent_pty: Option<&PtySession>,
+) -> (isize, isize) {
+    match target {
+        SelectionTarget::ScreenOnly => (0, 0),
+        SelectionTarget::Editor => (app.editor_scroll.1 as isize, app.editor_scroll.0 as isize),
+        SelectionTarget::Diff => (
+            if app.diff_wrap {
+                0
+            } else {
+                app.diff_h_scroll as isize
+            },
+            app.diff_scroll as isize,
+        ),
+        SelectionTarget::LocalPty => (
+            0,
+            -(main_pty.parser.lock().unwrap().screen().scrollback() as isize),
+        ),
+        SelectionTarget::RemotePty => (
+            0,
+            remote_pty
+                .map(|p| -(p.parser.lock().unwrap().screen().scrollback() as isize))
+                .unwrap_or(0),
+        ),
+        SelectionTarget::AgentPty => (
+            0,
+            agent_pty
+                .map(|p| -(p.parser.lock().unwrap().screen().scrollback() as isize))
+                .unwrap_or(0),
+        ),
+    }
+}
+
+fn scroll_selection_target_vertically(
+    sel: PanelSelection,
+    up: bool,
+    lines: u16,
+    app: &mut App,
+    main_pty: &mut PtySession,
+    remote_pty: Option<&mut PtySession>,
+    agent_pty: Option<&mut PtySession>,
+) {
+    let target = sel.target;
+    let panel_rect = sel.panel_rect;
+    let scroll_pty_if_normal = |pty: &mut PtySession| {
+        let mut parser = pty.parser.lock().unwrap();
+        let screen = parser.screen();
+        if screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None
+            && !screen.alternate_screen()
+        {
+            let cur = screen.scrollback();
+            let next = if up {
+                cur.saturating_add(lines as usize)
+            } else {
+                cur.saturating_sub(lines as usize)
+            };
+            parser.screen_mut().set_scrollback(next);
+        }
+    };
+    match target {
+        SelectionTarget::ScreenOnly => {}
+        SelectionTarget::Editor => {
+            if up {
+                app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(lines);
+            } else {
+                app.scroll_editor_down(lines, panel_rect.height);
+            }
+        }
+        SelectionTarget::Diff => {
+            if up {
+                app.diff_scroll = app.diff_scroll.saturating_sub(lines);
+            } else {
+                app.scroll_diff_down(lines);
+            }
+        }
+        SelectionTarget::LocalPty => scroll_pty_if_normal(main_pty),
+        SelectionTarget::RemotePty => {
+            if let Some(pty) = remote_pty {
+                scroll_pty_if_normal(pty);
+            }
+        }
+        SelectionTarget::AgentPty => {
+            if let Some(pty) = agent_pty {
+                scroll_pty_if_normal(pty);
+            }
+        }
+    }
+}
+
+fn update_panel_selection_on_drag(
+    mouse_col: u16,
+    mouse_row: u16,
+    app: &mut App,
+    main_pty: &mut PtySession,
+    mut remote_pty: Option<&mut PtySession>,
+    mut agent_pty: Option<&mut PtySession>,
+) {
+    let Some(sel) = app.panel_selection else {
+        return;
+    };
+    if mouse_row < sel.panel_rect.top() {
+        let lines = (sel.panel_rect.top() - mouse_row).min(3);
+        scroll_selection_target_vertically(
+            sel,
+            true,
+            lines,
+            app,
+            main_pty,
+            remote_pty.as_deref_mut(),
+            agent_pty.as_deref_mut(),
+        );
+    } else if mouse_row >= sel.panel_rect.bottom() {
+        let lines = (mouse_row - sel.panel_rect.bottom() + 1).min(3);
+        scroll_selection_target_vertically(
+            sel,
+            false,
+            lines,
+            app,
+            main_pty,
+            remote_pty.as_deref_mut(),
+            agent_pty.as_deref_mut(),
+        );
+    }
+    let scroll = selection_scroll_offset(
+        sel.target,
+        app,
+        main_pty,
+        remote_pty.as_deref(),
+        agent_pty.as_deref(),
+    );
+    let clamped = clamp_pos_to_rect(mouse_col, mouse_row, sel.panel_rect);
+    if let Some(ref mut s) = app.panel_selection {
+        s.cursor = screen_to_content(clamped, s.panel_rect, scroll);
+        s.is_dragging = true;
+    }
+}
+
+fn update_dragging_selection_cursor(
+    mouse_col: u16,
+    mouse_row: u16,
+    app: &mut App,
+    main_pty: &PtySession,
+    remote_pty: Option<&PtySession>,
+    agent_pty: Option<&PtySession>,
+) {
+    let Some(sel) = app.panel_selection else {
+        return;
+    };
+    if !sel.is_dragging {
+        return;
+    }
+    let scroll = selection_scroll_offset(sel.target, app, main_pty, remote_pty, agent_pty);
+    let clamped = clamp_pos_to_rect(mouse_col, mouse_row, sel.panel_rect);
+    if let Some(ref mut s) = app.panel_selection {
+        s.cursor = screen_to_content(clamped, s.panel_rect, scroll);
+    }
+}
+
+fn extract_panel_selection_text_with_sources(
+    buf: &ratatui::buffer::Buffer,
+    sel: &PanelSelection,
+    scroll: (isize, isize),
+    app: &App,
+    main_pty: &PtySession,
+    remote_pty: Option<&PtySession>,
+    agent_pty: Option<&PtySession>,
+) -> String {
+    let (start, end) = normalized_content_bounds(sel);
+    let fits_viewport = start.1 >= scroll.1 && end.1 < scroll.1 + sel.panel_rect.height as isize;
+    match sel.target {
+        SelectionTarget::ScreenOnly => extract_panel_selection_text(buf, sel, scroll),
+        SelectionTarget::Editor if !fits_viewport => {
+            extract_editor_selection_text(&app.editor_buf, app.settings.tab_size, sel)
+        }
+        SelectionTarget::Diff if !fits_viewport => {
+            extract_diff_selection_text(&app.diff_lines, app.diff_wrap, sel)
+        }
+        SelectionTarget::LocalPty if !fits_viewport => {
+            extract_pty_selection_text(&main_pty.parser, sel)
+        }
+        SelectionTarget::RemotePty if !fits_viewport => remote_pty
+            .map(|p| extract_pty_selection_text(&p.parser, sel))
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
+        SelectionTarget::AgentPty if !fits_viewport => agent_pty
+            .map(|p| extract_pty_selection_text(&p.parser, sel))
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
+        _ => extract_panel_selection_text(buf, sel, scroll),
+    }
 }
 
 fn copy_panel_selection_status(text: &str) -> String {
@@ -8765,6 +10414,11 @@ fn get_git_history_from_repo(
         .map(|(oid, commit)| {
             let hash = commit.id().to_string();
             let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
+            let has_body = commit
+                .body()
+                .ok()
+                .flatten()
+                .is_some_and(|b| !b.trim().is_empty());
             let author = commit.author().name().unwrap_or("unknown").to_string();
             let date = format_git_time(&commit.time());
             let in_local = local_reachable
@@ -8803,6 +10457,7 @@ fn get_git_history_from_repo(
             HistoryEntry {
                 hash,
                 summary,
+                has_body,
                 branch,
                 date,
                 author,
@@ -8927,7 +10582,12 @@ fn format_history_selected_lines<'a>(
         theme.status_color
     };
     let text_width = usize::from(content_width.saturating_sub(2)).max(1);
-    let wrapped = wrap_words_to_width(&entry.summary, text_width);
+    let display_summary: std::borrow::Cow<'a, str> = if entry.has_body {
+        std::borrow::Cow::Owned(format!("{} …", entry.summary))
+    } else {
+        std::borrow::Cow::Borrowed(entry.summary.as_str())
+    };
+    let wrapped = wrap_words_to_width(&display_summary, text_width);
     wrapped
         .into_iter()
         .enumerate()
@@ -8975,10 +10635,14 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     } else {
         theme.status_color
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(badge, Style::default().fg(badge_color)),
         Span::styled(entry.summary.as_str(), Style::default().fg(summary_color)),
-    ])
+    ];
+    if entry.has_body {
+        spans.push(Span::styled(" …", Style::default().fg(theme.accent_color)));
+    }
+    Line::from(spans)
 }
 
 fn render_pty_screen(
@@ -9052,6 +10716,33 @@ fn diff_panel_title(ignore_whitespace: bool, diff_wrap: bool) -> &'static str {
         (true, false) => "GIT DIFF [ignore-ws]",
         (false, true) => "GIT DIFF [wrap]",
         (false, false) => "GIT DIFF",
+    }
+}
+
+fn diff_modal_title(
+    source: &DiffPreviewSource,
+    current_branch: &str,
+    target_branch: &str,
+    ignore_whitespace: bool,
+) -> String {
+    match source {
+        DiffPreviewSource::BranchVsTarget => {
+            format!("BRANCH DIFF: {current_branch} vs {target_branch}")
+        }
+        DiffPreviewSource::CommitVsParent { .. } => {
+            if ignore_whitespace {
+                format!("COMMIT DIFF: {current_branch} vs parent [ignore-ws]")
+            } else {
+                format!("COMMIT DIFF: {current_branch} vs parent")
+            }
+        }
+        DiffPreviewSource::CommitVsWorkingTree { .. } => {
+            if ignore_whitespace {
+                format!("COMMIT DIFF: {current_branch} vs working tree [ignore-ws]")
+            } else {
+                format!("COMMIT DIFF: {current_branch} vs working tree")
+            }
+        }
     }
 }
 
@@ -9215,6 +10906,14 @@ fn dim_background(f: &mut ratatui::Frame) {
     }
 }
 
+fn push_git_args(force_with_lease: bool) -> &'static [&'static str] {
+    if force_with_lease {
+        &["push", "--force-with-lease"]
+    } else {
+        &["push"]
+    }
+}
+
 fn popup_block<'a>(
     title: &'a str,
     hint: Option<&'a str>,
@@ -9238,7 +10937,7 @@ fn popup_block<'a>(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent))
-        .padding(Padding::new(2, 2, 1, 0));
+        .padding(Padding::new(2, 2, 1, 1));
     if let Some(h) = hint {
         block = block.title_bottom(Line::from(Span::styled(
             format!(" {h} "),
@@ -9273,6 +10972,47 @@ fn centered_fixed_rect(max_width: u16, height: u16, r: Rect) -> Rect {
     let x = r.x + r.width.saturating_sub(w) / 2;
     let y = r.y + r.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h)
+}
+
+fn wrapped_text_height(text: &str, max_width: u16) -> u16 {
+    let w = max_width.saturating_sub(6).max(1) as usize;
+    let mut total = 0u16;
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            total = total.saturating_add(1);
+            continue;
+        }
+        let mut line_count = 1u16;
+        let mut cur = 0usize;
+        for word in raw_line.split_inclusive(' ') {
+            let word_len = word.chars().count();
+            if cur > 0 && cur + word_len > w {
+                line_count = line_count.saturating_add(1);
+                cur = 0;
+            }
+            if word_len > w {
+                let extra = (word_len - 1) / w;
+                line_count = line_count.saturating_add(extra as u16);
+                cur = word_len % w;
+                if cur == 0 {
+                    cur = w;
+                }
+            } else {
+                cur += word_len;
+            }
+        }
+        total = total.saturating_add(line_count);
+    }
+    total.max(1)
+}
+
+fn wrapped_lines_height(lines: &[Line<'_>], max_width: u16) -> u16 {
+    let joined = lines
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    wrapped_text_height(&joined, max_width)
 }
 
 fn line_col_from_offset(buf: &str, offset: usize, tab_size: usize) -> (usize, usize) {
@@ -10942,21 +12682,84 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
         .max(1)
 }
 
-fn apply_startup_dir() {
+fn resolve_terminal_default_dir(spec: &str, base_dir: Option<&Path>) -> PathBuf {
+    let trimmed = spec.trim();
+    if trimmed == "~" {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or({
+        #[cfg(windows)]
+        {
+            trimmed.strip_prefix("~\\")
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }) && let Some(home) =
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    let path = PathBuf::from(trimmed);
+    if path.is_absolute() {
+        return path;
+    }
+    if let Some(base) = base_dir {
+        return base.join(path);
+    }
+    path
+}
+
+fn apply_global_terminal_default_dir() -> Option<String> {
+    let global_path = global_settings_file_path()?;
+    if !global_path.exists() {
+        return None;
+    }
+    let (settings, _) = Settings::load_from_file(&global_path).ok()?;
+    let raw = settings.terminal_default_dir?;
+    let dir = resolve_terminal_default_dir(&raw, None);
+    if !dir.is_dir() {
+        return Some(format!(
+            "Warning: terminal_default_dir not found: {}",
+            dir.display()
+        ));
+    }
+    if let Err(err) = std::env::set_current_dir(&dir) {
+        return Some(format!(
+            "Warning: failed to open terminal_default_dir {}: {err}",
+            dir.display()
+        ));
+    }
+    None
+}
+
+fn apply_startup_dir() -> bool {
     let arg_dir = std::env::args_os().nth(1).map(PathBuf::from);
     let env_dir = std::env::var_os("MICRO_IDE_CWD").map(PathBuf::from);
     // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::remove_var("MICRO_IDE_CWD") };
     for candidate in [arg_dir, env_dir].into_iter().flatten() {
         if candidate.is_dir() && std::env::set_current_dir(&candidate).is_ok() {
-            break;
+            return true;
         }
     }
+    false
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    apply_startup_dir();
+    let startup_warning = if apply_startup_dir() {
+        None
+    } else {
+        apply_global_terminal_default_dir()
+    };
     let mut app = App::new();
+    if let Some(warn) = startup_warning
+        && app.status_msg == "Ready"
+    {
+        app.status_msg = warn;
+    }
 
     // Start PTY with the system's default shell
     let shell_cmd = default_shell();
@@ -11001,8 +12804,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     execute!(std::io::stdout(), EnableFocusChange, EnableBracketedPaste)?;
     let mut last_title_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut last_terminal_title = format_terminal_title(&resolve_repo_root_from(&last_title_dir));
-    let _ = execute!(std::io::stdout(), SetTitle(&last_terminal_title));
+    let mut last_terminal_title = String::new();
+    apply_terminal_title(
+        &resolve_repo_root_from(&last_title_dir),
+        &mut last_terminal_title,
+    );
     if app.mouse_enabled {
         execute!(std::io::stdout(), EnableMouseCapture)?;
     }
@@ -11030,6 +12836,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_body_area = Rect::default();
     let mut agent_passthrough_hit = Rect::default();
     let mut status_passthrough_hit = Rect::default();
+    let mut commit_push_checkbox_hit = Rect::default();
+    let mut push_force_checkbox_hit = Rect::default();
+    let mut tag_push_checkbox_hit = Rect::default();
+    let mut tag_name_field_hit = Rect::default();
+    let mut tag_message_field_hit = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
@@ -11057,6 +12868,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             needs_redraw = true;
         }
         if app.poll_pending_git_revert() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_git_reset() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_git_tag() {
             needs_redraw = true;
         }
         if app.poll_pending_worktree_delete() {
@@ -11366,6 +13183,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             needs_redraw = true;
         }
+        if let Some(target_dir) = app.pending_terminal_cd.take() {
+            if app.focus == Focus::RemoteTerm
+                && app.remote_term_state == RemoteTermState::Local
+                && let Some(ref mut pty) = remote_pty
+            {
+                pty.send_cd(&target_dir);
+                app.status_msg = format!("Changed auxiliary terminal to {}", target_dir.display());
+            } else {
+                main_pty.send_cd(&target_dir);
+                app.local_term_cwd = Some(target_dir.clone());
+                pending_worktree_sync = Some(target_dir.clone());
+                app.status_msg = format!("Changed terminal to {}", target_dir.display());
+            }
+            needs_redraw = true;
+        }
         if let Some(new_root) = app.pending_worktree_cd.take() {
             main_pty.send_cd(&new_root);
             app.local_term_cwd = Some(new_root.clone());
@@ -11407,11 +13239,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             if current_dir != last_title_dir {
                 last_title_dir = current_dir;
-                let new_title = format_terminal_title(&resolve_repo_root_from(&last_title_dir));
-                if new_title != last_terminal_title {
-                    last_terminal_title = new_title;
-                    let _ = execute!(std::io::stdout(), SetTitle(&last_terminal_title));
-                }
+                apply_terminal_title(
+                    &resolve_repo_root_from(&last_title_dir),
+                    &mut last_terminal_title,
+                );
             }
             terminal.draw(|f| {
             let base_style = Style::default()
@@ -12050,6 +13881,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent_quick_hits.clear();
             agent_passthrough_hit = Rect::default();
             status_passthrough_hit = Rect::default();
+            commit_push_checkbox_hit = Rect::default();
+            push_force_checkbox_hit = Rect::default();
+            tag_push_checkbox_hit = Rect::default();
+            tag_name_field_hit = Rect::default();
+            tag_message_field_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
             agent_queue_item_heights.clear();
@@ -12457,11 +14293,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || app.commit_popup
                 || app.confirm_revert.is_some()
                 || app.confirm_push.is_some()
+                || app.confirm_history_reset.is_some()
+                || app.tag_modal.is_some()
                 || app.confirm_agent_queue_delete.is_some()
                 || app.worktree_modal.is_some()
                 || app.project_modal.is_some()
                 || app.terminal_commands_modal.is_some()
                 || app.branch_diff_modal.is_some()
+                || app.commit_detail_modal.is_some()
                 || app.palette_open
             {
                 dim_background(f);
@@ -12500,6 +14339,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cur_row + 1,
                     cur_col + 1
                 );
+                let is_settings_file = app.is_settings_file_path(Path::new(path));
+                let active_err = app
+                    .editor_validation_errors
+                    .iter()
+                    .find(|e| e.line == cur_row + 1)
+                    .or_else(|| app.editor_validation_errors.first());
+                let (bottom_left_text, bottom_left_style) = if let Some(err) = active_err {
+                    let extra = app.editor_validation_errors.len().saturating_sub(1);
+                    let suffix = if extra > 0 {
+                        format!(" (+{extra} more)")
+                    } else {
+                        String::new()
+                    };
+                    (
+                        format!(" L{}: {}{} ", err.line, err.message, suffix),
+                        Style::default()
+                            .fg(app.settings.theme.stop_color)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else if is_settings_file {
+                    (
+                        " Settings OK · Ctrl+S: save | Ctrl+F: find | Ctrl+G: line ".to_string(),
+                        Style::default().fg(app.settings.theme.muted_color),
+                    )
+                } else {
+                    (
+                        " Ctrl+F: find | F3: next | Ctrl+G: line ".to_string(),
+                        Style::default().fg(app.settings.theme.muted_color),
+                    )
+                };
                 let block = popup_block(
                     &title,
                     None,
@@ -12507,11 +14376,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.settings.theme.muted_color,
                 )
                 .title_bottom(
-                    Line::from(Span::styled(
-                        " Ctrl+F: find | F3: next | Ctrl+G: line ",
-                        Style::default().fg(app.settings.theme.muted_color),
-                    ))
-                    .alignment(Alignment::Left),
+                    Line::from(Span::styled(bottom_left_text, bottom_left_style))
+                        .alignment(Alignment::Left),
                 )
                 .title_bottom(
                     Line::from(Span::styled(
@@ -12550,7 +14416,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                 let gutter_lines: Vec<Line> = (0..total_lines)
                     .map(|idx| {
-                        let style = if idx == cur_row {
+                        let has_error = app
+                            .editor_validation_errors
+                            .iter()
+                            .any(|e| e.line == idx + 1);
+                        let style = if has_error {
+                            Style::default()
+                                .fg(app.settings.theme.stop_color)
+                                .add_modifier(Modifier::BOLD)
+                        } else if idx == cur_row {
                             Style::default()
                                 .fg(app.settings.theme.accent_color)
                                 .add_modifier(Modifier::BOLD)
@@ -12569,13 +14443,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let editor_lines: Vec<Line> = app
                     .editor_buf
                     .split('\n')
-                    .map(|line| {
-                        highlight_editor_line(
+                    .enumerate()
+                    .map(|(idx, line)| {
+                        let has_error = app
+                            .editor_validation_errors
+                            .iter()
+                            .any(|e| e.line == idx + 1);
+                        let rendered = highlight_editor_line(
                             line,
                             &app.editor_search_query,
                             tab_size,
                             &app.settings.theme,
-                        )
+                        );
+                        if has_error {
+                            rendered.style(Style::default().fg(app.settings.theme.stop_color))
+                        } else {
+                            rendered
+                        }
                     })
                     .collect();
                 let editor = Paragraph::new(editor_lines).scroll(app.editor_scroll);
@@ -12586,7 +14470,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let prefix = match app.editor_prompt {
                         EditorPrompt::GotoLine => "Go to line: ",
                         EditorPrompt::Search => "Find: ",
-                        EditorPrompt::ConfirmSave => "Save changes? (y/n): ",
+                        EditorPrompt::ConfirmSave => {
+                            "Save changes? (y/Enter: yes | n: no | Esc: cancel) "
+                        }
                         EditorPrompt::None => "",
                     };
                     let prompt_line = Line::from(vec![
@@ -12626,35 +14512,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Commit popup
             if app.commit_popup {
-                let area = centered_rect(
+                let mut area = centered_rect(
                     app.settings.commit_width_percent,
                     app.settings.commit_height_percent,
                     f.area(),
                 );
+                area.height = area.height.max(5).min(f.area().height);
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
-                let input = Paragraph::new(app.commit_msg.as_str()).block(popup_block(
+                let block = popup_block(
                     "COMMIT MESSAGE",
-                    Some("Enter: confirm | Esc: cancel"),
+                    Some("F8: push after commit | Enter: commit | Esc: cancel"),
                     app.settings.theme.accent_color,
                     app.settings.theme.muted_color,
-                ));
-                f.render_widget(input, area);
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                if inner.width > 0 && inner.height > 0 {
+                    let (input_area, opt_checkbox_area) = if inner.height >= 2 {
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Min(1), Constraint::Length(1)])
+                            .split(inner);
+                        (chunks[0], Some(chunks[1]))
+                    } else {
+                        (inner, None)
+                    };
+
+                    let w = input_area.width.max(1) as usize;
+                    let h = input_area.height.max(1) as usize;
+                    let char_count = app.commit_msg.chars().count();
+                    let cur_row = char_count / w;
+                    let cur_col = char_count % w;
+                    let scroll_y = cur_row.saturating_sub(h.saturating_sub(1));
+
+                    let input = Paragraph::new(app.commit_msg.as_str())
+                        .wrap(Wrap { trim: false })
+                        .scroll((scroll_y as u16, 0));
+                    f.render_widget(input, input_area);
+
+                    if !app.palette_open {
+                        let cx = input_area.x + cur_col as u16;
+                        let cy = input_area.y + (cur_row - scroll_y) as u16;
+                        if cx < input_area.right() && cy < input_area.bottom() {
+                            f.set_cursor_position(Position::new(cx, cy));
+                        }
+                    }
+
+                    if let Some(cb_area) = opt_checkbox_area {
+                        commit_push_checkbox_hit = cb_area;
+                        let (mark, style) = if app.commit_and_push {
+                            (
+                                "[x] Push after commit",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            (
+                                "[ ] Push after commit",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )
+                        };
+                        f.render_widget(Paragraph::new(Line::from(Span::styled(mark, style))), cb_area);
+                    }
+                }
             }
 
             // Revert confirmation popup
             if let Some(ref target) = app.confirm_revert {
-                let area = centered_fixed_rect(56, 5, f.area());
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
                 let prompt_text = match target {
                     RevertTarget::File(path) => format!("Discard changes to \"{path}\"?"),
                     RevertTarget::All => format!(
@@ -12667,32 +14598,330 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     ),
                 };
-                let confirm_box = Paragraph::new(prompt_text)
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        "REVERT CHANGES",
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        app.settings.theme.stop_color,
-                        app.settings.theme.muted_color,
-                    ));
-                f.render_widget(confirm_box, area);
-            }
-
-            // Push confirmation popup
-            if let Some(ref prompt_text) = app.confirm_push {
-                let area = centered_fixed_rect(56, 5, f.area());
+                let h = (4 + wrapped_text_height(&prompt_text, 56)).max(7);
+                let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(56, h, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
-                let confirm_box = Paragraph::new(prompt_text.as_str())
+                let confirm_box = confirm_p.block(popup_block(
+                    "REVERT CHANGES",
+                    Some("y / Enter: confirm | n / Esc: cancel"),
+                    app.settings.theme.stop_color,
+                    app.settings.theme.muted_color,
+                ));
+                f.render_widget(confirm_box, area);
+            }
+
+            // History reset confirmation popup
+            if let Some(ref target) = app.confirm_history_reset {
+                let short = &target.hash[..target.hash.len().min(7)];
+                let (title, border_color, prompt_text) = match target.mode {
+                    HistoryResetMode::Soft => (
+                        "GIT SOFT RESET",
+                        app.settings.theme.accent_color,
+                        format!(
+                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
+                            target.summary
+                        ),
+                    ),
+                    HistoryResetMode::Hard => (
+                        "GIT HARD RESET",
+                        app.settings.theme.stop_color,
+                        format!(
+                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
+                            target.summary
+                        ),
+                    ),
+                };
+                let h = (4 + wrapped_text_height(&prompt_text, 60)).max(8);
+                let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(60, h, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let confirm_box = confirm_p.block(popup_block(
+                    title,
+                    Some("y / Enter: confirm | n / Esc: cancel"),
+                    border_color,
+                    app.settings.theme.muted_color,
+                ));
+                f.render_widget(confirm_box, area);
+            }
+
+            // Add tag popup
+            if let Some(ref modal) = app.tag_modal {
+                let short = &modal.hash[..modal.hash.len().min(7)];
+                let commit_info = format!("Commit: {short} {}", modal.summary);
+                let commit_h = wrapped_text_height(&commit_info, 64).clamp(1, 2);
+                let commit_p = Paragraph::new(Line::from(Span::styled(
+                    commit_info,
+                    Style::default().fg(app.settings.theme.muted_color),
+                )))
+                .wrap(Wrap { trim: false });
+                let last_tag_h: u16 = if modal.last_annotated_tag.is_some() { 1 } else { 0 };
+                let area = centered_fixed_rect(64, 10 + commit_h + last_tag_h, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let block = popup_block(
+                    "ADD TAG",
+                    Some("Tab: field | F8: push tag | Enter: create | Esc: cancel"),
+                    app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                if inner.width > 0 && inner.height > 0 {
+                    let mut constraints = vec![Constraint::Length(commit_h)];
+                    if modal.last_annotated_tag.is_some() {
+                        constraints.push(Constraint::Length(1));
+                    }
+                    constraints.extend([
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                    ]);
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints(constraints)
+                        .split(inner);
+
+                    f.render_widget(commit_p, chunks[0]);
+                    let base_idx = if let Some(ref last_tag) = modal.last_annotated_tag {
+                        f.render_widget(
+                            Paragraph::new(Line::from(vec![
+                                Span::styled(
+                                    "Last annotated tag: ",
+                                    Style::default().fg(app.settings.theme.muted_color),
+                                ),
+                                Span::styled(
+                                    last_tag.as_str(),
+                                    Style::default().fg(app.settings.theme.accent_color),
+                                ),
+                            ])),
+                            chunks[1],
+                        );
+                        2
+                    } else {
+                        1
+                    };
+
+                    // chunks[base_idx] is spacer
+                    let name_area = chunks[base_idx + 1];
+                    let msg_area = chunks[base_idx + 3];
+                    let cb_area = chunks[base_idx + 5];
+
+                    tag_name_field_hit = name_area;
+                    tag_message_field_hit = msg_area;
+
+                    let name_prefix = "Tag: ";
+                    let name_prefix_style = if modal.active_field == TagModalField::Name {
+                        Style::default()
+                            .fg(app.settings.theme.accent_color)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(app.settings.theme.muted_color)
+                    };
+                    let name_prefix_w = name_prefix.chars().count() as u16;
+                    let max_name_w = name_area.width.saturating_sub(name_prefix_w).max(1) as usize;
+                    let name_chars = modal.tag_name.chars().count();
+                    let name_scroll_x =
+                        name_chars.saturating_sub(max_name_w.saturating_sub(1)) as u16;
+                    f.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(name_prefix, name_prefix_style),
+                            Span::raw(modal.tag_name.as_str()),
+                        ]))
+                        .scroll((0, name_scroll_x)),
+                        name_area,
+                    );
+
+                    let msg_prefix = "Message (optional): ";
+                    let msg_prefix_style = if modal.active_field == TagModalField::Message {
+                        Style::default()
+                            .fg(app.settings.theme.accent_color)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(app.settings.theme.muted_color)
+                    };
+                    let msg_prefix_w = msg_prefix.chars().count() as u16;
+                    let max_msg_w = msg_area.width.saturating_sub(msg_prefix_w).max(1) as usize;
+                    let msg_chars = modal.tag_message.chars().count();
+                    let msg_scroll_x =
+                        msg_chars.saturating_sub(max_msg_w.saturating_sub(1)) as u16;
+                    f.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(msg_prefix, msg_prefix_style),
+                            Span::raw(modal.tag_message.as_str()),
+                        ]))
+                        .scroll((0, msg_scroll_x)),
+                        msg_area,
+                    );
+
+                    if !app.palette_open {
+                        let (cx, cy, rect) = match modal.active_field {
+                            TagModalField::Name => (
+                                name_area.x
+                                    + name_prefix_w
+                                    + (name_chars as u16).saturating_sub(name_scroll_x),
+                                name_area.y,
+                                name_area,
+                            ),
+                            TagModalField::Message => (
+                                msg_area.x
+                                    + msg_prefix_w
+                                    + (msg_chars as u16).saturating_sub(msg_scroll_x),
+                                msg_area.y,
+                                msg_area,
+                            ),
+                        };
+                        if cx < rect.right() && cy < rect.bottom() {
+                            f.set_cursor_position(Position::new(cx, cy));
+                        }
+                    }
+
+                    if cb_area.height > 0 {
+                        tag_push_checkbox_hit = cb_area;
+                        let (mark, style) = if modal.push_tag {
+                            (
+                                "[x] Push tag to remote",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            (
+                                "[ ] Push tag to remote",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )
+                        };
+                        f.render_widget(
+                            Paragraph::new(Line::from(Span::styled(mark, style))),
+                            cb_area,
+                        );
+                    }
+                }
+            }
+
+            // Push confirmation popup
+            if let Some(ref prompt_text) = app.confirm_push {
+                let prompt_h = wrapped_text_height(prompt_text.as_str(), 64).max(1);
+                let prompt_p = Paragraph::new(prompt_text.as_str()).wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(64, (4 + prompt_h + 2).max(8), f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let border_color = if app.push_force_with_lease {
+                    app.settings.theme.stop_color
+                } else {
+                    app.settings.theme.accent_color
+                };
+                let block = popup_block(
+                    "GIT PUSH",
+                    Some("F8: force-with-lease | y / Enter: confirm | n / Esc: cancel"),
+                    border_color,
+                    app.settings.theme.muted_color,
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                if inner.width > 0 && inner.height > 0 {
+                    let (prompt_area, opt_checkbox_area) = if inner.height >= 3 {
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([
+                                Constraint::Min(1),
+                                Constraint::Length(1),
+                                Constraint::Length(1),
+                            ])
+                            .split(inner);
+                        (chunks[0], Some(chunks[2]))
+                    } else if inner.height >= 2 {
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Min(1), Constraint::Length(1)])
+                            .split(inner);
+                        (chunks[0], Some(chunks[1]))
+                    } else {
+                        (inner, None)
+                    };
+
+                    f.render_widget(prompt_p, prompt_area);
+
+                    if let Some(cb_area) = opt_checkbox_area {
+                        push_force_checkbox_hit = cb_area;
+                        let (mark, style) = if app.push_force_with_lease {
+                            (
+                                "[x] Force push (--force-with-lease)",
+                                Style::default()
+                                    .fg(app.settings.theme.stop_color)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            (
+                                "[ ] Force push (--force-with-lease)",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )
+                        };
+                        f.render_widget(
+                            Paragraph::new(Line::from(Span::styled(mark, style))),
+                            cb_area,
+                        );
+                    }
+                }
+            }
+
+            // History reset confirmation popup
+            if let Some(ref target) = app.confirm_history_reset {
+                let area = centered_fixed_rect(60, 6, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let short = &target.hash[..target.hash.len().min(7)];
+                let (title, border_color, prompt_text) = match target.mode {
+                    HistoryResetMode::Soft => (
+                        "GIT SOFT RESET",
+                        app.settings.theme.accent_color,
+                        format!(
+                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
+                            target.summary
+                        ),
+                    ),
+                    HistoryResetMode::Hard => (
+                        "GIT HARD RESET",
+                        app.settings.theme.stop_color,
+                        format!(
+                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
+                            target.summary
+                        ),
+                    ),
+                };
+                let confirm_box = Paragraph::new(prompt_text)
                     .wrap(Wrap { trim: false })
                     .block(popup_block(
-                        "GIT PUSH",
+                        title,
                         Some("y / Enter: confirm | n / Esc: cancel"),
-                        app.settings.theme.accent_color,
+                        border_color,
                         app.settings.theme.muted_color,
                     ));
                 f.render_widget(confirm_box, area);
@@ -12700,13 +14929,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Agent queue delete/clear confirmation popup
             if let Some(ref target) = app.confirm_agent_queue_delete {
-                let area = centered_fixed_rect(56, 5, f.area());
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
                 let (title, prompt_text) = match target {
                     AgentQueueDeleteTarget::Selected { preview, .. } => {
                         let snippet: String = if preview.chars().count() > 100 {
@@ -12729,12 +14951,58 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     ),
                 };
+                let h = (4 + wrapped_text_height(&prompt_text, 56)).max(7);
+                let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(56, h, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let confirm_box = confirm_p.block(popup_block(
+                    title,
+                    Some("y / Enter: confirm | n / Esc: cancel"),
+                    app.settings.theme.stop_color,
+                    app.settings.theme.muted_color,
+                ));
+                f.render_widget(confirm_box, area);
+            }
+
+            // History reset confirmation popup
+            if let Some(ref target) = app.confirm_history_reset {
+                let area = centered_fixed_rect(60, 6, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let short = &target.hash[..target.hash.len().min(7)];
+                let (title, border_color, prompt_text) = match target.mode {
+                    HistoryResetMode::Soft => (
+                        "GIT SOFT RESET",
+                        app.settings.theme.accent_color,
+                        format!(
+                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
+                            target.summary
+                        ),
+                    ),
+                    HistoryResetMode::Hard => (
+                        "GIT HARD RESET",
+                        app.settings.theme.stop_color,
+                        format!(
+                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
+                            target.summary
+                        ),
+                    ),
+                };
                 let confirm_box = Paragraph::new(prompt_text)
                     .wrap(Wrap { trim: false })
                     .block(popup_block(
                         title,
                         Some("y / Enter: confirm | n / Esc: cancel"),
-                        app.settings.theme.stop_color,
+                        border_color,
                         app.settings.theme.muted_color,
                     ));
                 f.render_widget(confirm_box, area);
@@ -13008,13 +15276,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
-                        let title = format!(
-                            "BRANCH DIFF: {} vs {}",
-                            modal.current_branch, modal.target_branch
+                        let title = diff_modal_title(
+                            &modal.source,
+                            &modal.current_branch,
+                            &modal.target_branch,
+                            app.settings.diff_ignore_whitespace,
                         );
+                        let wrap_hint = if modal.diff_wrap {
+                            "w: wrap [on]"
+                        } else {
+                            "w: wrap [off]"
+                        };
+                        let (hints, empty_msg) = match modal.source {
+                            DiffPreviewSource::BranchVsTarget => (
+                                format!("Tab: pane | t: target branch | r: refresh | {wrap_hint}"),
+                                "  No changes vs target branch",
+                            ),
+                            DiffPreviewSource::CommitVsParent { .. } => (
+                                format!("Tab: pane | r: refresh | {wrap_hint}"),
+                                "  No changes in commit",
+                            ),
+                            DiffPreviewSource::CommitVsWorkingTree { .. } => (
+                                format!("Tab: pane | r: refresh | {wrap_hint}"),
+                                "  No changes vs working tree",
+                            ),
+                        };
                         let block = popup_block(
                             &title,
-                            Some("Tab: pane | t: target branch | r: refresh | w: wrap"),
+                            Some(&hints),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
                         );
@@ -13074,7 +15363,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         let file_items: Vec<ListItem> = if modal.files.is_empty() {
                             vec![ListItem::new(Span::styled(
-                                "  No changes vs target branch",
+                                empty_msg,
                                 Style::default().fg(app.settings.theme.muted_color),
                             ))]
                         } else {
@@ -13250,6 +15539,113 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            // Commit detail modal popup
+            if let Some(ref mut modal) = app.commit_detail_modal {
+                let area = centered_rect(72, 65, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let short_hash = &modal.hash[..modal.hash.len().min(7)];
+                let title = format!("COMMIT {short_hash}");
+                let hint = if modal.wrap {
+                    "c: copy hash | w: wrap [on]"
+                } else {
+                    "c: copy hash | w: wrap [off]"
+                };
+                let block = popup_block(
+                    &title,
+                    Some(hint),
+                    app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(3), Constraint::Fill(1)])
+                    .split(inner);
+
+                let meta_lines = vec![
+                    Line::from(vec![
+                        Span::styled(
+                            "Author: ",
+                            Style::default().fg(app.settings.theme.status_color),
+                        ),
+                        Span::styled(
+                            modal.author.as_str(),
+                            Style::default().fg(app.settings.theme.fg_color),
+                        ),
+                        Span::styled(
+                            "   Date: ",
+                            Style::default().fg(app.settings.theme.status_color),
+                        ),
+                        Span::styled(
+                            modal.date.as_str(),
+                            Style::default().fg(app.settings.theme.fg_color),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            "Branch: ",
+                            Style::default().fg(app.settings.theme.status_color),
+                        ),
+                        Span::styled(
+                            modal.branch.as_str(),
+                            Style::default().fg(app.settings.theme.accent_color),
+                        ),
+                        Span::styled(
+                            "   Hash: ",
+                            Style::default().fg(app.settings.theme.status_color),
+                        ),
+                        Span::styled(
+                            modal.hash.as_str(),
+                            Style::default().fg(app.settings.theme.fg_color),
+                        ),
+                    ]),
+                ];
+                let meta_widget = Paragraph::new(meta_lines).block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(Style::default().fg(app.settings.theme.divider_color)),
+                );
+                f.render_widget(meta_widget, chunks[0]);
+
+                if modal.wrap {
+                    let total_lines = wrapped_line_count(&modal.message, chunks[1].width);
+                    modal.max_scroll_y = total_lines.saturating_sub(chunks[1].height);
+                    modal.max_scroll_x = 0;
+                    modal.scroll_x = 0;
+                    modal.scroll_y = modal.scroll_y.min(modal.max_scroll_y);
+                } else {
+                    let total_lines =
+                        u16::try_from(modal.message.lines().count().max(1)).unwrap_or(u16::MAX);
+                    let max_line_width = u16::try_from(
+                        modal
+                            .message
+                            .lines()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(0),
+                    )
+                    .unwrap_or(u16::MAX);
+                    modal.max_scroll_y = total_lines.saturating_sub(chunks[1].height);
+                    modal.max_scroll_x = max_line_width.saturating_sub(chunks[1].width);
+                    modal.scroll_y = modal.scroll_y.min(modal.max_scroll_y);
+                    modal.scroll_x = modal.scroll_x.min(modal.max_scroll_x);
+                }
+                let mut msg_widget = Paragraph::new(modal.message.as_str())
+                    .style(Style::default().fg(app.settings.theme.fg_color))
+                    .scroll((modal.scroll_y, modal.scroll_x));
+                if modal.wrap {
+                    msg_widget = msg_widget.wrap(Wrap { trim: false });
+                }
+                f.render_widget(msg_widget, chunks[1]);
+            }
+
             // Projects modal popup
             if let Some(ref modal) = app.project_modal {
                 match &modal.mode {
@@ -13416,13 +15812,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(confirm_box, area);
                     }
                     ProjectModalMode::ConfirmDelete { entry } => {
-                        let area = centered_fixed_rect(58, 5, f.area());
-                        f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
-                        {
-                            f.render_widget(Block::default().style(base_style), area);
-                        }
                         let lines = vec![
                             Line::from(format!("Remove project \"{}\" from list?", entry.name)),
                             Line::from(Span::styled(
@@ -13430,15 +15819,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.muted_color),
                             )),
                         ];
-                        let confirm_box =
-                            Paragraph::new(lines)
-                                .wrap(Wrap { trim: false })
-                                .block(popup_block(
-                                    "DELETE PROJECT",
-                                    Some("y / Enter: confirm | n / Esc: cancel"),
-                                    app.settings.theme.stop_color,
-                                    app.settings.theme.muted_color,
-                                ));
+                        let h = (4 + wrapped_lines_height(&lines, 58)).max(7);
+                        let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
+                        let area = centered_fixed_rect(58, h, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let confirm_box = confirm_p.block(popup_block(
+                            "DELETE PROJECT",
+                            Some("y / Enter: confirm | n / Esc: cancel"),
+                            app.settings.theme.stop_color,
+                            app.settings.theme.muted_color,
+                        ));
                         f.render_widget(confirm_box, area);
                     }
                 }
@@ -13642,13 +16037,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(form, inner);
                     }
                     TerminalCommandsModalMode::ConfirmDelete { name, command, .. } => {
-                        let area = centered_fixed_rect(58, 5, f.area());
-                        f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
-                        {
-                            f.render_widget(Block::default().style(base_style), area);
-                        }
                         let mut lines = vec![Line::from(format!(
                             "Delete favorite command \"{name}\"?"
                         ))];
@@ -13658,15 +16046,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.muted_color),
                             )));
                         }
-                        let confirm_box =
-                            Paragraph::new(lines)
-                                .wrap(Wrap { trim: false })
-                                .block(popup_block(
-                                    "DELETE FAVORITE COMMAND",
-                                    Some("y / Enter: confirm | n / Esc: cancel"),
-                                    app.settings.theme.stop_color,
-                                    app.settings.theme.muted_color,
-                                ));
+                        let h = (4 + wrapped_lines_height(&lines, 58)).max(7);
+                        let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
+                        let area = centered_fixed_rect(58, h, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let confirm_box = confirm_p.block(popup_block(
+                            "DELETE FAVORITE COMMAND",
+                            Some("y / Enter: confirm | n / Esc: cancel"),
+                            app.settings.theme.stop_color,
+                            app.settings.theme.muted_color,
+                        ));
                         f.render_widget(confirm_box, area);
                     }
                 }
@@ -13752,9 +16146,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if !app.has_modal_open() {
                 if let Some(ref sel) = app.panel_selection {
-                    last_selected_text =
-                        Some(extract_panel_selection_text(f.buffer_mut(), sel));
-                    highlight_panel_selection(f.buffer_mut(), sel);
+                    let scroll = selection_scroll_offset(
+                        sel.target,
+                        &app,
+                        &main_pty,
+                        remote_pty.as_ref(),
+                        agent_pty.as_ref(),
+                    );
+                    last_selected_text = Some(extract_panel_selection_text_with_sources(
+                        f.buffer_mut(),
+                        sel,
+                        scroll,
+                        &app,
+                        &main_pty,
+                        remote_pty.as_ref(),
+                        agent_pty.as_ref(),
+                    ));
+                    highlight_panel_selection(f.buffer_mut(), sel, scroll);
                 } else {
                     last_selected_text = None;
                 }
@@ -13788,8 +16196,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !matches!(mouse.kind, MouseEventKind::Moved) {
                         needs_redraw = true;
                     }
-                    if app.branch_diff_modal.is_some()
+                    if app.commit_detail_modal.is_some()
                         && !app.commit_popup
+                        && app.tag_modal.is_none()
+                        && !app.palette_open
+                        && app.worktree_modal.is_none()
+                        && app.project_modal.is_none()
+                        && app.terminal_commands_modal.is_none()
+                        && app.branch_diff_modal.is_none()
+                    {
+                        if let Some(ref mut modal) = app.commit_detail_modal {
+                            match mouse.kind {
+                                MouseEventKind::ScrollUp => {
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if !modal.wrap {
+                                            modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                        }
+                                    } else {
+                                        modal.scroll_y = modal.scroll_y.saturating_sub(3);
+                                    }
+                                }
+                                MouseEventKind::ScrollDown => {
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if !modal.wrap {
+                                            modal.scroll_x = modal
+                                                .scroll_x
+                                                .saturating_add(4)
+                                                .min(modal.max_scroll_x);
+                                        }
+                                    } else {
+                                        modal.scroll_y = modal
+                                            .scroll_y
+                                            .saturating_add(3)
+                                            .min(modal.max_scroll_y);
+                                    }
+                                }
+                                MouseEventKind::ScrollLeft => {
+                                    if !modal.wrap {
+                                        modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                    }
+                                }
+                                MouseEventKind::ScrollRight if !modal.wrap => {
+                                    modal.scroll_x =
+                                        modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if app.branch_diff_modal.is_some()
+                        && !app.commit_popup
+                        && app.tag_modal.is_none()
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
@@ -13820,7 +16276,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 MouseEventKind::ScrollUp => {
                                     if branch_diff_pane_area.contains(pos) {
-                                        modal.diff_scroll_y = modal.diff_scroll_y.saturating_sub(3);
+                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                            if !modal.diff_wrap {
+                                                modal.diff_scroll_x =
+                                                    modal.diff_scroll_x.saturating_sub(4);
+                                            }
+                                        } else {
+                                            modal.diff_scroll_y =
+                                                modal.diff_scroll_y.saturating_sub(3);
+                                        }
                                     } else if branch_diff_files_area.contains(pos)
                                         && !modal.files.is_empty()
                                     {
@@ -13831,9 +16295,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                                 MouseEventKind::ScrollDown => {
                                     if branch_diff_pane_area.contains(pos) {
-                                        let max_y = modal.max_diff_vertical_scroll();
-                                        modal.diff_scroll_y =
-                                            modal.diff_scroll_y.saturating_add(3).min(max_y);
+                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                            if !modal.diff_wrap {
+                                                let max_x = modal.max_diff_horizontal_scroll();
+                                                modal.diff_scroll_x = modal
+                                                    .diff_scroll_x
+                                                    .saturating_add(4)
+                                                    .min(max_x);
+                                            }
+                                        } else {
+                                            let max_y = modal.max_diff_vertical_scroll();
+                                            modal.diff_scroll_y =
+                                                modal.diff_scroll_y.saturating_add(3).min(max_y);
+                                        }
                                     } else if branch_diff_files_area.contains(pos)
                                         && !modal.files.is_empty()
                                     {
@@ -13843,32 +16317,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         modal.diff_scroll_x = 0;
                                     }
                                 }
+                                MouseEventKind::ScrollLeft
+                                    if branch_diff_pane_area.contains(pos) && !modal.diff_wrap =>
+                                {
+                                    modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
+                                }
+                                MouseEventKind::ScrollRight
+                                    if branch_diff_pane_area.contains(pos) && !modal.diff_wrap =>
+                                {
+                                    let max_x = modal.max_diff_horizontal_scroll();
+                                    modal.diff_scroll_x =
+                                        modal.diff_scroll_x.saturating_add(4).min(max_x);
+                                }
                                 _ => {}
                             }
                         }
                     } else if app.editing_file.is_some()
                         && !app.commit_popup
+                        && app.tag_modal.is_none()
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
                         && app.terminal_commands_modal.is_none()
                         && app.branch_diff_modal.is_none()
+                        && app.commit_detail_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
                                 if editor_inner_area.contains(pos) {
-                                    let clamped = clamp_pos_to_rect(
+                                    let scroll = selection_scroll_offset(
+                                        SelectionTarget::Editor,
+                                        &app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
+                                    app.panel_selection = Some(PanelSelection::start(
+                                        editor_inner_area,
+                                        SelectionTarget::Editor,
                                         mouse.column,
                                         mouse.row,
-                                        editor_inner_area,
-                                    );
-                                    app.panel_selection = Some(PanelSelection {
-                                        panel_rect: editor_inner_area,
-                                        anchor: clamped,
-                                        cursor: clamped,
-                                    });
+                                        scroll,
+                                    ));
                                     let clicked_row = app.editor_scroll.0 as usize
                                         + (mouse.row - editor_inner_area.y) as usize;
                                     let clicked_col = app.editor_scroll.1 as usize
@@ -13890,35 +16382,87 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if let Some(ref mut sel) = app.panel_selection {
-                                    sel.cursor =
-                                        clamp_pos_to_rect(mouse.column, mouse.row, sel.panel_rect);
-                                }
+                                update_panel_selection_on_drag(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &mut main_pty,
+                                    remote_pty.as_mut(),
+                                    agent_pty.as_mut(),
+                                );
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
                                 app.finish_panel_selection(&mut last_selected_text);
                             }
                             MouseEventKind::ScrollUp => {
                                 app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
                             }
                             MouseEventKind::ScrollDown => {
                                 app.scroll_editor_down(3, editor_inner_area.height);
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
                             }
                             _ => {}
                         }
+                    } else if app.commit_popup && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+                            && commit_push_checkbox_hit.contains(pos)
+                        {
+                            app.commit_and_push = !app.commit_and_push;
+                        }
+                    } else if app.confirm_push.is_some() && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+                            && push_force_checkbox_hit.contains(pos)
+                        {
+                            app.push_force_with_lease = !app.push_force_with_lease;
+                        }
+                    } else if app.tag_modal.is_some() && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+                            && let Some(ref mut modal) = app.tag_modal
+                        {
+                            if tag_push_checkbox_hit.contains(pos) {
+                                modal.push_tag = !modal.push_tag;
+                            } else if tag_name_field_hit.contains(pos) {
+                                modal.active_field = TagModalField::Name;
+                                app.editor_cursor_blink = std::time::Instant::now();
+                            } else if tag_message_field_hit.contains(pos) {
+                                modal.active_field = TagModalField::Message;
+                                app.editor_cursor_blink = std::time::Instant::now();
+                            }
+                        }
                     } else if app.editing_file.is_none()
                         && !app.commit_popup
+                        && app.confirm_push.is_none()
+                        && app.tag_modal.is_none()
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
                         && app.terminal_commands_modal.is_none()
                         && app.branch_diff_modal.is_none()
+                        && app.commit_detail_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
-                                let mut selection_rect: Option<Rect> = None;
+                                let mut selection_rect: Option<(Rect, SelectionTarget)> = None;
                                 if agent_passthrough_hit.contains(pos)
                                     || status_passthrough_hit.contains(pos)
                                 {
@@ -13926,7 +16470,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if agent_queue_area.contains(pos) {
                                     app.set_focus(Focus::AgentQueue);
                                     if agent_queue_list_area.contains(pos) {
-                                        selection_rect = Some(agent_queue_list_area);
+                                        selection_rect = Some((
+                                            agent_queue_list_area,
+                                            SelectionTarget::ScreenOnly,
+                                        ));
                                         let rel_row = mouse.row - agent_queue_list_area.y;
                                         if let Some(idx) = queue_item_index_at_row(
                                             app.agent_queue_list_state.offset(),
@@ -13947,7 +16494,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if agent_area.contains(pos) {
                                     app.set_focus(Focus::Agent);
                                     if agent_body_area.contains(pos) {
-                                        selection_rect = Some(agent_body_area);
+                                        let target = if agent_pty.is_some() {
+                                            SelectionTarget::AgentPty
+                                        } else {
+                                            SelectionTarget::ScreenOnly
+                                        };
+                                        selection_rect = Some((agent_body_area, target));
                                     }
                                 } else if files_open_hit.contains(pos) {
                                     app.set_focus(Focus::Files);
@@ -13955,7 +16507,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if files_area.contains(pos) {
                                     app.set_focus(Focus::Files);
                                     if files_list_area.contains(pos) {
-                                        selection_rect = Some(files_list_area);
+                                        selection_rect =
+                                            Some((files_list_area, SelectionTarget::ScreenOnly));
                                         let idx = app.files_list_state.offset()
                                             + (mouse.row - files_list_area.y) as usize;
                                         if idx < app.files.len() {
@@ -13968,7 +16521,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if history_area.contains(pos) {
                                     app.set_focus(Focus::History);
                                     if history_list_area.contains(pos) {
-                                        selection_rect = Some(history_list_area);
+                                        selection_rect =
+                                            Some((history_list_area, SelectionTarget::ScreenOnly));
                                         let rel_row = (mouse.row - history_list_area.y) as usize;
                                         if let Some(&idx) = history_row_items.get(rel_row)
                                             && idx < app.history.len()
@@ -13981,7 +16535,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if diff_area.contains(pos) {
                                     app.set_focus(Focus::Diff);
                                     if diff_body_area.contains(pos) {
-                                        selection_rect = Some(diff_body_area);
+                                        selection_rect =
+                                            Some((diff_body_area, SelectionTarget::Diff));
                                     }
                                 } else if minimized_term_tab_area.contains(pos) {
                                     match app.terminal_maximized {
@@ -13994,7 +16549,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if local_term_external_hit.contains(pos) {
                                         app.open_external_terminal();
                                     } else if term_body_area.contains(pos) {
-                                        selection_rect = Some(term_body_area);
+                                        selection_rect =
+                                            Some((term_body_area, SelectionTarget::LocalPty));
                                     }
                                 } else if remote_term_area.contains(pos) {
                                     app.set_focus(Focus::RemoteTerm);
@@ -14032,23 +16588,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                     if !triggered_hit && remote_body_area.contains(pos) {
-                                        selection_rect = Some(remote_body_area);
+                                        let target = if remote_pty.is_some() {
+                                            SelectionTarget::RemotePty
+                                        } else {
+                                            SelectionTarget::ScreenOnly
+                                        };
+                                        selection_rect = Some((remote_body_area, target));
                                     }
                                 }
-                                if let Some(rect) = selection_rect {
-                                    let clamped = clamp_pos_to_rect(mouse.column, mouse.row, rect);
-                                    app.panel_selection = Some(PanelSelection {
-                                        panel_rect: rect,
-                                        anchor: clamped,
-                                        cursor: clamped,
-                                    });
+                                if let Some((rect, target)) = selection_rect {
+                                    let scroll = selection_scroll_offset(
+                                        target,
+                                        &app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
+                                    app.panel_selection = Some(PanelSelection::start(
+                                        rect,
+                                        target,
+                                        mouse.column,
+                                        mouse.row,
+                                        scroll,
+                                    ));
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if let Some(ref mut sel) = app.panel_selection {
-                                    sel.cursor =
-                                        clamp_pos_to_rect(mouse.column, mouse.row, sel.panel_rect);
-                                }
+                                update_panel_selection_on_drag(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &mut main_pty,
+                                    remote_pty.as_mut(),
+                                    agent_pty.as_mut(),
+                                );
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
                                 app.finish_panel_selection(&mut last_selected_text);
@@ -14117,6 +16690,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     };
                                     app.select_file(next);
                                 }
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
                             }
                             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
                                 if diff_area.contains(pos) =>
@@ -14180,10 +16761,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     && app.project_modal.is_none()
                                     && app.terminal_commands_modal.is_none()
                                     && app.branch_diff_modal.is_none()
+                                    && app.commit_detail_modal.is_none()
                                     && app.editing_file.is_none()
                                     && !app.commit_popup
                                     && app.confirm_revert.is_none()
                                     && app.confirm_push.is_none()
+                                    && app.confirm_history_reset.is_none()
+                                    && app.tag_modal.is_none()
                                     && app.confirm_agent_queue_delete.is_none()
                                     && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
                                     && !key.modifiers.intersects(
@@ -14379,6 +16963,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
+                    // 0b2. If the commit detail modal is open
+                    if app.commit_detail_modal.is_some() {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                app.commit_detail_modal = None;
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.scroll_y = modal.scroll_y.saturating_sub(1);
+                                }
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.scroll_y =
+                                        modal.scroll_y.saturating_add(1).min(modal.max_scroll_y);
+                                }
+                            }
+                            KeyCode::Left | KeyCode::Char('h') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                }
+                            }
+                            KeyCode::Right | KeyCode::Char('l') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x =
+                                        modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
+                                }
+                            }
+                            KeyCode::PageUp => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.scroll_y = modal.scroll_y.saturating_sub(10);
+                                }
+                            }
+                            KeyCode::PageDown => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.scroll_y =
+                                        modal.scroll_y.saturating_add(10).min(modal.max_scroll_y);
+                                }
+                            }
+                            KeyCode::Char('w') | KeyCode::Char('W') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.wrap = !modal.wrap;
+                                    if modal.wrap {
+                                        modal.scroll_x = 0;
+                                    }
+                                }
+                            }
+                            KeyCode::Char('c') | KeyCode::Char('C') => {
+                                if let Some(ref modal) = app.commit_detail_modal {
+                                    let short = &modal.hash[..modal.hash.len().min(7)];
+                                    match copy_to_clipboard(&modal.hash) {
+                                        Ok(()) => {
+                                            app.status_msg = format!("Copied {short}");
+                                        }
+                                        Err(err) => {
+                                            app.status_msg = format!("Copy failed: {err}");
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     // 0c. If the branch diff modal is open
                     if let Some(mode) = app.branch_diff_modal.as_ref().map(|m| m.mode.clone()) {
                         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -14396,7 +17048,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 KeyCode::Char('t') | KeyCode::Char('T') => {
-                                    app.open_branch_diff_target_picker();
+                                    if app.branch_diff_modal.as_ref().is_some_and(|m| {
+                                        m.source == DiffPreviewSource::BranchVsTarget
+                                    }) {
+                                        app.open_branch_diff_target_picker();
+                                    }
                                 }
                                 KeyCode::Char('r') | KeyCode::Char('R') => {
                                     app.refresh_branch_diff_modal();
@@ -14421,26 +17077,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 KeyCode::Left => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        if modal.focus == BranchDiffFocus::Diff {
-                                            modal.diff_scroll_x =
-                                                modal.diff_scroll_x.saturating_sub(4);
-                                        } else {
-                                            modal.focus = BranchDiffFocus::Files;
-                                        }
+                                    if let Some(ref mut modal) = app.branch_diff_modal
+                                        && modal.focus == BranchDiffFocus::Diff
+                                    {
+                                        modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
                                     }
                                 }
-                                KeyCode::Right | KeyCode::Enter => {
+                                KeyCode::Right => {
+                                    if let Some(ref mut modal) = app.branch_diff_modal
+                                        && modal.focus == BranchDiffFocus::Diff
+                                    {
+                                        let max_x = modal.max_diff_horizontal_scroll();
+                                        modal.diff_scroll_x =
+                                            modal.diff_scroll_x.saturating_add(4).min(max_x);
+                                    }
+                                }
+                                KeyCode::Enter => {
                                     if let Some(ref mut modal) = app.branch_diff_modal {
-                                        if modal.focus == BranchDiffFocus::Diff
-                                            && key.code == KeyCode::Right
-                                        {
-                                            let max_x = modal.max_diff_horizontal_scroll();
-                                            modal.diff_scroll_x =
-                                                modal.diff_scroll_x.saturating_add(4).min(max_x);
-                                        } else {
-                                            modal.focus = BranchDiffFocus::Diff;
-                                        }
+                                        modal.focus = BranchDiffFocus::Diff;
                                     }
                                 }
                                 KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
@@ -14903,13 +17557,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.editor_cursor_blink = std::time::Instant::now();
                         if app.editor_prompt == EditorPrompt::ConfirmSave {
                             match key.code {
-                                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                                     app.save_and_close_editor(&path);
                                 }
                                 KeyCode::Char('n') | KeyCode::Char('N') => {
                                     app.editing_file = None;
                                     app.editor_prompt = EditorPrompt::None;
                                     app.editor_prompt_input.clear();
+                                    app.editor_validation_errors.clear();
                                     app.status_msg = "Edit canceled".into();
                                 }
                                 KeyCode::Esc => {
@@ -15129,6 +17784,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             if moved_or_edited {
+                                app.refresh_editor_validation();
                                 ensure_editor_cursor_visible(
                                     &app.editor_buf,
                                     app.editor_cursor,
@@ -15145,18 +17801,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if app.commit_popup {
                         match key.code {
                             KeyCode::Enter => {
-                                app.commit_popup = false;
-                                if !app.commit_msg.trim().is_empty() {
-                                    app.git_commit_all();
-                                }
+                                app.submit_commit_popup();
+                            }
+                            KeyCode::F(8) => {
+                                app.commit_and_push = !app.commit_and_push;
                             }
                             KeyCode::Esc => {
                                 app.commit_popup = false;
                                 app.commit_msg.clear();
                             }
-                            KeyCode::Char(c) => app.commit_msg.push(c),
+                            KeyCode::Char(c) => {
+                                app.commit_msg.push(c);
+                                app.editor_cursor_blink = std::time::Instant::now();
+                            }
                             KeyCode::Backspace => {
                                 app.commit_msg.pop();
+                                app.editor_cursor_blink = std::time::Instant::now();
                             }
                             _ => {}
                         }
@@ -15183,12 +17843,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if app.confirm_push.is_some() {
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                                app.confirm_push = None;
-                                app.run_git_cmd(&["push"]);
+                                app.execute_confirm_push();
+                            }
+                            KeyCode::F(8) => {
+                                app.push_force_with_lease = !app.push_force_with_lease;
                             }
                             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                                app.confirm_push = None;
-                                app.status_msg = "Push canceled".into();
+                                app.cancel_confirm_push();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // 2b-reset. If the history reset confirmation popup is open
+                    if let Some(target) = app.confirm_history_reset.clone() {
+                        match key.code {
+                            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                                app.confirm_history_reset = None;
+                                app.execute_history_reset(target);
+                            }
+                            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                                app.confirm_history_reset = None;
+                                app.status_msg = "Reset canceled".into();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
+                    // 2b-tag. If the add-tag modal is open
+                    if app.tag_modal.is_some() {
+                        match key.code {
+                            KeyCode::Enter => {
+                                app.submit_tag_modal();
+                            }
+                            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                                if let Some(ref mut modal) = app.tag_modal {
+                                    modal.active_field = match modal.active_field {
+                                        TagModalField::Name => TagModalField::Message,
+                                        TagModalField::Message => TagModalField::Name,
+                                    };
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
+                            KeyCode::F(8) => {
+                                if let Some(ref mut modal) = app.tag_modal {
+                                    modal.push_tag = !modal.push_tag;
+                                }
+                            }
+                            KeyCode::Esc => {
+                                app.cancel_tag_modal();
+                            }
+                            KeyCode::Char(c) => {
+                                if !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                                ) && let Some(ref mut modal) = app.tag_modal
+                                {
+                                    match modal.active_field {
+                                        TagModalField::Name => modal.tag_name.push(c),
+                                        TagModalField::Message => modal.tag_message.push(c),
+                                    }
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                if let Some(ref mut modal) = app.tag_modal {
+                                    match modal.active_field {
+                                        TagModalField::Name => {
+                                            modal.tag_name.pop();
+                                        }
+                                        TagModalField::Message => {
+                                            modal.tag_message.pop();
+                                        }
+                                    }
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
                             }
                             _ => {}
                         }
@@ -15514,6 +18244,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
+                            KeyCode::Char('i') => app.open_commit_detail_modal(),
+                            KeyCode::Char('d') => app.open_commit_diff_modal(),
+                            KeyCode::Char('w') => app.open_commit_working_tree_diff_modal(),
+                            KeyCode::Char('t') => app.request_tag_commit(),
                             KeyCode::Char('c') => {
                                 app.copy_selected_history_hash();
                             }
@@ -15543,7 +18277,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::Paste(text) => {
                     needs_redraw = true;
-                    if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
+                    if let Some(ref mut modal) = app.tag_modal {
+                        let sanitized: String =
+                            text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+                        match modal.active_field {
+                            TagModalField::Name => modal.tag_name.push_str(sanitized.trim()),
+                            TagModalField::Message => modal.tag_message.push_str(&sanitized),
+                        }
+                        app.editor_cursor_blink = std::time::Instant::now();
+                    } else if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
                         let sanitized: String = text
                             .chars()
                             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -15631,8 +18373,13 @@ mod tests {
             status_msg: String::new(),
             commit_popup: false,
             commit_msg: String::new(),
+            commit_and_push: false,
+            pending_commit_push: false,
             confirm_revert: None,
             confirm_push: None,
+            push_force_with_lease: false,
+            confirm_history_reset: None,
+            tag_modal: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
             pending_worktree_delete: None,
@@ -15645,15 +18392,20 @@ mod tests {
             diff_load_gen: 0,
             pending_git_commit: None,
             pending_git_revert: None,
+            pending_git_reset: None,
+            pending_git_tag: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
             branch_diff_modal: None,
+            commit_detail_modal: None,
             pending_worktree_cd: None,
+            pending_terminal_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
             editor_buf: String::new(),
             editor_orig_buf: String::new(),
+            editor_validation_errors: Vec::new(),
             editor_cursor: 0,
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
@@ -17181,6 +19933,36 @@ enum RevertTarget {
     All,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistoryResetMode {
+    Soft,
+    Hard,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HistoryResetTarget {
+    hash: String,
+    summary: String,
+    mode: HistoryResetMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TagModalField {
+    Name,
+    Message,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TagModalState {
+    hash: String,
+    summary: String,
+    tag_name: String,
+    tag_message: String,
+    active_field: TagModalField,
+    last_annotated_tag: Option<String>,
+    push_tag: bool,
+}
+
 struct PendingAgentQueueSend {
     text: String,
     submit: bool,
@@ -17198,6 +19980,36 @@ struct App {",
 enum RevertTarget {
     File(String),
     All,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HistoryResetMode {
+    Soft,
+    Hard,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct HistoryResetTarget {
+    hash: String,
+    summary: String,
+    mode: HistoryResetMode,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TagModalField {
+    Name,
+    Message,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TagModalState {
+    hash: String,
+    summary: String,
+    tag_name: String,
+    tag_message: String,
+    active_field: TagModalField,
+    last_annotated_tag: Option<String>,
+    push_tag: bool,
 }
 
 struct PendingAgentQueueSend {
@@ -17836,6 +20648,7 @@ struct App {"
         let entry = super::HistoryEntry {
             hash: "abc1234".into(),
             summary: "Implement async git refresh and expandable commit message wrapping".into(),
+            has_body: false,
             author: "Test".into(),
             date: "2026-12-14 10:00".into(),
             branch: "main".into(),
@@ -17947,6 +20760,107 @@ struct App {"
         assert!(!dir.join("d.txt").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_to_commit_soft_and_hard_behave_as_expected() {
+        let dir = std::env::temp_dir().join(format!("micro-ide-reset-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = Repository::init(&dir).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.autocrlf", false)
+            .unwrap();
+        let sig = Signature::now("Test User", "test@example.com").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        let c1 = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
+                .unwrap()
+        };
+
+        std::fs::write(dir.join("a.txt"), "v2\n").unwrap();
+        let c2 = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("a.txt")).unwrap();
+            idx.write().unwrap();
+            let tree_oid = idx.write_tree().unwrap();
+            let tree = repo.find_tree(tree_oid).unwrap();
+            let parent = repo.find_commit(c1).unwrap();
+            repo.commit(Some("HEAD"), &sig, &sig, "second", &tree, &[&parent])
+                .unwrap()
+        };
+        assert_eq!(repo.head().unwrap().target().unwrap(), c2);
+
+        // Soft reset to c1: HEAD moves to c1, working tree & index retain v2
+        super::reset_to_commit_in_repo(&repo, &c1.to_string(), git2::ResetType::Soft).unwrap();
+        assert_eq!(repo.head().unwrap().target().unwrap(), c1);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v2\n");
+        let status = repo.status_file(Path::new("a.txt")).unwrap();
+        assert!(status.contains(Status::INDEX_MODIFIED));
+
+        // Hard reset to c1: working tree & index are restored to v1
+        super::reset_to_commit_in_repo(&repo, &c1.to_string(), git2::ResetType::Hard).unwrap();
+        assert_eq!(repo.head().unwrap().target().unwrap(), c1);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1\n");
+        assert!(repo.statuses(None).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_reset_palette_and_confirm_state() {
+        let mut app = test_app();
+        app.focus = Focus::History;
+
+        app.request_history_reset(super::HistoryResetMode::Soft);
+        assert!(app.confirm_history_reset.is_none());
+        assert_eq!(app.status_msg, "No commit selected");
+
+        app.history.push(super::HistoryEntry {
+            hash: "1234567890abcdef".to_string(),
+            summary: "test commit".to_string(),
+            has_body: false,
+            branch: "main".to_string(),
+            date: "today".to_string(),
+            author: "dev".to_string(),
+            location: CommitLocation::LocalOnly,
+            on_current_branch: true,
+        });
+
+        app.execute_palette_action(PaletteAction::SoftResetCommit);
+        assert_eq!(
+            app.confirm_history_reset,
+            Some(super::HistoryResetTarget {
+                hash: "1234567890abcdef".to_string(),
+                summary: "test commit".to_string(),
+                mode: super::HistoryResetMode::Soft,
+            })
+        );
+        let confirm_entries = app.context_palette_entries();
+        assert_eq!(confirm_entries.len(), 2);
+        assert_eq!(
+            confirm_entries[0].action,
+            PaletteAction::HistoryResetConfirm
+        );
+        assert_eq!(confirm_entries[1].action, PaletteAction::HistoryResetCancel);
+
+        app.execute_palette_action(PaletteAction::HistoryResetCancel);
+        assert!(app.confirm_history_reset.is_none());
+        assert_eq!(app.status_msg, "Reset canceled");
+
+        app.execute_palette_action(PaletteAction::HardResetCommit);
+        assert_eq!(
+            app.confirm_history_reset.as_ref().map(|t| t.mode),
+            Some(super::HistoryResetMode::Hard)
+        );
     }
 
     #[test]
@@ -18469,7 +21383,7 @@ prunable gitdir file points to non-existent location
         // Commit popup modal
         app.commit_popup = true;
         let commit_entries = app.context_palette_entries();
-        assert_eq!(commit_entries.len(), 2);
+        assert_eq!(commit_entries.len(), 3);
         assert!(
             commit_entries
                 .iter()
@@ -18488,14 +21402,27 @@ prunable gitdir file points to non-existent location
         assert!(app.has_modal_open());
 
         let push_entries = app.context_palette_entries();
-        assert_eq!(push_entries.len(), 2);
+        assert_eq!(push_entries.len(), 3);
         assert_eq!(push_entries[0].action, PaletteAction::PushConfirm);
-        assert_eq!(push_entries[1].action, PaletteAction::PushCancel);
+        assert_eq!(push_entries[1].action, PaletteAction::PushToggleForce);
+        assert_eq!(push_entries[2].action, PaletteAction::PushCancel);
+
+        assert!(!app.push_force_with_lease);
+        app.execute_palette_action(PaletteAction::PushToggleForce);
+        assert!(app.push_force_with_lease);
+        assert_eq!(super::push_git_args(false), &["push"]);
+        assert_eq!(super::push_git_args(true), &["push", "--force-with-lease"]);
 
         app.execute_palette_action(PaletteAction::PushCancel);
         assert!(app.confirm_push.is_none());
+        assert!(!app.push_force_with_lease);
         assert!(!app.has_modal_open());
         assert_eq!(app.status_msg, "Push canceled");
+
+        app.push_force_with_lease = true;
+        app.execute_palette_action(PaletteAction::GitPush);
+        assert!(app.confirm_push.is_some());
+        assert!(!app.push_force_with_lease);
     }
 
     #[test]
@@ -19728,17 +22655,13 @@ Host *.internal !excluded
         let clamped_end = clamp_pos_to_rect(2, 2, agent_rect);
         assert_eq!(clamped_end, (10, 2));
 
-        let sel = PanelSelection {
-            panel_rect: agent_rect,
-            anchor: (12, 0),
-            cursor: clamped_end,
-        };
+        let sel = PanelSelection::screen_only(agent_rect, (12, 0), clamped_end);
         assert_eq!(
-            extract_panel_selection_text(&buf, &sel),
+            extract_panel_selection_text(&buf, &sel, (0, 0)),
             "ENT_0\nAGENT_1\nA"
         );
 
-        highlight_panel_selection(&mut buf, &sel);
+        highlight_panel_selection(&mut buf, &sel, (0, 0));
         // Neighboring left panel must never be highlighted.
         assert!(!buf[(2, 1)].modifier.contains(Modifier::REVERSED));
         // Inside agent panel selection is highlighted.
@@ -19753,12 +22676,8 @@ Host *.internal !excluded
         use super::{PanelSelection, clamp_pos_to_rect, extract_panel_selection_text};
 
         let buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 2));
-        let sel = PanelSelection {
-            panel_rect: Rect::new(0, 0, 10, 2),
-            anchor: (3, 1),
-            cursor: (3, 1),
-        };
-        assert_eq!(extract_panel_selection_text(&buf, &sel), "");
+        let sel = PanelSelection::screen_only(Rect::new(0, 0, 10, 2), (3, 1), (3, 1));
+        assert_eq!(extract_panel_selection_text(&buf, &sel, (0, 0)), "");
         assert_eq!(clamp_pos_to_rect(5, 5, Rect::default()), (0, 0));
     }
 
@@ -19786,12 +22705,8 @@ Host *.internal !excluded
         assert_eq!(buf[(4, 0)].fg, Color::DarkGray);
         assert!(buf[(4, 0)].modifier.contains(Modifier::UNDERLINED));
 
-        let sel = PanelSelection {
-            panel_rect: Rect::new(0, 0, 20, 4),
-            anchor: (0, 0),
-            cursor: (10, 0),
-        };
-        assert_eq!(extract_panel_selection_text(buf, &sel), "$ ls");
+        let sel = PanelSelection::screen_only(Rect::new(0, 0, 20, 4), (0, 0), (10, 0));
+        assert_eq!(extract_panel_selection_text(buf, &sel, (0, 0)), "$ ls");
     }
 
     #[test]
@@ -19817,11 +22732,11 @@ Host *.internal !excluded
 
         // When auto_copy_selection is OFF, releasing a drag selection keeps it visible
         // so the user can copy it manually with Option+C / Alt+C.
-        app.panel_selection = Some(PanelSelection {
-            panel_rect: Rect::new(0, 0, 20, 4),
-            anchor: (0, 0),
-            cursor: (5, 0),
-        });
+        app.panel_selection = Some(PanelSelection::screen_only(
+            Rect::new(0, 0, 20, 4),
+            (0, 0),
+            (5, 0),
+        ));
         let mut selected = Some("hello".to_string());
         app.finish_panel_selection(&mut selected);
         assert!(app.panel_selection.is_some());
@@ -19834,11 +22749,11 @@ Host *.internal !excluded
         assert!(selected.is_none());
 
         // A single click (anchor == cursor) still clears the selection even when OFF.
-        app.panel_selection = Some(PanelSelection {
-            panel_rect: Rect::new(0, 0, 20, 4),
-            anchor: (2, 1),
-            cursor: (2, 1),
-        });
+        app.panel_selection = Some(PanelSelection::screen_only(
+            Rect::new(0, 0, 20, 4),
+            (2, 1),
+            (2, 1),
+        ));
         let mut empty_selected = Some(String::new());
         app.finish_panel_selection(&mut empty_selected);
         assert!(app.panel_selection.is_none());
@@ -19849,6 +22764,80 @@ Host *.internal !excluded
         assert_eq!(app.status_msg, "Auto-copy selection: ON");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_selection_scrolls_highlight_and_extracts_offscreen_editor_and_diff() {
+        use super::{
+            PanelSelection, SelectionTarget, extract_diff_selection_text,
+            extract_editor_selection_text, highlight_panel_selection,
+        };
+        use ratatui::style::{Modifier, Style};
+        use ratatui::text::Line;
+
+        let rect = Rect::new(0, 0, 20, 3);
+        let mut sel = PanelSelection::start(rect, SelectionTarget::Editor, 2, 1, (0, 0));
+        // Scroll down to row 4 and extend selection to (4, 2) -> content (4, 6).
+        sel.cursor = (4, 6);
+
+        // At scroll_y = 4, visible rows are content 4..7.
+        // Content row 1 is above viewport; rows 4, 5 are full width; row 6 is 0..=4.
+        let mut buf = ratatui::buffer::Buffer::empty(rect);
+        highlight_panel_selection(&mut buf, &sel, (0, 4));
+        assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(19, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(0, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(19, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(0, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(4, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(5, 2)].modifier.contains(Modifier::REVERSED));
+
+        let editor_buf = "line0\nline1_abc\nline2\nline3\nline4\nline5\nline6_xyz\nline7";
+        assert_eq!(
+            extract_editor_selection_text(editor_buf, 4, &sel),
+            "ne1_abc\nline2\nline3\nline4\nline5\nline6"
+        );
+
+        let diff_lines: Vec<Line<'static>> = (0..8)
+            .map(|i| Line::styled(format!("diff_line_{i}"), Style::default()))
+            .collect();
+        let diff_sel = PanelSelection {
+            panel_rect: rect,
+            target: SelectionTarget::Diff,
+            anchor: (5, 1),
+            cursor: (8, 5),
+            is_dragging: false,
+        };
+        assert_eq!(
+            extract_diff_selection_text(&diff_lines, false, &diff_sel),
+            "line_1\ndiff_line_2\ndiff_line_3\ndiff_line_4\ndiff_line"
+        );
+    }
+
+    #[test]
+    fn panel_selection_extracts_across_pty_scrollback_and_restores_scrollback() {
+        use super::{PanelSelection, SelectionTarget, extract_pty_selection_text};
+        use std::sync::{Arc, Mutex};
+
+        let mut parser = vt100::Parser::new(3, 20, 50);
+        for i in 0..8 {
+            parser.process(format!("row_{i}\r\n").as_bytes());
+        }
+        // Scroll back 3 lines; visible screen is rows 3..6, while row_0..row_2 are in scrollback.
+        parser.screen_mut().set_scrollback(3);
+        let parser = Arc::new(Mutex::new(parser));
+
+        // Select from scrollback (virtual row -4) to live area (virtual row 0).
+        let sel = PanelSelection {
+            panel_rect: Rect::new(0, 0, 20, 3),
+            target: SelectionTarget::LocalPty,
+            anchor: (0, -4),
+            cursor: (4, 0),
+            is_dragging: false,
+        };
+        let extracted = extract_pty_selection_text(&parser, &sel);
+        assert_eq!(extracted, "row_2\nrow_3\nrow_4\nrow_5\nrow_6");
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 3);
     }
 
     #[test]
@@ -20377,7 +23366,9 @@ Host *.internal !excluded
 
     #[test]
     fn branch_diff_preview_in_files_and_history_context_palette() {
-        use super::{BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState};
+        use super::{
+            BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState, DiffPreviewSource,
+        };
         let mut app = test_app();
 
         app.focus = Focus::Files;
@@ -20411,6 +23402,7 @@ Host *.internal !excluded
         );
 
         app.branch_diff_modal = Some(BranchDiffModalState {
+            source: DiffPreviewSource::BranchVsTarget,
             current_branch: "feature".to_string(),
             target_branch: "main".to_string(),
             files: Vec::new(),
@@ -20647,6 +23639,7 @@ Host *.internal !excluded
         app.history.push(super::HistoryEntry {
             hash: "1234567890abcdef".into(),
             summary: "feat: test commit".into(),
+            has_body: false,
             branch: "main".into(),
             date: "2026-01-01".into(),
             author: "Tester".into(),
@@ -20675,5 +23668,885 @@ Host *.internal !excluded
             super::format_terminal_title(Path::new("/")),
             "micro-ide — /"
         );
+    }
+
+    #[test]
+    fn format_osc7_sequence_percent_encodes_path() {
+        assert_eq!(
+            super::format_osc7_sequence(Path::new("/Users/test/my repo"), "localhost"),
+            "\x1b]7;file://localhost/Users/test/my%20repo\x07"
+        );
+    }
+
+    #[test]
+    fn settings_validation_reports_line_numbers_and_unknown_keys() {
+        let json =
+            "{\n  \"tab_size\": 4,\n  \"agent_panel_opn\": true,\n  \"insert_spaces\": \"yes\"\n}";
+        let errs = Settings::validate_json_str(json);
+        assert_eq!(errs.len(), 2);
+        assert_eq!(errs[0].line, 3);
+        assert!(errs[0].is_unknown_key);
+        assert!(errs[0].message.contains("agent_panel_open"));
+        assert_eq!(errs[1].line, 4);
+        assert!(!errs[1].is_unknown_key);
+
+        let parse_err = Settings::from_json_str(json).err().unwrap();
+        assert!(parse_err.starts_with("L4:"), "got: {parse_err}");
+    }
+
+    #[test]
+    fn settings_load_from_file_warns_with_line_number_for_unknown_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-settings-warn-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{\n  \"tab_size\": 2,\n  \"unknown_opt\": 1\n}").unwrap();
+        let (settings, warn) = Settings::load_from_file(&path).unwrap();
+        assert_eq!(settings.tab_size, 2);
+        let warn_msg = warn.expect("expected warning for unknown key");
+        assert!(warn_msg.contains("L3:"), "got: {warn_msg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_editor_validates_live_and_blocks_invalid_save() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-settings-editor-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let settings_path = dir.join("settings.json");
+        let original = "{\n  \"tab_size\": 2\n}\n";
+        std::fs::write(&settings_path, original).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        app.open_editor(
+            settings_path.to_string_lossy().to_string(),
+            "{\n  \"tab_size\": 2,\n  \"tab_sze\": 4\n}\n".to_string(),
+        );
+        assert_eq!(app.editor_validation_errors.len(), 1);
+        assert_eq!(app.editor_validation_errors[0].line, 3);
+
+        app.save_and_close_editor(&settings_path.to_string_lossy());
+        assert!(app.editing_file.is_some(), "should stay open on error");
+        assert!(app.status_msg.contains("L3:"), "got: {}", app.status_msg);
+        assert_eq!(std::fs::read_to_string(&settings_path).unwrap(), original);
+
+        app.editor_buf = "{\n  \"tab_size\": 4\n}\n".to_string();
+        app.refresh_editor_validation();
+        assert!(app.editor_validation_errors.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_settings_reads_local_then_global_then_default_and_tags_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-layered-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let global_path = dir.join("global.json");
+        let local_path = dir.join("local.json");
+
+        // Global sets tab_size=6 and diff_wrap=true; local overrides only tab_size=8.
+        // diff_context_lines is absent in both -> uses Settings::default() (3).
+        std::fs::write(
+            &global_path,
+            "{\n  \"tab_size\": 6,\n  \"diff_wrap\": true,\n  \"unknown_g\": 1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &local_path,
+            "{\n  \"tab_size\": 8,\n  \"unknown_l\": 2\n}\n",
+        )
+        .unwrap();
+
+        let (loaded, warn) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(loaded.tab_size, 8);
+        assert!(loaded.diff_wrap);
+        assert_eq!(
+            loaded.diff_context_lines,
+            Settings::default().diff_context_lines
+        );
+        let warn_msg = warn.expect("expected warnings from both global and local");
+        assert!(warn_msg.contains("[global]"), "got: {warn_msg}");
+        assert!(warn_msg.contains("[local]"), "got: {warn_msg}");
+        assert!(warn_msg.contains("L4:"), "got: {warn_msg}");
+        assert!(warn_msg.contains("L3:"), "got: {warn_msg}");
+
+        // Invalid value in global still loads local & reports [global] error with line number
+        std::fs::write(&global_path, "{\n  \"tab_size\": \"bad\"\n}\n").unwrap();
+        std::fs::write(&local_path, "{\n  \"diff_wrap\": true\n}\n").unwrap();
+        let (loaded2, warn2) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert!(loaded2.diff_wrap);
+        let w2 = warn2.expect("expected global error warning");
+        assert!(w2.contains("[global]"), "got: {w2}");
+        assert!(w2.contains("L2:"), "got: {w2}");
+
+        // Invalid value in local returns Err tagged with [local]
+        std::fs::write(&local_path, "{\n  \"diff_wrap\": \"nope\"\n}\n").unwrap();
+        let err = super::load_settings_with_global_projects(&local_path, &global_path)
+            .err()
+            .unwrap();
+        assert!(err.contains("[local]"), "got: {err}");
+        assert!(err.contains("L2:"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_local_settings_file_creates_minimal_empty_object() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-local-empty-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let local_path = dir.join(".micro-ide/settings.json");
+        super::ensure_local_settings_file(&local_path);
+        let content = std::fs::read_to_string(&local_path).unwrap();
+        assert_eq!(content, "{\n}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terminal_default_dir_layers_local_over_global_and_palette_action() {
+        let parsed_default = Settings::from_json_str(Settings::default_json()).unwrap();
+        assert_eq!(parsed_default.terminal_default_dir, None);
+
+        let parsed_set =
+            Settings::from_json_str(r#"{ "terminal_default_dir": " ~/Developer " }"#).unwrap();
+        assert_eq!(
+            parsed_set.terminal_default_dir.as_deref(),
+            Some("~/Developer")
+        );
+        let parsed_win =
+            Settings::from_json_str(r#"{ "terminal_default_dir": "C:\\Users\\dev\\workspace" }"#)
+                .unwrap();
+        assert_eq!(
+            parsed_win.terminal_default_dir.as_deref(),
+            Some(r"C:\Users\dev\workspace")
+        );
+        let parsed_empty = Settings::from_json_str(r#"{ "terminal_default_dir": "  " }"#).unwrap();
+        assert_eq!(parsed_empty.terminal_default_dir, None);
+        assert!(Settings::from_json_str(r#"{ "terminal_default_dir": 123 }"#).is_err());
+
+        // Local settings override global terminal_default_dir; absent local falls back to global.
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-term-default-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let target_dir = dir.join("workspace");
+        let other_dir = dir.join("other");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let global_path = dir.join("global.json");
+        let local_path = dir.join("local.json");
+        std::fs::write(
+            &global_path,
+            format!(
+                r#"{{ "terminal_default_dir": "{}" }}"#,
+                target_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        std::fs::write(&local_path, "{}\n").unwrap();
+
+        let (inherited, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(
+            inherited.terminal_default_dir.as_deref(),
+            Some(target_dir.to_string_lossy().as_ref())
+        );
+
+        std::fs::write(
+            &local_path,
+            format!(
+                r#"{{ "terminal_default_dir": "{}" }}"#,
+                other_dir.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let (overridden, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(
+            overridden.terminal_default_dir.as_deref(),
+            Some(other_dir.to_string_lossy().as_ref())
+        );
+
+        let mut app = test_app();
+        app.execute_palette_action(PaletteAction::TerminalGoToDefaultDir);
+        assert_eq!(app.pending_terminal_cd, None);
+        assert!(app.status_msg.contains("No terminal_default_dir"));
+
+        app.settings.terminal_default_dir = Some(target_dir.to_string_lossy().to_string());
+        app.execute_palette_action(PaletteAction::TerminalGoToDefaultDir);
+        assert_eq!(
+            app.pending_terminal_cd.as_deref(),
+            Some(target_dir.as_path())
+        );
+
+        let missing = dir.join("does-not-exist");
+        app.pending_terminal_cd = None;
+        app.settings.terminal_default_dir = Some(missing.to_string_lossy().to_string());
+        app.execute_palette_action(PaletteAction::TerminalGoToDefaultDir);
+        assert_eq!(app.pending_terminal_cd, None);
+        assert!(app.status_msg.contains("Default folder not found"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_terminal_default_dir_expands_tilde_and_relative_base() {
+        let home = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from);
+        if let Some(home_dir) = home {
+            assert_eq!(super::resolve_terminal_default_dir("~", None), home_dir);
+            assert_eq!(
+                super::resolve_terminal_default_dir("~/projects", None),
+                home_dir.join("projects")
+            );
+        }
+        let abs = std::env::temp_dir();
+        assert_eq!(
+            super::resolve_terminal_default_dir(abs.to_string_lossy().as_ref(), None),
+            abs
+        );
+        assert_eq!(
+            super::resolve_terminal_default_dir("apps/web", Some(abs.as_path())),
+            abs.join("apps/web")
+        );
+    }
+
+    #[test]
+    fn history_commit_body_indicator_and_modal_load_on_demand() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_commit_msg_modal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+        let tree_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree = repo.find_tree(tree_oid).unwrap();
+
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "feat: single line", &tree, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        let full_msg = "fix: multi-line commit\n\nFirst body paragraph.\nSecond body line.";
+        repo.commit(Some("HEAD"), &sig, &sig, full_msg, &tree, &[&c1])
+            .unwrap();
+
+        let (entries, _, _) = super::get_git_history_from_repo(&repo, 10, false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].summary, "fix: multi-line commit");
+        assert!(entries[0].has_body);
+        assert_eq!(entries[1].summary, "feat: single line");
+        assert!(!entries[1].has_body);
+
+        let theme = Theme::default();
+        assert!(
+            super::format_history_line(&entries[0], &theme)
+                .to_string()
+                .ends_with(" …")
+        );
+        assert!(
+            !super::format_history_line(&entries[1], &theme)
+                .to_string()
+                .ends_with(" …")
+        );
+        let selected_lines = super::format_history_selected_lines(&entries[0], &theme, 40, true);
+        assert!(
+            selected_lines
+                .last()
+                .is_some_and(|l| l.to_string().ends_with(" …"))
+        );
+
+        let mut app = App::new();
+        app.history = entries;
+        app.selected_history = 0;
+        assert!(app.commit_detail_modal.is_none());
+
+        app.open_commit_detail_modal_from_repo(&repo);
+        let modal = app.commit_detail_modal.as_ref().expect("modal opened");
+        assert_eq!(modal.message, full_msg);
+        assert_eq!(modal.author, "Tester");
+        assert!(modal.wrap);
+        assert_eq!(modal.scroll_y, 0);
+        assert_eq!(modal.scroll_x, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_diff_vs_parent_and_root_commit() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_commit_parent_diff_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        let tree1_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("a.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree1 = repo.find_tree(tree1_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "init", &tree1, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "new file\n").unwrap();
+        let tree2_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("a.txt")).unwrap();
+            idx.add_path(std::path::Path::new("b.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree2 = repo.find_tree(tree2_oid).unwrap();
+        let c2_oid = repo
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "update a and add b",
+                &tree2,
+                &[&c1],
+            )
+            .unwrap();
+
+        let settings = Settings::default();
+
+        // Second commit vs its parent
+        let c2_modal =
+            super::build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
+        assert!(c2_modal.error.is_none());
+        assert_eq!(
+            c2_modal.source,
+            super::DiffPreviewSource::CommitVsParent {
+                hash: c2_oid.to_string()
+            }
+        );
+        assert_eq!(c2_modal.files.len(), 2);
+        assert!(
+            c2_modal
+                .files
+                .iter()
+                .any(|f| f.path == "a.txt" && f.badge == 'M')
+        );
+        assert!(
+            c2_modal
+                .files
+                .iter()
+                .any(|f| f.path == "b.txt" && f.badge == 'A')
+        );
+
+        // Root commit (no parent)
+        let c1_modal =
+            super::build_commit_parent_diff_modal_state(&repo, &c1_oid.to_string(), &settings);
+        assert!(c1_modal.error.is_none());
+        assert_eq!(c1_modal.files.len(), 1);
+        assert_eq!(c1_modal.files[0].path, "a.txt");
+        assert_eq!(c1_modal.files[0].badge, 'A');
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_compare_with_working_tree_includes_later_commits_and_uncommitted_edits() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_commit_wt_diff_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "v1\n").unwrap();
+        let tree1_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("a.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree1 = repo.find_tree(tree1_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "c1", &tree1, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+
+        std::fs::write(dir.join("b.txt"), "from c2\n").unwrap();
+        let tree2_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("b.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree2 = repo.find_tree(tree2_oid).unwrap();
+        let c2_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "c2", &tree2, &[&c1])
+            .unwrap();
+
+        // Clean working tree vs HEAD (c2) has no changes
+        let mut app = App::new();
+        app.history = vec![
+            super::HistoryEntry {
+                hash: c2_oid.to_string(),
+                summary: "c2".into(),
+                has_body: false,
+                branch: "main".into(),
+                date: "2026-01-01 00:00".into(),
+                author: "Tester".into(),
+                location: super::CommitLocation::LocalOnly,
+                on_current_branch: true,
+            },
+            super::HistoryEntry {
+                hash: c1_oid.to_string(),
+                summary: "c1".into(),
+                has_body: false,
+                branch: "main".into(),
+                date: "2026-01-01 00:00".into(),
+                author: "Tester".into(),
+                location: super::CommitLocation::LocalOnly,
+                on_current_branch: true,
+            },
+        ];
+        app.selected_history = 0;
+        app.open_commit_working_tree_diff_modal_for_repo(&repo);
+        assert!(app.branch_diff_modal.is_none());
+        assert!(app.status_msg.contains("No changes vs working tree"));
+
+        // Add uncommitted modification to a.txt and untracked c.txt, then compare c1 vs working tree
+        std::fs::write(dir.join("a.txt"), "v1\nedited\n").unwrap();
+        std::fs::write(dir.join("c.txt"), "untracked\n").unwrap();
+
+        app.selected_history = 1;
+        app.open_commit_working_tree_diff_modal_for_repo(&repo);
+        let modal = app.branch_diff_modal.as_ref().expect("modal opened");
+        assert!(modal.error.is_none());
+        assert_eq!(
+            modal.source,
+            super::DiffPreviewSource::CommitVsWorkingTree {
+                hash: c1_oid.to_string()
+            }
+        );
+        assert_eq!(modal.files.len(), 3);
+        assert!(
+            modal
+                .files
+                .iter()
+                .any(|f| f.path == "a.txt" && f.badge == 'M')
+        );
+        assert!(
+            modal
+                .files
+                .iter()
+                .any(|f| f.path == "b.txt" && f.badge == 'A')
+        );
+        assert!(
+            modal
+                .files
+                .iter()
+                .any(|f| f.path == "c.txt" && f.badge == 'A')
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_context_palette_includes_commit_diff_actions_and_hides_target_picker() {
+        use super::{
+            BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState, DiffPreviewSource,
+        };
+
+        let mut app = App::new();
+        app.focus = Focus::History;
+        let history_entries = app.context_palette_entries();
+        assert!(
+            history_entries
+                .iter()
+                .take(10)
+                .any(|e| e.action == PaletteAction::CommitDiffPreview)
+        );
+        assert!(
+            history_entries
+                .iter()
+                .take(10)
+                .any(|e| e.action == PaletteAction::CommitCompareWorkingTree)
+        );
+
+        app.branch_diff_modal = Some(BranchDiffModalState {
+            source: DiffPreviewSource::CommitVsParent {
+                hash: "abcdef1234567".to_string(),
+            },
+            current_branch: "abcdef1".to_string(),
+            target_branch: "parent".to_string(),
+            files: Vec::new(),
+            selected_file: 0,
+            focus: BranchDiffFocus::Files,
+            diff_scroll_y: 0,
+            diff_scroll_x: 0,
+            diff_wrap: false,
+            total_insertions: 0,
+            total_deletions: 0,
+            diff_viewport_height: 0,
+            diff_viewport_width: 0,
+            files_list_state: ratatui::widgets::ListState::default(),
+            error: None,
+            mode: BranchDiffModalMode::View,
+        });
+        let modal_entries = app.context_palette_entries();
+        assert!(
+            !modal_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::BranchDiffChangeTarget)
+        );
+        assert!(
+            modal_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::BranchDiffRefresh)
+        );
+    }
+
+    #[test]
+    fn commit_diff_and_compare_inherit_ignore_whitespace_and_title_indicator() {
+        assert_eq!(
+            super::diff_modal_title(
+                &super::DiffPreviewSource::CommitVsParent {
+                    hash: "1234567".into(),
+                },
+                "1234567",
+                "parent",
+                true,
+            ),
+            "COMMIT DIFF: 1234567 vs parent [ignore-ws]"
+        );
+        assert_eq!(
+            super::diff_modal_title(
+                &super::DiffPreviewSource::CommitVsWorkingTree {
+                    hash: "1234567".into(),
+                },
+                "1234567",
+                "working tree",
+                false,
+            ),
+            "COMMIT DIFF: 1234567 vs working tree"
+        );
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_commit_ws_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(dir.join("ws.txt"), "hello world\n").unwrap();
+        let tree1_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("ws.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree1 = repo.find_tree(tree1_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "c1", &tree1, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+
+        // Whitespace-only change in c2
+        std::fs::write(dir.join("ws.txt"), "hello   world\n").unwrap();
+        let tree2_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("ws.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree2 = repo.find_tree(tree2_oid).unwrap();
+        let c2_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "ws only", &tree2, &[&c1])
+            .unwrap();
+
+        let mut settings = Settings {
+            diff_ignore_whitespace: true,
+            ..Settings::default()
+        };
+        let parent_ignored =
+            super::build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
+        assert!(parent_ignored.error.is_none());
+        assert_eq!(parent_ignored.total_insertions, 0);
+        assert_eq!(parent_ignored.total_deletions, 0);
+
+        let wt_ignored = super::build_commit_working_tree_diff_modal_state(
+            &repo,
+            &c1_oid.to_string(),
+            &settings,
+        );
+        assert!(wt_ignored.error.is_none());
+        assert_eq!(wt_ignored.total_insertions, 0);
+        assert_eq!(wt_ignored.total_deletions, 0);
+
+        settings.diff_ignore_whitespace = false;
+        let parent_shown =
+            super::build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
+        assert!(parent_shown.total_insertions > 0 || parent_shown.total_deletions > 0);
+
+        let wt_shown = super::build_commit_working_tree_diff_modal_state(
+            &repo,
+            &c1_oid.to_string(),
+            &settings,
+        );
+        assert!(wt_shown.total_insertions > 0 || wt_shown.total_deletions > 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_commit_all_rejects_empty_commit_and_commits_changes() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro_ide_empty_commit_guard_{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Test").unwrap();
+        cfg.set_str("user.email", "test@example.com").unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+
+        std::fs::write(dir.join("file.txt"), "initial\n").unwrap();
+        let tree_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("file.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "initial", &tree, &[])
+            .unwrap();
+
+        // No pending changes: must fail without creating a new commit
+        let err = App::create_commit_all_in_repo(&dir, "empty").unwrap_err();
+        assert_eq!(err, "Nothing to commit");
+        assert_eq!(repo.head().unwrap().target().unwrap(), c1_oid);
+
+        // With a change: must create a new commit
+        std::fs::write(dir.join("file.txt"), "updated\n").unwrap();
+        let short_hash = App::create_commit_all_in_repo(&dir, "update file").unwrap();
+        assert_eq!(short_hash.len(), 7);
+        let head_oid = repo.head().unwrap().target().unwrap();
+        assert_ne!(head_oid, c1_oid);
+        assert!(head_oid.to_string().starts_with(&short_hash));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_popup_blocks_empty_submit_and_pushes_only_on_success() {
+        let mut app = test_app();
+        app.commit_popup = true;
+        app.commit_msg = "   ".into();
+        app.submit_commit_popup();
+        assert!(!app.commit_popup);
+        assert!(app.commit_msg.is_empty());
+        assert_eq!(app.status_msg, "Commit message cannot be empty");
+        assert!(app.pending_git_commit.is_none());
+
+        assert!(!app.commit_and_push);
+        app.execute_palette_action(PaletteAction::CommitTogglePush);
+        assert!(app.commit_and_push);
+
+        // Failed commit must not trigger push
+        let (tx_err, rx_err) = std::sync::mpsc::channel();
+        app.pending_git_commit = Some(rx_err);
+        app.pending_commit_push = true;
+        tx_err.send(Err("Nothing to commit".into())).unwrap();
+        assert!(app.poll_pending_git_commit());
+        assert!(!app.pending_commit_push);
+        assert!(app.pending_git_cmd.is_none());
+        assert_eq!(app.status_msg, "Commit error: Nothing to commit");
+
+        // Successful commit with pending_commit_push=true must trigger git push
+        let (tx_ok, rx_ok) = std::sync::mpsc::channel();
+        app.pending_git_commit = Some(rx_ok);
+        app.pending_commit_push = true;
+        app.commit_msg = "feat: test".into();
+        tx_ok.send(Ok("abc1234".into())).unwrap();
+        assert!(app.poll_pending_git_commit());
+        assert!(!app.pending_commit_push);
+        assert!(app.commit_msg.is_empty());
+        assert_eq!(
+            app.pending_git_cmd
+                .as_ref()
+                .map(|(label, _)| label.as_str()),
+            Some("push")
+        );
+    }
+
+    #[test]
+    fn history_tag_modal_palette_toggle_cancel_and_empty_submit() {
+        let mut app = test_app();
+        app.focus = Focus::History;
+        app.history = vec![super::HistoryEntry {
+            hash: "1234567890abcdef".into(),
+            summary: "feat: initial".into(),
+            has_body: false,
+            branch: "main".into(),
+            date: "2026-01-01".into(),
+            author: "Tester".into(),
+            location: super::CommitLocation::Both,
+            on_current_branch: true,
+        }];
+        app.selected_history = 0;
+
+        let history_entries = app.context_palette_entries();
+        assert!(
+            history_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::TagCommit)
+        );
+
+        app.execute_palette_action(PaletteAction::TagCommit);
+        let modal = app.tag_modal.as_ref().expect("tag modal opened");
+        assert_eq!(modal.hash, "1234567890abcdef");
+        assert_eq!(modal.summary, "feat: initial");
+        assert!(modal.tag_name.is_empty());
+        assert!(!modal.push_tag);
+
+        let modal_entries = app.context_palette_entries();
+        assert_eq!(
+            modal_entries.iter().map(|e| e.action).collect::<Vec<_>>(),
+            vec![
+                PaletteAction::TagConfirm,
+                PaletteAction::TagTogglePush,
+                PaletteAction::TagCancel,
+            ]
+        );
+
+        app.execute_palette_action(PaletteAction::TagTogglePush);
+        assert!(app.tag_modal.as_ref().unwrap().push_tag);
+
+        app.tag_modal.as_mut().unwrap().tag_name = "   ".into();
+        app.execute_palette_action(PaletteAction::TagConfirm);
+        assert!(app.tag_modal.is_none());
+        assert_eq!(app.status_msg, "Tag name cannot be empty");
+        assert!(app.pending_git_tag.is_none());
+
+        app.execute_palette_action(PaletteAction::TagCommit);
+        assert!(app.tag_modal.is_some());
+        app.execute_palette_action(PaletteAction::TagCancel);
+        assert!(app.tag_modal.is_none());
+        assert_eq!(app.status_msg, "Tag canceled");
+    }
+
+    #[test]
+    fn create_tag_in_repo_creates_lightweight_tag_and_rejects_duplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_create_tag_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new("a.txt")).unwrap();
+        let tree_oid = idx.write_tree().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
+            .unwrap();
+
+        std::fs::write(dir.join("b.txt"), "world\n").unwrap();
+        idx.add_path(Path::new("b.txt")).unwrap();
+        let tree2_oid = idx.write_tree().unwrap();
+        let tree2 = repo.find_tree(tree2_oid).unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Tester").unwrap();
+        cfg.set_str("user.email", "tester@example.com").unwrap();
+
+        let _c2_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "second", &tree2, &[&c1])
+            .unwrap();
+
+        assert_eq!(super::find_last_annotated_tag(&dir), None);
+
+        // Lightweight tag (empty/None message)
+        super::create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0", Some("   ")).unwrap();
+        let tag_ref = repo.find_reference("refs/tags/v1.0.0").unwrap();
+        assert_eq!(tag_ref.target(), Some(c1_oid));
+        // Lightweight tag is not reported as an annotated tag
+        assert_eq!(super::find_last_annotated_tag(&dir), None);
+
+        // Annotated tag (non-empty message)
+        super::create_tag_in_repo(&dir, &_c2_oid.to_string(), "v1.1.0", Some("Release v1.1.0"))
+            .unwrap();
+        let ann_ref = repo.find_reference("refs/tags/v1.1.0").unwrap();
+        let ann_obj = ann_ref.peel(git2::ObjectType::Tag).unwrap();
+        let ann_tag = ann_obj.as_tag().expect("annotated tag object");
+        assert_eq!(ann_tag.message(), Ok(Some("Release v1.1.0")));
+        assert_eq!(
+            super::find_last_annotated_tag(&dir),
+            Some("v1.1.0".to_string())
+        );
+
+        assert!(super::create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0", None).is_err());
+        assert!(super::create_tag_in_repo(&dir, &c1_oid.to_string(), "bad tag", None).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_pending_git_tag_pushes_only_when_checkbox_enabled() {
+        let mut app = test_app();
+
+        // Local tag only (push_tag = false)
+        let (tx_local, rx_local) = std::sync::mpsc::channel();
+        app.pending_git_tag = Some(rx_local);
+        tx_local.send(Ok(("v1.0.0".into(), None))).unwrap();
+        assert!(app.poll_pending_git_tag());
+        assert!(app.pending_git_cmd.is_none());
+        assert_eq!(app.status_msg, "Tag v1.0.0 created");
+
+        // Tag + push (push_tag = true)
+        let (tx_push, rx_push) = std::sync::mpsc::channel();
+        app.pending_git_tag = Some(rx_push);
+        tx_push
+            .send(Ok(("v1.0.1".into(), Some("v1.0.1".into()))))
+            .unwrap();
+        assert!(app.poll_pending_git_tag());
+        let label = app
+            .pending_git_cmd
+            .as_ref()
+            .map(|(l, _)| l.as_str())
+            .expect("push command queued");
+        assert!(label.starts_with("push ") && label.ends_with(" refs/tags/v1.0.1"));
     }
 }
