@@ -3288,11 +3288,20 @@ struct HistoryResetTarget {
     mode: HistoryResetMode,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TagModalField {
+    Name,
+    Message,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct TagModalState {
     hash: String,
     summary: String,
     tag_name: String,
+    tag_message: String,
+    active_field: TagModalField,
+    last_annotated_tag: Option<String>,
     push_tag: bool,
 }
 
@@ -7335,10 +7344,14 @@ impl App {
             self.status_msg = "No commit selected".into();
             return;
         };
+        let last_annotated_tag = find_last_annotated_tag(Path::new("."));
         self.tag_modal = Some(TagModalState {
             hash: entry.hash.clone(),
             summary: entry.summary.clone(),
             tag_name: String::new(),
+            tag_message: String::new(),
+            active_field: TagModalField::Name,
+            last_annotated_tag,
             push_tag: false,
         });
         self.editor_cursor_blink = std::time::Instant::now();
@@ -7364,11 +7377,12 @@ impl App {
         }
         self.status_msg = format!("Creating tag {tag_name}...");
         let hash = modal.hash;
+        let tag_message = modal.tag_message;
         let push_tag = modal.push_tag;
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_git_tag = Some(rx);
         std::thread::spawn(move || {
-            let res = create_tag_in_repo(Path::new("."), &hash, &tag_name)
+            let res = create_tag_in_repo(Path::new("."), &hash, &tag_name, Some(&tag_message))
                 .map(|()| (tag_name.clone(), if push_tag { Some(tag_name) } else { None }));
             let _ = tx.send(res);
         });
@@ -8537,15 +8551,59 @@ fn reset_to_commit_in_repo(
         .map_err(|e| e.message().to_string())
 }
 
-fn create_tag_in_repo(repo_path: &Path, hash: &str, tag_name: &str) -> Result<(), String> {
+fn create_tag_in_repo(
+    repo_path: &Path,
+    hash: &str,
+    tag_name: &str,
+    tag_message: Option<&str>,
+) -> Result<(), String> {
     let repo = Repository::open(repo_path).map_err(|e| e.message().to_string())?;
     let oid = git2::Oid::from_str(hash).map_err(|e| e.message().to_string())?;
     let obj = repo
         .find_object(oid, None)
         .map_err(|e| e.message().to_string())?;
-    repo.tag_lightweight(tag_name, &obj, false)
-        .map_err(|e| e.message().to_string())?;
+    let msg = tag_message.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(message) = msg {
+        let sig = repo.signature().map_err(|e| e.message().to_string())?;
+        repo.tag(tag_name, &obj, &sig, message, false)
+            .map_err(|e| e.message().to_string())?;
+    } else {
+        repo.tag_lightweight(tag_name, &obj, false)
+            .map_err(|e| e.message().to_string())?;
+    }
     Ok(())
+}
+
+fn find_last_annotated_tag(repo_path: &Path) -> Option<String> {
+    let repo = Repository::open(repo_path).ok()?;
+    let opts = git2::DescribeOptions::new();
+    if let Ok(desc) = repo.describe(&opts) {
+        let mut fmt = git2::DescribeFormatOptions::new();
+        fmt.abbreviated_size(0);
+        if let Ok(name) = desc.format(Some(&fmt))
+            && !name.is_empty()
+        {
+            return Some(name);
+        }
+    }
+    let refs = repo.references_glob("refs/tags/*").ok()?;
+    let mut best: Option<(i64, String)> = None;
+    for r in refs.flatten() {
+        let Ok(obj) = r.peel(git2::ObjectType::Tag) else {
+            continue;
+        };
+        let Some(tag) = obj.as_tag() else {
+            continue;
+        };
+        let Ok(name) = tag.name() else {
+            continue;
+        };
+        let ts = tag.tagger().map(|t| t.when().seconds()).unwrap_or(0);
+        if best.as_ref().is_none_or(|(best_ts, _)| ts > *best_ts) {
+            best = Some((ts, name.to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
 }
 
 fn resolve_git_remote(repo_path: &Path) -> String {
@@ -12773,6 +12831,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut commit_push_checkbox_hit = Rect::default();
     let mut push_force_checkbox_hit = Rect::default();
     let mut tag_push_checkbox_hit = Rect::default();
+    let mut tag_name_field_hit = Rect::default();
+    let mut tag_message_field_hit = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
@@ -13816,6 +13876,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             commit_push_checkbox_hit = Rect::default();
             push_force_checkbox_hit = Rect::default();
             tag_push_checkbox_hit = Rect::default();
+            tag_name_field_hit = Rect::default();
+            tag_message_field_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
             agent_queue_item_heights.clear();
@@ -14589,13 +14651,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref modal) = app.tag_modal {
                 let short = &modal.hash[..modal.hash.len().min(7)];
                 let commit_info = format!("Commit: {short} {}", modal.summary);
-                let commit_h = wrapped_text_height(&commit_info, 60).clamp(1, 2);
+                let commit_h = wrapped_text_height(&commit_info, 64).clamp(1, 2);
                 let commit_p = Paragraph::new(Line::from(Span::styled(
                     commit_info,
                     Style::default().fg(app.settings.theme.muted_color),
                 )))
                 .wrap(Wrap { trim: false });
-                let area = centered_fixed_rect(60, 8 + commit_h, f.area());
+                let last_tag_h: u16 = if modal.last_annotated_tag.is_some() { 1 } else { 0 };
+                let area = centered_fixed_rect(64, 10 + commit_h + last_tag_h, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
@@ -14604,7 +14667,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let block = popup_block(
                     "ADD TAG",
-                    Some("F8: push tag | Enter: create | Esc: cancel"),
+                    Some("Tab: field | F8: push tag | Enter: create | Esc: cancel"),
                     app.settings.theme.accent_color,
                     app.settings.theme.muted_color,
                 );
@@ -14612,45 +14675,119 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(block, area);
 
                 if inner.width > 0 && inner.height > 0 {
+                    let mut constraints = vec![Constraint::Length(commit_h)];
+                    if modal.last_annotated_tag.is_some() {
+                        constraints.push(Constraint::Length(1));
+                    }
+                    constraints.extend([
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                        Constraint::Length(1),
+                    ]);
                     let chunks = Layout::default()
                         .direction(Direction::Vertical)
-                        .constraints([
-                            Constraint::Length(commit_h),
-                            Constraint::Length(1),
-                            Constraint::Length(1),
-                            Constraint::Length(1),
-                            Constraint::Length(1),
-                        ])
+                        .constraints(constraints)
                         .split(inner);
 
                     f.render_widget(commit_p, chunks[0]);
+                    let base_idx = if let Some(ref last_tag) = modal.last_annotated_tag {
+                        f.render_widget(
+                            Paragraph::new(Line::from(vec![
+                                Span::styled(
+                                    "Last annotated tag: ",
+                                    Style::default().fg(app.settings.theme.muted_color),
+                                ),
+                                Span::styled(
+                                    last_tag.as_str(),
+                                    Style::default().fg(app.settings.theme.accent_color),
+                                ),
+                            ])),
+                            chunks[1],
+                        );
+                        2
+                    } else {
+                        1
+                    };
 
-                    let prefix = "Tag: ";
-                    let input_line = Line::from(vec![
-                        Span::styled(prefix, Style::default().fg(app.settings.theme.muted_color)),
-                        Span::raw(modal.tag_name.as_str()),
-                    ]);
-                    let prefix_w = prefix.chars().count() as u16;
-                    let max_name_w = chunks[2].width.saturating_sub(prefix_w).max(1) as usize;
+                    // chunks[base_idx] is spacer
+                    let name_area = chunks[base_idx + 1];
+                    let msg_area = chunks[base_idx + 3];
+                    let cb_area = chunks[base_idx + 5];
+
+                    tag_name_field_hit = name_area;
+                    tag_message_field_hit = msg_area;
+
+                    let name_prefix = "Tag: ";
+                    let name_prefix_style = if modal.active_field == TagModalField::Name {
+                        Style::default()
+                            .fg(app.settings.theme.accent_color)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(app.settings.theme.muted_color)
+                    };
+                    let name_prefix_w = name_prefix.chars().count() as u16;
+                    let max_name_w = name_area.width.saturating_sub(name_prefix_w).max(1) as usize;
                     let name_chars = modal.tag_name.chars().count();
-                    let scroll_x = name_chars.saturating_sub(max_name_w.saturating_sub(1)) as u16;
+                    let name_scroll_x =
+                        name_chars.saturating_sub(max_name_w.saturating_sub(1)) as u16;
                     f.render_widget(
-                        Paragraph::new(input_line).scroll((0, scroll_x)),
-                        chunks[2],
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(name_prefix, name_prefix_style),
+                            Span::raw(modal.tag_name.as_str()),
+                        ]))
+                        .scroll((0, name_scroll_x)),
+                        name_area,
+                    );
+
+                    let msg_prefix = "Message (optional): ";
+                    let msg_prefix_style = if modal.active_field == TagModalField::Message {
+                        Style::default()
+                            .fg(app.settings.theme.accent_color)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(app.settings.theme.muted_color)
+                    };
+                    let msg_prefix_w = msg_prefix.chars().count() as u16;
+                    let max_msg_w = msg_area.width.saturating_sub(msg_prefix_w).max(1) as usize;
+                    let msg_chars = modal.tag_message.chars().count();
+                    let msg_scroll_x =
+                        msg_chars.saturating_sub(max_msg_w.saturating_sub(1)) as u16;
+                    f.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(msg_prefix, msg_prefix_style),
+                            Span::raw(modal.tag_message.as_str()),
+                        ]))
+                        .scroll((0, msg_scroll_x)),
+                        msg_area,
                     );
 
                     if !app.palette_open {
-                        let cx = chunks[2].x
-                            + prefix_w
-                            + (name_chars as u16).saturating_sub(scroll_x);
-                        let cy = chunks[2].y;
-                        if cx < chunks[2].right() && cy < chunks[2].bottom() {
+                        let (cx, cy, rect) = match modal.active_field {
+                            TagModalField::Name => (
+                                name_area.x
+                                    + name_prefix_w
+                                    + (name_chars as u16).saturating_sub(name_scroll_x),
+                                name_area.y,
+                                name_area,
+                            ),
+                            TagModalField::Message => (
+                                msg_area.x
+                                    + msg_prefix_w
+                                    + (msg_chars as u16).saturating_sub(msg_scroll_x),
+                                msg_area.y,
+                                msg_area,
+                            ),
+                        };
+                        if cx < rect.right() && cy < rect.bottom() {
                             f.set_cursor_position(Position::new(cx, cy));
                         }
                     }
 
-                    if chunks[4].height > 0 {
-                        tag_push_checkbox_hit = chunks[4];
+                    if cb_area.height > 0 {
+                        tag_push_checkbox_hit = cb_area;
                         let (mark, style) = if modal.push_tag {
                             (
                                 "[x] Push tag to remote",
@@ -14666,7 +14803,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         f.render_widget(
                             Paragraph::new(Line::from(Span::styled(mark, style))),
-                            chunks[4],
+                            cb_area,
                         );
                     }
                 }
@@ -16290,10 +16427,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if app.tag_modal.is_some() && !app.palette_open {
                         let pos = Position::new(mouse.column, mouse.row);
                         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
-                            && tag_push_checkbox_hit.contains(pos)
                             && let Some(ref mut modal) = app.tag_modal
                         {
-                            modal.push_tag = !modal.push_tag;
+                            if tag_push_checkbox_hit.contains(pos) {
+                                modal.push_tag = !modal.push_tag;
+                            } else if tag_name_field_hit.contains(pos) {
+                                modal.active_field = TagModalField::Name;
+                                app.editor_cursor_blink = std::time::Instant::now();
+                            } else if tag_message_field_hit.contains(pos) {
+                                modal.active_field = TagModalField::Message;
+                                app.editor_cursor_blink = std::time::Instant::now();
+                            }
                         }
                     } else if app.editing_file.is_none()
                         && !app.commit_popup
@@ -17726,6 +17870,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Enter => {
                                 app.submit_tag_modal();
                             }
+                            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                                if let Some(ref mut modal) = app.tag_modal {
+                                    modal.active_field = match modal.active_field {
+                                        TagModalField::Name => TagModalField::Message,
+                                        TagModalField::Message => TagModalField::Name,
+                                    };
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
                             KeyCode::F(8) => {
                                 if let Some(ref mut modal) = app.tag_modal {
                                     modal.push_tag = !modal.push_tag;
@@ -17739,13 +17892,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
                                 ) && let Some(ref mut modal) = app.tag_modal
                                 {
-                                    modal.tag_name.push(c);
+                                    match modal.active_field {
+                                        TagModalField::Name => modal.tag_name.push(c),
+                                        TagModalField::Message => modal.tag_message.push(c),
+                                    }
                                     app.editor_cursor_blink = std::time::Instant::now();
                                 }
                             }
                             KeyCode::Backspace => {
                                 if let Some(ref mut modal) = app.tag_modal {
-                                    modal.tag_name.pop();
+                                    match modal.active_field {
+                                        TagModalField::Name => {
+                                            modal.tag_name.pop();
+                                        }
+                                        TagModalField::Message => {
+                                            modal.tag_message.pop();
+                                        }
+                                    }
                                     app.editor_cursor_blink = std::time::Instant::now();
                                 }
                             }
@@ -18111,7 +18274,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .chars()
                             .filter(|c| !matches!(c, '\n' | '\r'))
                             .collect();
-                        modal.tag_name.push_str(sanitized.trim());
+                        match modal.active_field {
+                            TagModalField::Name => modal.tag_name.push_str(sanitized.trim()),
+                            TagModalField::Message => modal.tag_message.push_str(&sanitized),
+                        }
                         app.editor_cursor_blink = std::time::Instant::now();
                     } else if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
                         let sanitized: String = text
@@ -19774,11 +19940,20 @@ struct HistoryResetTarget {
     mode: HistoryResetMode,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TagModalField {
+    Name,
+    Message,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct TagModalState {
     hash: String,
     summary: String,
     tag_name: String,
+    tag_message: String,
+    active_field: TagModalField,
+    last_annotated_tag: Option<String>,
     push_tag: bool,
 }
 
@@ -19814,11 +19989,20 @@ struct HistoryResetTarget {
     mode: HistoryResetMode,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TagModalField {
+    Name,
+    Message,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct TagModalState {
     hash: String,
     summary: String,
     tag_name: String,
+    tag_message: String,
+    active_field: TagModalField,
+    last_annotated_tag: Option<String>,
     push_tag: bool,
 }
 
@@ -24287,16 +24471,42 @@ Host *.internal !excluded
         let tree2_oid = idx.write_tree().unwrap();
         let tree2 = repo.find_tree(tree2_oid).unwrap();
         let c1 = repo.find_commit(c1_oid).unwrap();
+        let mut cfg = repo.config().unwrap();
+        cfg.set_str("user.name", "Tester").unwrap();
+        cfg.set_str("user.email", "tester@example.com").unwrap();
+
         let _c2_oid = repo
             .commit(Some("HEAD"), &sig, &sig, "second", &tree2, &[&c1])
             .unwrap();
 
-        super::create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0").unwrap();
+        assert_eq!(super::find_last_annotated_tag(&dir), None);
+
+        // Lightweight tag (empty/None message)
+        super::create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0", Some("   ")).unwrap();
         let tag_ref = repo.find_reference("refs/tags/v1.0.0").unwrap();
         assert_eq!(tag_ref.target(), Some(c1_oid));
+        // Lightweight tag is not reported as an annotated tag
+        assert_eq!(super::find_last_annotated_tag(&dir), None);
 
-        assert!(super::create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0").is_err());
-        assert!(super::create_tag_in_repo(&dir, &c1_oid.to_string(), "bad tag").is_err());
+        // Annotated tag (non-empty message)
+        super::create_tag_in_repo(
+            &dir,
+            &_c2_oid.to_string(),
+            "v1.1.0",
+            Some("Release v1.1.0"),
+        )
+        .unwrap();
+        let ann_ref = repo.find_reference("refs/tags/v1.1.0").unwrap();
+        let ann_obj = ann_ref.peel(git2::ObjectType::Tag).unwrap();
+        let ann_tag = ann_obj.as_tag().expect("annotated tag object");
+        assert_eq!(ann_tag.message(), Ok(Some("Release v1.1.0")));
+        assert_eq!(
+            super::find_last_annotated_tag(&dir),
+            Some("v1.1.0".to_string())
+        );
+
+        assert!(super::create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0", None).is_err());
+        assert!(super::create_tag_in_repo(&dir, &c1_oid.to_string(), "bad tag", None).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
