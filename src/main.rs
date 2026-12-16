@@ -12922,7 +12922,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let prefix = match app.editor_prompt {
                         EditorPrompt::GotoLine => "Go to line: ",
                         EditorPrompt::Search => "Find: ",
-                        EditorPrompt::ConfirmSave => "Save changes? (y/n): ",
+                        EditorPrompt::ConfirmSave => {
+                            "Save changes? (y/Enter: yes | n: no | Esc: cancel) "
+                        }
                         EditorPrompt::None => "",
                     };
                     let prompt_line = Line::from(vec![
@@ -15239,13 +15241,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.editor_cursor_blink = std::time::Instant::now();
                         if app.editor_prompt == EditorPrompt::ConfirmSave {
                             match key.code {
-                                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
                                     app.save_and_close_editor(&path);
                                 }
                                 KeyCode::Char('n') | KeyCode::Char('N') => {
                                     app.editing_file = None;
                                     app.editor_prompt = EditorPrompt::None;
                                     app.editor_prompt_input.clear();
+                                    app.editor_validation_errors.clear();
                                     app.status_msg = "Edit canceled".into();
                                 }
                                 KeyCode::Esc => {
