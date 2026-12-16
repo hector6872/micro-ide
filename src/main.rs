@@ -4084,6 +4084,8 @@ impl App {
             if let Some(text) = last_selected_text.take() {
                 self.status_msg = copy_panel_selection_status(&text);
             }
+        } else if let Some(ref mut sel) = self.panel_selection {
+            sel.is_dragging = false;
         }
     }
 
@@ -9013,10 +9015,56 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectionTarget {
+    ScreenOnly,
+    Editor,
+    Diff,
+    LocalPty,
+    RemotePty,
+    AgentPty,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PanelSelection {
     panel_rect: Rect,
-    anchor: (u16, u16),
-    cursor: (u16, u16),
+    target: SelectionTarget,
+    /// Anchor in content coordinates `(scroll_x + rel_col, scroll_y + rel_row)`.
+    anchor: (isize, isize),
+    /// Cursor in content coordinates `(scroll_x + rel_col, scroll_y + rel_row)`.
+    cursor: (isize, isize),
+    is_dragging: bool,
+}
+
+impl PanelSelection {
+    fn screen_only(panel_rect: Rect, anchor: (u16, u16), cursor: (u16, u16)) -> Self {
+        let a = clamp_pos_to_rect(anchor.0, anchor.1, panel_rect);
+        let c = clamp_pos_to_rect(cursor.0, cursor.1, panel_rect);
+        Self {
+            panel_rect,
+            target: SelectionTarget::ScreenOnly,
+            anchor: screen_to_content(a, panel_rect, (0, 0)),
+            cursor: screen_to_content(c, panel_rect, (0, 0)),
+            is_dragging: false,
+        }
+    }
+
+    fn start(
+        panel_rect: Rect,
+        target: SelectionTarget,
+        col: u16,
+        row: u16,
+        scroll: (isize, isize),
+    ) -> Self {
+        let clamped = clamp_pos_to_rect(col, row, panel_rect);
+        let content_pos = screen_to_content(clamped, panel_rect, scroll);
+        Self {
+            panel_rect,
+            target,
+            anchor: content_pos,
+            cursor: content_pos,
+            is_dragging: true,
+        }
+    }
 }
 
 fn clamp_pos_to_rect(col: u16, row: u16, rect: Rect) -> (u16, u16) {
@@ -9028,47 +9076,83 @@ fn clamp_pos_to_rect(col: u16, row: u16, rect: Rect) -> (u16, u16) {
     (col.clamp(rect.x, max_x), row.clamp(rect.y, max_y))
 }
 
-fn normalized_selection_bounds(sel: &PanelSelection) -> ((u16, u16), (u16, u16)) {
-    let a = clamp_pos_to_rect(sel.anchor.0, sel.anchor.1, sel.panel_rect);
-    let b = clamp_pos_to_rect(sel.cursor.0, sel.cursor.1, sel.panel_rect);
-    if (a.1, a.0) <= (b.1, b.0) {
-        (a, b)
+fn screen_to_content(pos: (u16, u16), rect: Rect, scroll: (isize, isize)) -> (isize, isize) {
+    (
+        scroll.0 + (pos.0 as isize - rect.x as isize),
+        scroll.1 + (pos.1 as isize - rect.y as isize),
+    )
+}
+
+fn content_to_screen(pos: (isize, isize), rect: Rect, scroll: (isize, isize)) -> (isize, isize) {
+    (
+        rect.x as isize + (pos.0 - scroll.0),
+        rect.y as isize + (pos.1 - scroll.1),
+    )
+}
+
+fn normalized_content_bounds(sel: &PanelSelection) -> ((isize, isize), (isize, isize)) {
+    if (sel.anchor.1, sel.anchor.0) <= (sel.cursor.1, sel.cursor.0) {
+        (sel.anchor, sel.cursor)
     } else {
-        (b, a)
+        (sel.cursor, sel.anchor)
     }
 }
 
 fn selection_col_range_for_row(
     rect: Rect,
-    start: (u16, u16),
-    end: (u16, u16),
+    start: (isize, isize),
+    end: (isize, isize),
     row: u16,
 ) -> Option<(u16, u16)> {
-    if rect.width == 0 || rect.height == 0 || row < start.1 || row > end.1 {
+    let row_i = row as isize;
+    if rect.width == 0 || rect.height == 0 || row_i < start.1 || row_i > end.1 {
         return None;
     }
-    let max_x = rect.right().saturating_sub(1);
-    let c_start = if row == start.1 { start.0 } else { rect.x };
-    let c_end = if row == end.1 { end.0 } else { max_x };
-    if c_start <= c_end {
-        Some((c_start, c_end))
+    let min_x = rect.x as isize;
+    let max_x = rect.right().saturating_sub(1) as isize;
+    let c_start = if row_i == start.1 {
+        start.0.max(min_x)
+    } else {
+        min_x
+    };
+    let c_end = if row_i == end.1 {
+        end.0.min(max_x)
+    } else {
+        max_x
+    };
+    if c_start <= c_end && c_start <= max_x && c_end >= min_x {
+        Some((c_start as u16, c_end as u16))
     } else {
         None
     }
 }
 
-fn highlight_panel_selection(buf: &mut ratatui::buffer::Buffer, sel: &PanelSelection) {
+fn highlight_panel_selection(
+    buf: &mut ratatui::buffer::Buffer,
+    sel: &PanelSelection,
+    scroll: (isize, isize),
+) {
     if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return;
     }
-    let (start, end) = normalized_selection_bounds(sel);
+    let (c_start, c_end) = normalized_content_bounds(sel);
+    let start = content_to_screen(c_start, sel.panel_rect, scroll);
+    let end = content_to_screen(c_end, sel.panel_rect, scroll);
     let buf_area = buf.area;
-    let y_start = start.1.max(buf_area.top());
-    let y_end = end.1.min(buf_area.bottom().saturating_sub(1));
-    for y in y_start..=y_end {
-        if let Some((c_start, c_end)) = selection_col_range_for_row(sel.panel_rect, start, end, y) {
-            let x_start = c_start.max(buf_area.left());
-            let x_end = c_end.min(buf_area.right().saturating_sub(1));
+    let y_min = (sel.panel_rect.top() as isize).max(buf_area.top() as isize);
+    let y_max =
+        (sel.panel_rect.bottom().saturating_sub(1) as isize).min(buf_area.bottom().saturating_sub(1) as isize);
+    let y_start = start.1.max(y_min);
+    let y_end = end.1.min(y_max);
+    if y_start > y_end {
+        return;
+    }
+    for y in (y_start as u16)..=(y_end as u16) {
+        if let Some((col_start, col_end)) =
+            selection_col_range_for_row(sel.panel_rect, start, end, y)
+        {
+            let x_start = col_start.max(buf_area.left());
+            let x_end = col_end.min(buf_area.right().saturating_sub(1));
             for x in x_start..=x_end {
                 buf[(x, y)].modifier.insert(Modifier::REVERSED);
             }
@@ -9076,19 +9160,33 @@ fn highlight_panel_selection(buf: &mut ratatui::buffer::Buffer, sel: &PanelSelec
     }
 }
 
-fn extract_panel_selection_text(buf: &ratatui::buffer::Buffer, sel: &PanelSelection) -> String {
+fn extract_panel_selection_text(
+    buf: &ratatui::buffer::Buffer,
+    sel: &PanelSelection,
+    scroll: (isize, isize),
+) -> String {
     if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return String::new();
     }
-    let (start, end) = normalized_selection_bounds(sel);
+    let (c_start, c_end) = normalized_content_bounds(sel);
+    let start = content_to_screen(c_start, sel.panel_rect, scroll);
+    let end = content_to_screen(c_end, sel.panel_rect, scroll);
     let buf_area = buf.area;
-    let y_start = start.1.max(buf_area.top());
-    let y_end = end.1.min(buf_area.bottom().saturating_sub(1));
+    let y_min = (sel.panel_rect.top() as isize).max(buf_area.top() as isize);
+    let y_max =
+        (sel.panel_rect.bottom().saturating_sub(1) as isize).min(buf_area.bottom().saturating_sub(1) as isize);
+    let y_start = start.1.max(y_min);
+    let y_end = end.1.min(y_max);
+    if y_start > y_end {
+        return String::new();
+    }
     let mut lines = Vec::new();
-    for y in y_start..=y_end {
-        if let Some((c_start, c_end)) = selection_col_range_for_row(sel.panel_rect, start, end, y) {
-            let x_start = c_start.max(buf_area.left());
-            let x_end = c_end.min(buf_area.right().saturating_sub(1));
+    for y in (y_start as u16)..=(y_end as u16) {
+        if let Some((col_start, col_end)) =
+            selection_col_range_for_row(sel.panel_rect, start, end, y)
+        {
+            let x_start = col_start.max(buf_area.left());
+            let x_end = col_end.min(buf_area.right().saturating_sub(1));
             let mut line = String::new();
             for x in x_start..=x_end {
                 line.push_str(buf[(x, y)].symbol());
@@ -9097,6 +9195,378 @@ fn extract_panel_selection_text(buf: &ratatui::buffer::Buffer, sel: &PanelSelect
         }
     }
     lines.join("\n")
+}
+
+fn slice_str_by_cols(s: &str, start_col: usize, end_col: Option<usize>) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx < start_col {
+            continue;
+        }
+        if let Some(end) = end_col
+            && idx > end
+        {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim_end_matches(' ').to_string()
+}
+
+fn extract_line_range_selection_text<I, S>(
+    lines_iter: I,
+    start: (isize, isize),
+    end: (isize, isize),
+) -> String
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let start_row = start.1.max(0) as usize;
+    let end_row = end.1.max(0) as usize;
+    if end.1 < 0 || start_row > end_row {
+        return String::new();
+    }
+    let start_col = start.0.max(0) as usize;
+    let end_col = end.0.max(0) as usize;
+    let mut out = Vec::new();
+    for (row_idx, line) in lines_iter.enumerate().skip(start_row) {
+        if row_idx > end_row {
+            break;
+        }
+        let s = line.as_ref();
+        let c_start = if row_idx == start_row { start_col } else { 0 };
+        let c_end = if row_idx == end_row {
+            Some(end_col)
+        } else {
+            None
+        };
+        out.push(slice_str_by_cols(s, c_start, c_end));
+    }
+    out.join("\n")
+}
+
+fn extract_editor_selection_text(editor_buf: &str, tab_size: usize, sel: &PanelSelection) -> String {
+    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_content_bounds(sel);
+    let tab_spaces = " ".repeat(tab_size);
+    extract_line_range_selection_text(
+        editor_buf.split('\n').map(|l| l.replace('\t', &tab_spaces)),
+        start,
+        end,
+    )
+}
+
+fn extract_diff_selection_text(
+    diff_lines: &[Line<'static>],
+    diff_wrap: bool,
+    sel: &PanelSelection,
+) -> String {
+    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_content_bounds(sel);
+    if !diff_wrap {
+        return extract_line_range_selection_text(
+            diff_lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()),
+            start,
+            end,
+        );
+    }
+    let start_row = start.1.max(0) as usize;
+    let end_row = end.1.max(0) as usize;
+    if end.1 < 0 || start_row > end_row {
+        return String::new();
+    }
+    let total_rows = (end_row - start_row + 1).min(4096) as u16;
+    let tmp_area = Rect::new(0, 0, sel.panel_rect.width, total_rows);
+    let mut tmp_buf = ratatui::buffer::Buffer::empty(tmp_area);
+    let widget = Paragraph::new(diff_lines.to_vec())
+        .wrap(Wrap { trim: false })
+        .scroll((start_row.min(u16::MAX as usize) as u16, 0));
+    ratatui::widgets::Widget::render(widget, tmp_area, &mut tmp_buf);
+    let mut out = Vec::new();
+    for rel_y in 0..total_rows {
+        let abs_y = start_row + rel_y as usize;
+        let c_start = if abs_y == start_row {
+            (start.0.max(0) as u16).min(sel.panel_rect.width.saturating_sub(1))
+        } else {
+            0
+        };
+        let c_end = if abs_y == end_row {
+            (end.0.max(0) as u16).min(sel.panel_rect.width.saturating_sub(1))
+        } else {
+            sel.panel_rect.width.saturating_sub(1)
+        };
+        if c_start <= c_end {
+            let mut line = String::new();
+            for x in c_start..=c_end {
+                line.push_str(tmp_buf[(x, rel_y)].symbol());
+            }
+            out.push(line.trim_end_matches(' ').to_string());
+        }
+    }
+    out.join("\n")
+}
+
+fn extract_pty_selection_text(parser: &Arc<Mutex<Parser>>, sel: &PanelSelection) -> String {
+    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_content_bounds(sel);
+    let mut parser = parser.lock().unwrap();
+    let orig_sb = parser.screen().scrollback();
+    let (rows, cols) = parser.screen().size();
+    if rows == 0 || cols == 0 {
+        return String::new();
+    }
+    let max_col = cols.saturating_sub(1);
+    let start_y = start.1;
+    let end_y = end.1;
+    let mut out = Vec::new();
+    for cy in start_y..=end_y {
+        let cur_sb = parser.screen().scrollback() as isize;
+        let mut r = cy + cur_sb;
+        if r < 0 || r >= rows as isize {
+            let target_sb = if cy < 0 { (-cy) as usize } else { 0 };
+            parser.screen_mut().set_scrollback(target_sb);
+            let actual_sb = parser.screen().scrollback() as isize;
+            r = cy + actual_sb;
+        }
+        if r >= 0 && (r as u16) < rows {
+            let c_start = if cy == start_y {
+                (start.0.max(0) as u16).min(max_col)
+            } else {
+                0
+            };
+            let c_end = if cy == end_y {
+                (end.0.max(0) as u16).min(max_col)
+            } else {
+                max_col
+            };
+            if c_start <= c_end {
+                let mut line = String::new();
+                for c in c_start..=c_end {
+                    if let Some(cell) = parser.screen().cell(r as u16, c) {
+                        if cell.is_wide_continuation() {
+                            continue;
+                        }
+                        let text = cell.contents();
+                        if text.is_empty() {
+                            line.push(' ');
+                        } else {
+                            line.push_str(text);
+                        }
+                    } else {
+                        line.push(' ');
+                    }
+                }
+                out.push(line.trim_end_matches(' ').to_string());
+            }
+        }
+    }
+    parser.screen_mut().set_scrollback(orig_sb);
+    out.join("\n")
+}
+
+fn selection_scroll_offset(
+    target: SelectionTarget,
+    app: &App,
+    main_pty: &PtySession,
+    remote_pty: Option<&PtySession>,
+    agent_pty: Option<&PtySession>,
+) -> (isize, isize) {
+    match target {
+        SelectionTarget::ScreenOnly => (0, 0),
+        SelectionTarget::Editor => (app.editor_scroll.1 as isize, app.editor_scroll.0 as isize),
+        SelectionTarget::Diff => (
+            if app.diff_wrap {
+                0
+            } else {
+                app.diff_h_scroll as isize
+            },
+            app.diff_scroll as isize,
+        ),
+        SelectionTarget::LocalPty => (
+            0,
+            -(main_pty.parser.lock().unwrap().screen().scrollback() as isize),
+        ),
+        SelectionTarget::RemotePty => (
+            0,
+            remote_pty
+                .map(|p| -(p.parser.lock().unwrap().screen().scrollback() as isize))
+                .unwrap_or(0),
+        ),
+        SelectionTarget::AgentPty => (
+            0,
+            agent_pty
+                .map(|p| -(p.parser.lock().unwrap().screen().scrollback() as isize))
+                .unwrap_or(0),
+        ),
+    }
+}
+
+fn scroll_selection_target_vertically(
+    target: SelectionTarget,
+    up: bool,
+    lines: u16,
+    panel_rect: Rect,
+    app: &mut App,
+    main_pty: &mut PtySession,
+    remote_pty: Option<&mut PtySession>,
+    agent_pty: Option<&mut PtySession>,
+) {
+    let scroll_pty_if_normal = |pty: &mut PtySession| {
+        let mut parser = pty.parser.lock().unwrap();
+        let screen = parser.screen();
+        if screen.mouse_protocol_mode() == vt100::MouseProtocolMode::None
+            && !screen.alternate_screen()
+        {
+            let cur = screen.scrollback();
+            let next = if up {
+                cur.saturating_add(lines as usize)
+            } else {
+                cur.saturating_sub(lines as usize)
+            };
+            parser.screen_mut().set_scrollback(next);
+        }
+    };
+    match target {
+        SelectionTarget::ScreenOnly => {}
+        SelectionTarget::Editor => {
+            if up {
+                app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(lines);
+            } else {
+                app.scroll_editor_down(lines, panel_rect.height);
+            }
+        }
+        SelectionTarget::Diff => {
+            if up {
+                app.diff_scroll = app.diff_scroll.saturating_sub(lines);
+            } else {
+                app.scroll_diff_down(lines);
+            }
+        }
+        SelectionTarget::LocalPty => scroll_pty_if_normal(main_pty),
+        SelectionTarget::RemotePty => {
+            if let Some(pty) = remote_pty {
+                scroll_pty_if_normal(pty);
+            }
+        }
+        SelectionTarget::AgentPty => {
+            if let Some(pty) = agent_pty {
+                scroll_pty_if_normal(pty);
+            }
+        }
+    }
+}
+
+fn update_panel_selection_on_drag(
+    mouse_col: u16,
+    mouse_row: u16,
+    app: &mut App,
+    main_pty: &mut PtySession,
+    mut remote_pty: Option<&mut PtySession>,
+    mut agent_pty: Option<&mut PtySession>,
+) {
+    let Some(sel) = app.panel_selection else {
+        return;
+    };
+    if mouse_row < sel.panel_rect.top() {
+        let lines = (sel.panel_rect.top() - mouse_row).min(3);
+        scroll_selection_target_vertically(
+            sel.target,
+            true,
+            lines,
+            sel.panel_rect,
+            app,
+            main_pty,
+            remote_pty.as_deref_mut(),
+            agent_pty.as_deref_mut(),
+        );
+    } else if mouse_row >= sel.panel_rect.bottom() {
+        let lines = (mouse_row - sel.panel_rect.bottom() + 1).min(3);
+        scroll_selection_target_vertically(
+            sel.target,
+            false,
+            lines,
+            sel.panel_rect,
+            app,
+            main_pty,
+            remote_pty.as_deref_mut(),
+            agent_pty.as_deref_mut(),
+        );
+    }
+    let scroll = selection_scroll_offset(
+        sel.target,
+        app,
+        main_pty,
+        remote_pty.as_deref(),
+        agent_pty.as_deref(),
+    );
+    let clamped = clamp_pos_to_rect(mouse_col, mouse_row, sel.panel_rect);
+    if let Some(ref mut s) = app.panel_selection {
+        s.cursor = screen_to_content(clamped, s.panel_rect, scroll);
+        s.is_dragging = true;
+    }
+}
+
+fn update_dragging_selection_cursor(
+    mouse_col: u16,
+    mouse_row: u16,
+    app: &mut App,
+    main_pty: &PtySession,
+    remote_pty: Option<&PtySession>,
+    agent_pty: Option<&PtySession>,
+) {
+    let Some(sel) = app.panel_selection else {
+        return;
+    };
+    if !sel.is_dragging {
+        return;
+    }
+    let scroll = selection_scroll_offset(sel.target, app, main_pty, remote_pty, agent_pty);
+    let clamped = clamp_pos_to_rect(mouse_col, mouse_row, sel.panel_rect);
+    if let Some(ref mut s) = app.panel_selection {
+        s.cursor = screen_to_content(clamped, s.panel_rect, scroll);
+    }
+}
+
+fn extract_panel_selection_text_with_sources(
+    buf: &ratatui::buffer::Buffer,
+    sel: &PanelSelection,
+    scroll: (isize, isize),
+    app: &App,
+    main_pty: &PtySession,
+    remote_pty: Option<&PtySession>,
+    agent_pty: Option<&PtySession>,
+) -> String {
+    let (start, end) = normalized_content_bounds(sel);
+    let fits_viewport = start.1 >= scroll.1
+        && end.1 < scroll.1 + sel.panel_rect.height as isize;
+    match sel.target {
+        SelectionTarget::ScreenOnly => extract_panel_selection_text(buf, sel, scroll),
+        SelectionTarget::Editor if !fits_viewport => {
+            extract_editor_selection_text(&app.editor_buf, app.settings.tab_size, sel)
+        }
+        SelectionTarget::Diff if !fits_viewport => {
+            extract_diff_selection_text(&app.diff_lines, app.diff_wrap, sel)
+        }
+        SelectionTarget::LocalPty if !fits_viewport => {
+            extract_pty_selection_text(&main_pty.parser, sel)
+        }
+        SelectionTarget::RemotePty if !fits_viewport => remote_pty
+            .map(|p| extract_pty_selection_text(&p.parser, sel))
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
+        SelectionTarget::AgentPty if !fits_viewport => agent_pty
+            .map(|p| extract_pty_selection_text(&p.parser, sel))
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
+        _ => extract_panel_selection_text(buf, sel, scroll),
+    }
 }
 
 fn copy_panel_selection_status(text: &str) -> String {
@@ -14500,9 +14970,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if !app.has_modal_open() {
                 if let Some(ref sel) = app.panel_selection {
-                    last_selected_text =
-                        Some(extract_panel_selection_text(f.buffer_mut(), sel));
-                    highlight_panel_selection(f.buffer_mut(), sel);
+                    let scroll = selection_scroll_offset(
+                        sel.target,
+                        &app,
+                        &main_pty,
+                        remote_pty.as_ref(),
+                        agent_pty.as_ref(),
+                    );
+                    last_selected_text = Some(extract_panel_selection_text_with_sources(
+                        f.buffer_mut(),
+                        sel,
+                        scroll,
+                        &app,
+                        &main_pty,
+                        remote_pty.as_ref(),
+                        agent_pty.as_ref(),
+                    ));
+                    highlight_panel_selection(f.buffer_mut(), sel, scroll);
                 } else {
                     last_selected_text = None;
                 }
@@ -14656,16 +15140,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
                                 if editor_inner_area.contains(pos) {
-                                    let clamped = clamp_pos_to_rect(
+                                    let scroll = selection_scroll_offset(
+                                        SelectionTarget::Editor,
+                                        &app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
+                                    app.panel_selection = Some(PanelSelection::start(
+                                        editor_inner_area,
+                                        SelectionTarget::Editor,
                                         mouse.column,
                                         mouse.row,
-                                        editor_inner_area,
-                                    );
-                                    app.panel_selection = Some(PanelSelection {
-                                        panel_rect: editor_inner_area,
-                                        anchor: clamped,
-                                        cursor: clamped,
-                                    });
+                                        scroll,
+                                    ));
                                     let clicked_row = app.editor_scroll.0 as usize
                                         + (mouse.row - editor_inner_area.y) as usize;
                                     let clicked_col = app.editor_scroll.1 as usize
@@ -14687,19 +15175,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if let Some(ref mut sel) = app.panel_selection {
-                                    sel.cursor =
-                                        clamp_pos_to_rect(mouse.column, mouse.row, sel.panel_rect);
-                                }
+                                update_panel_selection_on_drag(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &mut main_pty,
+                                    remote_pty.as_mut(),
+                                    agent_pty.as_mut(),
+                                );
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
                                 app.finish_panel_selection(&mut last_selected_text);
                             }
                             MouseEventKind::ScrollUp => {
                                 app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
                             }
                             MouseEventKind::ScrollDown => {
                                 app.scroll_editor_down(3, editor_inner_area.height);
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
                             }
                             _ => {}
                         }
@@ -14716,7 +15224,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
-                                let mut selection_rect: Option<Rect> = None;
+                                let mut selection_rect: Option<(Rect, SelectionTarget)> = None;
                                 if agent_passthrough_hit.contains(pos)
                                     || status_passthrough_hit.contains(pos)
                                 {
@@ -14724,7 +15232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if agent_queue_area.contains(pos) {
                                     app.set_focus(Focus::AgentQueue);
                                     if agent_queue_list_area.contains(pos) {
-                                        selection_rect = Some(agent_queue_list_area);
+                                        selection_rect = Some((agent_queue_list_area, SelectionTarget::ScreenOnly));
                                         let rel_row = mouse.row - agent_queue_list_area.y;
                                         if let Some(idx) = queue_item_index_at_row(
                                             app.agent_queue_list_state.offset(),
@@ -14745,7 +15253,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if agent_area.contains(pos) {
                                     app.set_focus(Focus::Agent);
                                     if agent_body_area.contains(pos) {
-                                        selection_rect = Some(agent_body_area);
+                                        let target = if agent_pty.is_some() {
+                                            SelectionTarget::AgentPty
+                                        } else {
+                                            SelectionTarget::ScreenOnly
+                                        };
+                                        selection_rect = Some((agent_body_area, target));
                                     }
                                 } else if files_open_hit.contains(pos) {
                                     app.set_focus(Focus::Files);
@@ -14753,7 +15266,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if files_area.contains(pos) {
                                     app.set_focus(Focus::Files);
                                     if files_list_area.contains(pos) {
-                                        selection_rect = Some(files_list_area);
+                                        selection_rect = Some((files_list_area, SelectionTarget::ScreenOnly));
                                         let idx = app.files_list_state.offset()
                                             + (mouse.row - files_list_area.y) as usize;
                                         if idx < app.files.len() {
@@ -14766,7 +15279,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if history_area.contains(pos) {
                                     app.set_focus(Focus::History);
                                     if history_list_area.contains(pos) {
-                                        selection_rect = Some(history_list_area);
+                                        selection_rect = Some((history_list_area, SelectionTarget::ScreenOnly));
                                         let rel_row = (mouse.row - history_list_area.y) as usize;
                                         if let Some(&idx) = history_row_items.get(rel_row)
                                             && idx < app.history.len()
@@ -14779,7 +15292,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if diff_area.contains(pos) {
                                     app.set_focus(Focus::Diff);
                                     if diff_body_area.contains(pos) {
-                                        selection_rect = Some(diff_body_area);
+                                        selection_rect = Some((diff_body_area, SelectionTarget::Diff));
                                     }
                                 } else if minimized_term_tab_area.contains(pos) {
                                     match app.terminal_maximized {
@@ -14792,7 +15305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if local_term_external_hit.contains(pos) {
                                         app.open_external_terminal();
                                     } else if term_body_area.contains(pos) {
-                                        selection_rect = Some(term_body_area);
+                                        selection_rect = Some((term_body_area, SelectionTarget::LocalPty));
                                     }
                                 } else if remote_term_area.contains(pos) {
                                     app.set_focus(Focus::RemoteTerm);
@@ -14830,23 +15343,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                     }
                                     if !triggered_hit && remote_body_area.contains(pos) {
-                                        selection_rect = Some(remote_body_area);
+                                        let target = if remote_pty.is_some() {
+                                            SelectionTarget::RemotePty
+                                        } else {
+                                            SelectionTarget::ScreenOnly
+                                        };
+                                        selection_rect = Some((remote_body_area, target));
                                     }
                                 }
-                                if let Some(rect) = selection_rect {
-                                    let clamped = clamp_pos_to_rect(mouse.column, mouse.row, rect);
-                                    app.panel_selection = Some(PanelSelection {
-                                        panel_rect: rect,
-                                        anchor: clamped,
-                                        cursor: clamped,
-                                    });
+                                if let Some((rect, target)) = selection_rect {
+                                    let scroll = selection_scroll_offset(
+                                        target,
+                                        &app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
+                                    app.panel_selection = Some(PanelSelection::start(
+                                        rect,
+                                        target,
+                                        mouse.column,
+                                        mouse.row,
+                                        scroll,
+                                    ));
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if let Some(ref mut sel) = app.panel_selection {
-                                    sel.cursor =
-                                        clamp_pos_to_rect(mouse.column, mouse.row, sel.panel_rect);
-                                }
+                                update_panel_selection_on_drag(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &mut main_pty,
+                                    remote_pty.as_mut(),
+                                    agent_pty.as_mut(),
+                                );
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
                                 app.finish_panel_selection(&mut last_selected_text);
@@ -14915,6 +15445,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     };
                                     app.select_file(next);
                                 }
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
                             }
                             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight
                                 if diff_area.contains(pos) =>
@@ -20602,17 +21140,13 @@ Host *.internal !excluded
         let clamped_end = clamp_pos_to_rect(2, 2, agent_rect);
         assert_eq!(clamped_end, (10, 2));
 
-        let sel = PanelSelection {
-            panel_rect: agent_rect,
-            anchor: (12, 0),
-            cursor: clamped_end,
-        };
+        let sel = PanelSelection::screen_only(agent_rect, (12, 0), clamped_end);
         assert_eq!(
-            extract_panel_selection_text(&buf, &sel),
+            extract_panel_selection_text(&buf, &sel, (0, 0)),
             "ENT_0\nAGENT_1\nA"
         );
 
-        highlight_panel_selection(&mut buf, &sel);
+        highlight_panel_selection(&mut buf, &sel, (0, 0));
         // Neighboring left panel must never be highlighted.
         assert!(!buf[(2, 1)].modifier.contains(Modifier::REVERSED));
         // Inside agent panel selection is highlighted.
@@ -20627,12 +21161,8 @@ Host *.internal !excluded
         use super::{PanelSelection, clamp_pos_to_rect, extract_panel_selection_text};
 
         let buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 2));
-        let sel = PanelSelection {
-            panel_rect: Rect::new(0, 0, 10, 2),
-            anchor: (3, 1),
-            cursor: (3, 1),
-        };
-        assert_eq!(extract_panel_selection_text(&buf, &sel), "");
+        let sel = PanelSelection::screen_only(Rect::new(0, 0, 10, 2), (3, 1), (3, 1));
+        assert_eq!(extract_panel_selection_text(&buf, &sel, (0, 0)), "");
         assert_eq!(clamp_pos_to_rect(5, 5, Rect::default()), (0, 0));
     }
 
@@ -20660,12 +21190,8 @@ Host *.internal !excluded
         assert_eq!(buf[(4, 0)].fg, Color::DarkGray);
         assert!(buf[(4, 0)].modifier.contains(Modifier::UNDERLINED));
 
-        let sel = PanelSelection {
-            panel_rect: Rect::new(0, 0, 20, 4),
-            anchor: (0, 0),
-            cursor: (10, 0),
-        };
-        assert_eq!(extract_panel_selection_text(buf, &sel), "$ ls");
+        let sel = PanelSelection::screen_only(Rect::new(0, 0, 20, 4), (0, 0), (10, 0));
+        assert_eq!(extract_panel_selection_text(buf, &sel, (0, 0)), "$ ls");
     }
 
     #[test]
@@ -20691,11 +21217,11 @@ Host *.internal !excluded
 
         // When auto_copy_selection is OFF, releasing a drag selection keeps it visible
         // so the user can copy it manually with Option+C / Alt+C.
-        app.panel_selection = Some(PanelSelection {
-            panel_rect: Rect::new(0, 0, 20, 4),
-            anchor: (0, 0),
-            cursor: (5, 0),
-        });
+        app.panel_selection = Some(PanelSelection::screen_only(
+            Rect::new(0, 0, 20, 4),
+            (0, 0),
+            (5, 0),
+        ));
         let mut selected = Some("hello".to_string());
         app.finish_panel_selection(&mut selected);
         assert!(app.panel_selection.is_some());
@@ -20708,11 +21234,11 @@ Host *.internal !excluded
         assert!(selected.is_none());
 
         // A single click (anchor == cursor) still clears the selection even when OFF.
-        app.panel_selection = Some(PanelSelection {
-            panel_rect: Rect::new(0, 0, 20, 4),
-            anchor: (2, 1),
-            cursor: (2, 1),
-        });
+        app.panel_selection = Some(PanelSelection::screen_only(
+            Rect::new(0, 0, 20, 4),
+            (2, 1),
+            (2, 1),
+        ));
         let mut empty_selected = Some(String::new());
         app.finish_panel_selection(&mut empty_selected);
         assert!(app.panel_selection.is_none());
@@ -20723,6 +21249,80 @@ Host *.internal !excluded
         assert_eq!(app.status_msg, "Auto-copy selection: ON");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panel_selection_scrolls_highlight_and_extracts_offscreen_editor_and_diff() {
+        use super::{
+            PanelSelection, SelectionTarget, extract_diff_selection_text,
+            extract_editor_selection_text, highlight_panel_selection,
+        };
+        use ratatui::style::{Modifier, Style};
+        use ratatui::text::Line;
+
+        let rect = Rect::new(0, 0, 20, 3);
+        let mut sel = PanelSelection::start(rect, SelectionTarget::Editor, 2, 1, (0, 0));
+        // Scroll down to row 4 and extend selection to (4, 2) -> content (4, 6).
+        sel.cursor = (4, 6);
+
+        // At scroll_y = 4, visible rows are content 4..7.
+        // Content row 1 is above viewport; rows 4, 5 are full width; row 6 is 0..=4.
+        let mut buf = ratatui::buffer::Buffer::empty(rect);
+        highlight_panel_selection(&mut buf, &sel, (0, 4));
+        assert!(buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(19, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(0, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(19, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(0, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(buf[(4, 2)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(5, 2)].modifier.contains(Modifier::REVERSED));
+
+        let editor_buf = "line0\nline1_abc\nline2\nline3\nline4\nline5\nline6_xyz\nline7";
+        assert_eq!(
+            extract_editor_selection_text(editor_buf, 4, &sel),
+            "ne1_abc\nline2\nline3\nline4\nline5\nline6"
+        );
+
+        let diff_lines: Vec<Line<'static>> = (0..8)
+            .map(|i| Line::styled(format!("diff_line_{i}"), Style::default()))
+            .collect();
+        let diff_sel = PanelSelection {
+            panel_rect: rect,
+            target: SelectionTarget::Diff,
+            anchor: (5, 1),
+            cursor: (8, 5),
+            is_dragging: false,
+        };
+        assert_eq!(
+            extract_diff_selection_text(&diff_lines, false, &diff_sel),
+            "line_1\ndiff_line_2\ndiff_line_3\ndiff_line_4\ndiff_line"
+        );
+    }
+
+    #[test]
+    fn panel_selection_extracts_across_pty_scrollback_and_restores_scrollback() {
+        use super::{PanelSelection, SelectionTarget, extract_pty_selection_text};
+        use std::sync::{Arc, Mutex};
+
+        let mut parser = vt100::Parser::new(3, 20, 50);
+        for i in 0..8 {
+            parser.process(format!("row_{i}\r\n").as_bytes());
+        }
+        // Scroll back 3 lines; visible screen is rows 3..6, while row_0..row_2 are in scrollback.
+        parser.screen_mut().set_scrollback(3);
+        let parser = Arc::new(Mutex::new(parser));
+
+        // Select from scrollback (virtual row -4) to live area (virtual row 0).
+        let sel = PanelSelection {
+            panel_rect: Rect::new(0, 0, 20, 3),
+            target: SelectionTarget::LocalPty,
+            anchor: (0, -4),
+            cursor: (4, 0),
+            is_dragging: false,
+        };
+        let extracted = extract_pty_selection_text(&parser, &sel);
+        assert_eq!(extracted, "row_2\nrow_3\nrow_4\nrow_5\nrow_6");
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 3);
     }
 
     #[test]
