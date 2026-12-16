@@ -614,6 +614,7 @@ enum PaletteAction {
     BranchDiffClose,
     BranchDiffTargetConfirm,
     BranchDiffTargetCancel,
+    ViewCommitMessage,
 }
 
 struct PaletteItem {
@@ -711,6 +712,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Branch Diff / PR Preview",
         shortcut: "",
         action: PaletteAction::BranchDiffPreview,
+    },
+    PaletteItem {
+        label: "Git: View Commit Message",
+        shortcut: "i",
+        action: PaletteAction::ViewCommitMessage,
     },
     PaletteItem {
         label: "File: Edit Selected",
@@ -1029,6 +1035,7 @@ fn format_status_bar_right(
                 items.push((REVERT_ALL_SHORTCUT, "Revert All"));
             }
             Focus::History => {
+                items.push(("i", "Msg"));
                 items.push(("c", "Copy"));
                 items.push(("o", "Open"));
                 items.push(("b", "Branch"));
@@ -3368,6 +3375,20 @@ struct BranchDiffFileEntry {
 }
 
 #[derive(Clone, Debug)]
+struct CommitDetailModalState {
+    hash: String,
+    author: String,
+    date: String,
+    branch: String,
+    message: String,
+    wrap: bool,
+    scroll_y: u16,
+    scroll_x: u16,
+    max_scroll_y: u16,
+    max_scroll_x: u16,
+}
+
+#[derive(Clone, Debug)]
 struct BranchDiffModalState {
     current_branch: String,
     target_branch: String,
@@ -3634,6 +3655,7 @@ struct App {
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
     branch_diff_modal: Option<BranchDiffModalState>,
+    commit_detail_modal: Option<CommitDetailModalState>,
     pending_worktree_cd: Option<PathBuf>,
     pending_terminal_cd: Option<PathBuf>,
     pending_worktree_refresh: Option<String>,
@@ -3757,6 +3779,7 @@ impl App {
             project_modal: None,
             terminal_commands_modal: None,
             branch_diff_modal: None,
+            commit_detail_modal: None,
             pending_worktree_cd: None,
             pending_terminal_cd: None,
             pending_worktree_refresh: None,
@@ -4808,7 +4831,8 @@ impl App {
             PaletteAction::CopyCommitHash
             | PaletteAction::OpenCommitInBrowser
             | PaletteAction::OpenRepoInBrowser
-            | PaletteAction::ToggleHistoryBranchOnly => self.focus == Focus::History,
+            | PaletteAction::ToggleHistoryBranchOnly
+            | PaletteAction::ViewCommitMessage => self.focus == Focus::History,
             PaletteAction::ReloadSshHosts => {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
@@ -5184,6 +5208,7 @@ impl App {
                 PaletteAction::GitRefresh,
                 PaletteAction::OpenRepoInBrowser,
                 PaletteAction::BranchDiffPreview,
+                PaletteAction::ViewCommitMessage,
             ],
             Focus::Diff => &[
                 PaletteAction::EditSelected,
@@ -5379,6 +5404,7 @@ impl App {
             || self.project_modal.is_some()
             || self.terminal_commands_modal.is_some()
             || self.branch_diff_modal.is_some()
+            || self.commit_detail_modal.is_some()
             || self.editing_file.is_some()
             || self.commit_popup
             || self.confirm_revert.is_some()
@@ -5406,6 +5432,7 @@ impl App {
             PaletteAction::RevertSelectedFile => self.request_revert_selected(),
             PaletteAction::RevertAllChanges => self.request_revert_all(),
             PaletteAction::CopyCommitHash => self.copy_selected_history_hash(),
+            PaletteAction::ViewCommitMessage => self.open_commit_detail_modal(),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
             PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
@@ -7327,6 +7354,52 @@ impl App {
         }
     }
 
+    fn open_commit_detail_modal(&mut self) {
+        let Ok(repo) = Repository::open(".") else {
+            self.status_msg = "Not a git repository".into();
+            return;
+        };
+        self.open_commit_detail_modal_from_repo(&repo);
+    }
+
+    fn open_commit_detail_modal_from_repo(&mut self, repo: &Repository) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        let oid = match git2::Oid::from_str(&entry.hash) {
+            Ok(oid) => oid,
+            Err(err) => {
+                self.status_msg = format!("Invalid commit hash: {err}");
+                return;
+            }
+        };
+        let commit = match repo.find_commit(oid) {
+            Ok(commit) => commit,
+            Err(err) => {
+                self.status_msg = format!("Could not load commit: {err}");
+                return;
+            }
+        };
+        let message = commit
+            .message()
+            .unwrap_or(entry.summary.as_str())
+            .trim_end()
+            .to_string();
+        self.commit_detail_modal = Some(CommitDetailModalState {
+            hash: entry.hash.clone(),
+            author: entry.author.clone(),
+            date: entry.date.clone(),
+            branch: entry.branch.clone(),
+            message,
+            wrap: false,
+            scroll_y: 0,
+            scroll_x: 0,
+            max_scroll_y: 0,
+            max_scroll_x: 0,
+        });
+    }
+
     fn open_repo_in_browser(&mut self) {
         let result = resolve_repo_web_url(self.settings.git_repo_url.as_deref(), get_repo_web_url)
             .and_then(|url| open_url(&url).map(|()| url));
@@ -8615,6 +8688,7 @@ enum CommitLocation {
 struct HistoryEntry {
     hash: String,
     summary: String,
+    has_body: bool,
     branch: String,
     date: String,
     author: String,
@@ -9185,6 +9259,11 @@ fn get_git_history_from_repo(
         .map(|(oid, commit)| {
             let hash = commit.id().to_string();
             let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
+            let has_body = commit
+                .body()
+                .ok()
+                .flatten()
+                .is_some_and(|b| !b.trim().is_empty());
             let author = commit.author().name().unwrap_or("unknown").to_string();
             let date = format_git_time(&commit.time());
             let in_local = local_reachable
@@ -9223,6 +9302,7 @@ fn get_git_history_from_repo(
             HistoryEntry {
                 hash,
                 summary,
+                has_body,
                 branch,
                 date,
                 author,
@@ -9347,7 +9427,12 @@ fn format_history_selected_lines<'a>(
         theme.status_color
     };
     let text_width = usize::from(content_width.saturating_sub(2)).max(1);
-    let wrapped = wrap_words_to_width(&entry.summary, text_width);
+    let display_summary: std::borrow::Cow<'a, str> = if entry.has_body {
+        std::borrow::Cow::Owned(format!("{} …", entry.summary))
+    } else {
+        std::borrow::Cow::Borrowed(entry.summary.as_str())
+    };
+    let wrapped = wrap_words_to_width(&display_summary, text_width);
     wrapped
         .into_iter()
         .enumerate()
@@ -9395,10 +9480,17 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     } else {
         theme.status_color
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(badge, Style::default().fg(badge_color)),
         Span::styled(entry.summary.as_str(), Style::default().fg(summary_color)),
-    ])
+    ];
+    if entry.has_body {
+        spans.push(Span::styled(
+            " …",
+            Style::default().fg(theme.accent_color),
+        ));
+    }
+    Line::from(spans)
 }
 
 fn render_pty_screen(
@@ -12962,6 +13054,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || app.project_modal.is_some()
                 || app.terminal_commands_modal.is_some()
                 || app.branch_diff_modal.is_some()
+                || app.commit_detail_modal.is_some()
                 || app.palette_open
             {
                 dim_background(f);
@@ -13797,6 +13890,113 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
+            // Commit detail modal popup
+            if let Some(ref mut modal) = app.commit_detail_modal {
+                let area = centered_rect(72, 65, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let short_hash = &modal.hash[..modal.hash.len().min(7)];
+                let title = format!("COMMIT {short_hash}");
+                let hint = if modal.wrap {
+                    "w: wrap [on] | c: copy hash"
+                } else {
+                    "w: wrap [off] | c: copy hash"
+                };
+                let block = popup_block(
+                    &title,
+                    Some(hint),
+                    app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(3), Constraint::Fill(1)])
+                    .split(inner);
+
+                let meta_lines = vec![
+                    Line::from(vec![
+                        Span::styled(
+                            "Author: ",
+                            Style::default().fg(app.settings.theme.status_color),
+                        ),
+                        Span::styled(
+                            modal.author.as_str(),
+                            Style::default().fg(app.settings.theme.fg_color),
+                        ),
+                        Span::styled(
+                            "   Date: ",
+                            Style::default().fg(app.settings.theme.status_color),
+                        ),
+                        Span::styled(
+                            modal.date.as_str(),
+                            Style::default().fg(app.settings.theme.fg_color),
+                        ),
+                    ]),
+                    Line::from(vec![
+                        Span::styled(
+                            "Branch: ",
+                            Style::default().fg(app.settings.theme.status_color),
+                        ),
+                        Span::styled(
+                            modal.branch.as_str(),
+                            Style::default().fg(app.settings.theme.accent_color),
+                        ),
+                        Span::styled(
+                            "   Hash: ",
+                            Style::default().fg(app.settings.theme.status_color),
+                        ),
+                        Span::styled(
+                            modal.hash.as_str(),
+                            Style::default().fg(app.settings.theme.fg_color),
+                        ),
+                    ]),
+                ];
+                let meta_widget = Paragraph::new(meta_lines).block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(Style::default().fg(app.settings.theme.divider_color)),
+                );
+                f.render_widget(meta_widget, chunks[0]);
+
+                if modal.wrap {
+                    let total_lines = wrapped_line_count(&modal.message, chunks[1].width);
+                    modal.max_scroll_y = total_lines.saturating_sub(chunks[1].height);
+                    modal.max_scroll_x = 0;
+                    modal.scroll_x = 0;
+                    modal.scroll_y = modal.scroll_y.min(modal.max_scroll_y);
+                } else {
+                    let total_lines =
+                        u16::try_from(modal.message.lines().count().max(1)).unwrap_or(u16::MAX);
+                    let max_line_width = u16::try_from(
+                        modal
+                            .message
+                            .lines()
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(0),
+                    )
+                    .unwrap_or(u16::MAX);
+                    modal.max_scroll_y = total_lines.saturating_sub(chunks[1].height);
+                    modal.max_scroll_x = max_line_width.saturating_sub(chunks[1].width);
+                    modal.scroll_y = modal.scroll_y.min(modal.max_scroll_y);
+                    modal.scroll_x = modal.scroll_x.min(modal.max_scroll_x);
+                }
+                let mut msg_widget = Paragraph::new(modal.message.as_str())
+                    .style(Style::default().fg(app.settings.theme.fg_color))
+                    .scroll((modal.scroll_y, modal.scroll_x));
+                if modal.wrap {
+                    msg_widget = msg_widget.wrap(Wrap { trim: false });
+                }
+                f.render_widget(msg_widget, chunks[1]);
+            }
+
             // Projects modal popup
             if let Some(ref modal) = app.project_modal {
                 match &modal.mode {
@@ -14335,7 +14535,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !matches!(mouse.kind, MouseEventKind::Moved) {
                         needs_redraw = true;
                     }
-                    if app.branch_diff_modal.is_some()
+                    if app.commit_detail_modal.is_some()
+                        && !app.commit_popup
+                        && !app.palette_open
+                        && app.worktree_modal.is_none()
+                        && app.project_modal.is_none()
+                        && app.terminal_commands_modal.is_none()
+                        && app.branch_diff_modal.is_none()
+                    {
+                        if let Some(ref mut modal) = app.commit_detail_modal {
+                            match mouse.kind {
+                                MouseEventKind::ScrollUp => {
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if !modal.wrap {
+                                            modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                        }
+                                    } else {
+                                        modal.scroll_y = modal.scroll_y.saturating_sub(3);
+                                    }
+                                }
+                                MouseEventKind::ScrollDown => {
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if !modal.wrap {
+                                            modal.scroll_x = modal
+                                                .scroll_x
+                                                .saturating_add(4)
+                                                .min(modal.max_scroll_x);
+                                        }
+                                    } else {
+                                        modal.scroll_y =
+                                            modal.scroll_y.saturating_add(3).min(modal.max_scroll_y);
+                                    }
+                                }
+                                MouseEventKind::ScrollLeft => {
+                                    if !modal.wrap {
+                                        modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                    }
+                                }
+                                MouseEventKind::ScrollRight => {
+                                    if !modal.wrap {
+                                        modal.scroll_x = modal
+                                            .scroll_x
+                                            .saturating_add(4)
+                                            .min(modal.max_scroll_x);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    } else if app.branch_diff_modal.is_some()
                         && !app.commit_popup
                         && !app.palette_open
                         && app.worktree_modal.is_none()
@@ -14400,6 +14648,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.project_modal.is_none()
                         && app.terminal_commands_modal.is_none()
                         && app.branch_diff_modal.is_none()
+                        && app.commit_detail_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -14460,6 +14709,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.project_modal.is_none()
                         && app.terminal_commands_modal.is_none()
                         && app.branch_diff_modal.is_none()
+                        && app.commit_detail_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -14727,6 +14977,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     && app.project_modal.is_none()
                                     && app.terminal_commands_modal.is_none()
                                     && app.branch_diff_modal.is_none()
+                                    && app.commit_detail_modal.is_none()
                                     && app.editing_file.is_none()
                                     && !app.commit_popup
                                     && app.confirm_revert.is_none()
@@ -14923,6 +15174,74 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     _ => {}
                                 }
                             }
+                        }
+                        continue;
+                    }
+                    // 0b2. If the commit detail modal is open
+                    if app.commit_detail_modal.is_some() {
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                app.commit_detail_modal = None;
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.scroll_y = modal.scroll_y.saturating_sub(1);
+                                }
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.scroll_y =
+                                        modal.scroll_y.saturating_add(1).min(modal.max_scroll_y);
+                                }
+                            }
+                            KeyCode::Left | KeyCode::Char('h') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                }
+                            }
+                            KeyCode::Right | KeyCode::Char('l') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x =
+                                        modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
+                                }
+                            }
+                            KeyCode::PageUp => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.scroll_y = modal.scroll_y.saturating_sub(10);
+                                }
+                            }
+                            KeyCode::PageDown => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.scroll_y =
+                                        modal.scroll_y.saturating_add(10).min(modal.max_scroll_y);
+                                }
+                            }
+                            KeyCode::Char('w') | KeyCode::Char('W') => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
+                                    modal.wrap = !modal.wrap;
+                                    if modal.wrap {
+                                        modal.scroll_x = 0;
+                                    }
+                                }
+                            }
+                            KeyCode::Char('c') | KeyCode::Char('C') => {
+                                if let Some(ref modal) = app.commit_detail_modal {
+                                    let short = &modal.hash[..modal.hash.len().min(7)];
+                                    match copy_to_clipboard(&modal.hash) {
+                                        Ok(()) => {
+                                            app.status_msg = format!("Copied {short}");
+                                        }
+                                        Err(err) => {
+                                            app.status_msg = format!("Copy failed: {err}");
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         continue;
                     }
@@ -16063,6 +16382,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::History => match key.code {
                             KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
+                            KeyCode::Char('i') => app.open_commit_detail_modal(),
                             KeyCode::Char('c') => {
                                 app.copy_selected_history_hash();
                             }
@@ -16198,6 +16518,7 @@ mod tests {
             project_modal: None,
             terminal_commands_modal: None,
             branch_diff_modal: None,
+            commit_detail_modal: None,
             pending_worktree_cd: None,
             pending_terminal_cd: None,
             pending_worktree_refresh: None,
@@ -18387,6 +18708,7 @@ struct App {"
         let entry = super::HistoryEntry {
             hash: "abc1234".into(),
             summary: "Implement async git refresh and expandable commit message wrapping".into(),
+            has_body: false,
             author: "Test".into(),
             date: "2026-12-14 10:00".into(),
             branch: "main".into(),
@@ -21198,6 +21520,7 @@ Host *.internal !excluded
         app.history.push(super::HistoryEntry {
             hash: "1234567890abcdef".into(),
             summary: "feat: test commit".into(),
+            has_body: false,
             branch: "main".into(),
             date: "2026-01-01".into(),
             author: "Tester".into(),
@@ -21467,5 +21790,73 @@ Host *.internal !excluded
             super::resolve_terminal_default_dir("apps/web", Some(abs.as_path())),
             abs.join("apps/web")
         );
+    }
+
+    #[test]
+    fn history_commit_body_indicator_and_modal_load_on_demand() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_commit_msg_modal_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+        let tree_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree = repo.find_tree(tree_oid).unwrap();
+
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "feat: single line", &tree, &[])
+            .unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        let full_msg = "fix: multi-line commit\n\nFirst body paragraph.\nSecond body line.";
+        repo.commit(Some("HEAD"), &sig, &sig, full_msg, &tree, &[&c1])
+            .unwrap();
+
+        let (entries, _, _) = super::get_git_history_from_repo(&repo, 10, false);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].summary, "fix: multi-line commit");
+        assert!(entries[0].has_body);
+        assert_eq!(entries[1].summary, "feat: single line");
+        assert!(!entries[1].has_body);
+
+        let theme = Theme::default();
+        assert!(
+            super::format_history_line(&entries[0], &theme)
+                .to_string()
+                .ends_with(" …")
+        );
+        assert!(
+            !super::format_history_line(&entries[1], &theme)
+                .to_string()
+                .ends_with(" …")
+        );
+        let selected_lines = super::format_history_selected_lines(&entries[0], &theme, 40, true);
+        assert!(
+            selected_lines
+                .last()
+                .is_some_and(|l| l.to_string().ends_with(" …"))
+        );
+
+        let mut app = App::new();
+        app.history = entries;
+        app.selected_history = 0;
+        assert!(app.commit_detail_modal.is_none());
+
+        app.open_commit_detail_modal_from_repo(&repo);
+        let modal = app.commit_detail_modal.as_ref().expect("modal opened");
+        assert_eq!(modal.message, full_msg);
+        assert_eq!(modal.author, "Tester");
+        assert!(!modal.wrap);
+        assert_eq!(modal.scroll_y, 0);
+        assert_eq!(modal.scroll_x, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
