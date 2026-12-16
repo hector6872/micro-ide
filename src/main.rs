@@ -1073,8 +1073,6 @@ fn format_status_bar_right(
             }
             Focus::History => {
                 items.push(("i", "Msg"));
-                items.push(("d", "Diff"));
-                items.push(("w", "vs Tree"));
                 items.push(("c", "Copy"));
                 items.push(("o", "Open"));
                 items.push(("b", "Branch"));
