@@ -606,6 +606,7 @@ enum PaletteAction {
     RevertConfirm,
     RevertCancel,
     PushConfirm,
+    PushToggleForce,
     PushCancel,
     HistoryResetConfirm,
     HistoryResetCancel,
@@ -3722,6 +3723,7 @@ struct App {
     pending_commit_push: bool,
     confirm_revert: Option<RevertTarget>,
     confirm_push: Option<String>,
+    push_force_with_lease: bool,
     confirm_history_reset: Option<HistoryResetTarget>,
     confirm_agent_queue_delete: Option<AgentQueueDeleteTarget>,
     pending_git_cmd: Option<(
@@ -3853,6 +3855,7 @@ impl App {
             pending_commit_push: false,
             confirm_revert: None,
             confirm_push: None,
+            push_force_with_lease: false,
             confirm_history_reset: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
@@ -5284,6 +5287,11 @@ impl App {
         if self.confirm_push.is_some() {
             return vec![
                 make_entry("Push: Confirm", "y, Enter", PaletteAction::PushConfirm),
+                make_entry(
+                    "Push: Toggle Force (--force-with-lease)",
+                    "F8",
+                    PaletteAction::PushToggleForce,
+                ),
                 make_entry("Push: Cancel", "n, Esc", PaletteAction::PushCancel),
             ];
         }
@@ -5984,12 +5992,13 @@ impl App {
                 self.status_msg = "Revert canceled".into();
             }
             PaletteAction::PushConfirm => {
-                self.confirm_push = None;
-                self.run_git_cmd(&["push"]);
+                self.execute_confirm_push();
+            }
+            PaletteAction::PushToggleForce => {
+                self.push_force_with_lease = !self.push_force_with_lease;
             }
             PaletteAction::PushCancel => {
-                self.confirm_push = None;
-                self.status_msg = "Push canceled".into();
+                self.cancel_confirm_push();
             }
             PaletteAction::HistoryResetConfirm => {
                 if let Some(target) = self.confirm_history_reset.take() {
@@ -7142,7 +7151,21 @@ impl App {
             }
             _ => "Push commits to remote?".to_string(),
         };
+        self.push_force_with_lease = false;
         self.confirm_push = Some(prompt);
+    }
+
+    fn execute_confirm_push(&mut self) {
+        self.confirm_push = None;
+        let force = self.push_force_with_lease;
+        self.push_force_with_lease = false;
+        self.run_git_cmd(push_git_args(force));
+    }
+
+    fn cancel_confirm_push(&mut self) {
+        self.confirm_push = None;
+        self.push_force_with_lease = false;
+        self.status_msg = "Push canceled".into();
     }
 
     fn request_revert_selected(&mut self) {
@@ -10660,6 +10683,14 @@ fn dim_background(f: &mut ratatui::Frame) {
     }
 }
 
+fn push_git_args(force_with_lease: bool) -> &'static [&'static str] {
+    if force_with_lease {
+        &["push", "--force-with-lease"]
+    } else {
+        &["push"]
+    }
+}
+
 fn popup_block<'a>(
     title: &'a str,
     hint: Option<&'a str>,
@@ -12542,6 +12573,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_passthrough_hit = Rect::default();
     let mut status_passthrough_hit = Rect::default();
     let mut commit_push_checkbox_hit = Rect::default();
+    let mut push_force_checkbox_hit = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
@@ -13580,6 +13612,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent_passthrough_hit = Rect::default();
             status_passthrough_hit = Rect::default();
             commit_push_checkbox_hit = Rect::default();
+            push_force_checkbox_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
             agent_queue_item_heights.clear();
@@ -14350,22 +14383,64 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Push confirmation popup
             if let Some(ref prompt_text) = app.confirm_push {
-                let area = centered_fixed_rect(56, 5, f.area());
+                let area = centered_fixed_rect(64, 6, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
-                let confirm_box = Paragraph::new(prompt_text.as_str())
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        "GIT PUSH",
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        app.settings.theme.accent_color,
-                        app.settings.theme.muted_color,
-                    ));
-                f.render_widget(confirm_box, area);
+                let border_color = if app.push_force_with_lease {
+                    app.settings.theme.stop_color
+                } else {
+                    app.settings.theme.accent_color
+                };
+                let block = popup_block(
+                    "GIT PUSH",
+                    Some("F8: force-with-lease | y / Enter: confirm | n / Esc: cancel"),
+                    border_color,
+                    app.settings.theme.muted_color,
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                if inner.width > 0 && inner.height > 0 {
+                    let (prompt_area, opt_checkbox_area) = if inner.height >= 2 {
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([Constraint::Min(1), Constraint::Length(1)])
+                            .split(inner);
+                        (chunks[0], Some(chunks[1]))
+                    } else {
+                        (inner, None)
+                    };
+
+                    f.render_widget(
+                        Paragraph::new(prompt_text.as_str()).wrap(Wrap { trim: false }),
+                        prompt_area,
+                    );
+
+                    if let Some(cb_area) = opt_checkbox_area {
+                        push_force_checkbox_hit = cb_area;
+                        let (mark, style) = if app.push_force_with_lease {
+                            (
+                                "[x] Force push (--force-with-lease)",
+                                Style::default()
+                                    .fg(app.settings.theme.stop_color)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            (
+                                "[ ] Force push (--force-with-lease)",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )
+                        };
+                        f.render_widget(
+                            Paragraph::new(Line::from(Span::styled(mark, style))),
+                            cb_area,
+                        );
+                    }
+                }
             }
 
             // History reset confirmation popup
@@ -15904,8 +15979,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             app.commit_and_push = !app.commit_and_push;
                         }
+                    } else if app.confirm_push.is_some() && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+                            && push_force_checkbox_hit.contains(pos)
+                        {
+                            app.push_force_with_lease = !app.push_force_with_lease;
+                        }
                     } else if app.editing_file.is_none()
                         && !app.commit_popup
+                        && app.confirm_push.is_none()
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
@@ -17297,12 +17380,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if app.confirm_push.is_some() {
                         match key.code {
                             KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                                app.confirm_push = None;
-                                app.run_git_cmd(&["push"]);
+                                app.execute_confirm_push();
+                            }
+                            KeyCode::F(8) => {
+                                app.push_force_with_lease = !app.push_force_with_lease;
                             }
                             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                                app.confirm_push = None;
-                                app.status_msg = "Push canceled".into();
+                                app.cancel_confirm_push();
                             }
                             _ => {}
                         }
@@ -17768,6 +17852,7 @@ mod tests {
             pending_commit_push: false,
             confirm_revert: None,
             confirm_push: None,
+            push_force_with_lease: false,
             confirm_history_reset: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
@@ -20754,14 +20839,27 @@ prunable gitdir file points to non-existent location
         assert!(app.has_modal_open());
 
         let push_entries = app.context_palette_entries();
-        assert_eq!(push_entries.len(), 2);
+        assert_eq!(push_entries.len(), 3);
         assert_eq!(push_entries[0].action, PaletteAction::PushConfirm);
-        assert_eq!(push_entries[1].action, PaletteAction::PushCancel);
+        assert_eq!(push_entries[1].action, PaletteAction::PushToggleForce);
+        assert_eq!(push_entries[2].action, PaletteAction::PushCancel);
+
+        assert!(!app.push_force_with_lease);
+        app.execute_palette_action(PaletteAction::PushToggleForce);
+        assert!(app.push_force_with_lease);
+        assert_eq!(super::push_git_args(false), &["push"]);
+        assert_eq!(super::push_git_args(true), &["push", "--force-with-lease"]);
 
         app.execute_palette_action(PaletteAction::PushCancel);
         assert!(app.confirm_push.is_none());
+        assert!(!app.push_force_with_lease);
         assert!(!app.has_modal_open());
         assert_eq!(app.status_msg, "Push canceled");
+
+        app.push_force_with_lease = true;
+        app.execute_palette_action(PaletteAction::GitPush);
+        assert!(app.confirm_push.is_some());
+        assert!(!app.push_force_with_lease);
     }
 
     #[test]
