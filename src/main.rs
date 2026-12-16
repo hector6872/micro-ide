@@ -9285,6 +9285,7 @@ struct PanelSelection {
 }
 
 impl PanelSelection {
+    #[cfg(test)]
     fn screen_only(panel_rect: Rect, anchor: (u16, u16), cursor: (u16, u16)) -> Self {
         let a = clamp_pos_to_rect(anchor.0, anchor.1, panel_rect);
         let c = clamp_pos_to_rect(cursor.0, cursor.1, panel_rect);
