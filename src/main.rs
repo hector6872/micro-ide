@@ -3725,6 +3725,8 @@ struct PendingAgentQueueSend {
     submit: bool,
 }
 
+type GitTagResult = Result<(String, Option<String>), String>;
+
 struct App {
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
@@ -3766,7 +3768,7 @@ struct App {
     pending_git_commit: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pending_git_revert: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pending_git_reset: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
-    pending_git_tag: Option<std::sync::mpsc::Receiver<Result<(String, Option<String>), String>>>,
+    pending_git_tag: Option<std::sync::mpsc::Receiver<GitTagResult>>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
