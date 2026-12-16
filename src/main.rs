@@ -623,6 +623,10 @@ enum PaletteAction {
     ViewCommitMessage,
     SoftResetCommit,
     HardResetCommit,
+    TagCommit,
+    TagConfirm,
+    TagTogglePush,
+    TagCancel,
 }
 
 struct PaletteItem {
@@ -745,6 +749,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Git: Hard Reset to Commit",
         shortcut: "",
         action: PaletteAction::HardResetCommit,
+    },
+    PaletteItem {
+        label: "Git: Add Tag to Commit",
+        shortcut: "t",
+        action: PaletteAction::TagCommit,
     },
     PaletteItem {
         label: "File: Edit Selected",
@@ -3282,6 +3291,14 @@ struct HistoryResetTarget {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+struct TagModalState {
+    hash: String,
+    summary: String,
+    tag_name: String,
+    push_tag: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 struct WorktreeEntry {
     path: PathBuf,
     branch: String,
@@ -3725,6 +3742,7 @@ struct App {
     confirm_push: Option<String>,
     push_force_with_lease: bool,
     confirm_history_reset: Option<HistoryResetTarget>,
+    tag_modal: Option<TagModalState>,
     confirm_agent_queue_delete: Option<AgentQueueDeleteTarget>,
     pending_git_cmd: Option<(
         String,
@@ -3741,6 +3759,7 @@ struct App {
     pending_git_commit: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pending_git_revert: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     pending_git_reset: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    pending_git_tag: Option<std::sync::mpsc::Receiver<Result<(String, Option<String>), String>>>,
     worktree_modal: Option<WorktreeModalState>,
     project_modal: Option<ProjectModalState>,
     terminal_commands_modal: Option<TerminalCommandsModalState>,
@@ -3857,6 +3876,7 @@ impl App {
             confirm_push: None,
             push_force_with_lease: false,
             confirm_history_reset: None,
+            tag_modal: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
             pending_worktree_delete: None,
@@ -3870,6 +3890,7 @@ impl App {
             pending_git_commit: None,
             pending_git_revert: None,
             pending_git_reset: None,
+            pending_git_tag: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -4933,7 +4954,8 @@ impl App {
             | PaletteAction::CommitCompareWorkingTree
             | PaletteAction::ViewCommitMessage
             | PaletteAction::SoftResetCommit
-            | PaletteAction::HardResetCommit => self.focus == Focus::History,
+            | PaletteAction::HardResetCommit
+            | PaletteAction::TagCommit => self.focus == Focus::History,
             PaletteAction::ReloadSshHosts => {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
@@ -5307,6 +5329,14 @@ impl App {
             ];
         }
 
+        if self.tag_modal.is_some() {
+            return vec![
+                make_entry("Tag: Confirm", "Enter", PaletteAction::TagConfirm),
+                make_entry("Tag: Toggle Push Tag", "F8", PaletteAction::TagTogglePush),
+                make_entry("Tag: Cancel", "Esc", PaletteAction::TagCancel),
+            ];
+        }
+
         if self.confirm_agent_queue_delete.is_some() {
             return vec![
                 make_entry(
@@ -5344,6 +5374,7 @@ impl App {
                 PaletteAction::ViewCommitMessage,
                 PaletteAction::SoftResetCommit,
                 PaletteAction::HardResetCommit,
+                PaletteAction::TagCommit,
             ],
             Focus::Diff => &[
                 PaletteAction::EditSelected,
@@ -5545,6 +5576,7 @@ impl App {
             || self.confirm_revert.is_some()
             || self.confirm_push.is_some()
             || self.confirm_history_reset.is_some()
+            || self.tag_modal.is_some()
             || self.confirm_agent_queue_delete.is_some()
     }
 
@@ -5571,6 +5603,7 @@ impl App {
             PaletteAction::ViewCommitMessage => self.open_commit_detail_modal(),
             PaletteAction::SoftResetCommit => self.request_history_reset(HistoryResetMode::Soft),
             PaletteAction::HardResetCommit => self.request_history_reset(HistoryResetMode::Hard),
+            PaletteAction::TagCommit => self.request_tag_commit(),
             PaletteAction::OpenCommitInBrowser => self.open_selected_history_commit(),
             PaletteAction::OpenRepoInBrowser => self.open_repo_in_browser(),
             PaletteAction::ToggleHistoryBranchOnly => self.toggle_history_branch_only(),
@@ -6008,6 +6041,17 @@ impl App {
             PaletteAction::HistoryResetCancel => {
                 self.confirm_history_reset = None;
                 self.status_msg = "Reset canceled".into();
+            }
+            PaletteAction::TagConfirm => {
+                self.submit_tag_modal();
+            }
+            PaletteAction::TagTogglePush => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    modal.push_tag = !modal.push_tag;
+                }
+            }
+            PaletteAction::TagCancel => {
+                self.cancel_tag_modal();
             }
         }
     }
@@ -7288,6 +7332,84 @@ impl App {
         }
     }
 
+    fn request_tag_commit(&mut self) {
+        let Some(entry) = self.history.get(self.selected_history) else {
+            self.status_msg = "No commit selected".into();
+            return;
+        };
+        self.tag_modal = Some(TagModalState {
+            hash: entry.hash.clone(),
+            summary: entry.summary.clone(),
+            tag_name: String::new(),
+            push_tag: false,
+        });
+        self.editor_cursor_blink = std::time::Instant::now();
+    }
+
+    fn cancel_tag_modal(&mut self) {
+        self.tag_modal = None;
+        self.status_msg = "Tag canceled".into();
+    }
+
+    fn submit_tag_modal(&mut self) {
+        let Some(modal) = self.tag_modal.take() else {
+            return;
+        };
+        let tag_name = modal.tag_name.trim().to_string();
+        if tag_name.is_empty() {
+            self.status_msg = "Tag name cannot be empty".into();
+            return;
+        }
+        if self.pending_git_tag.is_some() {
+            self.status_msg = "Tag creation already in progress...".into();
+            return;
+        }
+        self.status_msg = format!("Creating tag {tag_name}...");
+        let hash = modal.hash;
+        let push_tag = modal.push_tag;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_git_tag = Some(rx);
+        std::thread::spawn(move || {
+            let res = create_tag_in_repo(Path::new("."), &hash, &tag_name)
+                .map(|()| (tag_name.clone(), if push_tag { Some(tag_name) } else { None }));
+            let _ = tx.send(res);
+        });
+    }
+
+    fn poll_pending_git_tag(&mut self) -> bool {
+        let Some(rx) = self.pending_git_tag.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Ok((tag_name, Some(push_tag)))) => {
+                let remote = resolve_git_remote(Path::new("."));
+                self.start_git_refresh_async(true, None);
+                self.status_msg = format!("Tag {tag_name} created — pushing...");
+                let refspec = format!("refs/tags/{push_tag}");
+                self.run_git_cmd(&["push", &remote, &refspec]);
+                true
+            }
+            Ok(Ok((tag_name, None))) => {
+                let msg = format!("Tag {tag_name} created");
+                self.status_msg = msg.clone();
+                self.start_git_refresh_async(true, Some(msg));
+                true
+            }
+            Ok(Err(err)) => {
+                self.status_msg = format!("Tag error: {err}");
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_git_tag = Some(rx);
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.status_msg = "Tag creation aborted".into();
+                true
+            }
+        }
+    }
+
     fn open_selected_file(&mut self) {
         let Some(path) = self.files.get(self.selected_file).map(|f| f.path.clone()) else {
             self.status_msg = "No modified file selected".into();
@@ -8415,6 +8537,43 @@ fn reset_to_commit_in_repo(
     let commit = repo.find_commit(oid).map_err(|e| e.message().to_string())?;
     repo.reset(commit.as_object(), reset_type, None)
         .map_err(|e| e.message().to_string())
+}
+
+fn create_tag_in_repo(repo_path: &Path, hash: &str, tag_name: &str) -> Result<(), String> {
+    let repo = Repository::open(repo_path).map_err(|e| e.message().to_string())?;
+    let oid = git2::Oid::from_str(hash).map_err(|e| e.message().to_string())?;
+    let obj = repo
+        .find_object(oid, None)
+        .map_err(|e| e.message().to_string())?;
+    repo.tag_lightweight(tag_name, &obj, false)
+        .map_err(|e| e.message().to_string())?;
+    Ok(())
+}
+
+fn resolve_git_remote(repo_path: &Path) -> String {
+    let Ok(repo) = Repository::open(repo_path) else {
+        return "origin".to_string();
+    };
+    if let Ok(head) = repo.head()
+        && let Ok(branch_ref) = head.name()
+        && let Ok(remote_buf) = repo.branch_upstream_remote(branch_ref)
+        && let Ok(remote) = remote_buf.as_str()
+        && !remote.is_empty()
+    {
+        return remote.to_string();
+    }
+    if let Ok(remotes) = repo.remotes() {
+        let names: Vec<&str> = (0..remotes.len())
+            .filter_map(|i| remotes.get(i).ok().flatten())
+            .collect();
+        if names.contains(&"origin") {
+            return "origin".to_string();
+        }
+        if let Some(first) = names.first() {
+            return (*first).to_string();
+        }
+    }
+    "origin".to_string()
 }
 
 fn compute_repo_diff_stats(repo: &Repository) -> DiffStats {
@@ -10714,7 +10873,7 @@ fn popup_block<'a>(
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(accent))
-        .padding(Padding::new(2, 2, 1, 0));
+        .padding(Padding::new(2, 2, 1, 1));
     if let Some(h) = hint {
         block = block.title_bottom(Line::from(Span::styled(
             format!(" {h} "),
@@ -10749,6 +10908,47 @@ fn centered_fixed_rect(max_width: u16, height: u16, r: Rect) -> Rect {
     let x = r.x + r.width.saturating_sub(w) / 2;
     let y = r.y + r.height.saturating_sub(h) / 2;
     Rect::new(x, y, w, h)
+}
+
+fn wrapped_text_height(text: &str, max_width: u16) -> u16 {
+    let w = max_width.saturating_sub(6).max(1) as usize;
+    let mut total = 0u16;
+    for raw_line in text.split('\n') {
+        if raw_line.is_empty() {
+            total = total.saturating_add(1);
+            continue;
+        }
+        let mut line_count = 1u16;
+        let mut cur = 0usize;
+        for word in raw_line.split_inclusive(' ') {
+            let word_len = word.chars().count();
+            if cur > 0 && cur + word_len > w {
+                line_count = line_count.saturating_add(1);
+                cur = 0;
+            }
+            if word_len > w {
+                let extra = (word_len - 1) / w;
+                line_count = line_count.saturating_add(extra as u16);
+                cur = word_len % w;
+                if cur == 0 {
+                    cur = w;
+                }
+            } else {
+                cur += word_len;
+            }
+        }
+        total = total.saturating_add(line_count);
+    }
+    total.max(1)
+}
+
+fn wrapped_lines_height(lines: &[Line<'_>], max_width: u16) -> u16 {
+    let joined = lines
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    wrapped_text_height(&joined, max_width)
 }
 
 fn line_col_from_offset(buf: &str, offset: usize, tab_size: usize) -> (usize, usize) {
@@ -12574,6 +12774,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut status_passthrough_hit = Rect::default();
     let mut commit_push_checkbox_hit = Rect::default();
     let mut push_force_checkbox_hit = Rect::default();
+    let mut tag_push_checkbox_hit = Rect::default();
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
@@ -12604,6 +12805,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             needs_redraw = true;
         }
         if app.poll_pending_git_reset() {
+            needs_redraw = true;
+        }
+        if app.poll_pending_git_tag() {
             needs_redraw = true;
         }
         if app.poll_pending_worktree_delete() {
@@ -13613,6 +13817,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             status_passthrough_hit = Rect::default();
             commit_push_checkbox_hit = Rect::default();
             push_force_checkbox_hit = Rect::default();
+            tag_push_checkbox_hit = Rect::default();
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
             agent_queue_item_heights.clear();
@@ -14021,6 +14226,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || app.confirm_revert.is_some()
                 || app.confirm_push.is_some()
                 || app.confirm_history_reset.is_some()
+                || app.tag_modal.is_some()
                 || app.confirm_agent_queue_delete.is_some()
                 || app.worktree_modal.is_some()
                 || app.project_modal.is_some()
@@ -14312,13 +14518,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Revert confirmation popup
             if let Some(ref target) = app.confirm_revert {
-                let area = centered_fixed_rect(56, 5, f.area());
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
                 let prompt_text = match target {
                     RevertTarget::File(path) => format!("Discard changes to \"{path}\"?"),
                     RevertTarget::All => format!(
@@ -14331,26 +14530,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     ),
                 };
-                let confirm_box = Paragraph::new(prompt_text)
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        "REVERT CHANGES",
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        app.settings.theme.stop_color,
-                        app.settings.theme.muted_color,
-                    ));
-                f.render_widget(confirm_box, area);
-            }
-
-            // History reset confirmation popup
-            if let Some(ref target) = app.confirm_history_reset {
-                let area = centered_fixed_rect(60, 6, f.area());
+                let h = (4 + wrapped_text_height(&prompt_text, 56)).max(7);
+                let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(56, h, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
+                let confirm_box = confirm_p.block(popup_block(
+                    "REVERT CHANGES",
+                    Some("y / Enter: confirm | n / Esc: cancel"),
+                    app.settings.theme.stop_color,
+                    app.settings.theme.muted_color,
+                ));
+                f.render_widget(confirm_box, area);
+            }
+
+            // History reset confirmation popup
+            if let Some(ref target) = app.confirm_history_reset {
                 let short = &target.hash[..target.hash.len().min(7)];
                 let (title, border_color, prompt_text) = match target.mode {
                     HistoryResetMode::Soft => (
@@ -14370,20 +14569,116 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     ),
                 };
-                let confirm_box = Paragraph::new(prompt_text)
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        title,
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        border_color,
-                        app.settings.theme.muted_color,
-                    ));
+                let h = (4 + wrapped_text_height(&prompt_text, 60)).max(8);
+                let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(60, h, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let confirm_box = confirm_p.block(popup_block(
+                    title,
+                    Some("y / Enter: confirm | n / Esc: cancel"),
+                    border_color,
+                    app.settings.theme.muted_color,
+                ));
                 f.render_widget(confirm_box, area);
+            }
+
+            // Add tag popup
+            if let Some(ref modal) = app.tag_modal {
+                let short = &modal.hash[..modal.hash.len().min(7)];
+                let commit_info = format!("Commit: {short} {}", modal.summary);
+                let commit_h = wrapped_text_height(&commit_info, 60).clamp(1, 2);
+                let commit_p = Paragraph::new(Line::from(Span::styled(
+                    commit_info,
+                    Style::default().fg(app.settings.theme.muted_color),
+                )))
+                .wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(60, 8 + commit_h, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let block = popup_block(
+                    "ADD TAG",
+                    Some("F8: push tag | Enter: create | Esc: cancel"),
+                    app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                if inner.width > 0 && inner.height > 0 {
+                    let chunks = Layout::default()
+                        .direction(Direction::Vertical)
+                        .constraints([
+                            Constraint::Length(commit_h),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                            Constraint::Length(1),
+                        ])
+                        .split(inner);
+
+                    f.render_widget(commit_p, chunks[0]);
+
+                    let prefix = "Tag: ";
+                    let input_line = Line::from(vec![
+                        Span::styled(prefix, Style::default().fg(app.settings.theme.muted_color)),
+                        Span::raw(modal.tag_name.as_str()),
+                    ]);
+                    let prefix_w = prefix.chars().count() as u16;
+                    let max_name_w = chunks[2].width.saturating_sub(prefix_w).max(1) as usize;
+                    let name_chars = modal.tag_name.chars().count();
+                    let scroll_x = name_chars.saturating_sub(max_name_w.saturating_sub(1)) as u16;
+                    f.render_widget(
+                        Paragraph::new(input_line).scroll((0, scroll_x)),
+                        chunks[2],
+                    );
+
+                    if !app.palette_open {
+                        let cx = chunks[2].x
+                            + prefix_w
+                            + (name_chars as u16).saturating_sub(scroll_x);
+                        let cy = chunks[2].y;
+                        if cx < chunks[2].right() && cy < chunks[2].bottom() {
+                            f.set_cursor_position(Position::new(cx, cy));
+                        }
+                    }
+
+                    if chunks[4].height > 0 {
+                        tag_push_checkbox_hit = chunks[4];
+                        let (mark, style) = if modal.push_tag {
+                            (
+                                "[x] Push tag to remote",
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD),
+                            )
+                        } else {
+                            (
+                                "[ ] Push tag to remote",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )
+                        };
+                        f.render_widget(
+                            Paragraph::new(Line::from(Span::styled(mark, style))),
+                            chunks[4],
+                        );
+                    }
+                }
             }
 
             // Push confirmation popup
             if let Some(ref prompt_text) = app.confirm_push {
-                let area = centered_fixed_rect(64, 6, f.area());
+                let prompt_h = wrapped_text_height(prompt_text.as_str(), 64).max(1);
+                let prompt_p = Paragraph::new(prompt_text.as_str()).wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(64, (4 + prompt_h + 2).max(8), f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
@@ -14405,7 +14700,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(block, area);
 
                 if inner.width > 0 && inner.height > 0 {
-                    let (prompt_area, opt_checkbox_area) = if inner.height >= 2 {
+                    let (prompt_area, opt_checkbox_area) = if inner.height >= 3 {
+                        let chunks = Layout::default()
+                            .direction(Direction::Vertical)
+                            .constraints([
+                                Constraint::Min(1),
+                                Constraint::Length(1),
+                                Constraint::Length(1),
+                            ])
+                            .split(inner);
+                        (chunks[0], Some(chunks[2]))
+                    } else if inner.height >= 2 {
                         let chunks = Layout::default()
                             .direction(Direction::Vertical)
                             .constraints([Constraint::Min(1), Constraint::Length(1)])
@@ -14415,10 +14720,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         (inner, None)
                     };
 
-                    f.render_widget(
-                        Paragraph::new(prompt_text.as_str()).wrap(Wrap { trim: false }),
-                        prompt_area,
-                    );
+                    f.render_widget(prompt_p, prompt_area);
 
                     if let Some(cb_area) = opt_checkbox_area {
                         push_force_checkbox_hit = cb_area;
@@ -14484,13 +14786,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Agent queue delete/clear confirmation popup
             if let Some(ref target) = app.confirm_agent_queue_delete {
-                let area = centered_fixed_rect(56, 5, f.area());
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
                 let (title, prompt_text) = match target {
                     AgentQueueDeleteTarget::Selected { preview, .. } => {
                         let snippet: String = if preview.chars().count() > 100 {
@@ -14513,14 +14808,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     ),
                 };
-                let confirm_box = Paragraph::new(prompt_text)
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        title,
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        app.settings.theme.stop_color,
-                        app.settings.theme.muted_color,
-                    ));
+                let h = (4 + wrapped_text_height(&prompt_text, 56)).max(7);
+                let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
+                let area = centered_fixed_rect(56, h, f.area());
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let confirm_box = confirm_p.block(popup_block(
+                    title,
+                    Some("y / Enter: confirm | n / Esc: cancel"),
+                    app.settings.theme.stop_color,
+                    app.settings.theme.muted_color,
+                ));
                 f.render_widget(confirm_box, area);
             }
 
@@ -15367,13 +15669,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(confirm_box, area);
                     }
                     ProjectModalMode::ConfirmDelete { entry } => {
-                        let area = centered_fixed_rect(58, 5, f.area());
-                        f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
-                        {
-                            f.render_widget(Block::default().style(base_style), area);
-                        }
                         let lines = vec![
                             Line::from(format!("Remove project \"{}\" from list?", entry.name)),
                             Line::from(Span::styled(
@@ -15381,15 +15676,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.muted_color),
                             )),
                         ];
-                        let confirm_box =
-                            Paragraph::new(lines)
-                                .wrap(Wrap { trim: false })
-                                .block(popup_block(
-                                    "DELETE PROJECT",
-                                    Some("y / Enter: confirm | n / Esc: cancel"),
-                                    app.settings.theme.stop_color,
-                                    app.settings.theme.muted_color,
-                                ));
+                        let h = (4 + wrapped_lines_height(&lines, 58)).max(7);
+                        let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
+                        let area = centered_fixed_rect(58, h, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let confirm_box = confirm_p.block(popup_block(
+                            "DELETE PROJECT",
+                            Some("y / Enter: confirm | n / Esc: cancel"),
+                            app.settings.theme.stop_color,
+                            app.settings.theme.muted_color,
+                        ));
                         f.render_widget(confirm_box, area);
                     }
                 }
@@ -15593,13 +15894,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(form, inner);
                     }
                     TerminalCommandsModalMode::ConfirmDelete { name, command, .. } => {
-                        let area = centered_fixed_rect(58, 5, f.area());
-                        f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
-                        {
-                            f.render_widget(Block::default().style(base_style), area);
-                        }
                         let mut lines = vec![Line::from(format!(
                             "Delete favorite command \"{name}\"?"
                         ))];
@@ -15609,15 +15903,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.muted_color),
                             )));
                         }
-                        let confirm_box =
-                            Paragraph::new(lines)
-                                .wrap(Wrap { trim: false })
-                                .block(popup_block(
-                                    "DELETE FAVORITE COMMAND",
-                                    Some("y / Enter: confirm | n / Esc: cancel"),
-                                    app.settings.theme.stop_color,
-                                    app.settings.theme.muted_color,
-                                ));
+                        let h = (4 + wrapped_lines_height(&lines, 58)).max(7);
+                        let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
+                        let area = centered_fixed_rect(58, h, f.area());
+                        f.render_widget(Clear, area);
+                        if app.settings.theme.bg_color != Color::Reset
+                            || app.settings.theme.fg_color != Color::Reset
+                        {
+                            f.render_widget(Block::default().style(base_style), area);
+                        }
+                        let confirm_box = confirm_p.block(popup_block(
+                            "DELETE FAVORITE COMMAND",
+                            Some("y / Enter: confirm | n / Esc: cancel"),
+                            app.settings.theme.stop_color,
+                            app.settings.theme.muted_color,
+                        ));
                         f.render_widget(confirm_box, area);
                     }
                 }
@@ -15755,6 +16055,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if app.commit_detail_modal.is_some()
                         && !app.commit_popup
+                        && app.tag_modal.is_none()
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
@@ -15801,6 +16102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else if app.branch_diff_modal.is_some()
                         && !app.commit_popup
+                        && app.tag_modal.is_none()
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
@@ -15889,6 +16191,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else if app.editing_file.is_some()
                         && !app.commit_popup
+                        && app.tag_modal.is_none()
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
@@ -15986,9 +16289,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             app.push_force_with_lease = !app.push_force_with_lease;
                         }
+                    } else if app.tag_modal.is_some() && !app.palette_open {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
+                            && tag_push_checkbox_hit.contains(pos)
+                            && let Some(ref mut modal) = app.tag_modal
+                        {
+                            modal.push_tag = !modal.push_tag;
+                        }
                     } else if app.editing_file.is_none()
                         && !app.commit_popup
                         && app.confirm_push.is_none()
+                        && app.tag_modal.is_none()
                         && !app.palette_open
                         && app.worktree_modal.is_none()
                         && app.project_modal.is_none()
@@ -16305,6 +16617,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     && app.confirm_revert.is_none()
                                     && app.confirm_push.is_none()
                                     && app.confirm_history_reset.is_none()
+                                    && app.tag_modal.is_none()
                                     && app.confirm_agent_queue_delete.is_none()
                                     && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
                                     && !key.modifiers.intersects(
@@ -17409,6 +17722,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
+                    // 2b-tag. If the add-tag modal is open
+                    if app.tag_modal.is_some() {
+                        match key.code {
+                            KeyCode::Enter => {
+                                app.submit_tag_modal();
+                            }
+                            KeyCode::F(8) => {
+                                if let Some(ref mut modal) = app.tag_modal {
+                                    modal.push_tag = !modal.push_tag;
+                                }
+                            }
+                            KeyCode::Esc => {
+                                app.cancel_tag_modal();
+                            }
+                            KeyCode::Char(c) => {
+                                if !key.modifiers.intersects(
+                                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                                ) && let Some(ref mut modal) = app.tag_modal
+                                {
+                                    modal.tag_name.push(c);
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
+                            KeyCode::Backspace => {
+                                if let Some(ref mut modal) = app.tag_modal {
+                                    modal.tag_name.pop();
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+
                     // 2c. If the agent queue delete/clear confirmation popup is open
                     if let Some(target) = app.confirm_agent_queue_delete.clone() {
                         match key.code {
@@ -17731,6 +18078,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             KeyCode::Char('i') => app.open_commit_detail_modal(),
                             KeyCode::Char('d') => app.open_commit_diff_modal(),
                             KeyCode::Char('w') => app.open_commit_working_tree_diff_modal(),
+                            KeyCode::Char('t') => app.request_tag_commit(),
                             KeyCode::Char('c') => {
                                 app.copy_selected_history_hash();
                             }
@@ -17760,7 +18108,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::Paste(text) => {
                     needs_redraw = true;
-                    if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
+                    if let Some(ref mut modal) = app.tag_modal {
+                        let sanitized: String = text
+                            .chars()
+                            .filter(|c| !matches!(c, '\n' | '\r'))
+                            .collect();
+                        modal.tag_name.push_str(sanitized.trim());
+                        app.editor_cursor_blink = std::time::Instant::now();
+                    } else if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
                         let sanitized: String = text
                             .chars()
                             .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -17854,6 +18209,7 @@ mod tests {
             confirm_push: None,
             push_force_with_lease: false,
             confirm_history_reset: None,
+            tag_modal: None,
             confirm_agent_queue_delete: None,
             pending_git_cmd: None,
             pending_worktree_delete: None,
@@ -17867,6 +18223,7 @@ mod tests {
             pending_git_commit: None,
             pending_git_revert: None,
             pending_git_reset: None,
+            pending_git_tag: None,
             worktree_modal: None,
             project_modal: None,
             terminal_commands_modal: None,
@@ -19419,6 +19776,14 @@ struct HistoryResetTarget {
     mode: HistoryResetMode,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TagModalState {
+    hash: String,
+    summary: String,
+    tag_name: String,
+    push_tag: bool,
+}
+
 struct PendingAgentQueueSend {
     text: String,
     submit: bool,
@@ -19449,6 +19814,14 @@ struct HistoryResetTarget {
     hash: String,
     summary: String,
     mode: HistoryResetMode,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct TagModalState {
+    hash: String,
+    summary: String,
+    tag_name: String,
+    push_tag: bool,
 }
 
 struct PendingAgentQueueSend {
@@ -23830,5 +24203,130 @@ Host *.internal !excluded
             app.pending_git_cmd.as_ref().map(|(label, _)| label.as_str()),
             Some("push")
         );
+    }
+
+    #[test]
+    fn history_tag_modal_palette_toggle_cancel_and_empty_submit() {
+        let mut app = test_app();
+        app.focus = Focus::History;
+        app.history = vec![super::HistoryEntry {
+            hash: "1234567890abcdef".into(),
+            summary: "feat: initial".into(),
+            has_body: false,
+            branch: "main".into(),
+            date: "2026-01-01".into(),
+            author: "Tester".into(),
+            location: super::CommitLocation::Both,
+            on_current_branch: true,
+        }];
+        app.selected_history = 0;
+
+        let history_entries = app.context_palette_entries();
+        assert!(
+            history_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::TagCommit)
+        );
+
+        app.execute_palette_action(PaletteAction::TagCommit);
+        let modal = app.tag_modal.as_ref().expect("tag modal opened");
+        assert_eq!(modal.hash, "1234567890abcdef");
+        assert_eq!(modal.summary, "feat: initial");
+        assert!(modal.tag_name.is_empty());
+        assert!(!modal.push_tag);
+
+        let modal_entries = app.context_palette_entries();
+        assert_eq!(
+            modal_entries.iter().map(|e| e.action).collect::<Vec<_>>(),
+            vec![
+                PaletteAction::TagConfirm,
+                PaletteAction::TagTogglePush,
+                PaletteAction::TagCancel,
+            ]
+        );
+
+        app.execute_palette_action(PaletteAction::TagTogglePush);
+        assert!(app.tag_modal.as_ref().unwrap().push_tag);
+
+        app.tag_modal.as_mut().unwrap().tag_name = "   ".into();
+        app.execute_palette_action(PaletteAction::TagConfirm);
+        assert!(app.tag_modal.is_none());
+        assert_eq!(app.status_msg, "Tag name cannot be empty");
+        assert!(app.pending_git_tag.is_none());
+
+        app.execute_palette_action(PaletteAction::TagCommit);
+        assert!(app.tag_modal.is_some());
+        app.execute_palette_action(PaletteAction::TagCancel);
+        assert!(app.tag_modal.is_none());
+        assert_eq!(app.status_msg, "Tag canceled");
+    }
+
+    #[test]
+    fn create_tag_in_repo_creates_lightweight_tag_and_rejects_duplicates() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_create_tag_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let repo = git2::Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Tester", "tester@example.com").unwrap();
+
+        std::fs::write(dir.join("a.txt"), "hello\n").unwrap();
+        let mut idx = repo.index().unwrap();
+        idx.add_path(Path::new("a.txt")).unwrap();
+        let tree_oid = idx.write_tree().unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let c1_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "first", &tree, &[])
+            .unwrap();
+
+        std::fs::write(dir.join("b.txt"), "world\n").unwrap();
+        idx.add_path(Path::new("b.txt")).unwrap();
+        let tree2_oid = idx.write_tree().unwrap();
+        let tree2 = repo.find_tree(tree2_oid).unwrap();
+        let c1 = repo.find_commit(c1_oid).unwrap();
+        let _c2_oid = repo
+            .commit(Some("HEAD"), &sig, &sig, "second", &tree2, &[&c1])
+            .unwrap();
+
+        super::create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0").unwrap();
+        let tag_ref = repo.find_reference("refs/tags/v1.0.0").unwrap();
+        assert_eq!(tag_ref.target(), Some(c1_oid));
+
+        assert!(super::create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0").is_err());
+        assert!(super::create_tag_in_repo(&dir, &c1_oid.to_string(), "bad tag").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn poll_pending_git_tag_pushes_only_when_checkbox_enabled() {
+        let mut app = test_app();
+
+        // Local tag only (push_tag = false)
+        let (tx_local, rx_local) = std::sync::mpsc::channel();
+        app.pending_git_tag = Some(rx_local);
+        tx_local.send(Ok(("v1.0.0".into(), None))).unwrap();
+        assert!(app.poll_pending_git_tag());
+        assert!(app.pending_git_cmd.is_none());
+        assert_eq!(app.status_msg, "Tag v1.0.0 created");
+
+        // Tag + push (push_tag = true)
+        let (tx_push, rx_push) = std::sync::mpsc::channel();
+        app.pending_git_tag = Some(rx_push);
+        tx_push
+            .send(Ok(("v1.0.1".into(), Some("v1.0.1".into()))))
+            .unwrap();
+        assert!(app.poll_pending_git_tag());
+        let label = app
+            .pending_git_cmd
+            .as_ref()
+            .map(|(l, _)| l.as_str())
+            .expect("push command queued");
+        assert!(label.starts_with("push ") && label.ends_with(" refs/tags/v1.0.1"));
     }
 }
