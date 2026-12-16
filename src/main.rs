@@ -2067,29 +2067,35 @@ impl Settings {
                             parse_percent(val, "agent_panel_width_percent")?;
                     }
                     "agent_panel_position" => {
-                        self.agent_panel_position =
-                            match unquote_json(val)?.trim().to_lowercase().as_str() {
-                                "left" => AgentPanelPosition::Left,
-                                "right" => AgentPanelPosition::Right,
-                                other => {
-                                    return Err(format!(
-                                        "Invalid agent_panel_position: {other} (expected left or right)"
-                                    ));
-                                }
-                            };
+                        self.agent_panel_position = match unquote_json(val)?
+                            .trim()
+                            .to_lowercase()
+                            .as_str()
+                        {
+                            "left" => AgentPanelPosition::Left,
+                            "right" => AgentPanelPosition::Right,
+                            other => {
+                                return Err(format!(
+                                    "Invalid agent_panel_position: {other} (expected left or right)"
+                                ));
+                            }
+                        };
                     }
                     "terminal_maximized" => {
-                        self.terminal_maximized =
-                            match unquote_json(val)?.trim().to_lowercase().as_str() {
-                                "none" => TerminalMaximized::None,
-                                "local" => TerminalMaximized::Local,
-                                "remote" => TerminalMaximized::Remote,
-                                other => {
-                                    return Err(format!(
-                                        "Invalid terminal_maximized: {other} (expected none, local or remote)"
-                                    ));
-                                }
-                            };
+                        self.terminal_maximized = match unquote_json(val)?
+                            .trim()
+                            .to_lowercase()
+                            .as_str()
+                        {
+                            "none" => TerminalMaximized::None,
+                            "local" => TerminalMaximized::Local,
+                            "remote" => TerminalMaximized::Remote,
+                            other => {
+                                return Err(format!(
+                                    "Invalid terminal_maximized: {other} (expected none, local or remote)"
+                                ));
+                            }
+                        };
                     }
                     "agent_resume_last_conversation" => {
                         self.agent_resume_last_conversation = match val {
@@ -8841,18 +8847,19 @@ fn build_commit_parent_diff_modal_state(
         .ignore_whitespace(settings.diff_ignore_whitespace)
         .context_lines(settings.diff_context_lines);
 
-    let mut diff = match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), Some(&mut opts)) {
-        Ok(d) => d,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                source,
-                short_hash,
-                "parent",
-                settings.diff_wrap,
-                format!("Diff failed: {}", e.message()),
-            );
-        }
-    };
+    let mut diff =
+        match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), Some(&mut opts)) {
+            Ok(d) => d,
+            Err(e) => {
+                return BranchDiffModalState::with_error(
+                    source,
+                    short_hash,
+                    "parent",
+                    settings.diff_wrap,
+                    format!("Diff failed: {}", e.message()),
+                );
+            }
+        };
 
     build_diff_modal_from_diff(source, short_hash, "parent", &mut diff, settings)
 }
@@ -9390,8 +9397,8 @@ fn highlight_panel_selection(
     let end = content_to_screen(c_end, sel.panel_rect, scroll);
     let buf_area = buf.area;
     let y_min = (sel.panel_rect.top() as isize).max(buf_area.top() as isize);
-    let y_max =
-        (sel.panel_rect.bottom().saturating_sub(1) as isize).min(buf_area.bottom().saturating_sub(1) as isize);
+    let y_max = (sel.panel_rect.bottom().saturating_sub(1) as isize)
+        .min(buf_area.bottom().saturating_sub(1) as isize);
     let y_start = start.1.max(y_min);
     let y_end = end.1.min(y_max);
     if y_start > y_end {
@@ -9423,8 +9430,8 @@ fn extract_panel_selection_text(
     let end = content_to_screen(c_end, sel.panel_rect, scroll);
     let buf_area = buf.area;
     let y_min = (sel.panel_rect.top() as isize).max(buf_area.top() as isize);
-    let y_max =
-        (sel.panel_rect.bottom().saturating_sub(1) as isize).min(buf_area.bottom().saturating_sub(1) as isize);
+    let y_max = (sel.panel_rect.bottom().saturating_sub(1) as isize)
+        .min(buf_area.bottom().saturating_sub(1) as isize);
     let y_start = start.1.max(y_min);
     let y_end = end.1.min(y_max);
     if y_start > y_end {
@@ -9496,7 +9503,11 @@ where
     out.join("\n")
 }
 
-fn extract_editor_selection_text(editor_buf: &str, tab_size: usize, sel: &PanelSelection) -> String {
+fn extract_editor_selection_text(
+    editor_buf: &str,
+    tab_size: usize,
+    sel: &PanelSelection,
+) -> String {
     if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return String::new();
     }
@@ -9520,9 +9531,12 @@ fn extract_diff_selection_text(
     let (start, end) = normalized_content_bounds(sel);
     if !diff_wrap {
         return extract_line_range_selection_text(
-            diff_lines
-                .iter()
-                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()),
+            diff_lines.iter().map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            }),
             start,
             end,
         );
@@ -9661,15 +9675,16 @@ fn selection_scroll_offset(
 }
 
 fn scroll_selection_target_vertically(
-    target: SelectionTarget,
+    sel: PanelSelection,
     up: bool,
     lines: u16,
-    panel_rect: Rect,
     app: &mut App,
     main_pty: &mut PtySession,
     remote_pty: Option<&mut PtySession>,
     agent_pty: Option<&mut PtySession>,
 ) {
+    let target = sel.target;
+    let panel_rect = sel.panel_rect;
     let scroll_pty_if_normal = |pty: &mut PtySession| {
         let mut parser = pty.parser.lock().unwrap();
         let screen = parser.screen();
@@ -9729,10 +9744,9 @@ fn update_panel_selection_on_drag(
     if mouse_row < sel.panel_rect.top() {
         let lines = (sel.panel_rect.top() - mouse_row).min(3);
         scroll_selection_target_vertically(
-            sel.target,
+            sel,
             true,
             lines,
-            sel.panel_rect,
             app,
             main_pty,
             remote_pty.as_deref_mut(),
@@ -9741,10 +9755,9 @@ fn update_panel_selection_on_drag(
     } else if mouse_row >= sel.panel_rect.bottom() {
         let lines = (mouse_row - sel.panel_rect.bottom() + 1).min(3);
         scroll_selection_target_vertically(
-            sel.target,
+            sel,
             false,
             lines,
-            sel.panel_rect,
             app,
             main_pty,
             remote_pty.as_deref_mut(),
@@ -9796,8 +9809,7 @@ fn extract_panel_selection_text_with_sources(
     agent_pty: Option<&PtySession>,
 ) -> String {
     let (start, end) = normalized_content_bounds(sel);
-    let fits_viewport = start.1 >= scroll.1
-        && end.1 < scroll.1 + sel.panel_rect.height as isize;
+    let fits_viewport = start.1 >= scroll.1 && end.1 < scroll.1 + sel.panel_rect.height as isize;
     match sel.target {
         SelectionTarget::ScreenOnly => extract_panel_selection_text(buf, sel, scroll),
         SelectionTarget::Editor if !fits_viewport => {
@@ -10206,10 +10218,7 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
         Span::styled(entry.summary.as_str(), Style::default().fg(summary_color)),
     ];
     if entry.has_body {
-        spans.push(Span::styled(
-            " …",
-            Style::default().fg(theme.accent_color),
-        ));
+        spans.push(Span::styled(" …", Style::default().fg(theme.accent_color)));
     }
     Line::from(spans)
 }
@@ -12217,7 +12226,8 @@ fn resolve_terminal_default_dir(spec: &str, base_dir: Option<&Path>) -> PathBuf 
         {
             None
         }
-    }) && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    }) && let Some(home) =
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
     {
         return PathBuf::from(home).join(rest);
     }
@@ -12697,8 +12707,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && let Some(ref mut pty) = remote_pty
             {
                 pty.send_cd(&target_dir);
-                app.status_msg =
-                    format!("Changed auxiliary terminal to {}", target_dir.display());
+                app.status_msg = format!("Changed auxiliary terminal to {}", target_dir.display());
             } else {
                 main_pty.send_cd(&target_dir);
                 app.local_term_cwd = Some(target_dir.clone());
@@ -15346,8 +15355,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 .min(modal.max_scroll_x);
                                         }
                                     } else {
-                                        modal.scroll_y =
-                                            modal.scroll_y.saturating_add(3).min(modal.max_scroll_y);
+                                        modal.scroll_y = modal
+                                            .scroll_y
+                                            .saturating_add(3)
+                                            .min(modal.max_scroll_y);
                                     }
                                 }
                                 MouseEventKind::ScrollLeft => {
@@ -15355,13 +15366,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         modal.scroll_x = modal.scroll_x.saturating_sub(4);
                                     }
                                 }
-                                MouseEventKind::ScrollRight => {
-                                    if !modal.wrap {
-                                        modal.scroll_x = modal
-                                            .scroll_x
-                                            .saturating_add(4)
-                                            .min(modal.max_scroll_x);
-                                    }
+                                MouseEventKind::ScrollRight if !modal.wrap => {
+                                    modal.scroll_x =
+                                        modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
                                 }
                                 _ => {}
                             }
@@ -15560,7 +15567,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if agent_queue_area.contains(pos) {
                                     app.set_focus(Focus::AgentQueue);
                                     if agent_queue_list_area.contains(pos) {
-                                        selection_rect = Some((agent_queue_list_area, SelectionTarget::ScreenOnly));
+                                        selection_rect = Some((
+                                            agent_queue_list_area,
+                                            SelectionTarget::ScreenOnly,
+                                        ));
                                         let rel_row = mouse.row - agent_queue_list_area.y;
                                         if let Some(idx) = queue_item_index_at_row(
                                             app.agent_queue_list_state.offset(),
@@ -15594,7 +15604,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if files_area.contains(pos) {
                                     app.set_focus(Focus::Files);
                                     if files_list_area.contains(pos) {
-                                        selection_rect = Some((files_list_area, SelectionTarget::ScreenOnly));
+                                        selection_rect =
+                                            Some((files_list_area, SelectionTarget::ScreenOnly));
                                         let idx = app.files_list_state.offset()
                                             + (mouse.row - files_list_area.y) as usize;
                                         if idx < app.files.len() {
@@ -15607,7 +15618,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if history_area.contains(pos) {
                                     app.set_focus(Focus::History);
                                     if history_list_area.contains(pos) {
-                                        selection_rect = Some((history_list_area, SelectionTarget::ScreenOnly));
+                                        selection_rect =
+                                            Some((history_list_area, SelectionTarget::ScreenOnly));
                                         let rel_row = (mouse.row - history_list_area.y) as usize;
                                         if let Some(&idx) = history_row_items.get(rel_row)
                                             && idx < app.history.len()
@@ -15620,7 +15632,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if diff_area.contains(pos) {
                                     app.set_focus(Focus::Diff);
                                     if diff_body_area.contains(pos) {
-                                        selection_rect = Some((diff_body_area, SelectionTarget::Diff));
+                                        selection_rect =
+                                            Some((diff_body_area, SelectionTarget::Diff));
                                     }
                                 } else if minimized_term_tab_area.contains(pos) {
                                     match app.terminal_maximized {
@@ -15633,7 +15646,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if local_term_external_hit.contains(pos) {
                                         app.open_external_terminal();
                                     } else if term_body_area.contains(pos) {
-                                        selection_rect = Some((term_body_area, SelectionTarget::LocalPty));
+                                        selection_rect =
+                                            Some((term_body_area, SelectionTarget::LocalPty));
                                     }
                                 } else if remote_term_area.contains(pos) {
                                     app.set_focus(Focus::RemoteTerm);
@@ -16129,11 +16143,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 KeyCode::Char('t') | KeyCode::Char('T') => {
-                                    if app
-                                        .branch_diff_modal
-                                        .as_ref()
-                                        .is_some_and(|m| m.source == DiffPreviewSource::BranchVsTarget)
-                                    {
+                                    if app.branch_diff_modal.as_ref().is_some_and(|m| {
+                                        m.source == DiffPreviewSource::BranchVsTarget
+                                    }) {
                                         app.open_branch_diff_target_picker();
                                     }
                                 }
@@ -16163,8 +16175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if let Some(ref mut modal) = app.branch_diff_modal
                                         && modal.focus == BranchDiffFocus::Diff
                                     {
-                                        modal.diff_scroll_x =
-                                            modal.diff_scroll_x.saturating_sub(4);
+                                        modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
                                     }
                                 }
                                 KeyCode::Right => {
@@ -22186,7 +22197,9 @@ Host *.internal !excluded
 
     #[test]
     fn branch_diff_preview_in_files_and_history_context_palette() {
-        use super::{BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState, DiffPreviewSource};
+        use super::{
+            BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState, DiffPreviewSource,
+        };
         let mut app = test_app();
 
         app.focus = Focus::Files;
@@ -22498,7 +22511,8 @@ Host *.internal !excluded
 
     #[test]
     fn settings_validation_reports_line_numbers_and_unknown_keys() {
-        let json = "{\n  \"tab_size\": 4,\n  \"agent_panel_opn\": true,\n  \"insert_spaces\": \"yes\"\n}";
+        let json =
+            "{\n  \"tab_size\": 4,\n  \"agent_panel_opn\": true,\n  \"insert_spaces\": \"yes\"\n}";
         let errs = Settings::validate_json_str(json);
         assert_eq!(errs.len(), 2);
         assert_eq!(errs[0].line, 3);
@@ -22585,7 +22599,10 @@ Host *.internal !excluded
             super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
         assert_eq!(loaded.tab_size, 8);
         assert!(loaded.diff_wrap);
-        assert_eq!(loaded.diff_context_lines, Settings::default().diff_context_lines);
+        assert_eq!(
+            loaded.diff_context_lines,
+            Settings::default().diff_context_lines
+        );
         let warn_msg = warn.expect("expected warnings from both global and local");
         assert!(warn_msg.contains("[global]"), "got: {warn_msg}");
         assert!(warn_msg.contains("[local]"), "got: {warn_msg}");
@@ -22615,10 +22632,8 @@ Host *.internal !excluded
 
     #[test]
     fn ensure_local_settings_file_creates_minimal_empty_object() {
-        let dir = std::env::temp_dir().join(format!(
-            "micro-ide-local-empty-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-local-empty-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let local_path = dir.join(".micro-ide/settings.json");
         super::ensure_local_settings_file(&local_path);
@@ -22694,7 +22709,10 @@ Host *.internal !excluded
 
         app.settings.terminal_default_dir = Some(target_dir.to_string_lossy().to_string());
         app.execute_palette_action(PaletteAction::TerminalGoToDefaultDir);
-        assert_eq!(app.pending_terminal_cd.as_deref(), Some(target_dir.as_path()));
+        assert_eq!(
+            app.pending_terminal_cd.as_deref(),
+            Some(target_dir.as_path())
+        );
 
         let missing = dir.join("does-not-exist");
         app.pending_terminal_cd = None;
@@ -22831,7 +22849,14 @@ Host *.internal !excluded
         };
         let tree2 = repo.find_tree(tree2_oid).unwrap();
         let c2_oid = repo
-            .commit(Some("HEAD"), &sig, &sig, "update a and add b", &tree2, &[&c1])
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "update a and add b",
+                &tree2,
+                &[&c1],
+            )
             .unwrap();
 
         let settings = Settings::default();
@@ -22847,8 +22872,18 @@ Host *.internal !excluded
             }
         );
         assert_eq!(c2_modal.files.len(), 2);
-        assert!(c2_modal.files.iter().any(|f| f.path == "a.txt" && f.badge == 'M'));
-        assert!(c2_modal.files.iter().any(|f| f.path == "b.txt" && f.badge == 'A'));
+        assert!(
+            c2_modal
+                .files
+                .iter()
+                .any(|f| f.path == "a.txt" && f.badge == 'M')
+        );
+        assert!(
+            c2_modal
+                .files
+                .iter()
+                .any(|f| f.path == "b.txt" && f.badge == 'A')
+        );
 
         // Root commit (no parent)
         let c1_modal =
@@ -22940,16 +22975,33 @@ Host *.internal !excluded
             }
         );
         assert_eq!(modal.files.len(), 3);
-        assert!(modal.files.iter().any(|f| f.path == "a.txt" && f.badge == 'M'));
-        assert!(modal.files.iter().any(|f| f.path == "b.txt" && f.badge == 'A'));
-        assert!(modal.files.iter().any(|f| f.path == "c.txt" && f.badge == 'A'));
+        assert!(
+            modal
+                .files
+                .iter()
+                .any(|f| f.path == "a.txt" && f.badge == 'M')
+        );
+        assert!(
+            modal
+                .files
+                .iter()
+                .any(|f| f.path == "b.txt" && f.badge == 'A')
+        );
+        assert!(
+            modal
+                .files
+                .iter()
+                .any(|f| f.path == "c.txt" && f.badge == 'A')
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn history_context_palette_includes_commit_diff_actions_and_hides_target_picker() {
-        use super::{BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState, DiffPreviewSource};
+        use super::{
+            BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState, DiffPreviewSource,
+        };
 
         let mut app = App::new();
         app.focus = Focus::History;
@@ -23059,8 +23111,10 @@ Host *.internal !excluded
             .commit(Some("HEAD"), &sig, &sig, "ws only", &tree2, &[&c1])
             .unwrap();
 
-        let mut settings = Settings::default();
-        settings.diff_ignore_whitespace = true;
+        let mut settings = Settings {
+            diff_ignore_whitespace: true,
+            ..Settings::default()
+        };
         let parent_ignored =
             super::build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
         assert!(parent_ignored.error.is_none());
