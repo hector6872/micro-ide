@@ -36,7 +36,7 @@
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
-| `Esc` | Close the floating editor (prompts to save `y`/`n` if modified), Command Palette, Worktrees or Projects modal, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent/Remote error |
+| `Esc` | Close the floating editor (prompts `y`/`Enter`: yes, `n`: no, `Esc`: cancel if modified), Command Palette, Worktrees or Projects modal, commit popup, revert confirmation, or search/go-to-line prompt, or dismiss an Agent/Remote error |
 | `Alt+C` | Open the `Commit All` message popup |
 | `Alt+P` | Run `git push` (with confirmation) |
 | `Alt+L` | Run `git pull` |

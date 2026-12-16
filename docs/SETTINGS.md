@@ -1,12 +1,20 @@
 # Configuration (`settings.json`)
 
-`micro-ide` looks for `.micro-ide/settings.json` in the current repository first, and otherwise creates and uses:
-- **macOS / Linux**: `~/.config/micro-ide/settings.json`
-- **Windows**: `%APPDATA%\micro-ide\settings.json`
+`micro-ide` uses a layered configuration (**Default → Global → Local**):
+1. Built-in defaults.
+2. Global `settings.json` (created automatically if missing):
+   - **macOS / Linux**: `~/.config/micro-ide/settings.json`
+   - **Windows**: `%APPDATA%\micro-ide\settings.json`
+3. Optional per-repository overrides in `.micro-ide/settings.json` (only keys defined in the local file override the global configuration; missing keys fall back to global, then built-in defaults).
 
 > **Tip:** Because `micro-ide` also persists per-project state inside `.micro-ide/` (such as `.micro-ide/queue.json` for the Agent Local Queue), it is recommended to add `.micro-ide/` to your `.gitignore`.
 
-Changes saved from the built-in editor (`Ctrl+S`) apply immediately — you can choose between `Settings: Edit Global (settings.json)` and `Settings: Edit Local (.micro-ide/settings.json)` in the Command Palette (`Ctrl+P`). When editing `settings.json` from an external editor, run `Settings: Reload` in the Command Palette (`Ctrl+P`) when you're ready to apply them. Any new default keys introduced in updates are automatically added to existing `settings.json` files without overwriting your settings.
+Changes saved from the built-in editor (`Ctrl+S`) apply immediately — you can choose between `Settings: Edit Global (settings.json)` and `Settings: Edit Local (.micro-ide/settings.json)` in the Command Palette (`Ctrl+P`). Creating a local file via `Settings: Edit Local` initializes an empty `{}` object so you only override what you need, while any new default keys introduced in updates are automatically added to your global `settings.json` without overwriting existing settings.
+
+### Live Validation & Error Reporting
+
+- **In the built-in editor**: `settings.json` is validated live as you type. Syntax errors, invalid values, and unknown/misspelled keys (with *"did you mean ...?"* suggestions) are highlighted in red on their exact line and shown in the editor footer (`L<n>: ...`). Saving is blocked until errors are resolved.
+- **On startup & `Settings: Reload`**: both `[global]` and `[local]` files are validated; any error or warning in the bottom status bar identifies `[global]` or `[local]` and the first offending line (`L<n>`).
 
 ## Default Configuration
 
