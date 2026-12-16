@@ -1885,8 +1885,27 @@ impl Settings {
         Self::parse_settings_json(raw).1
     }
 
+    fn apply_json_str(&mut self, raw: &str) -> Result<Option<String>, String> {
+        let errs = self.apply_json_into(raw);
+        if let Some(err) = errs.iter().find(|e| !e.is_unknown_key) {
+            return Err(format!("L{}: {}", err.line, err.message));
+        }
+        if let Some(first_unknown) = errs.into_iter().find(|e| e.is_unknown_key) {
+            return Ok(Some(format!(
+                "L{}: {}",
+                first_unknown.line, first_unknown.message
+            )));
+        }
+        Ok(None)
+    }
+
     fn parse_settings_json(raw: &str) -> (Self, Vec<SettingsValidationError>) {
         let mut s = Self::default();
+        let errors = s.apply_json_into(raw);
+        (s, errors)
+    }
+
+    fn apply_json_into(&mut self, raw: &str) -> Vec<SettingsValidationError> {
         let mut errors = Vec::new();
         let leading_ws = raw.len() - raw.trim_start().len();
         let trimmed = raw.trim();
@@ -1896,7 +1915,7 @@ impl Settings {
                 message: "Expected JSON object".to_string(),
                 is_unknown_key: false,
             });
-            return (s, errors);
+            return errors;
         }
         if !trimmed.ends_with('}') {
             let end_offset = leading_ws + trimmed.len().saturating_sub(1);
@@ -1905,7 +1924,7 @@ impl Settings {
                 message: "Expected JSON object".to_string(),
                 is_unknown_key: false,
             });
-            return (s, errors);
+            return errors;
         }
 
         let inner_offset = leading_ws + 1;
@@ -1918,7 +1937,7 @@ impl Settings {
                     message,
                     is_unknown_key: false,
                 });
-                return (s, errors);
+                return errors;
             }
         };
 
@@ -1960,50 +1979,50 @@ impl Settings {
             let apply_res: Result<(), String> = (|| {
                 match key {
                     "theme" => {
-                        s.theme_path = parse_optional_path(val)?;
+                        self.theme_path = parse_optional_path(val)?;
                     }
                     "keybindings" => {
-                        s.keybindings_path = parse_optional_path(val)?;
+                        self.keybindings_path = parse_optional_path(val)?;
                     }
                     "top_height_percent" => {
-                        s.top_height_percent = parse_percent(val, "top_height_percent")?;
+                        self.top_height_percent = parse_percent(val, "top_height_percent")?;
                     }
                     "sidebar_width_percent" => {
-                        s.sidebar_width_percent = parse_percent(val, "sidebar_width_percent")?;
+                        self.sidebar_width_percent = parse_percent(val, "sidebar_width_percent")?;
                     }
                     "files_height_percent" => {
-                        s.files_height_percent = parse_percent(val, "files_height_percent")?;
+                        self.files_height_percent = parse_percent(val, "files_height_percent")?;
                     }
                     "status_left_width_percent" => {
-                        s.status_left_width_percent =
+                        self.status_left_width_percent =
                             parse_percent(val, "status_left_width_percent")?;
                     }
                     "editor_width_percent" => {
-                        s.editor_width_percent =
+                        self.editor_width_percent =
                             parse_percent_range(val, "editor_width_percent", 10, 95)?;
                     }
                     "editor_height_percent" => {
-                        s.editor_height_percent =
+                        self.editor_height_percent =
                             parse_percent_range(val, "editor_height_percent", 10, 95)?;
                     }
                     "commit_width_percent" => {
-                        s.commit_width_percent =
+                        self.commit_width_percent =
                             parse_percent_range(val, "commit_width_percent", 10, 95)?;
                     }
                     "commit_height_percent" => {
-                        s.commit_height_percent =
+                        self.commit_height_percent =
                             parse_percent_range(val, "commit_height_percent", 10, 95)?;
                     }
                     "palette_width_percent" => {
-                        s.palette_width_percent =
+                        self.palette_width_percent =
                             parse_percent_range(val, "palette_width_percent", 10, 95)?;
                     }
                     "palette_height_percent" => {
-                        s.palette_height_percent =
+                        self.palette_height_percent =
                             parse_percent_range(val, "palette_height_percent", 10, 95)?;
                     }
                     "agent_panel_open" => {
-                        s.agent_panel_open = match val {
+                        self.agent_panel_open = match val {
                             "true" => true,
                             "false" => false,
                             _ => {
@@ -2012,11 +2031,11 @@ impl Settings {
                         };
                     }
                     "agent_panel_width_percent" => {
-                        s.agent_panel_width_percent =
+                        self.agent_panel_width_percent =
                             parse_percent(val, "agent_panel_width_percent")?;
                     }
                     "agent_panel_position" => {
-                        s.agent_panel_position =
+                        self.agent_panel_position =
                             match unquote_json(val)?.trim().to_lowercase().as_str() {
                                 "left" => AgentPanelPosition::Left,
                                 "right" => AgentPanelPosition::Right,
@@ -2028,7 +2047,7 @@ impl Settings {
                             };
                     }
                     "terminal_maximized" => {
-                        s.terminal_maximized =
+                        self.terminal_maximized =
                             match unquote_json(val)?.trim().to_lowercase().as_str() {
                                 "none" => TerminalMaximized::None,
                                 "local" => TerminalMaximized::Local,
@@ -2041,7 +2060,7 @@ impl Settings {
                             };
                     }
                     "agent_resume_last_conversation" => {
-                        s.agent_resume_last_conversation = match val {
+                        self.agent_resume_last_conversation = match val {
                             "true" => true,
                             "false" => false,
                             _ => {
@@ -2052,17 +2071,17 @@ impl Settings {
                         };
                     }
                     "agent_launchers" => {
-                        s.agent_launchers = parse_agent_launchers(val)?;
+                        self.agent_launchers = parse_agent_launchers(val)?;
                     }
                     "terminal_commands" => {
-                        s.terminal_commands = parse_terminal_commands(val)?;
+                        self.terminal_commands = parse_terminal_commands(val)?;
                     }
                     "open_folder_command" => {
                         if val == "null" {
-                            s.open_folder_command = None;
+                            self.open_folder_command = None;
                         } else {
                             let raw_cmd = parse_json_string(val)?.trim().to_string();
-                            s.open_folder_command = if raw_cmd.is_empty() {
+                            self.open_folder_command = if raw_cmd.is_empty() {
                                 None
                             } else {
                                 Some(raw_cmd)
@@ -2070,20 +2089,20 @@ impl Settings {
                         }
                     }
                     "git_repo_url" => {
-                        s.git_repo_url = parse_optional_path(val)?;
+                        self.git_repo_url = parse_optional_path(val)?;
                     }
                     "git_commit_url" => {
-                        s.git_commit_url = parse_optional_path(val)?;
+                        self.git_commit_url = parse_optional_path(val)?;
                     }
                     "projects" => {
-                        s.projects = parse_string_array(val, "projects")?;
+                        self.projects = parse_string_array(val, "projects")?;
                     }
                     "last_project" => {
                         if val == "null" {
-                            s.last_project = None;
+                            self.last_project = None;
                         } else {
                             let raw_path = parse_json_string(val)?.trim().to_string();
-                            s.last_project = if raw_path.is_empty() {
+                            self.last_project = if raw_path.is_empty() {
                                 None
                             } else {
                                 Some(raw_path)
@@ -2094,17 +2113,17 @@ impl Settings {
                         let n: usize = val
                             .parse()
                             .map_err(|_| format!("Invalid number for tab_size: {val}"))?;
-                        s.tab_size = n.clamp(1, 16);
+                        self.tab_size = n.clamp(1, 16);
                     }
                     "insert_spaces" => {
-                        s.insert_spaces = match val {
+                        self.insert_spaces = match val {
                             "true" => true,
                             "false" => false,
                             _ => return Err(format!("Invalid boolean for insert_spaces: {val}")),
                         };
                     }
                     "diff_ignore_whitespace" => {
-                        s.diff_ignore_whitespace = match val {
+                        self.diff_ignore_whitespace = match val {
                             "true" => true,
                             "false" => false,
                             _ => {
@@ -2118,17 +2137,17 @@ impl Settings {
                         let n: u32 = val
                             .parse()
                             .map_err(|_| format!("Invalid number for diff_context_lines: {val}"))?;
-                        s.diff_context_lines = n.min(100);
+                        self.diff_context_lines = n.min(100);
                     }
                     "diff_wrap" => {
-                        s.diff_wrap = match val {
+                        self.diff_wrap = match val {
                             "true" => true,
                             "false" => false,
                             _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
                         };
                     }
                     "auto_copy_selection" => {
-                        s.auto_copy_selection = match val {
+                        self.auto_copy_selection = match val {
                             "true" => true,
                             "false" => false,
                             _ => {
@@ -2139,7 +2158,7 @@ impl Settings {
                         };
                     }
                     "mouse_capture" => {
-                        s.mouse_capture = match val {
+                        self.mouse_capture = match val {
                             "true" => true,
                             "false" => false,
                             _ => return Err(format!("Invalid boolean for mouse_capture: {val}")),
@@ -2171,54 +2190,66 @@ impl Settings {
                 });
             }
         }
-        (s, errors)
+        errors
+    }
+
+    fn apply_theme_and_keybindings(
+        &mut self,
+        settings_path: &Path,
+        load_theme: bool,
+        load_kb: bool,
+        warnings: &mut Vec<String>,
+    ) {
+        if load_theme {
+            if let Some(ref theme_spec) = self.theme_path {
+                let resolved = resolve_config_path(settings_path, theme_spec);
+                match fs::read_to_string(&resolved)
+                    .map_err(|e| e.to_string())
+                    .and_then(|theme_raw| Theme::from_json_str(&theme_raw))
+                {
+                    Ok(theme) => self.theme = theme,
+                    Err(e) => {
+                        self.theme = Theme::default();
+                        warnings.push(format!(
+                            "Theme error ({}): {e} (using defaults)",
+                            resolved.display()
+                        ));
+                    }
+                }
+            } else {
+                self.theme = Theme::default();
+            }
+        }
+        if load_kb {
+            if let Some(ref kb_spec) = self.keybindings_path {
+                let resolved = resolve_config_path(settings_path, kb_spec);
+                match fs::read_to_string(&resolved)
+                    .map_err(|e| e.to_string())
+                    .and_then(|kb_raw| ShortcutsConfig::from_json_val(&kb_raw))
+                {
+                    Ok(shortcuts) => self.shortcuts = shortcuts,
+                    Err(e) => {
+                        self.shortcuts = ShortcutsConfig::default();
+                        warnings.push(format!(
+                            "Keybindings error ({}): {e} (using defaults)",
+                            resolved.display()
+                        ));
+                    }
+                }
+            } else {
+                self.shortcuts = ShortcutsConfig::default();
+            }
+        }
     }
 
     fn load_from_file(settings_path: &Path) -> Result<(Self, Option<String>), String> {
         let raw = fs::read_to_string(settings_path).map_err(|e| e.to_string())?;
-        let mut s = Self::from_json_str(&raw)?;
+        let mut s = Self::default();
         let mut warnings = Vec::new();
-        if let Some(first_unknown) = Self::validate_json_str(&raw)
-            .into_iter()
-            .find(|e| e.is_unknown_key)
-        {
-            warnings.push(format!(
-                "Settings warning: L{}: {}",
-                first_unknown.line, first_unknown.message
-            ));
+        if let Some(unknown_warn) = s.apply_json_str(&raw)? {
+            warnings.push(format!("Settings warning: {unknown_warn}"));
         }
-        if let Some(ref theme_spec) = s.theme_path {
-            let resolved = resolve_config_path(settings_path, theme_spec);
-            match fs::read_to_string(&resolved)
-                .map_err(|e| e.to_string())
-                .and_then(|theme_raw| Theme::from_json_str(&theme_raw))
-            {
-                Ok(theme) => s.theme = theme,
-                Err(e) => {
-                    s.theme = Theme::default();
-                    warnings.push(format!(
-                        "Theme error ({}): {e} (using defaults)",
-                        resolved.display()
-                    ));
-                }
-            }
-        }
-        if let Some(ref kb_spec) = s.keybindings_path {
-            let resolved = resolve_config_path(settings_path, kb_spec);
-            match fs::read_to_string(&resolved)
-                .map_err(|e| e.to_string())
-                .and_then(|kb_raw| ShortcutsConfig::from_json_val(&kb_raw))
-            {
-                Ok(shortcuts) => s.shortcuts = shortcuts,
-                Err(e) => {
-                    s.shortcuts = ShortcutsConfig::default();
-                    warnings.push(format!(
-                        "Keybindings error ({}): {e} (using defaults)",
-                        resolved.display()
-                    ));
-                }
-            }
-        }
+        s.apply_theme_and_keybindings(settings_path, true, true, &mut warnings);
         let warning = if warnings.is_empty() {
             None
         } else {
@@ -2849,22 +2880,78 @@ fn load_settings_with_global_projects(
     settings_path: &Path,
     global_settings_path: &Path,
 ) -> Result<(Settings, Option<String>), String> {
-    ensure_settings_file(settings_path);
-    let (mut settings, warn) = Settings::load_from_file(settings_path)?;
-    if !global_settings_path.as_os_str().is_empty() && global_settings_path != settings_path {
-        ensure_settings_file(global_settings_path);
-        match Settings::load_from_file(global_settings_path) {
-            Ok((global, _)) => {
-                settings.projects = global.projects;
-                settings.last_project = global.last_project;
+    let has_distinct_global =
+        !global_settings_path.as_os_str().is_empty() && global_settings_path != settings_path;
+    if !has_distinct_global {
+        ensure_settings_file(settings_path);
+        return match Settings::load_from_file(settings_path) {
+            Ok((s, Some(warn))) => Ok((s, Some(format!("[global] {warn}")))),
+            Ok((s, None)) => Ok((s, None)),
+            Err(e) => Err(format!("[global] {e}")),
+        };
+    }
+
+    ensure_settings_file(global_settings_path);
+    let mut warnings = Vec::new();
+    let mut global_err: Option<String> = None;
+    let mut settings = match Settings::load_from_file(global_settings_path) {
+        Ok((global, g_warn)) => {
+            if let Some(w) = g_warn {
+                warnings.push(format!("[global] {w}"));
             }
-            Err(_) => {
-                settings.projects = Vec::new();
-                settings.last_project = None;
+            global
+        }
+        Err(ge) => {
+            global_err = Some(format!("[global] {ge}"));
+            Settings::default()
+        }
+    };
+
+    if settings_path.exists() {
+        let local_raw = fs::read_to_string(settings_path).map_err(|e| format!("[local] {e}"))?;
+        let global_theme_spec = settings.theme_path.clone();
+        let global_kb_spec = settings.keybindings_path.clone();
+        let global_projects = settings.projects.clone();
+        let global_last_project = settings.last_project.clone();
+
+        match settings.apply_json_str(&local_raw) {
+            Ok(Some(l_warn)) => warnings.push(format!("Settings warning [local]: {l_warn}")),
+            Ok(None) => {}
+            Err(le) => {
+                return Err(match global_err {
+                    Some(ge) => format!("{ge}; [local] {le}"),
+                    None => format!("[local] {le}"),
+                });
             }
         }
+
+        settings.projects = global_projects;
+        settings.last_project = global_last_project;
+
+        let mut local_asset_warns = Vec::new();
+        let load_local_theme = settings.theme_path != global_theme_spec;
+        let load_local_kb = settings.keybindings_path != global_kb_spec;
+        settings.apply_theme_and_keybindings(
+            settings_path,
+            load_local_theme,
+            load_local_kb,
+            &mut local_asset_warns,
+        );
+        for w in local_asset_warns {
+            warnings.push(format!("[local] {w}"));
+        }
     }
-    Ok((settings, warn))
+
+    if let Some(ge) = global_err {
+        warnings.insert(0, format!("Settings error {ge} (using local/defaults)"));
+    }
+
+    let warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(warnings.join("; "))
+    };
+    Ok((settings, warning))
 }
 
 fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<String> {
@@ -2914,6 +3001,15 @@ fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<Stri
     out.push('\n');
     out.push_str(&raw[close_brace..]);
     Some(out)
+}
+
+fn ensure_local_settings_file(path: &Path) {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, "{\n}\n");
+    }
 }
 
 fn ensure_settings_file(path: &Path) {
@@ -3894,7 +3990,10 @@ impl App {
 
     fn open_local_settings_editor(&mut self) {
         let path = self.local_settings_file_path();
-        self.open_settings_editor_for(path);
+        ensure_local_settings_file(&path);
+        let path_str = path.to_string_lossy().to_string();
+        let content = fs::read_to_string(&path).unwrap_or_else(|_| "{\n}\n".to_string());
+        self.open_editor(path_str, content);
     }
 
     fn toggle_mouse(&mut self) {
@@ -21085,6 +21184,75 @@ Host *.internal !excluded
         app.editor_buf = "{\n  \"tab_size\": 4\n}\n".to_string();
         app.refresh_editor_validation();
         assert!(app.editor_validation_errors.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn layered_settings_reads_local_then_global_then_default_and_tags_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-layered-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let global_path = dir.join("global.json");
+        let local_path = dir.join("local.json");
+
+        // Global sets tab_size=6 and diff_wrap=true; local overrides only tab_size=8.
+        // diff_context_lines is absent in both -> uses Settings::default() (3).
+        std::fs::write(
+            &global_path,
+            "{\n  \"tab_size\": 6,\n  \"diff_wrap\": true,\n  \"unknown_g\": 1\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &local_path,
+            "{\n  \"tab_size\": 8,\n  \"unknown_l\": 2\n}\n",
+        )
+        .unwrap();
+
+        let (loaded, warn) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(loaded.tab_size, 8);
+        assert!(loaded.diff_wrap);
+        assert_eq!(loaded.diff_context_lines, Settings::default().diff_context_lines);
+        let warn_msg = warn.expect("expected warnings from both global and local");
+        assert!(warn_msg.contains("[global]"), "got: {warn_msg}");
+        assert!(warn_msg.contains("[local]"), "got: {warn_msg}");
+        assert!(warn_msg.contains("L4:"), "got: {warn_msg}");
+        assert!(warn_msg.contains("L3:"), "got: {warn_msg}");
+
+        // Invalid value in global still loads local & reports [global] error with line number
+        std::fs::write(&global_path, "{\n  \"tab_size\": \"bad\"\n}\n").unwrap();
+        std::fs::write(&local_path, "{\n  \"diff_wrap\": true\n}\n").unwrap();
+        let (loaded2, warn2) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert!(loaded2.diff_wrap);
+        let w2 = warn2.expect("expected global error warning");
+        assert!(w2.contains("[global]"), "got: {w2}");
+        assert!(w2.contains("L2:"), "got: {w2}");
+
+        // Invalid value in local returns Err tagged with [local]
+        std::fs::write(&local_path, "{\n  \"diff_wrap\": \"nope\"\n}\n").unwrap();
+        let err = super::load_settings_with_global_projects(&local_path, &global_path)
+            .err()
+            .unwrap();
+        assert!(err.contains("[local]"), "got: {err}");
+        assert!(err.contains("L2:"), "got: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_local_settings_file_creates_minimal_empty_object() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-local-empty-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let local_path = dir.join(".micro-ide/settings.json");
+        super::ensure_local_settings_file(&local_path);
+        let content = std::fs::read_to_string(&local_path).unwrap();
+        assert_eq!(content, "{\n}\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
