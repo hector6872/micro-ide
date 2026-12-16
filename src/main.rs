@@ -23822,10 +23822,9 @@ Host *.internal !excluded
             parsed_set.terminal_default_dir.as_deref(),
             Some("~/Developer")
         );
-        let parsed_win = Settings::from_json_str(
-            r#"{ "terminal_default_dir": "C:\\Users\\dev\\workspace" }"#,
-        )
-        .unwrap();
+        let parsed_win =
+            Settings::from_json_str(r#"{ "terminal_default_dir": "C:\\Users\\dev\\workspace" }"#)
+                .unwrap();
         assert_eq!(
             parsed_win.terminal_default_dir.as_deref(),
             Some(r"C:\Users\dev\workspace")
