@@ -7382,8 +7382,14 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_git_tag = Some(rx);
         std::thread::spawn(move || {
-            let res = create_tag_in_repo(Path::new("."), &hash, &tag_name, Some(&tag_message))
-                .map(|()| (tag_name.clone(), if push_tag { Some(tag_name) } else { None }));
+            let res = create_tag_in_repo(Path::new("."), &hash, &tag_name, Some(&tag_message)).map(
+                |()| {
+                    (
+                        tag_name.clone(),
+                        if push_tag { Some(tag_name) } else { None },
+                    )
+                },
+            );
             let _ = tx.send(res);
         });
     }
@@ -18270,10 +18276,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::Paste(text) => {
                     needs_redraw = true;
                     if let Some(ref mut modal) = app.tag_modal {
-                        let sanitized: String = text
-                            .chars()
-                            .filter(|c| !matches!(c, '\n' | '\r'))
-                            .collect();
+                        let sanitized: String =
+                            text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
                         match modal.active_field {
                             TagModalField::Name => modal.tag_name.push_str(sanitized.trim()),
                             TagModalField::Message => modal.tag_message.push_str(&sanitized),
@@ -20758,8 +20762,7 @@ struct App {"
 
     #[test]
     fn reset_to_commit_soft_and_hard_behave_as_expected() {
-        let dir =
-            std::env::temp_dir().join(format!("micro-ide-reset-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("micro-ide-reset-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -20841,7 +20844,10 @@ struct App {"
         );
         let confirm_entries = app.context_palette_entries();
         assert_eq!(confirm_entries.len(), 2);
-        assert_eq!(confirm_entries[0].action, PaletteAction::HistoryResetConfirm);
+        assert_eq!(
+            confirm_entries[0].action,
+            PaletteAction::HistoryResetConfirm
+        );
         assert_eq!(confirm_entries[1].action, PaletteAction::HistoryResetCancel);
 
         app.execute_palette_action(PaletteAction::HistoryResetCancel);
@@ -24382,7 +24388,9 @@ Host *.internal !excluded
         assert!(!app.pending_commit_push);
         assert!(app.commit_msg.is_empty());
         assert_eq!(
-            app.pending_git_cmd.as_ref().map(|(label, _)| label.as_str()),
+            app.pending_git_cmd
+                .as_ref()
+                .map(|(label, _)| label.as_str()),
             Some("push")
         );
     }
@@ -24489,13 +24497,8 @@ Host *.internal !excluded
         assert_eq!(super::find_last_annotated_tag(&dir), None);
 
         // Annotated tag (non-empty message)
-        super::create_tag_in_repo(
-            &dir,
-            &_c2_oid.to_string(),
-            "v1.1.0",
-            Some("Release v1.1.0"),
-        )
-        .unwrap();
+        super::create_tag_in_repo(&dir, &_c2_oid.to_string(), "v1.1.0", Some("Release v1.1.0"))
+            .unwrap();
         let ann_ref = repo.find_reference("refs/tags/v1.1.0").unwrap();
         let ann_obj = ann_ref.peel(git2::ObjectType::Tag).unwrap();
         let ann_tag = ann_obj.as_tag().expect("annotated tag object");
