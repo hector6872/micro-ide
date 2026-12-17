@@ -13058,7 +13058,19 @@ fn apply_startup_dir() -> bool {
     false
 }
 
+fn version_output() -> &'static str {
+    concat!("micro-ide ", env!("CARGO_PKG_VERSION"))
+}
+
+fn is_version_flag(arg: Option<&std::ffi::OsStr>) -> bool {
+    arg.is_some_and(|a| a == "--version" || a == "-V")
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if is_version_flag(std::env::args_os().nth(1).as_deref()) {
+        println!("{}", version_output());
+        return Ok(());
+    }
     let startup_warning = if apply_startup_dir() {
         None
     } else {
@@ -25060,5 +25072,19 @@ Host *.internal !excluded
             .map(|(l, _)| l.as_str())
             .expect("push command queued");
         assert!(label.starts_with("push ") && label.ends_with(" refs/tags/v1.0.1"));
+    }
+
+    #[test]
+    fn version_flag_and_output_match_package_version() {
+        use std::ffi::OsStr;
+        assert!(super::is_version_flag(Some(OsStr::new("--version"))));
+        assert!(super::is_version_flag(Some(OsStr::new("-V"))));
+        assert!(!super::is_version_flag(Some(OsStr::new("-v"))));
+        assert!(!super::is_version_flag(Some(OsStr::new("."))));
+        assert!(!super::is_version_flag(None));
+        assert_eq!(
+            super::version_output(),
+            format!("micro-ide {}", env!("CARGO_PKG_VERSION"))
+        );
     }
 }
