@@ -1162,6 +1162,8 @@ enum AgentQueueEditMode {
 struct AgentLauncher {
     name: String,
     command: String,
+    active: bool,
+    auto_resume: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1734,7 +1736,6 @@ struct Settings {
     agent_panel_position: AgentPanelPosition,
     terminal_maximized: TerminalMaximized,
     terminal_default_dir: Option<String>,
-    agent_resume_last_conversation: bool,
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
@@ -1773,19 +1774,36 @@ impl Default for Settings {
             agent_panel_position: AgentPanelPosition::Right,
             terminal_maximized: TerminalMaximized::None,
             terminal_default_dir: None,
-            agent_resume_last_conversation: true,
             agent_launchers: vec![
                 AgentLauncher {
                     name: "Claude".to_string(),
                     command: "claude".to_string(),
+                    active: true,
+                    auto_resume: true,
                 },
                 AgentLauncher {
                     name: "Antigravity".to_string(),
                     command: "agy".to_string(),
+                    active: true,
+                    auto_resume: true,
                 },
                 AgentLauncher {
                     name: "Codex".to_string(),
                     command: "codex".to_string(),
+                    active: true,
+                    auto_resume: true,
+                },
+                AgentLauncher {
+                    name: "OpenCode".to_string(),
+                    command: "opencode".to_string(),
+                    active: true,
+                    auto_resume: true,
+                },
+                AgentLauncher {
+                    name: "Pi".to_string(),
+                    command: "pi".to_string(),
+                    active: true,
+                    auto_resume: true,
                 },
             ],
             terminal_commands: Vec::new(),
@@ -1807,6 +1825,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn active_agent_launchers(&self) -> Vec<(usize, &AgentLauncher)> {
+        self.agent_launchers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.active)
+            .collect()
+    }
+
     fn default_json() -> &'static str {
         r#"{
   "theme": "themes/default.json",
@@ -1826,11 +1852,12 @@ impl Settings {
   "agent_panel_position": "right",
   "terminal_maximized": "none",
   "terminal_default_dir": null,
-  "agent_resume_last_conversation": true,
   "agent_launchers": [
-    { "name": "Claude", "command": "claude" },
-    { "name": "Antigravity", "command": "agy" },
-    { "name": "Codex", "command": "codex" }
+    { "name": "Claude", "command": "claude", "active": true, "auto_resume": true },
+    { "name": "Antigravity", "command": "agy", "active": true, "auto_resume": true },
+    { "name": "Codex", "command": "codex", "active": true, "auto_resume": true },
+    { "name": "OpenCode", "command": "opencode", "active": true, "auto_resume": true },
+    { "name": "Pi", "command": "pi", "active": true, "auto_resume": true }
   ],
   "terminal_commands": [],
   "open_folder_command": null,
@@ -1873,7 +1900,6 @@ const KNOWN_SETTING_KEYS: &[&str] = &[
     "agent_panel_position",
     "terminal_maximized",
     "terminal_default_dir",
-    "agent_resume_last_conversation",
     "agent_launchers",
     "terminal_commands",
     "open_folder_command",
@@ -2116,17 +2142,6 @@ impl Settings {
                             other => {
                                 return Err(format!(
                                     "Invalid terminal_maximized: {other} (expected none, local or remote)"
-                                ));
-                            }
-                        };
-                    }
-                    "agent_resume_last_conversation" => {
-                        self.agent_resume_last_conversation = match val {
-                            "true" => true,
-                            "false" => false,
-                            _ => {
-                                return Err(format!(
-                                    "Invalid boolean for agent_resume_last_conversation: {val}"
                                 ));
                             }
                         };
@@ -2466,6 +2481,8 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
             .ok_or_else(|| format!("Expected JSON object in agent_launchers: {item}"))?;
         let mut name: Option<String> = None;
         let mut command: Option<String> = None;
+        let mut active = true;
+        let mut auto_resume = true;
         for field in split_json_top_level(obj_inner, ',')? {
             let field = field.trim();
             if field.is_empty() {
@@ -2473,10 +2490,32 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
             }
             let (k_raw, v_raw) = split_json_key_value(field)?;
             let k = unquote_json(k_raw.trim())?;
-            let v = unquote_json(v_raw.trim())?;
+            let v_trimmed = v_raw.trim();
             match k {
-                "name" => name = Some(v.to_string()),
-                "command" => command = Some(v.to_string()),
+                "name" => name = Some(unquote_json(v_trimmed)?.to_string()),
+                "command" => command = Some(unquote_json(v_trimmed)?.to_string()),
+                "active" => {
+                    active = match v_trimmed {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Invalid boolean for 'active' in agent_launchers item: {item}"
+                            ));
+                        }
+                    };
+                }
+                "auto_resume" => {
+                    auto_resume = match v_trimmed {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Invalid boolean for 'auto_resume' in agent_launchers item: {item}"
+                            ));
+                        }
+                    };
+                }
                 _ => {}
             }
         }
@@ -2486,7 +2525,12 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
         let command = command
             .filter(|c| !c.trim().is_empty())
             .ok_or_else(|| format!("Missing 'command' in agent_launchers item: {item}"))?;
-        launchers.push(AgentLauncher { name, command });
+        launchers.push(AgentLauncher {
+            name,
+            command,
+            active,
+            auto_resume,
+        });
     }
     Ok(launchers)
 }
@@ -2508,11 +2552,18 @@ fn resolve_agent_launch_command(command: &str, resume_last: bool) -> String {
         .unwrap_or(first);
     let rest: Vec<&str> = parts.collect();
     match bin {
-        "claude" | "agy" => {
+        "claude" | "agy" | "opencode" | "pi" => {
             if rest.iter().any(|arg| {
                 matches!(
                     *arg,
-                    "--continue" | "-c" | "--resume" | "-r" | "--conversation"
+                    "--continue"
+                        | "-c"
+                        | "--resume"
+                        | "-r"
+                        | "--conversation"
+                        | "--session"
+                        | "-s"
+                        | "--no-session"
                 )
             }) {
                 command.to_string()
@@ -2972,7 +3023,12 @@ fn load_settings_with_global_projects(
     };
 
     if settings_path.exists() {
-        let local_raw = fs::read_to_string(settings_path).map_err(|e| format!("[local] {e}"))?;
+        let mut local_raw =
+            fs::read_to_string(settings_path).map_err(|e| format!("[local] {e}"))?;
+        if let Some(migrated) = migrate_settings_json(&local_raw, Settings::default_json(), false) {
+            let _ = fs::write(settings_path, &migrated);
+            local_raw = migrated;
+        }
         let global_theme_spec = settings.theme_path.clone();
         let global_kb_spec = settings.keybindings_path.clone();
         let global_projects = settings.projects.clone();
@@ -3018,53 +3074,160 @@ fn load_settings_with_global_projects(
     Ok((settings, warning))
 }
 
-fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<String> {
-    let raw_trimmed = raw.trim();
-    let raw_inner = raw_trimmed.strip_prefix('{')?.strip_suffix('}')?;
-    let mut existing_keys = Vec::new();
-    for entry in split_json_top_level(raw_inner, ',').ok()? {
-        let entry = entry.trim();
-        if entry.is_empty() {
+const DEPRECATED_SETTING_KEYS: &[&str] = &["agent_resume_last_conversation"];
+
+fn migrate_agent_launchers_json(val: &str, default_auto_resume: bool) -> Option<String> {
+    let trimmed = val.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let items = split_json_top_level(inner, ',').ok()?;
+    let mut changed = false;
+    let mut migrated_items = Vec::new();
+    for item in items {
+        let item_trimmed = item.trim();
+        if item_trimmed.is_empty() {
             continue;
         }
-        let (k_raw, _) = split_json_key_value(entry).ok()?;
-        let key = unquote_json(k_raw.trim()).ok()?;
-        existing_keys.push(key);
+        let Some(obj_inner) = item_trimmed.strip_prefix('{').and_then(|v| v.strip_suffix('}')) else {
+            return None;
+        };
+        let mut has_active = false;
+        let mut has_auto_resume = false;
+        for field in split_json_top_level(obj_inner, ',').ok()? {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let (k_raw, _) = split_json_key_value(field).ok()?;
+            match unquote_json(k_raw.trim()).ok()? {
+                "active" => has_active = true,
+                "auto_resume" => has_auto_resume = true,
+                _ => {}
+            }
+        }
+        if has_active && has_auto_resume {
+            migrated_items.push(item_trimmed.to_string());
+        } else {
+            changed = true;
+            let mut extras = Vec::new();
+            if !has_active {
+                extras.push("\"active\": true".to_string());
+            }
+            if !has_auto_resume {
+                extras.push(format!("\"auto_resume\": {default_auto_resume}"));
+            }
+            let obj_body = obj_inner.trim();
+            let updated_obj = if obj_body.is_empty() {
+                format!("{{ {} }}", extras.join(", "))
+            } else {
+                format!("{{ {obj_body}, {} }}", extras.join(", "))
+            };
+            migrated_items.push(updated_obj);
+        }
     }
+    if !changed {
+        return None;
+    }
+    if migrated_items.is_empty() {
+        Some("[]".to_string())
+    } else {
+        Some(format!("[\n    {}\n  ]", migrated_items.join(",\n    ")))
+    }
+}
 
-    let def_inner = defaults_json.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let mut missing_entries = Vec::new();
-    for entry in split_json_top_level(def_inner, ',').ok()? {
+fn migrate_settings_json(
+    raw: &str,
+    defaults_json: &str,
+    add_missing_defaults: bool,
+) -> Option<String> {
+    let raw_trimmed = raw.trim();
+    let raw_inner = raw_trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    let mut kept_entries: Vec<(String, String)> = Vec::new();
+    let mut removed_or_modified = false;
+    let mut migrated_auto_resume = true;
+
+    for entry in split_json_top_level(raw_inner, ',').ok()? {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
         let (k_raw, v_raw) = split_json_key_value(entry).ok()?;
         let key = unquote_json(k_raw.trim()).ok()?;
-        if !existing_keys.contains(&key) {
-            missing_entries.push(format!("  \"{key}\": {}", v_raw.trim()));
+        let val = v_raw.trim();
+        if DEPRECATED_SETTING_KEYS.contains(&key) {
+            if key == "agent_resume_last_conversation" && val == "false" {
+                migrated_auto_resume = false;
+            }
+            removed_or_modified = true;
+            continue;
+        }
+        kept_entries.push((key.to_string(), val.to_string()));
+    }
+
+    for (key, val) in &mut kept_entries {
+        if key == "agent_launchers"
+            && let Some(updated_launchers) =
+                migrate_agent_launchers_json(val, migrated_auto_resume)
+        {
+            *val = updated_launchers;
+            removed_or_modified = true;
         }
     }
 
-    if missing_entries.is_empty() {
+    let mut missing_entries = Vec::new();
+    if add_missing_defaults {
+        let def_inner = defaults_json.trim().strip_prefix('{')?.strip_suffix('}')?;
+        for entry in split_json_top_level(def_inner, ',').ok()? {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = split_json_key_value(entry).ok()?;
+            let key = unquote_json(k_raw.trim()).ok()?;
+            if !kept_entries.iter().any(|(k, _)| k == key) {
+                missing_entries.push((key.to_string(), v_raw.trim().to_string()));
+            }
+        }
+    }
+
+    if !removed_or_modified && missing_entries.is_empty() {
         return None;
     }
 
-    let close_brace = raw.rfind('}')?;
-    let before = raw[..close_brace].trim_end();
-    let needs_comma = !before.ends_with('{') && !before.ends_with(',');
-    let mut out = String::with_capacity(
-        raw.len() + missing_entries.iter().map(|s| s.len() + 2).sum::<usize>(),
-    );
-    out.push_str(before);
-    if needs_comma {
-        out.push(',');
+    if !removed_or_modified {
+        let formatted_missing: Vec<String> = missing_entries
+            .into_iter()
+            .map(|(k, v)| format!("  \"{k}\": {v}"))
+            .collect();
+        let close_brace = raw.rfind('}')?;
+        let before = raw[..close_brace].trim_end();
+        let needs_comma = !before.ends_with('{') && !before.ends_with(',');
+        let mut out = String::with_capacity(
+            raw.len() + formatted_missing.iter().map(|s| s.len() + 2).sum::<usize>(),
+        );
+        out.push_str(before);
+        if needs_comma {
+            out.push(',');
+        }
+        out.push('\n');
+        out.push_str(&formatted_missing.join(",\n"));
+        out.push('\n');
+        out.push_str(&raw[close_brace..]);
+        return Some(out);
     }
-    out.push('\n');
-    out.push_str(&missing_entries.join(",\n"));
-    out.push('\n');
-    out.push_str(&raw[close_brace..]);
-    Some(out)
+
+    kept_entries.extend(missing_entries);
+    if kept_entries.is_empty() {
+        return Some("{\n}\n".to_string());
+    }
+    let body: Vec<String> = kept_entries
+        .into_iter()
+        .map(|(k, v)| format!("  \"{k}\": {v}"))
+        .collect();
+    Some(format!("{{\n{}\n}}\n", body.join(",\n")))
+}
+
+fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<String> {
+    migrate_settings_json(raw, defaults_json, true)
 }
 
 fn ensure_local_settings_file(path: &Path) {
@@ -4335,13 +4498,22 @@ impl App {
     }
 
     fn request_launch_agent_with_resume(&mut self, index: usize, resume_override: Option<bool>) {
-        if index < self.settings.agent_launchers.len() {
+        if let Some(launcher) = self.settings.agent_launchers.get(index)
+            && launcher.active
+        {
             if !self.agent_panel_open {
                 self.agent_panel_open = true;
                 self.persist_agent_panel_open();
             }
             self.set_focus(Focus::Agent);
-            self.agent_selected_launcher = index;
+            if let Some(vis_idx) = self
+                .settings
+                .active_agent_launchers()
+                .iter()
+                .position(|(i, _)| *i == index)
+            {
+                self.agent_selected_launcher = vis_idx;
+            }
             self.agent_pending_launch = Some((index, resume_override));
             self.agent_error = None;
             self.clear_agent_done_notify();
@@ -5735,24 +5907,27 @@ impl App {
             PaletteAction::FocusPrev => self.focus_prev(),
             PaletteAction::FocusNext => self.focus_next(),
             PaletteAction::LaunchSelectedAgent => {
-                let len = self.settings.agent_launchers.len();
-                if len > 0 {
-                    let idx = self.agent_selected_launcher.min(len - 1);
-                    self.request_launch_agent(idx);
+                let active = self.settings.active_agent_launchers();
+                if !active.is_empty() {
+                    let vis_idx = self.agent_selected_launcher.min(active.len() - 1);
+                    let real_idx = active[vis_idx].0;
+                    self.request_launch_agent(real_idx);
                 }
             }
             PaletteAction::LaunchSelectedAgentNew => {
-                let len = self.settings.agent_launchers.len();
-                if len > 0 {
-                    let idx = self.agent_selected_launcher.min(len - 1);
-                    self.request_launch_agent_with_resume(idx, Some(false));
+                let active = self.settings.active_agent_launchers();
+                if !active.is_empty() {
+                    let vis_idx = self.agent_selected_launcher.min(active.len() - 1);
+                    let real_idx = active[vis_idx].0;
+                    self.request_launch_agent_with_resume(real_idx, Some(false));
                 }
             }
             PaletteAction::LaunchSelectedAgentResume => {
-                let len = self.settings.agent_launchers.len();
-                if len > 0 {
-                    let idx = self.agent_selected_launcher.min(len - 1);
-                    self.request_launch_agent_with_resume(idx, Some(true));
+                let active = self.settings.active_agent_launchers();
+                if !active.is_empty() {
+                    let vis_idx = self.agent_selected_launcher.min(active.len() - 1);
+                    let real_idx = active[vis_idx].0;
+                    self.request_launch_agent_with_resume(real_idx, Some(true));
                 }
             }
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
@@ -13095,8 +13270,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ref cwd) = launch_cwd {
                     app.local_term_cwd = Some(cwd.clone());
                 }
-                let resume_last =
-                    resume_override.unwrap_or(app.settings.agent_resume_last_conversation);
+                let resume_last = resume_override.unwrap_or(launcher.auto_resume);
                 let launch_cmd = resolve_agent_launch_command(&launcher.command, resume_last);
                 match PtySession::spawn_in_dir(
                     Some(&launch_cmd),
@@ -14034,6 +14208,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         agent_body
                     };
 
+                    let active_launchers = app.settings.active_agent_launchers();
                     if app.settings.agent_launchers.is_empty() {
                         f.render_widget(
                             Paragraph::new(Span::styled(
@@ -14042,34 +14217,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )),
                             list_area,
                         );
+                    } else if active_launchers.is_empty() {
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                "  No active agent_launchers (set \"active\": true in settings.json)",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                            list_area,
+                        );
                     } else {
                         let selected = app
                             .agent_selected_launcher
-                            .min(app.settings.agent_launchers.len() - 1);
-                        let items: Vec<ListItem> = app
-                            .settings
-                            .agent_launchers
+                            .min(active_launchers.len() - 1);
+                        let items: Vec<ListItem> = active_launchers
                             .iter()
                             .enumerate()
-                            .map(|(i, launcher)| {
-                                let row_y = list_area.y.saturating_add(i as u16);
+                            .map(|(vis_idx, (real_idx, launcher))| {
+                                let row_y = list_area.y.saturating_add(vis_idx as u16);
                                 if row_y < list_area.bottom() {
                                     agent_quick_hits.push((
                                         Rect::new(list_area.x, row_y, list_area.width, 1),
-                                        Some(i),
+                                        Some(*real_idx),
                                     ));
                                 }
-                                if i == selected && app.focus == Focus::Agent {
+                                let resume_tag = if launcher.auto_resume {
+                                    ""
+                                } else {
+                                    "  [no-resume]"
+                                };
+                                if vis_idx == selected && app.focus == Focus::Agent {
                                     ListItem::new(format!(
-                                        "[{}] {}  ({})",
-                                        i + 1,
+                                        "[{}] {}  ({}){}",
+                                        vis_idx + 1,
                                         launcher.name,
-                                        launcher.command
+                                        launcher.command,
+                                        resume_tag
                                     ))
                                 } else {
-                                    ListItem::new(Line::from(vec![
+                                    let mut spans = vec![
                                         Span::styled(
-                                            format!("[{}] ", i + 1),
+                                            format!("[{}] ", vis_idx + 1),
                                             Style::default().fg(app.settings.theme.accent_color),
                                         ),
                                         Span::raw(launcher.name.as_str()),
@@ -14077,7 +14264,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             format!("  ({})", launcher.command),
                                             Style::default().fg(app.settings.theme.muted_color),
                                         ),
-                                    ]))
+                                    ];
+                                    if !launcher.auto_resume {
+                                        spans.push(Span::styled(
+                                            "  [no-resume]",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    ListItem::new(Line::from(spans))
                                 }
                             })
                             .collect();
@@ -18209,34 +18403,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
-                            } else if !app.settings.agent_launchers.is_empty() {
-                                let len = app.settings.agent_launchers.len();
-                                match key.code {
-                                    KeyCode::Down | KeyCode::Char('k') => {
-                                        app.agent_selected_launcher =
-                                            cycle_index(app.agent_selected_launcher, len, true);
+                            } else {
+                                let active = app.settings.active_agent_launchers();
+                                if !active.is_empty() {
+                                    let len = active.len();
+                                    match key.code {
+                                        KeyCode::Down | KeyCode::Char('k') => {
+                                            app.agent_selected_launcher =
+                                                cycle_index(app.agent_selected_launcher, len, true);
+                                        }
+                                        KeyCode::Up | KeyCode::Char('j') => {
+                                            app.agent_selected_launcher =
+                                                cycle_index(app.agent_selected_launcher, len, false);
+                                        }
+                                        KeyCode::Enter => {
+                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
+                                            let real_idx = active[vis_idx].0;
+                                            app.request_launch_agent(real_idx);
+                                        }
+                                        KeyCode::Char('n') => {
+                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
+                                            let real_idx = active[vis_idx].0;
+                                            app.request_launch_agent_with_resume(
+                                                real_idx,
+                                                Some(false),
+                                            );
+                                        }
+                                        KeyCode::Char('r') => {
+                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
+                                            let real_idx = active[vis_idx].0;
+                                            app.request_launch_agent_with_resume(
+                                                real_idx,
+                                                Some(true),
+                                            );
+                                        }
+                                        KeyCode::Char(c @ '1'..='9') => {
+                                            let vis_idx = (c as usize) - ('1' as usize);
+                                            if let Some(&(real_idx, _)) = active.get(vis_idx) {
+                                                app.request_launch_agent(real_idx);
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    KeyCode::Up | KeyCode::Char('j') => {
-                                        app.agent_selected_launcher =
-                                            cycle_index(app.agent_selected_launcher, len, false);
-                                    }
-                                    KeyCode::Enter => {
-                                        let idx = app.agent_selected_launcher.min(len - 1);
-                                        app.request_launch_agent(idx);
-                                    }
-                                    KeyCode::Char('n') => {
-                                        let idx = app.agent_selected_launcher.min(len - 1);
-                                        app.request_launch_agent_with_resume(idx, Some(false));
-                                    }
-                                    KeyCode::Char('r') => {
-                                        let idx = app.agent_selected_launcher.min(len - 1);
-                                        app.request_launch_agent_with_resume(idx, Some(true));
-                                    }
-                                    KeyCode::Char(c @ '1'..='9') => {
-                                        let idx = (c as usize) - ('1' as usize);
-                                        app.request_launch_agent(idx);
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
@@ -18821,7 +19029,7 @@ mod tests {
             "agent_panel_position": "left",
             "agent_launchers": [
                 { "name": "Claude", "command": "claude --continue" },
-                { "name": "Antigravity", "command": "agy" }
+                { "name": "Antigravity", "command": "agy", "active": false, "auto_resume": false }
             ]
         }"#;
         let s = Settings::from_json_str(json).unwrap();
@@ -18832,19 +19040,37 @@ mod tests {
             vec![
                 AgentLauncher {
                     name: "Claude".into(),
-                    command: "claude --continue".into()
+                    command: "claude --continue".into(),
+                    active: true,
+                    auto_resume: true,
                 },
                 AgentLauncher {
                     name: "Antigravity".into(),
-                    command: "agy".into()
+                    command: "agy".into(),
+                    active: false,
+                    auto_resume: false,
                 },
             ]
         );
+        assert_eq!(s.active_agent_launchers().len(), 1);
+        assert_eq!(s.active_agent_launchers()[0].0, 0);
 
         assert!(Settings::from_json_str(r#"{ "agent_panel_position": "top" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "agent_launchers": "claude" }"#).is_err());
         assert!(
             Settings::from_json_str(r#"{ "agent_launchers": [{ "name": "OnlyName" }] }"#).is_err()
+        );
+        assert!(
+            Settings::from_json_str(
+                r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "active": "yes" }] }"#
+            )
+            .is_err()
+        );
+        assert!(
+            Settings::from_json_str(
+                r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "auto_resume": "yes" }] }"#
+            )
+            .is_err()
         );
         assert!(Settings::from_json_str(r#"{ "agent_panel_open": "yes" }"#).is_err());
 
@@ -23098,14 +23324,15 @@ Host *.internal !excluded
     #[test]
     fn agent_resume_last_conversation_setting_and_command_resolution() {
         let defaults = Settings::default();
-        assert!(defaults.agent_resume_last_conversation);
+        assert_eq!(defaults.agent_launchers.len(), 5);
+        assert!(
+            defaults
+                .agent_launchers
+                .iter()
+                .all(|l| l.active && l.auto_resume)
+        );
         let parsed_defaults = Settings::from_json_str(Settings::default_json()).unwrap();
-        assert!(parsed_defaults.agent_resume_last_conversation);
-
-        let disabled =
-            Settings::from_json_str(r#"{ "agent_resume_last_conversation": false }"#).unwrap();
-        assert!(!disabled.agent_resume_last_conversation);
-        assert!(Settings::from_json_str(r#"{ "agent_resume_last_conversation": "yes" }"#).is_err());
+        assert_eq!(parsed_defaults.agent_launchers, defaults.agent_launchers);
 
         assert_eq!(
             super::resolve_agent_launch_command("claude", true),
@@ -23114,6 +23341,22 @@ Host *.internal !excluded
         assert_eq!(
             super::resolve_agent_launch_command("/usr/local/bin/agy --model pro", true),
             "/usr/local/bin/agy --model pro --continue"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("opencode", true),
+            "opencode --continue"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("opencode -s abc", true),
+            "opencode -s abc"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("pi", true),
+            "pi --continue"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("pi --no-session", true),
+            "pi --no-session"
         );
         assert_eq!(
             super::resolve_agent_launch_command("claude --resume abc", true),
@@ -23136,6 +23379,11 @@ Host *.internal !excluded
             "claude"
         );
         assert_eq!(super::resolve_agent_launch_command("codex", false), "codex");
+        assert_eq!(
+            super::resolve_agent_launch_command("opencode", false),
+            "opencode"
+        );
+        assert_eq!(super::resolve_agent_launch_command("pi", false), "pi");
 
         let mut app = App::new();
         app.request_launch_agent(0);
@@ -23144,6 +23392,47 @@ Host *.internal !excluded
         assert_eq!(app.agent_pending_launch, Some((0, Some(false))));
         app.request_launch_agent_with_resume(0, Some(true));
         assert_eq!(app.agent_pending_launch, Some((0, Some(true))));
+
+        // Inactive launchers cannot be launched.
+        app.settings.agent_launchers[0].active = false;
+        app.agent_pending_launch = None;
+        app.request_launch_agent(0);
+        assert_eq!(app.agent_pending_launch, None);
+    }
+
+    #[test]
+    fn migrate_settings_json_removes_deprecated_and_adds_launcher_fields() {
+        let legacy = r#"{
+  "tab_size": 4,
+  "agent_resume_last_conversation": false,
+  "agent_launchers": [
+    { "name": "Claude", "command": "claude" },
+    { "name": "Codex", "command": "codex", "auto_resume": true }
+  ]
+}"#;
+        let migrated =
+            super::migrate_settings_json(legacy, Settings::default_json(), true).unwrap();
+        let parsed = Settings::from_json_str(&migrated).unwrap();
+        assert_eq!(parsed.tab_size, 4);
+        assert_eq!(
+            parsed.agent_launchers,
+            vec![
+                AgentLauncher {
+                    name: "Claude".into(),
+                    command: "claude".into(),
+                    active: true,
+                    auto_resume: false,
+                },
+                AgentLauncher {
+                    name: "Codex".into(),
+                    command: "codex".into(),
+                    active: true,
+                    auto_resume: true,
+                },
+            ]
+        );
+        assert!(!migrated.contains("agent_resume_last_conversation"));
+        assert!(super::migrate_settings_json(&migrated, Settings::default_json(), true).is_none());
     }
 
     #[test]

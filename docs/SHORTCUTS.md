@@ -30,8 +30,8 @@
 | `F9` (in `History`) | Open the repository in the web browser |
 | `b` (in `History`) | Toggle between current branch commits only and all commits |
 | *(unbound — via Command Palette)* | Soft reset (`Git: Soft Reset to Commit`) or hard reset (`Git: Hard Reset to Commit`) `HEAD` to the selected commit in `History` (with confirmation) |
-| `1`–`9` (in `Agent`) | Quick-launch the corresponding agent from `agent_launchers` when no agent is running (uses `agent_resume_last_conversation`) |
-| `n` / `r` (in `Agent`) | Launch the selected agent forcing a **new** session (`n`, without `--continue` / `resume --last`) or **resume** (`r`, with `--continue` / `resume --last`), ignoring `agent_resume_last_conversation` |
+| `1`–`9` (in `Agent`) | Quick-launch the corresponding active agent from `agent_launchers` when no agent is running (uses each launcher's `auto_resume` setting) |
+| `n` / `r` (in `Agent`) | Launch the selected agent forcing a **new** session (`n`, without resume flags) or **resume** (`r`, with `--continue` / `resume --last`), overriding the launcher's `auto_resume` setting |
 | `0`–`9` (in Command Palette, when focused on a Terminal) | Run the corresponding predefined command from `terminal_commands` in the active terminal (`Local` or `Remote`) |
 | *(unbound — via Command Palette)* | Open the **Terminal: Favorite Commands** modal (type to filter, `Enter`: run in `Local Terminal`, `Ctrl+A`: add, `Ctrl+E`: edit, `Del`/`Ctrl+D`: delete with confirmation, `Shift+↑`/`↓`: reorder, `Esc`: close; or bind `"terminal_commands"` in `keybindings.json`) |
 | `a`/`+`/`n`, `e`, `d`/`Del`/`Backspace`, `Alt+X`, `Enter`, `1`–`9`, `Alt+Enter`/`s`, `c`, `j`/`k` / `Shift+↑`/`↓` / `Alt+↑`/`↓` (in `Agent Queue`) | Add, edit, remove (with confirmation), clear all (with confirmation), insert into agent input (`Enter` or `1`–`9`), send to agent and focus it (`Alt+Enter`/`s`), copy, or reorder queued messages in `LOCAL QUEUE` (`j` = up, `k` = down) |
