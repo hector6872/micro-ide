@@ -13045,8 +13045,7 @@ fn apply_global_terminal_default_dir() -> Option<String> {
     None
 }
 
-fn apply_startup_dir() -> bool {
-    let arg_dir = std::env::args_os().nth(1).map(PathBuf::from);
+fn apply_startup_dir(arg_dir: Option<PathBuf>) -> bool {
     let env_dir = std::env::var_os("MICRO_IDE_CWD").map(PathBuf::from);
     // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::remove_var("MICRO_IDE_CWD") };
@@ -13058,20 +13057,96 @@ fn apply_startup_dir() -> bool {
     false
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliCommand {
+    Run,
+    PrintHelp,
+    PrintVersion,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliArgs {
+    command: CliCommand,
+    startup_dir: Option<PathBuf>,
+}
+
 fn version_output() -> &'static str {
     concat!("micro-ide ", env!("CARGO_PKG_VERSION"))
 }
 
-fn is_version_flag(arg: Option<&std::ffi::OsStr>) -> bool {
-    arg.is_some_and(|a| a == "--version" || a == "-V")
+fn help_output() -> String {
+    format!(
+        "{version}\nLightweight terminal IDE for Git workflows and AI coding agents\n\nUSAGE:\n  micro-ide [OPTIONS] [PATH]\n\nARGS:\n  [PATH]          Directory to open on startup (defaults to terminal_default_dir or current directory)\n\nOPTIONS:\n  -h, --help      Print this help message and exit\n  -V, --version   Print version information and exit",
+        version = version_output()
+    )
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut command = CliCommand::Run;
+    let mut startup_dir: Option<PathBuf> = None;
+    let mut positional_only = false;
+
+    for raw in args {
+        let os = raw.as_ref();
+        if !positional_only {
+            if os == "--" {
+                positional_only = true;
+                continue;
+            }
+            if os == "-h" || os == "--help" {
+                command = CliCommand::PrintHelp;
+                continue;
+            }
+            if os == "-V" || os == "--version" {
+                command = CliCommand::PrintVersion;
+                continue;
+            }
+            if let Some(s) = os.to_str()
+                && s.starts_with('-')
+                && s != "-"
+            {
+                return Err(format!("Unknown option: {s}"));
+            }
+        }
+
+        if startup_dir.is_some() {
+            return Err(format!("Unexpected argument: {}", os.to_string_lossy()));
+        }
+        startup_dir = Some(PathBuf::from(os));
+    }
+
+    Ok(CliArgs {
+        command,
+        startup_dir,
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if is_version_flag(std::env::args_os().nth(1).as_deref()) {
-        println!("{}", version_output());
-        return Ok(());
+    let cli = match parse_cli_args(std::env::args_os().skip(1)) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("{err}\nTry 'micro-ide --help' for more information.");
+            std::process::exit(2);
+        }
+    };
+
+    match cli.command {
+        CliCommand::PrintHelp => {
+            println!("{}", help_output());
+            return Ok(());
+        }
+        CliCommand::PrintVersion => {
+            println!("{}", version_output());
+            return Ok(());
+        }
+        CliCommand::Run => {}
     }
-    let startup_warning = if apply_startup_dir() {
+
+    let startup_warning = if apply_startup_dir(cli.startup_dir) {
         None
     } else {
         apply_global_terminal_default_dir()
@@ -25075,16 +25150,67 @@ Host *.internal !excluded
     }
 
     #[test]
-    fn version_flag_and_output_match_package_version() {
-        use std::ffi::OsStr;
-        assert!(super::is_version_flag(Some(OsStr::new("--version"))));
-        assert!(super::is_version_flag(Some(OsStr::new("-V"))));
-        assert!(!super::is_version_flag(Some(OsStr::new("-v"))));
-        assert!(!super::is_version_flag(Some(OsStr::new("."))));
-        assert!(!super::is_version_flag(None));
+    fn cli_args_parse_flags_paths_and_errors() {
+        use super::{CliArgs, CliCommand, parse_cli_args};
+        use std::path::PathBuf;
+
+        assert_eq!(
+            parse_cli_args(Vec::<&str>::new()),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["."]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: Some(PathBuf::from(".")),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--help"]),
+            Ok(CliArgs {
+                command: CliCommand::PrintHelp,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["-h"]),
+            Ok(CliArgs {
+                command: CliCommand::PrintHelp,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--version"]),
+            Ok(CliArgs {
+                command: CliCommand::PrintVersion,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["-V"]),
+            Ok(CliArgs {
+                command: CliCommand::PrintVersion,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--", "-weird-dir"]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: Some(PathBuf::from("-weird-dir")),
+            })
+        );
+        assert!(parse_cli_args(["--unknown"]).is_err());
+        assert!(parse_cli_args(["-v"]).is_err());
+        assert!(parse_cli_args(["dir1", "dir2"]).is_err());
         assert_eq!(
             super::version_output(),
             format!("micro-ide {}", env!("CARGO_PKG_VERSION"))
         );
+        assert!(super::help_output().contains("--help"));
+        assert!(super::help_output().contains("--version"));
     }
 }

@@ -143,10 +143,12 @@ Navigate to any Git repository in your terminal and run:
 micro-ide
 ```
 
-To print the installed version and exit:
+You can also pass a target directory or CLI flags:
 
 ```bash
-micro-ide --version   # or: micro-ide -V
+micro-ide [PATH]              # Open a specific directory (defaults to terminal_default_dir or current directory)
+micro-ide --help              # or: -h — show CLI usage and exit
+micro-ide --version           # or: -V — print installed version and exit
 ```
 
 > **Tip:** `micro-ide` stores per-project state (such as the Agent Local Queue in `.micro-ide/queue.json`, and optional local overrides in `.micro-ide/settings.json`) inside `.micro-ide/`. Adding `.micro-ide/` to your repository's `.gitignore` (or global gitignore) is recommended so these files are not tracked by Git.
