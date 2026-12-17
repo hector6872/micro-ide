@@ -677,7 +677,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Git: Refresh",
-        shortcut: "r",
+        shortcut: "",
         action: PaletteAction::GitRefresh,
     },
     PaletteItem {
@@ -1078,10 +1078,7 @@ fn format_status_bar_right(
                 items.push(("b", "Branch"));
             }
             Focus::Diff => {
-                items.push(("j/k", "Scroll"));
-                items.push(("h/l", "Horiz"));
                 items.push(("w", "Wrap"));
-                items.push(("r", "Refresh"));
             }
             Focus::Term | Focus::RemoteTerm => {
                 let cmds = shortcuts.terminal_commands.primary_display();
@@ -1162,6 +1159,8 @@ enum AgentQueueEditMode {
 struct AgentLauncher {
     name: String,
     command: String,
+    active: bool,
+    auto_resume: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1734,7 +1733,6 @@ struct Settings {
     agent_panel_position: AgentPanelPosition,
     terminal_maximized: TerminalMaximized,
     terminal_default_dir: Option<String>,
-    agent_resume_last_conversation: bool,
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
     open_folder_command: Option<String>,
@@ -1773,19 +1771,36 @@ impl Default for Settings {
             agent_panel_position: AgentPanelPosition::Right,
             terminal_maximized: TerminalMaximized::None,
             terminal_default_dir: None,
-            agent_resume_last_conversation: true,
             agent_launchers: vec![
                 AgentLauncher {
                     name: "Claude".to_string(),
                     command: "claude".to_string(),
+                    active: true,
+                    auto_resume: true,
                 },
                 AgentLauncher {
                     name: "Antigravity".to_string(),
                     command: "agy".to_string(),
+                    active: true,
+                    auto_resume: true,
                 },
                 AgentLauncher {
                     name: "Codex".to_string(),
                     command: "codex".to_string(),
+                    active: true,
+                    auto_resume: true,
+                },
+                AgentLauncher {
+                    name: "OpenCode".to_string(),
+                    command: "opencode".to_string(),
+                    active: true,
+                    auto_resume: true,
+                },
+                AgentLauncher {
+                    name: "Pi".to_string(),
+                    command: "pi".to_string(),
+                    active: true,
+                    auto_resume: true,
                 },
             ],
             terminal_commands: Vec::new(),
@@ -1807,6 +1822,14 @@ impl Default for Settings {
 }
 
 impl Settings {
+    fn active_agent_launchers(&self) -> Vec<(usize, &AgentLauncher)> {
+        self.agent_launchers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.active)
+            .collect()
+    }
+
     fn default_json() -> &'static str {
         r#"{
   "theme": "themes/default.json",
@@ -1826,11 +1849,12 @@ impl Settings {
   "agent_panel_position": "right",
   "terminal_maximized": "none",
   "terminal_default_dir": null,
-  "agent_resume_last_conversation": true,
   "agent_launchers": [
-    { "name": "Claude", "command": "claude" },
-    { "name": "Antigravity", "command": "agy" },
-    { "name": "Codex", "command": "codex" }
+    { "name": "Claude", "command": "claude", "active": true, "auto_resume": true },
+    { "name": "Antigravity", "command": "agy", "active": true, "auto_resume": true },
+    { "name": "Codex", "command": "codex", "active": true, "auto_resume": true },
+    { "name": "OpenCode", "command": "opencode", "active": true, "auto_resume": true },
+    { "name": "Pi", "command": "pi", "active": true, "auto_resume": true }
   ],
   "terminal_commands": [],
   "open_folder_command": null,
@@ -1873,7 +1897,6 @@ const KNOWN_SETTING_KEYS: &[&str] = &[
     "agent_panel_position",
     "terminal_maximized",
     "terminal_default_dir",
-    "agent_resume_last_conversation",
     "agent_launchers",
     "terminal_commands",
     "open_folder_command",
@@ -2116,17 +2139,6 @@ impl Settings {
                             other => {
                                 return Err(format!(
                                     "Invalid terminal_maximized: {other} (expected none, local or remote)"
-                                ));
-                            }
-                        };
-                    }
-                    "agent_resume_last_conversation" => {
-                        self.agent_resume_last_conversation = match val {
-                            "true" => true,
-                            "false" => false,
-                            _ => {
-                                return Err(format!(
-                                    "Invalid boolean for agent_resume_last_conversation: {val}"
                                 ));
                             }
                         };
@@ -2466,6 +2478,8 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
             .ok_or_else(|| format!("Expected JSON object in agent_launchers: {item}"))?;
         let mut name: Option<String> = None;
         let mut command: Option<String> = None;
+        let mut active = true;
+        let mut auto_resume = true;
         for field in split_json_top_level(obj_inner, ',')? {
             let field = field.trim();
             if field.is_empty() {
@@ -2473,10 +2487,32 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
             }
             let (k_raw, v_raw) = split_json_key_value(field)?;
             let k = unquote_json(k_raw.trim())?;
-            let v = unquote_json(v_raw.trim())?;
+            let v_trimmed = v_raw.trim();
             match k {
-                "name" => name = Some(v.to_string()),
-                "command" => command = Some(v.to_string()),
+                "name" => name = Some(unquote_json(v_trimmed)?.to_string()),
+                "command" => command = Some(unquote_json(v_trimmed)?.to_string()),
+                "active" => {
+                    active = match v_trimmed {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Invalid boolean for 'active' in agent_launchers item: {item}"
+                            ));
+                        }
+                    };
+                }
+                "auto_resume" => {
+                    auto_resume = match v_trimmed {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Invalid boolean for 'auto_resume' in agent_launchers item: {item}"
+                            ));
+                        }
+                    };
+                }
                 _ => {}
             }
         }
@@ -2486,9 +2522,142 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
         let command = command
             .filter(|c| !c.trim().is_empty())
             .ok_or_else(|| format!("Missing 'command' in agent_launchers item: {item}"))?;
-        launchers.push(AgentLauncher { name, command });
+        launchers.push(AgentLauncher {
+            name,
+            command,
+            active,
+            auto_resume,
+        });
     }
     Ok(launchers)
+}
+
+/// Extracts the executable token from a shell command, skipping leading
+/// `KEY=VALUE` environment assignments and expanding a leading `~/`.
+fn extract_agent_executable(command: &str) -> Option<String> {
+    let mut s = command.trim();
+    while !s.is_empty() {
+        let (token, rest) = if let Some(first) = s.chars().next()
+            && (first == '"' || first == '\'')
+        {
+            let after_quote = &s[first.len_utf8()..];
+            if let Some(end) = after_quote.find(first) {
+                (
+                    &after_quote[..end],
+                    after_quote[end + first.len_utf8()..].trim_start(),
+                )
+            } else {
+                (after_quote, "")
+            }
+        } else {
+            match s.find(char::is_whitespace) {
+                Some(idx) => (&s[..idx], s[idx..].trim_start()),
+                None => (s, ""),
+            }
+        };
+
+        if token.is_empty() {
+            s = rest;
+            continue;
+        }
+        if let Some((k, _)) = token.split_once('=')
+            && !k.is_empty()
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            s = rest;
+            continue;
+        }
+        return Some(expand_home_tilde(token));
+    }
+    None
+}
+
+fn expand_home_tilde(path: &str) -> String {
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok();
+        if let Some(home) = home {
+            let suffix = path.strip_prefix('~').unwrap_or("");
+            return format!("{home}{suffix}");
+        }
+    }
+    path.to_string()
+}
+
+fn is_executable_path(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// Checks whether each configured launcher's command resolves to an existing
+/// executable/command without ever executing the agent itself.
+fn check_agent_launchers_available(launchers: &[AgentLauncher]) -> Vec<bool> {
+    let mut results = vec![true; launchers.len()];
+    let mut shell_checks: Vec<(usize, String)> = Vec::new();
+
+    for (idx, launcher) in launchers.iter().enumerate() {
+        let Some(exe) = extract_agent_executable(&launcher.command) else {
+            results[idx] = false;
+            continue;
+        };
+        let is_explicit_path = exe.contains('/') || exe.contains('\\') || exe.starts_with('.');
+        if is_explicit_path {
+            results[idx] = is_executable_path(Path::new(&exe));
+        } else {
+            shell_checks.push((idx, exe));
+        }
+    }
+
+    if shell_checks.is_empty() {
+        return results;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let shell = default_shell();
+        let mut cmd = std::process::Command::new(&shell);
+        cmd.arg("-lc")
+            .arg("for c in \"$@\"; do command -v -- \"$c\" >/dev/null 2>&1 && echo 1 || echo 0; done")
+            .arg("micro-ide-check");
+        for (_, name) in &shell_checks {
+            cmd.arg(name);
+        }
+        if let Ok(output) = cmd.output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for ((idx, _), line) in shell_checks.iter().zip(stdout.lines()) {
+                results[*idx] = line.trim() == "1";
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for (idx, name) in &shell_checks {
+            if let Ok(status) = std::process::Command::new("where")
+                .arg(name)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                results[*idx] = status.success();
+            }
+        }
+    }
+
+    results
 }
 
 /// Resolves the shell command for an agent launcher, optionally appending the
@@ -2508,11 +2677,18 @@ fn resolve_agent_launch_command(command: &str, resume_last: bool) -> String {
         .unwrap_or(first);
     let rest: Vec<&str> = parts.collect();
     match bin {
-        "claude" | "agy" => {
+        "claude" | "agy" | "opencode" | "pi" => {
             if rest.iter().any(|arg| {
                 matches!(
                     *arg,
-                    "--continue" | "-c" | "--resume" | "-r" | "--conversation"
+                    "--continue"
+                        | "-c"
+                        | "--resume"
+                        | "-r"
+                        | "--conversation"
+                        | "--session"
+                        | "-s"
+                        | "--no-session"
                 )
             }) {
                 command.to_string()
@@ -2972,7 +3148,12 @@ fn load_settings_with_global_projects(
     };
 
     if settings_path.exists() {
-        let local_raw = fs::read_to_string(settings_path).map_err(|e| format!("[local] {e}"))?;
+        let mut local_raw =
+            fs::read_to_string(settings_path).map_err(|e| format!("[local] {e}"))?;
+        if let Some(migrated) = migrate_settings_json(&local_raw, Settings::default_json(), false) {
+            let _ = fs::write(settings_path, &migrated);
+            local_raw = migrated;
+        }
         let global_theme_spec = settings.theme_path.clone();
         let global_kb_spec = settings.keybindings_path.clone();
         let global_projects = settings.projects.clone();
@@ -3018,53 +3199,159 @@ fn load_settings_with_global_projects(
     Ok((settings, warning))
 }
 
-fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<String> {
-    let raw_trimmed = raw.trim();
-    let raw_inner = raw_trimmed.strip_prefix('{')?.strip_suffix('}')?;
-    let mut existing_keys = Vec::new();
-    for entry in split_json_top_level(raw_inner, ',').ok()? {
-        let entry = entry.trim();
-        if entry.is_empty() {
+const DEPRECATED_SETTING_KEYS: &[&str] = &["agent_resume_last_conversation"];
+
+fn migrate_agent_launchers_json(val: &str, default_auto_resume: bool) -> Option<String> {
+    let trimmed = val.trim();
+    let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
+    let items = split_json_top_level(inner, ',').ok()?;
+    let mut changed = false;
+    let mut migrated_items = Vec::new();
+    for item in items {
+        let item_trimmed = item.trim();
+        if item_trimmed.is_empty() {
             continue;
         }
-        let (k_raw, _) = split_json_key_value(entry).ok()?;
-        let key = unquote_json(k_raw.trim()).ok()?;
-        existing_keys.push(key);
+        let obj_inner = item_trimmed
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))?;
+        let mut has_active = false;
+        let mut has_auto_resume = false;
+        for field in split_json_top_level(obj_inner, ',').ok()? {
+            let field = field.trim();
+            if field.is_empty() {
+                continue;
+            }
+            let (k_raw, _) = split_json_key_value(field).ok()?;
+            match unquote_json(k_raw.trim()).ok()? {
+                "active" => has_active = true,
+                "auto_resume" => has_auto_resume = true,
+                _ => {}
+            }
+        }
+        if has_active && has_auto_resume {
+            migrated_items.push(item_trimmed.to_string());
+        } else {
+            changed = true;
+            let mut extras = Vec::new();
+            if !has_active {
+                extras.push("\"active\": true".to_string());
+            }
+            if !has_auto_resume {
+                extras.push(format!("\"auto_resume\": {default_auto_resume}"));
+            }
+            let obj_body = obj_inner.trim();
+            let updated_obj = if obj_body.is_empty() {
+                format!("{{ {} }}", extras.join(", "))
+            } else {
+                format!("{{ {obj_body}, {} }}", extras.join(", "))
+            };
+            migrated_items.push(updated_obj);
+        }
     }
+    if !changed {
+        return None;
+    }
+    if migrated_items.is_empty() {
+        Some("[]".to_string())
+    } else {
+        Some(format!("[\n    {}\n  ]", migrated_items.join(",\n    ")))
+    }
+}
 
-    let def_inner = defaults_json.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let mut missing_entries = Vec::new();
-    for entry in split_json_top_level(def_inner, ',').ok()? {
+fn migrate_settings_json(
+    raw: &str,
+    defaults_json: &str,
+    add_missing_defaults: bool,
+) -> Option<String> {
+    let raw_trimmed = raw.trim();
+    let raw_inner = raw_trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    let mut kept_entries: Vec<(String, String)> = Vec::new();
+    let mut removed_or_modified = false;
+    let mut migrated_auto_resume = true;
+
+    for entry in split_json_top_level(raw_inner, ',').ok()? {
         let entry = entry.trim();
         if entry.is_empty() {
             continue;
         }
         let (k_raw, v_raw) = split_json_key_value(entry).ok()?;
         let key = unquote_json(k_raw.trim()).ok()?;
-        if !existing_keys.contains(&key) {
-            missing_entries.push(format!("  \"{key}\": {}", v_raw.trim()));
+        let val = v_raw.trim();
+        if DEPRECATED_SETTING_KEYS.contains(&key) {
+            if key == "agent_resume_last_conversation" && val == "false" {
+                migrated_auto_resume = false;
+            }
+            removed_or_modified = true;
+            continue;
+        }
+        kept_entries.push((key.to_string(), val.to_string()));
+    }
+
+    for (key, val) in &mut kept_entries {
+        if key == "agent_launchers"
+            && let Some(updated_launchers) = migrate_agent_launchers_json(val, migrated_auto_resume)
+        {
+            *val = updated_launchers;
+            removed_or_modified = true;
         }
     }
 
-    if missing_entries.is_empty() {
+    let mut missing_entries = Vec::new();
+    if add_missing_defaults {
+        let def_inner = defaults_json.trim().strip_prefix('{')?.strip_suffix('}')?;
+        for entry in split_json_top_level(def_inner, ',').ok()? {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            let (k_raw, v_raw) = split_json_key_value(entry).ok()?;
+            let key = unquote_json(k_raw.trim()).ok()?;
+            if !kept_entries.iter().any(|(k, _)| k == key) {
+                missing_entries.push((key.to_string(), v_raw.trim().to_string()));
+            }
+        }
+    }
+
+    if !removed_or_modified && missing_entries.is_empty() {
         return None;
     }
 
-    let close_brace = raw.rfind('}')?;
-    let before = raw[..close_brace].trim_end();
-    let needs_comma = !before.ends_with('{') && !before.ends_with(',');
-    let mut out = String::with_capacity(
-        raw.len() + missing_entries.iter().map(|s| s.len() + 2).sum::<usize>(),
-    );
-    out.push_str(before);
-    if needs_comma {
-        out.push(',');
+    if !removed_or_modified {
+        let formatted_missing: Vec<String> = missing_entries
+            .into_iter()
+            .map(|(k, v)| format!("  \"{k}\": {v}"))
+            .collect();
+        let close_brace = raw.rfind('}')?;
+        let before = raw[..close_brace].trim_end();
+        let needs_comma = !before.ends_with('{') && !before.ends_with(',');
+        let mut out = String::with_capacity(
+            raw.len() + formatted_missing.iter().map(|s| s.len() + 2).sum::<usize>(),
+        );
+        out.push_str(before);
+        if needs_comma {
+            out.push(',');
+        }
+        out.push('\n');
+        out.push_str(&formatted_missing.join(",\n"));
+        out.push('\n');
+        out.push_str(&raw[close_brace..]);
+        return Some(out);
     }
-    out.push('\n');
-    out.push_str(&missing_entries.join(",\n"));
-    out.push('\n');
-    out.push_str(&raw[close_brace..]);
-    Some(out)
+
+    kept_entries.extend(missing_entries);
+    if kept_entries.is_empty() {
+        return Some("{\n}\n".to_string());
+    }
+    let body: Vec<String> = kept_entries
+        .into_iter()
+        .map(|(k, v)| format!("  \"{k}\": {v}"))
+        .collect();
+    Some(format!("{{\n{}\n}}\n", body.join(",\n")))
+}
+
+fn merge_missing_default_settings(raw: &str, defaults_json: &str) -> Option<String> {
+    migrate_settings_json(raw, defaults_json, true)
 }
 
 fn ensure_local_settings_file(path: &Path) {
@@ -3351,7 +3638,7 @@ struct GitRefreshSnapshot {
     history: Vec<HistoryEntry>,
     history_has_more: bool,
     history_branch_commit_count: usize,
-    diff_lines: Option<Vec<Line<'static>>>,
+    diff_lines: Vec<Line<'static>>,
     reset_scroll: bool,
     status_override: Option<String>,
 }
@@ -3804,6 +4091,7 @@ struct App {
     agent_passthrough: bool,
     agent_selected_launcher: usize,
     agent_active_launcher: Option<usize>,
+    agent_launcher_available: Vec<bool>,
     agent_launch_cwd: Option<PathBuf>,
     local_term_cwd: Option<PathBuf>,
     agent_pending_launch: Option<(usize, Option<bool>)>,
@@ -3861,6 +4149,7 @@ impl App {
         let agent_queue_path = project_agent_queue_path(&resolve_repo_root());
         let agent_queue = load_agent_queue_from_file(&agent_queue_path);
 
+        let agent_launcher_available = check_agent_launchers_available(&settings.agent_launchers);
         let mut app = Self {
             files: Vec::new(),
             files_diff_stats: DiffStats::default(),
@@ -3935,6 +4224,7 @@ impl App {
             agent_passthrough: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
+            agent_launcher_available,
             agent_launch_cwd: None,
             local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
@@ -4009,6 +4299,8 @@ impl App {
                     self.clamp_diff_scroll();
                 }
                 self.settings = s;
+                self.agent_launcher_available =
+                    check_agent_launchers_available(&self.settings.agent_launchers);
                 self.start_diff_load_async(false, false);
                 self.status_msg = match theme_warn {
                     Some(warn) => warn,
@@ -4335,13 +4627,22 @@ impl App {
     }
 
     fn request_launch_agent_with_resume(&mut self, index: usize, resume_override: Option<bool>) {
-        if index < self.settings.agent_launchers.len() {
+        if let Some(launcher) = self.settings.agent_launchers.get(index)
+            && launcher.active
+        {
             if !self.agent_panel_open {
                 self.agent_panel_open = true;
                 self.persist_agent_panel_open();
             }
             self.set_focus(Focus::Agent);
-            self.agent_selected_launcher = index;
+            if let Some(vis_idx) = self
+                .settings
+                .active_agent_launchers()
+                .iter()
+                .position(|(i, _)| *i == index)
+            {
+                self.agent_selected_launcher = vis_idx;
+            }
             self.agent_pending_launch = Some((index, resume_override));
             self.agent_error = None;
             self.clear_agent_done_notify();
@@ -4953,7 +5254,6 @@ impl App {
             | PaletteAction::OpenFolder => {
                 matches!(self.focus, Focus::Files | Focus::Diff)
             }
-            PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
             PaletteAction::ToggleDiffWrap => self.focus == Focus::Diff,
             PaletteAction::CopyCommitHash
             | PaletteAction::OpenCommitInBrowser
@@ -5375,7 +5675,6 @@ impl App {
                 PaletteAction::CopyCommitHash,
                 PaletteAction::OpenCommitInBrowser,
                 PaletteAction::ToggleHistoryBranchOnly,
-                PaletteAction::GitRefresh,
                 PaletteAction::OpenRepoInBrowser,
                 PaletteAction::CommitDiffPreview,
                 PaletteAction::CommitCompareWorkingTree,
@@ -5390,7 +5689,6 @@ impl App {
                 PaletteAction::OpenSelectedInApp,
                 PaletteAction::ToggleDiffWrap,
                 PaletteAction::OpenFolder,
-                PaletteAction::GitRefresh,
                 PaletteAction::BranchDiffPreview,
             ],
             Focus::Agent => &[
@@ -5735,24 +6033,27 @@ impl App {
             PaletteAction::FocusPrev => self.focus_prev(),
             PaletteAction::FocusNext => self.focus_next(),
             PaletteAction::LaunchSelectedAgent => {
-                let len = self.settings.agent_launchers.len();
-                if len > 0 {
-                    let idx = self.agent_selected_launcher.min(len - 1);
-                    self.request_launch_agent(idx);
+                let active = self.settings.active_agent_launchers();
+                if !active.is_empty() {
+                    let vis_idx = self.agent_selected_launcher.min(active.len() - 1);
+                    let real_idx = active[vis_idx].0;
+                    self.request_launch_agent(real_idx);
                 }
             }
             PaletteAction::LaunchSelectedAgentNew => {
-                let len = self.settings.agent_launchers.len();
-                if len > 0 {
-                    let idx = self.agent_selected_launcher.min(len - 1);
-                    self.request_launch_agent_with_resume(idx, Some(false));
+                let active = self.settings.active_agent_launchers();
+                if !active.is_empty() {
+                    let vis_idx = self.agent_selected_launcher.min(active.len() - 1);
+                    let real_idx = active[vis_idx].0;
+                    self.request_launch_agent_with_resume(real_idx, Some(false));
                 }
             }
             PaletteAction::LaunchSelectedAgentResume => {
-                let len = self.settings.agent_launchers.len();
-                if len > 0 {
-                    let idx = self.agent_selected_launcher.min(len - 1);
-                    self.request_launch_agent_with_resume(idx, Some(true));
+                let active = self.settings.active_agent_launchers();
+                if !active.is_empty() {
+                    let vis_idx = self.agent_selected_launcher.min(active.len() - 1);
+                    let real_idx = active[vis_idx].0;
+                    self.request_launch_agent_with_resume(real_idx, Some(true));
                 }
             }
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
@@ -7557,7 +7858,6 @@ impl App {
         let history_limit = self.history_limit;
         let history_branch_only = self.history_branch_only;
         let selected_file = self.selected_file;
-        let compute_diff = self.focus != Focus::History;
         let settings = self.settings.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_git_refresh = Some(rx);
@@ -7571,17 +7871,13 @@ impl App {
             let parent_diff_stats = get_parent_diff_stats();
             let (history, history_has_more, history_branch_commit_count) =
                 get_git_history(history_limit, history_branch_only);
-            let diff_lines = if compute_diff {
-                let clamped_idx = if files.is_empty() {
-                    0
-                } else {
-                    selected_file.min(files.len() - 1)
-                };
-                let selected = files.get(clamped_idx).map(|f| f.path.as_str());
-                Some(get_git_diff(&settings, selected))
+            let clamped_idx = if files.is_empty() {
+                0
             } else {
-                None
+                selected_file.min(files.len() - 1)
             };
+            let selected = files.get(clamped_idx).map(|f| f.path.as_str());
+            let diff_lines = get_git_diff(&settings, selected);
             let _ = tx.send(GitRefreshSnapshot {
                 generation,
                 files,
@@ -7619,15 +7915,12 @@ impl App {
         }
         if self.focus == Focus::History {
             self.update_history_status();
-        } else if let Some(diff_lines) = snapshot.diff_lines {
-            self.diff_lines = diff_lines;
-            if snapshot.reset_scroll {
-                self.reset_diff_scroll();
-            } else {
-                self.clamp_diff_scroll();
-            }
+        }
+        self.diff_lines = snapshot.diff_lines;
+        if snapshot.reset_scroll {
+            self.reset_diff_scroll();
         } else {
-            self.update_diff_for_selected(snapshot.reset_scroll);
+            self.clamp_diff_scroll();
         }
         if let Some(status) = snapshot.status_override {
             self.status_msg = status;
@@ -8838,9 +9131,9 @@ fn format_diff_line_with_width(
                 Style::default().fg(theme.diff_hunk_color),
             )));
         }
-        'B' => {
+        'B' | '=' | '>' | '<' => {
             return Some(Line::from(Span::styled(
-                text.to_string(),
+                text.trim_start_matches('\n').to_string(),
                 Style::default().fg(theme.muted_color),
             )));
         }
@@ -8920,11 +9213,12 @@ fn compute_git_diff(
     let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
     let mut opts = DiffOptions::new();
     opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
         .show_untracked_content(true)
         .context_lines(settings.diff_context_lines)
         .ignore_whitespace(settings.diff_ignore_whitespace);
     if let Some(path) = selected_path {
-        opts.pathspec(path);
+        opts.disable_pathspec_match(true).pathspec(path);
     }
     let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts)) else {
         return vec![Line::from("No changes")];
@@ -12735,8 +13029,7 @@ fn apply_global_terminal_default_dir() -> Option<String> {
     None
 }
 
-fn apply_startup_dir() -> bool {
-    let arg_dir = std::env::args_os().nth(1).map(PathBuf::from);
+fn apply_startup_dir(arg_dir: Option<PathBuf>) -> bool {
     let env_dir = std::env::var_os("MICRO_IDE_CWD").map(PathBuf::from);
     // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::remove_var("MICRO_IDE_CWD") };
@@ -12748,8 +13041,96 @@ fn apply_startup_dir() -> bool {
     false
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum CliCommand {
+    Run,
+    PrintHelp,
+    PrintVersion,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliArgs {
+    command: CliCommand,
+    startup_dir: Option<PathBuf>,
+}
+
+fn version_output() -> &'static str {
+    concat!("micro-ide ", env!("CARGO_PKG_VERSION"))
+}
+
+fn help_output() -> String {
+    format!(
+        "{version}\nLightweight terminal IDE for Git workflows and AI coding agents\n\nUSAGE:\n  micro-ide [OPTIONS] [PATH]\n\nARGS:\n  [PATH]          Directory to open on startup (defaults to terminal_default_dir or current directory)\n\nOPTIONS:\n  -h, --help      Print this help message and exit\n  -V, --version   Print version information and exit",
+        version = version_output()
+    )
+}
+
+fn parse_cli_args<I, S>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut command = CliCommand::Run;
+    let mut startup_dir: Option<PathBuf> = None;
+    let mut positional_only = false;
+
+    for raw in args {
+        let os = raw.as_ref();
+        if !positional_only {
+            if os == "--" {
+                positional_only = true;
+                continue;
+            }
+            if os == "-h" || os == "--help" {
+                command = CliCommand::PrintHelp;
+                continue;
+            }
+            if os == "-V" || os == "--version" {
+                command = CliCommand::PrintVersion;
+                continue;
+            }
+            if let Some(s) = os.to_str()
+                && s.starts_with('-')
+                && s != "-"
+            {
+                return Err(format!("Unknown option: {s}"));
+            }
+        }
+
+        if startup_dir.is_some() {
+            return Err(format!("Unexpected argument: {}", os.to_string_lossy()));
+        }
+        startup_dir = Some(PathBuf::from(os));
+    }
+
+    Ok(CliArgs {
+        command,
+        startup_dir,
+    })
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let startup_warning = if apply_startup_dir() {
+    let cli = match parse_cli_args(std::env::args_os().skip(1)) {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("{err}\nTry 'micro-ide --help' for more information.");
+            std::process::exit(2);
+        }
+    };
+
+    match cli.command {
+        CliCommand::PrintHelp => {
+            println!("{}", help_output());
+            return Ok(());
+        }
+        CliCommand::PrintVersion => {
+            println!("{}", version_output());
+            return Ok(());
+        }
+        CliCommand::Run => {}
+    }
+
+    let startup_warning = if apply_startup_dir(cli.startup_dir) {
         None
     } else {
         apply_global_terminal_default_dir()
@@ -13095,8 +13476,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ref cwd) = launch_cwd {
                     app.local_term_cwd = Some(cwd.clone());
                 }
-                let resume_last =
-                    resume_override.unwrap_or(app.settings.agent_resume_last_conversation);
+                let resume_last = resume_override.unwrap_or(launcher.auto_resume);
                 let launch_cmd = resolve_agent_launch_command(&launcher.command, resume_last);
                 match PtySession::spawn_in_dir(
                     Some(&launch_cmd),
@@ -14034,6 +14414,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         agent_body
                     };
 
+                    let active_launchers = app.settings.active_agent_launchers();
                     if app.settings.agent_launchers.is_empty() {
                         f.render_widget(
                             Paragraph::new(Span::styled(
@@ -14042,34 +14423,53 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )),
                             list_area,
                         );
+                    } else if active_launchers.is_empty() {
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                "  No active agent_launchers (set \"active\": true in settings.json)",
+                                Style::default().fg(app.settings.theme.muted_color),
+                            )),
+                            list_area,
+                        );
                     } else {
                         let selected = app
                             .agent_selected_launcher
-                            .min(app.settings.agent_launchers.len() - 1);
-                        let items: Vec<ListItem> = app
-                            .settings
-                            .agent_launchers
+                            .min(active_launchers.len() - 1);
+                        let items: Vec<ListItem> = active_launchers
                             .iter()
                             .enumerate()
-                            .map(|(i, launcher)| {
-                                let row_y = list_area.y.saturating_add(i as u16);
+                            .map(|(vis_idx, (real_idx, launcher))| {
+                                let row_y = list_area.y.saturating_add(vis_idx as u16);
                                 if row_y < list_area.bottom() {
                                     agent_quick_hits.push((
                                         Rect::new(list_area.x, row_y, list_area.width, 1),
-                                        Some(i),
+                                        Some(*real_idx),
                                     ));
                                 }
-                                if i == selected && app.focus == Focus::Agent {
+                                let available = app
+                                    .agent_launcher_available
+                                    .get(*real_idx)
+                                    .copied()
+                                    .unwrap_or(true);
+                                let resume_tag = if launcher.auto_resume {
+                                    ""
+                                } else {
+                                    "  [no-resume]"
+                                };
+                                let avail_tag = if available { "" } else { "  [not found]" };
+                                if vis_idx == selected && app.focus == Focus::Agent {
                                     ListItem::new(format!(
-                                        "[{}] {}  ({})",
-                                        i + 1,
+                                        "[{}] {}  ({}){}{}",
+                                        vis_idx + 1,
                                         launcher.name,
-                                        launcher.command
+                                        launcher.command,
+                                        resume_tag,
+                                        avail_tag
                                     ))
                                 } else {
-                                    ListItem::new(Line::from(vec![
+                                    let mut spans = vec![
                                         Span::styled(
-                                            format!("[{}] ", i + 1),
+                                            format!("[{}] ", vis_idx + 1),
                                             Style::default().fg(app.settings.theme.accent_color),
                                         ),
                                         Span::raw(launcher.name.as_str()),
@@ -14077,7 +14477,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             format!("  ({})", launcher.command),
                                             Style::default().fg(app.settings.theme.muted_color),
                                         ),
-                                    ]))
+                                    ];
+                                    if !launcher.auto_resume {
+                                        spans.push(Span::styled(
+                                            "  [no-resume]",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    if !available {
+                                        spans.push(Span::styled(
+                                            "  [not found]",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    ListItem::new(Line::from(spans))
                                 }
                             })
                             .collect();
@@ -14598,7 +15011,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     ),
                 };
-                let h = (4 + wrapped_text_height(&prompt_text, 56)).max(7);
+                let h = 4 + wrapped_text_height(&prompt_text, 56);
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(56, h, f.area());
                 f.render_widget(Clear, area);
@@ -14637,7 +15050,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     ),
                 };
-                let h = (4 + wrapped_text_height(&prompt_text, 60)).max(8);
+                let h = 4 + wrapped_text_height(&prompt_text, 60);
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(60, h, f.area());
                 f.render_widget(Clear, area);
@@ -14821,7 +15234,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref prompt_text) = app.confirm_push {
                 let prompt_h = wrapped_text_height(prompt_text.as_str(), 64).max(1);
                 let prompt_p = Paragraph::new(prompt_text.as_str()).wrap(Wrap { trim: false });
-                let area = centered_fixed_rect(64, (4 + prompt_h + 2).max(8), f.area());
+                let area = centered_fixed_rect(64, 4 + prompt_h + 2, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
@@ -14888,45 +15301,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // History reset confirmation popup
-            if let Some(ref target) = app.confirm_history_reset {
-                let area = centered_fixed_rect(60, 6, f.area());
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
-                let short = &target.hash[..target.hash.len().min(7)];
-                let (title, border_color, prompt_text) = match target.mode {
-                    HistoryResetMode::Soft => (
-                        "GIT SOFT RESET",
-                        app.settings.theme.accent_color,
-                        format!(
-                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
-                            target.summary
-                        ),
-                    ),
-                    HistoryResetMode::Hard => (
-                        "GIT HARD RESET",
-                        app.settings.theme.stop_color,
-                        format!(
-                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
-                            target.summary
-                        ),
-                    ),
-                };
-                let confirm_box = Paragraph::new(prompt_text)
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        title,
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        border_color,
-                        app.settings.theme.muted_color,
-                    ));
-                f.render_widget(confirm_box, area);
-            }
-
             // Agent queue delete/clear confirmation popup
             if let Some(ref target) = app.confirm_agent_queue_delete {
                 let (title, prompt_text) = match target {
@@ -14951,7 +15325,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     ),
                 };
-                let h = (4 + wrapped_text_height(&prompt_text, 56)).max(7);
+                let h = 4 + wrapped_text_height(&prompt_text, 56);
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(56, h, f.area());
                 f.render_widget(Clear, area);
@@ -14966,45 +15340,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.settings.theme.stop_color,
                     app.settings.theme.muted_color,
                 ));
-                f.render_widget(confirm_box, area);
-            }
-
-            // History reset confirmation popup
-            if let Some(ref target) = app.confirm_history_reset {
-                let area = centered_fixed_rect(60, 6, f.area());
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
-                let short = &target.hash[..target.hash.len().min(7)];
-                let (title, border_color, prompt_text) = match target.mode {
-                    HistoryResetMode::Soft => (
-                        "GIT SOFT RESET",
-                        app.settings.theme.accent_color,
-                        format!(
-                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
-                            target.summary
-                        ),
-                    ),
-                    HistoryResetMode::Hard => (
-                        "GIT HARD RESET",
-                        app.settings.theme.stop_color,
-                        format!(
-                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
-                            target.summary
-                        ),
-                    ),
-                };
-                let confirm_box = Paragraph::new(prompt_text)
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        title,
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        border_color,
-                        app.settings.theme.muted_color,
-                    ));
                 f.render_widget(confirm_box, area);
             }
 
@@ -15226,17 +15561,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.stop_color),
                             )));
                         }
-                        let max_w = 64u16.min(f.area().width.saturating_sub(2).max(1));
-                        let inner_w = max_w.saturating_sub(2).max(1);
-                        let content_rows: u16 = lines
-                            .iter()
-                            .map(|line| {
-                                let text: String =
-                                    line.spans.iter().map(|s| s.content.as_ref()).collect();
-                                wrapped_line_count(&text, inner_w)
-                            })
-                            .sum();
-                        let area = centered_fixed_rect(64, (content_rows + 2).max(7), f.area());
+                        let h = 4 + wrapped_lines_height(&lines, 64);
+                        let area = centered_fixed_rect(64, h, f.area());
                         f.render_widget(Clear, area);
                         if app.settings.theme.bg_color != Color::Reset
                             || app.settings.theme.fg_color != Color::Reset
@@ -15819,7 +16145,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.muted_color),
                             )),
                         ];
-                        let h = (4 + wrapped_lines_height(&lines, 58)).max(7);
+                        let h = 4 + wrapped_lines_height(&lines, 58);
                         let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
                         let area = centered_fixed_rect(58, h, f.area());
                         f.render_widget(Clear, area);
@@ -16046,7 +16372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.muted_color),
                             )));
                         }
-                        let h = (4 + wrapped_lines_height(&lines, 58)).max(7);
+                        let h = 4 + wrapped_lines_height(&lines, 58);
                         let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
                         let area = centered_fixed_rect(58, h, f.area());
                         f.render_widget(Clear, area);
@@ -18094,7 +18420,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.open_selected_file_in_app();
                                     }
                                     KeyCode::Char('w') => app.toggle_diff_wrap(),
-                                    KeyCode::Char('r') => app.request_git_refresh(),
                                     _ => {}
                                 }
                             }
@@ -18209,40 +18534,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             } else if key.code == KeyCode::Esc && app.agent_error.is_some() {
                                 app.agent_error = None;
-                            } else if !app.settings.agent_launchers.is_empty() {
-                                let len = app.settings.agent_launchers.len();
-                                match key.code {
-                                    KeyCode::Down | KeyCode::Char('k') => {
-                                        app.agent_selected_launcher =
-                                            cycle_index(app.agent_selected_launcher, len, true);
+                            } else {
+                                let active = app.settings.active_agent_launchers();
+                                if !active.is_empty() {
+                                    let len = active.len();
+                                    match key.code {
+                                        KeyCode::Down | KeyCode::Char('k') => {
+                                            app.agent_selected_launcher =
+                                                cycle_index(app.agent_selected_launcher, len, true);
+                                        }
+                                        KeyCode::Up | KeyCode::Char('j') => {
+                                            app.agent_selected_launcher = cycle_index(
+                                                app.agent_selected_launcher,
+                                                len,
+                                                false,
+                                            );
+                                        }
+                                        KeyCode::Enter => {
+                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
+                                            let real_idx = active[vis_idx].0;
+                                            app.request_launch_agent(real_idx);
+                                        }
+                                        KeyCode::Char('n') => {
+                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
+                                            let real_idx = active[vis_idx].0;
+                                            app.request_launch_agent_with_resume(
+                                                real_idx,
+                                                Some(false),
+                                            );
+                                        }
+                                        KeyCode::Char('r') => {
+                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
+                                            let real_idx = active[vis_idx].0;
+                                            app.request_launch_agent_with_resume(
+                                                real_idx,
+                                                Some(true),
+                                            );
+                                        }
+                                        KeyCode::Char(c @ '1'..='9') => {
+                                            let vis_idx = (c as usize) - ('1' as usize);
+                                            if let Some(&(real_idx, _)) = active.get(vis_idx) {
+                                                app.request_launch_agent(real_idx);
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    KeyCode::Up | KeyCode::Char('j') => {
-                                        app.agent_selected_launcher =
-                                            cycle_index(app.agent_selected_launcher, len, false);
-                                    }
-                                    KeyCode::Enter => {
-                                        let idx = app.agent_selected_launcher.min(len - 1);
-                                        app.request_launch_agent(idx);
-                                    }
-                                    KeyCode::Char('n') => {
-                                        let idx = app.agent_selected_launcher.min(len - 1);
-                                        app.request_launch_agent_with_resume(idx, Some(false));
-                                    }
-                                    KeyCode::Char('r') => {
-                                        let idx = app.agent_selected_launcher.min(len - 1);
-                                        app.request_launch_agent_with_resume(idx, Some(true));
-                                    }
-                                    KeyCode::Char(c @ '1'..='9') => {
-                                        let idx = (c as usize) - ('1' as usize);
-                                        app.request_launch_agent(idx);
-                                    }
-                                    _ => {}
                                 }
                             }
                         }
                         Focus::AgentQueue => app.handle_agent_queue_key(&key),
                         Focus::History => match key.code {
-                            KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
                             KeyCode::Char('i') => app.open_commit_detail_modal(),
                             KeyCode::Char('d') => app.open_commit_diff_modal(),
@@ -18429,6 +18770,7 @@ mod tests {
             agent_passthrough: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
+            agent_launcher_available: Vec::new(),
             agent_launch_cwd: None,
             local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
@@ -18821,7 +19163,7 @@ mod tests {
             "agent_panel_position": "left",
             "agent_launchers": [
                 { "name": "Claude", "command": "claude --continue" },
-                { "name": "Antigravity", "command": "agy" }
+                { "name": "Antigravity", "command": "agy", "active": false, "auto_resume": false }
             ]
         }"#;
         let s = Settings::from_json_str(json).unwrap();
@@ -18832,19 +19174,37 @@ mod tests {
             vec![
                 AgentLauncher {
                     name: "Claude".into(),
-                    command: "claude --continue".into()
+                    command: "claude --continue".into(),
+                    active: true,
+                    auto_resume: true,
                 },
                 AgentLauncher {
                     name: "Antigravity".into(),
-                    command: "agy".into()
+                    command: "agy".into(),
+                    active: false,
+                    auto_resume: false,
                 },
             ]
         );
+        assert_eq!(s.active_agent_launchers().len(), 1);
+        assert_eq!(s.active_agent_launchers()[0].0, 0);
 
         assert!(Settings::from_json_str(r#"{ "agent_panel_position": "top" }"#).is_err());
         assert!(Settings::from_json_str(r#"{ "agent_launchers": "claude" }"#).is_err());
         assert!(
             Settings::from_json_str(r#"{ "agent_launchers": [{ "name": "OnlyName" }] }"#).is_err()
+        );
+        assert!(
+            Settings::from_json_str(
+                r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "active": "yes" }] }"#
+            )
+            .is_err()
+        );
+        assert!(
+            Settings::from_json_str(
+                r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "auto_resume": "yes" }] }"#
+            )
+            .is_err()
         );
         assert!(Settings::from_json_str(r#"{ "agent_panel_open": "yes" }"#).is_err());
 
@@ -19793,6 +20153,84 @@ mod tests {
         let untracked = line_text(&super::compute_git_diff(&repo, &settings, Some("new.txt")));
         assert!(untracked.contains("+hello"), "got: {untracked}");
 
+        // Untracked file inside a new (untracked) subdirectory
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::write(dir.join("tools/export_vsr_to_onnx.py"), "print('ok')\n").unwrap();
+        let nested_untracked = line_text(&super::compute_git_diff(
+            &repo,
+            &settings,
+            Some("tools/export_vsr_to_onnx.py"),
+        ));
+        assert!(
+            nested_untracked.contains("+print('ok')"),
+            "got: {nested_untracked}"
+        );
+
+        // Staged new file in root
+        std::fs::write(dir.join("staged_new.txt"), "staged_line\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("staged_new.txt"))
+                .unwrap();
+            idx.write().unwrap();
+        }
+        let staged_new = line_text(&super::compute_git_diff(
+            &repo,
+            &settings,
+            Some("staged_new.txt"),
+        ));
+        assert!(
+            staged_new.contains("+staged_line"),
+            "staged_new got: {staged_new}"
+        );
+
+        // Uppercase untracked file in root with core.ignorecase = true (macOS default)
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", true)
+            .unwrap();
+        std::fs::write(dir.join("UpperCase.py"), "x = 1\n").unwrap();
+        let upper_untracked = line_text(&super::compute_git_diff(
+            &repo,
+            &settings,
+            Some("UpperCase.py"),
+        ));
+        assert!(
+            upper_untracked.contains("+x = 1"),
+            "upper_untracked got: {upper_untracked}"
+        );
+
+        // Untracked file without trailing newline
+        std::fs::write(dir.join("no_nl.py"), "hello").unwrap();
+        let no_nl = line_text(&super::compute_git_diff(&repo, &settings, Some("no_nl.py")));
+        assert!(no_nl.contains("+hello"), "no_nl got: {no_nl}");
+        assert!(
+            no_nl.contains("\\ No newline at end of file"),
+            "no_nl got: {no_nl}"
+        );
+        assert!(
+            !no_nl.contains("<\\") && !no_nl.contains(">\\") && !no_nl.contains("=\\"),
+            "unexpected eofnl origin prefix in: {no_nl}"
+        );
+
+        // Unborn HEAD (repo with no commits yet) + untracked file in root
+        let unborn_dir =
+            std::env::temp_dir().join(format!("micro-ide-git-diff-unborn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&unborn_dir);
+        std::fs::create_dir_all(&unborn_dir).unwrap();
+        let unborn_repo = Repository::init(&unborn_dir).unwrap();
+        std::fs::write(unborn_dir.join("first.py"), "a = 1\n").unwrap();
+        let unborn_diff = line_text(&super::compute_git_diff(
+            &unborn_repo,
+            &settings,
+            Some("first.py"),
+        ));
+        let _ = std::fs::remove_dir_all(&unborn_dir);
+        assert!(
+            unborn_diff.contains("+a = 1"),
+            "unborn_diff got: {unborn_diff}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -20023,6 +20461,23 @@ struct App {"
 
         let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
         assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
+
+        for origin in ['<', '>', '='] {
+            let eofnl = format_diff_line(
+                origin,
+                None,
+                None,
+                "\n\\ No newline at end of file",
+                2,
+                &theme,
+            )
+            .unwrap();
+            assert_eq!(
+                eofnl.spans[0].content.as_ref(),
+                "\\ No newline at end of file"
+            );
+            assert_eq!(eofnl.spans[0].style.fg, Some(theme.muted_color));
+        }
     }
 
     #[test]
@@ -21209,8 +21664,7 @@ prunable gitdir file points to non-existent location
             history_entries[2].action,
             PaletteAction::ToggleHistoryBranchOnly
         );
-        assert_eq!(history_entries[3].action, PaletteAction::GitRefresh);
-        assert_eq!(history_entries[4].action, PaletteAction::OpenRepoInBrowser);
+        assert_eq!(history_entries[3].action, PaletteAction::OpenRepoInBrowser);
 
         app.focus = Focus::Agent;
         let agent_entries = app.context_palette_entries();
@@ -21322,6 +21776,7 @@ prunable gitdir file points to non-existent location
             "o"
         );
         assert_eq!(shortcut_for(&diff_entries, PaletteAction::OpenFolder), "F9");
+        assert_eq!(shortcut_for(&diff_entries, PaletteAction::GitRefresh), "");
 
         // In History: History-local shortcuts appear, Files-local ones do not
         app.focus = Focus::History;
@@ -21348,7 +21803,7 @@ prunable gitdir file points to non-existent location
         );
         assert_eq!(
             shortcut_for(&history_entries, PaletteAction::GitRefresh),
-            "r"
+            ""
         );
         assert_eq!(
             shortcut_for(&history_entries, PaletteAction::RevertSelectedFile),
@@ -22470,6 +22925,45 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn apply_git_refresh_snapshot_updates_diff_when_history_focused() {
+        let mut app = test_app();
+        app.focus = Focus::History;
+        app.files = vec![FileEntry {
+            path: "external.txt".into(),
+            status: FileStatus::New,
+            stats: DiffStats {
+                insertions: 1,
+                deletions: 0,
+            },
+        }];
+        app.diff_lines = vec![ratatui::text::Line::from("+hello from external")];
+        app.git_refresh_gen = 42;
+
+        let applied = app.apply_git_refresh_snapshot(super::GitRefreshSnapshot {
+            generation: 42,
+            files: Vec::new(),
+            files_diff_stats: DiffStats::default(),
+            parent_diff_stats: None,
+            history: Vec::new(),
+            history_has_more: false,
+            history_branch_commit_count: 0,
+            diff_lines: vec![ratatui::text::Line::from("Clean working tree")],
+            reset_scroll: false,
+            status_override: None,
+        });
+
+        assert!(applied);
+        assert!(app.files.is_empty());
+        assert_eq!(
+            app.diff_lines
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>(),
+            vec!["Clean working tree".to_string()]
+        );
+    }
+
+    #[test]
     fn sync_output_buffer_batches_frames_across_split_chunks() {
         let mut sync = super::SyncOutputBuffer::new();
         let mut emitted: Vec<Vec<u8>> = Vec::new();
@@ -23098,14 +23592,15 @@ Host *.internal !excluded
     #[test]
     fn agent_resume_last_conversation_setting_and_command_resolution() {
         let defaults = Settings::default();
-        assert!(defaults.agent_resume_last_conversation);
+        assert_eq!(defaults.agent_launchers.len(), 5);
+        assert!(
+            defaults
+                .agent_launchers
+                .iter()
+                .all(|l| l.active && l.auto_resume)
+        );
         let parsed_defaults = Settings::from_json_str(Settings::default_json()).unwrap();
-        assert!(parsed_defaults.agent_resume_last_conversation);
-
-        let disabled =
-            Settings::from_json_str(r#"{ "agent_resume_last_conversation": false }"#).unwrap();
-        assert!(!disabled.agent_resume_last_conversation);
-        assert!(Settings::from_json_str(r#"{ "agent_resume_last_conversation": "yes" }"#).is_err());
+        assert_eq!(parsed_defaults.agent_launchers, defaults.agent_launchers);
 
         assert_eq!(
             super::resolve_agent_launch_command("claude", true),
@@ -23114,6 +23609,22 @@ Host *.internal !excluded
         assert_eq!(
             super::resolve_agent_launch_command("/usr/local/bin/agy --model pro", true),
             "/usr/local/bin/agy --model pro --continue"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("opencode", true),
+            "opencode --continue"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("opencode -s abc", true),
+            "opencode -s abc"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("pi", true),
+            "pi --continue"
+        );
+        assert_eq!(
+            super::resolve_agent_launch_command("pi --no-session", true),
+            "pi --no-session"
         );
         assert_eq!(
             super::resolve_agent_launch_command("claude --resume abc", true),
@@ -23136,6 +23647,11 @@ Host *.internal !excluded
             "claude"
         );
         assert_eq!(super::resolve_agent_launch_command("codex", false), "codex");
+        assert_eq!(
+            super::resolve_agent_launch_command("opencode", false),
+            "opencode"
+        );
+        assert_eq!(super::resolve_agent_launch_command("pi", false), "pi");
 
         let mut app = App::new();
         app.request_launch_agent(0);
@@ -23144,6 +23660,122 @@ Host *.internal !excluded
         assert_eq!(app.agent_pending_launch, Some((0, Some(false))));
         app.request_launch_agent_with_resume(0, Some(true));
         assert_eq!(app.agent_pending_launch, Some((0, Some(true))));
+
+        // Inactive launchers cannot be launched.
+        app.settings.agent_launchers[0].active = false;
+        app.agent_pending_launch = None;
+        app.request_launch_agent(0);
+        assert_eq!(app.agent_pending_launch, None);
+    }
+
+    #[test]
+    fn migrate_settings_json_removes_deprecated_and_adds_launcher_fields() {
+        let legacy = r#"{
+  "tab_size": 4,
+  "agent_resume_last_conversation": false,
+  "agent_launchers": [
+    { "name": "Claude", "command": "claude" },
+    { "name": "Codex", "command": "codex", "auto_resume": true }
+  ]
+}"#;
+        let migrated =
+            super::migrate_settings_json(legacy, Settings::default_json(), true).unwrap();
+        let parsed = Settings::from_json_str(&migrated).unwrap();
+        assert_eq!(parsed.tab_size, 4);
+        assert_eq!(
+            parsed.agent_launchers,
+            vec![
+                AgentLauncher {
+                    name: "Claude".into(),
+                    command: "claude".into(),
+                    active: true,
+                    auto_resume: false,
+                },
+                AgentLauncher {
+                    name: "Codex".into(),
+                    command: "codex".into(),
+                    active: true,
+                    auto_resume: true,
+                },
+            ]
+        );
+        assert!(!migrated.contains("agent_resume_last_conversation"));
+        assert!(super::migrate_settings_json(&migrated, Settings::default_json(), true).is_none());
+    }
+
+    #[test]
+    fn agent_launcher_availability_checks_paths_and_commands() {
+        assert_eq!(
+            super::extract_agent_executable("FOO=1 BAR=baz \"/tmp/my agent\" --flag").as_deref(),
+            Some("/tmp/my agent")
+        );
+        assert_eq!(
+            super::extract_agent_executable("claude --model sonnet").as_deref(),
+            Some("claude")
+        );
+        assert_eq!(super::extract_agent_executable("   "), None);
+
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-agent-avail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exec_path = dir.join("fake agent");
+        std::fs::write(&exec_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&exec_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&exec_path, perms).unwrap();
+        }
+
+        let non_exec_path = dir.join("not-exec");
+        std::fs::write(&non_exec_path, "text").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&non_exec_path).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&non_exec_path, perms).unwrap();
+        }
+
+        let missing_path = dir.join("does-not-exist");
+        let launchers = vec![
+            AgentLauncher {
+                name: "ExecPath".into(),
+                command: format!("\"{}\" --flag", exec_path.display()),
+                active: true,
+                auto_resume: true,
+            },
+            AgentLauncher {
+                name: "MissingPath".into(),
+                command: missing_path.display().to_string(),
+                active: true,
+                auto_resume: true,
+            },
+            AgentLauncher {
+                name: "MissingCmd".into(),
+                command: "definitely_nonexistent_agent_binary_xyz_123".into(),
+                active: true,
+                auto_resume: true,
+            },
+            AgentLauncher {
+                name: "NonExec".into(),
+                command: non_exec_path.display().to_string(),
+                active: true,
+                auto_resume: true,
+            },
+        ];
+
+        let avail = super::check_agent_launchers_available(&launchers);
+        assert!(avail[0]);
+        assert!(!avail[1]);
+        assert!(!avail[2]);
+        #[cfg(unix)]
+        assert!(!avail[3]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -24548,5 +25180,70 @@ Host *.internal !excluded
             .map(|(l, _)| l.as_str())
             .expect("push command queued");
         assert!(label.starts_with("push ") && label.ends_with(" refs/tags/v1.0.1"));
+    }
+
+    #[test]
+    fn cli_args_parse_flags_paths_and_errors() {
+        use super::{CliArgs, CliCommand, parse_cli_args};
+        use std::path::PathBuf;
+
+        assert_eq!(
+            parse_cli_args(Vec::<&str>::new()),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["."]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: Some(PathBuf::from(".")),
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--help"]),
+            Ok(CliArgs {
+                command: CliCommand::PrintHelp,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["-h"]),
+            Ok(CliArgs {
+                command: CliCommand::PrintHelp,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--version"]),
+            Ok(CliArgs {
+                command: CliCommand::PrintVersion,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["-V"]),
+            Ok(CliArgs {
+                command: CliCommand::PrintVersion,
+                startup_dir: None,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--", "-weird-dir"]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: Some(PathBuf::from("-weird-dir")),
+            })
+        );
+        assert!(parse_cli_args(["--unknown"]).is_err());
+        assert!(parse_cli_args(["-v"]).is_err());
+        assert!(parse_cli_args(["dir1", "dir2"]).is_err());
+        assert_eq!(
+            super::version_output(),
+            format!("micro-ide {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(super::help_output().contains("--help"));
+        assert!(super::help_output().contains("--version"));
     }
 }
