@@ -3644,7 +3644,7 @@ struct GitRefreshSnapshot {
     history: Vec<HistoryEntry>,
     history_has_more: bool,
     history_branch_commit_count: usize,
-    diff_lines: Option<Vec<Line<'static>>>,
+    diff_lines: Vec<Line<'static>>,
     reset_scroll: bool,
     status_override: Option<String>,
 }
@@ -7867,7 +7867,6 @@ impl App {
         let history_limit = self.history_limit;
         let history_branch_only = self.history_branch_only;
         let selected_file = self.selected_file;
-        let compute_diff = self.focus != Focus::History;
         let settings = self.settings.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_git_refresh = Some(rx);
@@ -7881,17 +7880,13 @@ impl App {
             let parent_diff_stats = get_parent_diff_stats();
             let (history, history_has_more, history_branch_commit_count) =
                 get_git_history(history_limit, history_branch_only);
-            let diff_lines = if compute_diff {
-                let clamped_idx = if files.is_empty() {
-                    0
-                } else {
-                    selected_file.min(files.len() - 1)
-                };
-                let selected = files.get(clamped_idx).map(|f| f.path.as_str());
-                Some(get_git_diff(&settings, selected))
+            let clamped_idx = if files.is_empty() {
+                0
             } else {
-                None
+                selected_file.min(files.len() - 1)
             };
+            let selected = files.get(clamped_idx).map(|f| f.path.as_str());
+            let diff_lines = get_git_diff(&settings, selected);
             let _ = tx.send(GitRefreshSnapshot {
                 generation,
                 files,
@@ -7929,15 +7924,12 @@ impl App {
         }
         if self.focus == Focus::History {
             self.update_history_status();
-        } else if let Some(diff_lines) = snapshot.diff_lines {
-            self.diff_lines = diff_lines;
-            if snapshot.reset_scroll {
-                self.reset_diff_scroll();
-            } else {
-                self.clamp_diff_scroll();
-            }
+        }
+        self.diff_lines = snapshot.diff_lines;
+        if snapshot.reset_scroll {
+            self.reset_diff_scroll();
         } else {
-            self.update_diff_for_selected(snapshot.reset_scroll);
+            self.clamp_diff_scroll();
         }
         if let Some(status) = snapshot.status_override {
             self.status_msg = status;
@@ -23025,6 +23017,45 @@ Host *.internal !excluded
 
         drop(_restore);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn apply_git_refresh_snapshot_updates_diff_when_history_focused() {
+        let mut app = test_app();
+        app.focus = Focus::History;
+        app.files = vec![FileEntry {
+            path: "external.txt".into(),
+            status: FileStatus::New,
+            stats: DiffStats {
+                insertions: 1,
+                deletions: 0,
+            },
+        }];
+        app.diff_lines = vec![ratatui::text::Line::from("+hello from external")];
+        app.git_refresh_gen = 42;
+
+        let applied = app.apply_git_refresh_snapshot(super::GitRefreshSnapshot {
+            generation: 42,
+            files: Vec::new(),
+            files_diff_stats: DiffStats::default(),
+            parent_diff_stats: None,
+            history: Vec::new(),
+            history_has_more: false,
+            history_branch_commit_count: 0,
+            diff_lines: vec![ratatui::text::Line::from("Clean working tree")],
+            reset_scroll: false,
+            status_override: None,
+        });
+
+        assert!(applied);
+        assert!(app.files.is_empty());
+        assert_eq!(
+            app.diff_lines
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>(),
+            vec!["Clean working tree".to_string()]
+        );
     }
 
     #[test]
