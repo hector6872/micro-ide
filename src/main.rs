@@ -677,7 +677,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
     },
     PaletteItem {
         label: "Git: Refresh",
-        shortcut: "r",
+        shortcut: "",
         action: PaletteAction::GitRefresh,
     },
     PaletteItem {
@@ -1078,10 +1078,7 @@ fn format_status_bar_right(
                 items.push(("b", "Branch"));
             }
             Focus::Diff => {
-                items.push(("j/k", "Scroll"));
-                items.push(("h/l", "Horiz"));
                 items.push(("w", "Wrap"));
-                items.push(("r", "Refresh"));
             }
             Focus::Term | Focus::RemoteTerm => {
                 let cmds = shortcuts.terminal_commands.primary_display();
@@ -5260,7 +5257,6 @@ impl App {
             | PaletteAction::OpenFolder => {
                 matches!(self.focus, Focus::Files | Focus::Diff)
             }
-            PaletteAction::GitRefresh => matches!(self.focus, Focus::History | Focus::Diff),
             PaletteAction::ToggleDiffWrap => self.focus == Focus::Diff,
             PaletteAction::CopyCommitHash
             | PaletteAction::OpenCommitInBrowser
@@ -5682,7 +5678,6 @@ impl App {
                 PaletteAction::CopyCommitHash,
                 PaletteAction::OpenCommitInBrowser,
                 PaletteAction::ToggleHistoryBranchOnly,
-                PaletteAction::GitRefresh,
                 PaletteAction::OpenRepoInBrowser,
                 PaletteAction::CommitDiffPreview,
                 PaletteAction::CommitCompareWorkingTree,
@@ -5697,7 +5692,6 @@ impl App {
                 PaletteAction::OpenSelectedInApp,
                 PaletteAction::ToggleDiffWrap,
                 PaletteAction::OpenFolder,
-                PaletteAction::GitRefresh,
                 PaletteAction::BranchDiffPreview,
             ],
             Focus::Agent => &[
@@ -18516,7 +18510,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.open_selected_file_in_app();
                                     }
                                     KeyCode::Char('w') => app.toggle_diff_wrap(),
-                                    KeyCode::Char('r') => app.request_git_refresh(),
                                     _ => {}
                                 }
                             }
@@ -18678,7 +18671,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Focus::AgentQueue => app.handle_agent_queue_key(&key),
                         Focus::History => match key.code {
-                            KeyCode::Char('r') => app.request_git_refresh(),
                             KeyCode::Char('b') => app.toggle_history_branch_only(),
                             KeyCode::Char('i') => app.open_commit_detail_modal(),
                             KeyCode::Char('d') => app.open_commit_diff_modal(),
@@ -21759,8 +21751,7 @@ prunable gitdir file points to non-existent location
             history_entries[2].action,
             PaletteAction::ToggleHistoryBranchOnly
         );
-        assert_eq!(history_entries[3].action, PaletteAction::GitRefresh);
-        assert_eq!(history_entries[4].action, PaletteAction::OpenRepoInBrowser);
+        assert_eq!(history_entries[3].action, PaletteAction::OpenRepoInBrowser);
 
         app.focus = Focus::Agent;
         let agent_entries = app.context_palette_entries();
@@ -21872,6 +21863,7 @@ prunable gitdir file points to non-existent location
             "o"
         );
         assert_eq!(shortcut_for(&diff_entries, PaletteAction::OpenFolder), "F9");
+        assert_eq!(shortcut_for(&diff_entries, PaletteAction::GitRefresh), "");
 
         // In History: History-local shortcuts appear, Files-local ones do not
         app.focus = Focus::History;
@@ -21898,7 +21890,7 @@ prunable gitdir file points to non-existent location
         );
         assert_eq!(
             shortcut_for(&history_entries, PaletteAction::GitRefresh),
-            "r"
+            ""
         );
         assert_eq!(
             shortcut_for(&history_entries, PaletteAction::RevertSelectedFile),

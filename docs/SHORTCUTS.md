@@ -55,7 +55,8 @@
 | *(unbound — via Command Palette)* | Open the current `Local Terminal` working directory in an external OS terminal (`Terminal: Open External`, or click `↗ External` in the `Local Terminal` header) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
 | `Alt+R` (in `Files`) | Revert (discard) all working tree changes (with confirmation) |
-| `r` (in `History` / `Diff` / `Remote Terminal` selector) | Manually refresh status, diff, history, or reload `~/.ssh/config` hosts (also available as `Terminal: Reload SSH Hosts` in the Command Palette) |
+| *(unbound — via Command Palette)* | Manually refresh Git status, diff, and history (`Git: Refresh`) |
+| `r` (in `Remote Terminal` selector) | Reload `~/.ssh/config` hosts (also available as `Terminal: Reload SSH Hosts` in the Command Palette) |
 | `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
 > **Tip (native terminal selection):** While mouse capture is ON, dragging selects text inside the active panel (`micro-ide` copies on release by default, or on `Alt+C` if `auto_copy_selection` is `false`). To use your terminal's native selection instead, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging, or run `View: Toggle Mouse Capture` from the Command Palette (`Ctrl+P`).
