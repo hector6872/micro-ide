@@ -2542,7 +2542,10 @@ fn extract_agent_executable(command: &str) -> Option<String> {
         {
             let after_quote = &s[first.len_utf8()..];
             if let Some(end) = after_quote.find(first) {
-                (&after_quote[..end], after_quote[end + first.len_utf8()..].trim_start())
+                (
+                    &after_quote[..end],
+                    after_quote[end + first.len_utf8()..].trim_start(),
+                )
             } else {
                 (after_quote, "")
             }
@@ -2611,9 +2614,7 @@ fn check_agent_launchers_available(launchers: &[AgentLauncher]) -> Vec<bool> {
             results[idx] = false;
             continue;
         };
-        let is_explicit_path = exe.contains('/')
-            || exe.contains('\\')
-            || exe.starts_with('.');
+        let is_explicit_path = exe.contains('/') || exe.contains('\\') || exe.starts_with('.');
         if is_explicit_path {
             results[idx] = is_executable_path(Path::new(&exe));
         } else {
@@ -3214,9 +3215,9 @@ fn migrate_agent_launchers_json(val: &str, default_auto_resume: bool) -> Option<
         if item_trimmed.is_empty() {
             continue;
         }
-        let Some(obj_inner) = item_trimmed.strip_prefix('{').and_then(|v| v.strip_suffix('}')) else {
-            return None;
-        };
+        let obj_inner = item_trimmed
+            .strip_prefix('{')
+            .and_then(|v| v.strip_suffix('}'))?;
         let mut has_active = false;
         let mut has_auto_resume = false;
         for field in split_json_top_level(obj_inner, ',').ok()? {
@@ -3292,8 +3293,7 @@ fn migrate_settings_json(
 
     for (key, val) in &mut kept_entries {
         if key == "agent_launchers"
-            && let Some(updated_launchers) =
-                migrate_agent_launchers_json(val, migrated_auto_resume)
+            && let Some(updated_launchers) = migrate_agent_launchers_json(val, migrated_auto_resume)
         {
             *val = updated_launchers;
             removed_or_modified = true;
@@ -18634,8 +18634,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 cycle_index(app.agent_selected_launcher, len, true);
                                         }
                                         KeyCode::Up | KeyCode::Char('j') => {
-                                            app.agent_selected_launcher =
-                                                cycle_index(app.agent_selected_launcher, len, false);
+                                            app.agent_selected_launcher = cycle_index(
+                                                app.agent_selected_launcher,
+                                                len,
+                                                false,
+                                            );
                                         }
                                         KeyCode::Enter => {
                                             let vis_idx = app.agent_selected_launcher.min(len - 1);
@@ -23802,7 +23805,8 @@ Host *.internal !excluded
         );
         assert_eq!(super::extract_agent_executable("   "), None);
 
-        let dir = std::env::temp_dir().join(format!("micro-ide-agent-avail-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-agent-avail-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
