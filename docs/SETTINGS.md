@@ -134,6 +134,7 @@ The `"agent_launchers"` key is a JSON array of objects, where each entry require
 ### Launching & Controlling Agents
 
 - **Focus & launch**: press `F6` to focus the Agent panel (opens it if hidden), navigate with `↑`/`↓` or `j`/`k`, and press `Enter` (or press `1`–`9` directly when no agent is running, or click an entry).
+- **Command availability check**: on startup and `Settings: Reload`, `micro-ide` checks whether each configured launcher's command resolves (without ever executing the agent itself). Explicit paths (including `~/...` and quoted paths with spaces) are checked directly on disk, and command names are resolved via your login shell (`$SHELL -lc` with `command -v` on macOS/Linux, `where` on Windows). Unresolved entries are marked `[not found]` in the Agent panel, while still remaining launchable.
 - **Launch without auto-resume (or force resume)**: in the Agent panel, press `n` (`Agent: Launch Selected (New Session)`) to launch a fresh session without resume flags, or `r` (`Agent: Launch Selected (Resume Last)`) to force resuming the last conversation regardless of the launcher's `auto_resume` setting.
 - **Stop an agent**: run `Agent: Stop Active Command` from the Command Palette (`Ctrl+P`) or click Stop in the panel.
 - **Passthrough Mode**: press `Alt+A` (or `Agent: Toggle Passthrough Mode`) to forward all keys directly to the running agent.

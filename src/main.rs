@@ -2535,6 +2535,136 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
     Ok(launchers)
 }
 
+/// Extracts the executable token from a shell command, skipping leading
+/// `KEY=VALUE` environment assignments and expanding a leading `~/`.
+fn extract_agent_executable(command: &str) -> Option<String> {
+    let mut s = command.trim();
+    while !s.is_empty() {
+        let (token, rest) = if let Some(first) = s.chars().next()
+            && (first == '"' || first == '\'')
+        {
+            let after_quote = &s[first.len_utf8()..];
+            if let Some(end) = after_quote.find(first) {
+                (&after_quote[..end], after_quote[end + first.len_utf8()..].trim_start())
+            } else {
+                (after_quote, "")
+            }
+        } else {
+            match s.find(char::is_whitespace) {
+                Some(idx) => (&s[..idx], s[idx..].trim_start()),
+                None => (s, ""),
+            }
+        };
+
+        if token.is_empty() {
+            s = rest;
+            continue;
+        }
+        if let Some((k, _)) = token.split_once('=')
+            && !k.is_empty()
+            && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            s = rest;
+            continue;
+        }
+        return Some(expand_home_tilde(token));
+    }
+    None
+}
+
+fn expand_home_tilde(path: &str) -> String {
+    if path == "~" || path.starts_with("~/") || path.starts_with("~\\") {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok();
+        if let Some(home) = home {
+            let suffix = path.strip_prefix('~').unwrap_or("");
+            return format!("{home}{suffix}");
+        }
+    }
+    path.to_string()
+}
+
+fn is_executable_path(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Checks whether each configured launcher's command resolves to an existing
+/// executable/command without ever executing the agent itself.
+fn check_agent_launchers_available(launchers: &[AgentLauncher]) -> Vec<bool> {
+    let mut results = vec![true; launchers.len()];
+    let mut shell_checks: Vec<(usize, String)> = Vec::new();
+
+    for (idx, launcher) in launchers.iter().enumerate() {
+        let Some(exe) = extract_agent_executable(&launcher.command) else {
+            results[idx] = false;
+            continue;
+        };
+        let is_explicit_path = exe.contains('/')
+            || exe.contains('\\')
+            || exe.starts_with('.');
+        if is_explicit_path {
+            results[idx] = is_executable_path(Path::new(&exe));
+        } else {
+            shell_checks.push((idx, exe));
+        }
+    }
+
+    if shell_checks.is_empty() {
+        return results;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let shell = default_shell();
+        let mut cmd = std::process::Command::new(&shell);
+        cmd.arg("-lc")
+            .arg("for c in \"$@\"; do command -v -- \"$c\" >/dev/null 2>&1 && echo 1 || echo 0; done")
+            .arg("micro-ide-check");
+        for (_, name) in &shell_checks {
+            cmd.arg(name);
+        }
+        if let Ok(output) = cmd.output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for ((idx, _), line) in shell_checks.iter().zip(stdout.lines()) {
+                results[*idx] = line.trim() == "1";
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        for (idx, name) in &shell_checks {
+            if let Ok(status) = std::process::Command::new("where")
+                .arg(name)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+            {
+                results[*idx] = status.success();
+            }
+        }
+    }
+
+    results
+}
+
 /// Resolves the shell command for an agent launcher, optionally appending the
 /// CLI's resume-last-conversation flag when `resume_last` is enabled.
 fn resolve_agent_launch_command(command: &str, resume_last: bool) -> String {
@@ -3967,6 +4097,7 @@ struct App {
     agent_passthrough: bool,
     agent_selected_launcher: usize,
     agent_active_launcher: Option<usize>,
+    agent_launcher_available: Vec<bool>,
     agent_launch_cwd: Option<PathBuf>,
     local_term_cwd: Option<PathBuf>,
     agent_pending_launch: Option<(usize, Option<bool>)>,
@@ -4024,6 +4155,7 @@ impl App {
         let agent_queue_path = project_agent_queue_path(&resolve_repo_root());
         let agent_queue = load_agent_queue_from_file(&agent_queue_path);
 
+        let agent_launcher_available = check_agent_launchers_available(&settings.agent_launchers);
         let mut app = Self {
             files: Vec::new(),
             files_diff_stats: DiffStats::default(),
@@ -4098,6 +4230,7 @@ impl App {
             agent_passthrough: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
+            agent_launcher_available,
             agent_launch_cwd: None,
             local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
@@ -4172,6 +4305,8 @@ impl App {
                     self.clamp_diff_scroll();
                 }
                 self.settings = s;
+                self.agent_launcher_available =
+                    check_agent_launchers_available(&self.settings.agent_launchers);
                 self.start_diff_load_async(false, false);
                 self.status_msg = match theme_warn {
                     Some(warn) => warn,
@@ -14240,18 +14375,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         Some(*real_idx),
                                     ));
                                 }
+                                let available = app
+                                    .agent_launcher_available
+                                    .get(*real_idx)
+                                    .copied()
+                                    .unwrap_or(true);
                                 let resume_tag = if launcher.auto_resume {
                                     ""
                                 } else {
                                     "  [no-resume]"
                                 };
+                                let avail_tag = if available { "" } else { "  [not found]" };
                                 if vis_idx == selected && app.focus == Focus::Agent {
                                     ListItem::new(format!(
-                                        "[{}] {}  ({}){}",
+                                        "[{}] {}  ({}){}{}",
                                         vis_idx + 1,
                                         launcher.name,
                                         launcher.command,
-                                        resume_tag
+                                        resume_tag,
+                                        avail_tag
                                     ))
                                 } else {
                                     let mut spans = vec![
@@ -14268,6 +14410,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if !launcher.auto_resume {
                                         spans.push(Span::styled(
                                             "  [no-resume]",
+                                            Style::default().fg(app.settings.theme.muted_color),
+                                        ));
+                                    }
+                                    if !available {
+                                        spans.push(Span::styled(
+                                            "  [not found]",
                                             Style::default().fg(app.settings.theme.muted_color),
                                         ));
                                     }
@@ -18637,6 +18785,7 @@ mod tests {
             agent_passthrough: false,
             agent_selected_launcher: 0,
             agent_active_launcher: None,
+            agent_launcher_available: Vec::new(),
             agent_launch_cwd: None,
             local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
@@ -23433,6 +23582,80 @@ Host *.internal !excluded
         );
         assert!(!migrated.contains("agent_resume_last_conversation"));
         assert!(super::migrate_settings_json(&migrated, Settings::default_json(), true).is_none());
+    }
+
+    #[test]
+    fn agent_launcher_availability_checks_paths_and_commands() {
+        assert_eq!(
+            super::extract_agent_executable("FOO=1 BAR=baz \"/tmp/my agent\" --flag").as_deref(),
+            Some("/tmp/my agent")
+        );
+        assert_eq!(
+            super::extract_agent_executable("claude --model sonnet").as_deref(),
+            Some("claude")
+        );
+        assert_eq!(super::extract_agent_executable("   "), None);
+
+        let dir = std::env::temp_dir().join(format!("micro-ide-agent-avail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exec_path = dir.join("fake agent");
+        std::fs::write(&exec_path, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&exec_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&exec_path, perms).unwrap();
+        }
+
+        let non_exec_path = dir.join("not-exec");
+        std::fs::write(&non_exec_path, "text").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&non_exec_path).unwrap().permissions();
+            perms.set_mode(0o644);
+            std::fs::set_permissions(&non_exec_path, perms).unwrap();
+        }
+
+        let missing_path = dir.join("does-not-exist");
+        let launchers = vec![
+            AgentLauncher {
+                name: "ExecPath".into(),
+                command: format!("\"{}\" --flag", exec_path.display()),
+                active: true,
+                auto_resume: true,
+            },
+            AgentLauncher {
+                name: "MissingPath".into(),
+                command: missing_path.display().to_string(),
+                active: true,
+                auto_resume: true,
+            },
+            AgentLauncher {
+                name: "MissingCmd".into(),
+                command: "definitely_nonexistent_agent_binary_xyz_123".into(),
+                active: true,
+                auto_resume: true,
+            },
+            AgentLauncher {
+                name: "NonExec".into(),
+                command: non_exec_path.display().to_string(),
+                active: true,
+                auto_resume: true,
+            },
+        ];
+
+        let avail = super::check_agent_launchers_available(&launchers);
+        assert!(avail[0]);
+        assert!(!avail[1]);
+        assert!(!avail[2]);
+        #[cfg(unix)]
+        assert!(!avail[3]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
