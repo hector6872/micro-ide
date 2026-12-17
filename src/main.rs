@@ -15014,7 +15014,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     ),
                 };
-                let h = (4 + wrapped_text_height(&prompt_text, 56)).max(7);
+                let h = 4 + wrapped_text_height(&prompt_text, 56);
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(56, h, f.area());
                 f.render_widget(Clear, area);
@@ -15053,7 +15053,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     ),
                 };
-                let h = (4 + wrapped_text_height(&prompt_text, 60)).max(8);
+                let h = 4 + wrapped_text_height(&prompt_text, 60);
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(60, h, f.area());
                 f.render_widget(Clear, area);
@@ -15237,7 +15237,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref prompt_text) = app.confirm_push {
                 let prompt_h = wrapped_text_height(prompt_text.as_str(), 64).max(1);
                 let prompt_p = Paragraph::new(prompt_text.as_str()).wrap(Wrap { trim: false });
-                let area = centered_fixed_rect(64, (4 + prompt_h + 2).max(8), f.area());
+                let area = centered_fixed_rect(64, 4 + prompt_h + 2, f.area());
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
@@ -15304,45 +15304,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
 
-            // History reset confirmation popup
-            if let Some(ref target) = app.confirm_history_reset {
-                let area = centered_fixed_rect(60, 6, f.area());
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
-                let short = &target.hash[..target.hash.len().min(7)];
-                let (title, border_color, prompt_text) = match target.mode {
-                    HistoryResetMode::Soft => (
-                        "GIT SOFT RESET",
-                        app.settings.theme.accent_color,
-                        format!(
-                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
-                            target.summary
-                        ),
-                    ),
-                    HistoryResetMode::Hard => (
-                        "GIT HARD RESET",
-                        app.settings.theme.stop_color,
-                        format!(
-                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
-                            target.summary
-                        ),
-                    ),
-                };
-                let confirm_box = Paragraph::new(prompt_text)
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        title,
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        border_color,
-                        app.settings.theme.muted_color,
-                    ));
-                f.render_widget(confirm_box, area);
-            }
-
             // Agent queue delete/clear confirmation popup
             if let Some(ref target) = app.confirm_agent_queue_delete {
                 let (title, prompt_text) = match target {
@@ -15367,7 +15328,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ),
                     ),
                 };
-                let h = (4 + wrapped_text_height(&prompt_text, 56)).max(7);
+                let h = 4 + wrapped_text_height(&prompt_text, 56);
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(56, h, f.area());
                 f.render_widget(Clear, area);
@@ -15382,45 +15343,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.settings.theme.stop_color,
                     app.settings.theme.muted_color,
                 ));
-                f.render_widget(confirm_box, area);
-            }
-
-            // History reset confirmation popup
-            if let Some(ref target) = app.confirm_history_reset {
-                let area = centered_fixed_rect(60, 6, f.area());
-                f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
-                {
-                    f.render_widget(Block::default().style(base_style), area);
-                }
-                let short = &target.hash[..target.hash.len().min(7)];
-                let (title, border_color, prompt_text) = match target.mode {
-                    HistoryResetMode::Soft => (
-                        "GIT SOFT RESET",
-                        app.settings.theme.accent_color,
-                        format!(
-                            "Soft reset HEAD to {short} (\"{}\")?\nKeeps working tree and staged changes.",
-                            target.summary
-                        ),
-                    ),
-                    HistoryResetMode::Hard => (
-                        "GIT HARD RESET",
-                        app.settings.theme.stop_color,
-                        format!(
-                            "Hard reset HEAD to {short} (\"{}\")?\nDiscards all staged and tracked changes!",
-                            target.summary
-                        ),
-                    ),
-                };
-                let confirm_box = Paragraph::new(prompt_text)
-                    .wrap(Wrap { trim: false })
-                    .block(popup_block(
-                        title,
-                        Some("y / Enter: confirm | n / Esc: cancel"),
-                        border_color,
-                        app.settings.theme.muted_color,
-                    ));
                 f.render_widget(confirm_box, area);
             }
 
@@ -15642,17 +15564,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.stop_color),
                             )));
                         }
-                        let max_w = 64u16.min(f.area().width.saturating_sub(2).max(1));
-                        let inner_w = max_w.saturating_sub(2).max(1);
-                        let content_rows: u16 = lines
-                            .iter()
-                            .map(|line| {
-                                let text: String =
-                                    line.spans.iter().map(|s| s.content.as_ref()).collect();
-                                wrapped_line_count(&text, inner_w)
-                            })
-                            .sum();
-                        let area = centered_fixed_rect(64, (content_rows + 2).max(7), f.area());
+                        let h = 4 + wrapped_lines_height(&lines, 64);
+                        let area = centered_fixed_rect(64, h, f.area());
                         f.render_widget(Clear, area);
                         if app.settings.theme.bg_color != Color::Reset
                             || app.settings.theme.fg_color != Color::Reset
@@ -16235,7 +16148,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.muted_color),
                             )),
                         ];
-                        let h = (4 + wrapped_lines_height(&lines, 58)).max(7);
+                        let h = 4 + wrapped_lines_height(&lines, 58);
                         let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
                         let area = centered_fixed_rect(58, h, f.area());
                         f.render_widget(Clear, area);
@@ -16462,7 +16375,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Style::default().fg(app.settings.theme.muted_color),
                             )));
                         }
-                        let h = (4 + wrapped_lines_height(&lines, 58)).max(7);
+                        let h = 4 + wrapped_lines_height(&lines, 58);
                         let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
                         let area = centered_fixed_rect(58, h, f.area());
                         f.render_widget(Clear, area);
