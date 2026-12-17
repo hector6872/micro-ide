@@ -61,7 +61,7 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately — you can 
 
 - **Theme**: set `"theme"` to a theme JSON file path — see [Theme Configuration](THEME.md) for details and color keys.
 - **Layout percentages**: `top_height_percent`, `sidebar_width_percent`, `files_height_percent`, `status_left_width_percent`, and `agent_panel_width_percent` are clamped to `20`–`80` (popups `editor_*`, `commit_*`, `palette_*` are clamped to `10`–`95`).
-- **Agent panel**: `agent_panel_open` (`true`/`false`), `agent_panel_position` (`"right"` or `"left"`, also switchable via `Agent: Toggle Position` in the Command Palette), `agent_resume_last_conversation` (`true` by default; when enabled, built-in launchers automatically resume the most recent conversation using `--continue` for `claude`/`agy` and `resume --last` for `codex` — can be overridden per launch with `n`/`r` in the `Agent` panel), and `agent_launchers` (array of `{ "name": "...", "command": "..." }` entries executed in your shell).
+- **Agent panel**: `agent_panel_open`, `agent_panel_position`, `agent_panel_width_percent`, `agent_resume_last_conversation`, and `agent_launchers` — see [Agents](#agents) below for how to add, remove, and configure agents.
 - **Terminal layout**: `terminal_maximized` (`"none"`, `"local"`, or `"remote"`) persists which terminal is maximized (also updated automatically when toggling with `F12`).
 - **Terminal default folder**: `terminal_default_dir` (`null` by default) sets a default folder (supports `~` / `~/...`, absolute paths, or paths relative to the repository root). On startup without an explicit directory argument or `MICRO_IDE_CWD`, `micro-ide` and the integrated terminal open directly in the global `terminal_default_dir`. You can also override `terminal_default_dir` per-repository in `.micro-ide/settings.json` and jump to it anytime from the Command Palette via `Terminal: Go to Default Folder`.
 - **Terminal commands**: `terminal_commands` (array of `{ "name": "...", "command": "..." }` entries) can be managed from the `Terminal: Favorite Commands` modal in the Command Palette (filter, run in `Local Terminal`, add, edit, delete, and reorder). The first 10 entries also appear in the Command Palette when `Local Terminal` or `Remote Terminal` is focused and can be executed immediately with `0`–`9` (or `Enter`) in the active terminal.
@@ -79,3 +79,52 @@ Changes saved from the built-in editor (`Ctrl+S`) apply immediately — you can 
 - **Auto-copy selection**: `auto_copy_selection` (`true` by default) automatically copies mouse-dragged text inside a panel when you release the mouse button; set to `false` to keep the highlight until you press `Alt+C` manually (also toggleable via `View: Toggle Auto-Copy Selection` in the Command Palette).
 - **Mouse capture**: `mouse_capture` (`true` by default) enables or disables mouse capture on startup and persists changes made via `View: Toggle Mouse Capture` in the Command Palette (or `"toggle_mouse"` in `keybindings.json`).
 - **Keybindings**: set `"keybindings"` to a keybindings JSON file path (default `"keybindings.json"`, resolved relative to `settings.json`, `~/...`, or absolute) — see [Keyboard Shortcuts & `keybindings.json`](SHORTCUTS.md) for all actions, `Mod`, and per-OS overrides.
+
+## Agents
+
+The **Agent** side panel runs CLI coding agents inside a dedicated PTY. Agent entries and panel behavior are configured in `settings.json` (globally in `~/.config/micro-ide/settings.json` / `%APPDATA%\micro-ide\settings.json`, or per-repository in `.micro-ide/settings.json`).
+
+You can edit your configuration directly inside `micro-ide` via the Command Palette (`Ctrl+P`):
+- `Settings: Edit Global (settings.json)` — opens the global config with live validation (`Ctrl+S` saves and applies immediately).
+- `Settings: Edit Local (.micro-ide/settings.json)` — creates or opens a repository-specific override.
+- `Settings: Reload` — reloads changes if you edited `settings.json` in an external editor.
+
+### Adding, Removing, and Reordering Agents (`agent_launchers`)
+
+The `"agent_launchers"` key is a JSON array of objects, where each entry requires a non-empty `"name"` (label shown in the UI) and `"command"` (shell command executed in your current working directory):
+
+```json
+{
+  "agent_launchers": [
+    { "name": "Claude", "command": "claude" },
+    { "name": "Antigravity", "command": "agy" },
+    { "name": "Codex", "command": "codex" }
+  ]
+}
+```
+
+- **Add an agent**: append a new `{ "name": "...", "command": "..." }` object to `"agent_launchers"`. You can include flags or custom wrappers in `"command"`, for example:
+  ```json
+  { "name": "Claude (Sonnet)", "command": "claude --model sonnet" }
+  ```
+- **Remove an agent**: delete its object from the `"agent_launchers"` array. If `"agent_launchers"` is empty (`[]`), the Agent panel displays `No agent_launchers configured in settings.json`.
+- **Reorder agents**: the array order controls the list order in the Agent panel as well as the `1`–`9` quick-launch shortcuts.
+- **Per-repository override**: defining `"agent_launchers"` in `.micro-ide/settings.json` replaces the entire global `agent_launchers` list for that repository (entries are not merged).
+
+### Dedicated Agent Settings
+
+| Setting | Default | Description |
+| --- | --- | --- |
+| `agent_panel_open` | `true` | Shows or hides the Agent side panel on startup. Also updated automatically when toggling with `F8` or `Agent: Toggle Side Panel`. |
+| `agent_panel_position` | `"right"` | Side where the Agent panel is docked (`"right"` or `"left"`). Also switchable and persisted via `Agent: Toggle Position (Left/Right)` in the Command Palette. |
+| `agent_panel_width_percent` | `32` | Width of the Agent side panel as a percentage of the terminal width (clamped to `20`–`80`). |
+| `agent_resume_last_conversation` | `true` | When `true`, built-in launchers automatically append their resume flag on launch: `--continue` for `claude` and `agy` (unless `--continue`, `-c`, `--resume`, `-r`, or `--conversation` is already in `command`), and `resume --last` for `codex` (unless `resume` or `continue` is already in `command`). Custom commands are run as-is. |
+| `agent_launchers` | `Claude`, `Antigravity`, `Codex` | Array of `{ "name": "...", "command": "..." }` entries available in the Agent panel. |
+
+### Launching & Controlling Agents
+
+- **Focus & launch**: press `F6` to focus the Agent panel (opens it if hidden), navigate with `↑`/`↓` or `j`/`k`, and press `Enter` (or press `1`–`9` directly when no agent is running, or click an entry).
+- **Override resume behavior per launch**: in the Agent panel, press `n` (`Agent: Launch Selected (New Session)`) to force a fresh session without resume flags, or `r` (`Agent: Launch Selected (Resume Last)`) to force resuming the last conversation regardless of `agent_resume_last_conversation`.
+- **Stop an agent**: run `Agent: Stop Active Command` from the Command Palette (`Ctrl+P`) or click Stop in the panel.
+- **Passthrough Mode**: press `Alt+A` (or `Agent: Toggle Passthrough Mode`) to forward all keys directly to the running agent.
+- **Local Queue**: press `F7` to open/focus `LOCAL QUEUE` (persisted in `.micro-ide/queue.json`) to draft, edit, reorder, and send prompts to the active agent.
