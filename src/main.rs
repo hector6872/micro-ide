@@ -9148,9 +9148,9 @@ fn format_diff_line_with_width(
                 Style::default().fg(theme.diff_hunk_color),
             )));
         }
-        'B' => {
+        'B' | '=' | '>' | '<' => {
             return Some(Line::from(Span::styled(
-                text.to_string(),
+                text.trim_start_matches('\n').to_string(),
                 Style::default().fg(theme.muted_color),
             )));
         }
@@ -9230,11 +9230,12 @@ fn compute_git_diff(
     let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
     let mut opts = DiffOptions::new();
     opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
         .show_untracked_content(true)
         .context_lines(settings.diff_context_lines)
         .ignore_whitespace(settings.diff_ignore_whitespace);
     if let Some(path) = selected_path {
-        opts.pathspec(path);
+        opts.disable_pathspec_match(true).pathspec(path);
     }
     let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts)) else {
         return vec![Line::from("No changes")];
@@ -20255,6 +20256,84 @@ mod tests {
         let untracked = line_text(&super::compute_git_diff(&repo, &settings, Some("new.txt")));
         assert!(untracked.contains("+hello"), "got: {untracked}");
 
+        // Untracked file inside a new (untracked) subdirectory
+        std::fs::create_dir_all(dir.join("tools")).unwrap();
+        std::fs::write(dir.join("tools/export_vsr_to_onnx.py"), "print('ok')\n").unwrap();
+        let nested_untracked = line_text(&super::compute_git_diff(
+            &repo,
+            &settings,
+            Some("tools/export_vsr_to_onnx.py"),
+        ));
+        assert!(
+            nested_untracked.contains("+print('ok')"),
+            "got: {nested_untracked}"
+        );
+
+        // Staged new file in root
+        std::fs::write(dir.join("staged_new.txt"), "staged_line\n").unwrap();
+        {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(std::path::Path::new("staged_new.txt"))
+                .unwrap();
+            idx.write().unwrap();
+        }
+        let staged_new = line_text(&super::compute_git_diff(
+            &repo,
+            &settings,
+            Some("staged_new.txt"),
+        ));
+        assert!(
+            staged_new.contains("+staged_line"),
+            "staged_new got: {staged_new}"
+        );
+
+        // Uppercase untracked file in root with core.ignorecase = true (macOS default)
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", true)
+            .unwrap();
+        std::fs::write(dir.join("UpperCase.py"), "x = 1\n").unwrap();
+        let upper_untracked = line_text(&super::compute_git_diff(
+            &repo,
+            &settings,
+            Some("UpperCase.py"),
+        ));
+        assert!(
+            upper_untracked.contains("+x = 1"),
+            "upper_untracked got: {upper_untracked}"
+        );
+
+        // Untracked file without trailing newline
+        std::fs::write(dir.join("no_nl.py"), "hello").unwrap();
+        let no_nl = line_text(&super::compute_git_diff(&repo, &settings, Some("no_nl.py")));
+        assert!(no_nl.contains("+hello"), "no_nl got: {no_nl}");
+        assert!(
+            no_nl.contains("\\ No newline at end of file"),
+            "no_nl got: {no_nl}"
+        );
+        assert!(
+            !no_nl.contains("<\\") && !no_nl.contains(">\\") && !no_nl.contains("=\\"),
+            "unexpected eofnl origin prefix in: {no_nl}"
+        );
+
+        // Unborn HEAD (repo with no commits yet) + untracked file in root
+        let unborn_dir =
+            std::env::temp_dir().join(format!("micro-ide-git-diff-unborn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&unborn_dir);
+        std::fs::create_dir_all(&unborn_dir).unwrap();
+        let unborn_repo = Repository::init(&unborn_dir).unwrap();
+        std::fs::write(unborn_dir.join("first.py"), "a = 1\n").unwrap();
+        let unborn_diff = line_text(&super::compute_git_diff(
+            &unborn_repo,
+            &settings,
+            Some("first.py"),
+        ));
+        let _ = std::fs::remove_dir_all(&unborn_dir);
+        assert!(
+            unborn_diff.contains("+a = 1"),
+            "unborn_diff got: {unborn_diff}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -20485,6 +20564,23 @@ struct App {"
 
         let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
         assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
+
+        for origin in ['<', '>', '='] {
+            let eofnl = format_diff_line(
+                origin,
+                None,
+                None,
+                "\n\\ No newline at end of file",
+                2,
+                &theme,
+            )
+            .unwrap();
+            assert_eq!(
+                eofnl.spans[0].content.as_ref(),
+                "\\ No newline at end of file"
+            );
+            assert_eq!(eofnl.spans[0].style.fg, Some(theme.muted_color));
+        }
     }
 
     #[test]
