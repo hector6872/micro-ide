@@ -14459,7 +14459,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let avail_tag = if available { "" } else { "  [not found]" };
                                 if vis_idx == selected && app.focus == Focus::Agent {
                                     ListItem::new(format!(
-                                        "[{}] {}  ({}){}{}",
+                                        "[{}] {} ({}){}{}",
                                         vis_idx + 1,
                                         launcher.name,
                                         launcher.command,
@@ -14474,7 +14474,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         ),
                                         Span::raw(launcher.name.as_str()),
                                         Span::styled(
-                                            format!("  ({})", launcher.command),
+                                            format!(" ({})", launcher.command),
                                             Style::default().fg(app.settings.theme.muted_color),
                                         ),
                                     ];
