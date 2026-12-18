@@ -4147,6 +4147,7 @@ struct App {
     diff_viewport_height: u16,
     diff_viewport_width: u16,
     history_viewport_height: u16,
+    agent_queue_viewport_height: u16,
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
@@ -4279,6 +4280,7 @@ impl App {
             diff_viewport_height: 0,
             diff_viewport_width: 0,
             history_viewport_height: 0,
+            agent_queue_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -5075,6 +5077,20 @@ impl App {
     }
 
     fn handle_agent_queue_key(&mut self, key: &KeyEvent) {
+        if let Some(dir) = page_nav_direction(key, false) {
+            let step = if self.agent_queue_viewport_height > 0 {
+                self.agent_queue_viewport_height as usize
+            } else {
+                10
+            };
+            self.select_agent_queue(page_index(
+                self.agent_queue_selected,
+                self.agent_queue.len(),
+                step,
+                dir == PageDir::Down,
+            ));
+            return;
+        }
         match key.code {
             KeyCode::Char('a') | KeyCode::Char('+') | KeyCode::Char('n') => {
                 self.start_agent_queue_add();
@@ -12781,6 +12797,30 @@ impl PtySession {
     fn scroll_mouse(&mut self, up: bool, lines: usize, area: Rect, col: u16, row: u16) {
         scroll_pty_mouse(&self.parser, &self.writer, up, lines, area, col, row);
     }
+
+    /// Scroll the vt100 scrollback buffer by a page when in normal screen mode
+    /// (without mouse reporting). Returns `true` if handled locally, or `false`
+    /// if the key should be forwarded to the child PTY instead.
+    fn scroll_page(&mut self, up: bool, lines: usize) -> bool {
+        scroll_pty_page(&self.parser, up, lines)
+    }
+}
+
+fn scroll_pty_page(parser: &Arc<Mutex<Parser>>, up: bool, lines: usize) -> bool {
+    let mut parser = parser.lock().unwrap();
+    let screen = parser.screen();
+    if screen.alternate_screen() || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
+        return false;
+    }
+    let step = lines.max(1);
+    let cur = screen.scrollback();
+    let next = if up {
+        cur.saturating_add(step)
+    } else {
+        cur.saturating_sub(step)
+    };
+    parser.screen_mut().set_scrollback(next);
+    true
 }
 
 fn scroll_pty_mouse(
@@ -13011,6 +13051,68 @@ fn cycle_index(current: usize, len: usize, forward: bool) -> usize {
         len - 1
     } else {
         current - 1
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageDir {
+    Up,
+    Down,
+}
+
+/// Detect page-up / page-down navigation keys in non-PTY panels, editors, and modals.
+/// Accepts `PageUp`/`PageDown` (including `Shift+PageUp`/`Shift+PageDown`, which macOS
+/// Terminal.app sends for `Shift+Fn+↑`/`↓`) and, when `allow_alt_arrows` is `true`,
+/// `Alt+Up`/`Alt+Down` (`Opt+↑`/`Opt+↓` on macOS).
+fn page_nav_direction(key: &KeyEvent, allow_alt_arrows: bool) -> Option<PageDir> {
+    match key.code {
+        KeyCode::PageUp
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            Some(PageDir::Up)
+        }
+        KeyCode::PageDown
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            Some(PageDir::Down)
+        }
+        KeyCode::Up if allow_alt_arrows && key.modifiers == KeyModifiers::ALT => Some(PageDir::Up),
+        KeyCode::Down if allow_alt_arrows && key.modifiers == KeyModifiers::ALT => {
+            Some(PageDir::Down)
+        }
+        _ => None,
+    }
+}
+
+/// Detect page-up / page-down scrollback keys inside a live PTY panel.
+/// Uses `Shift+PageUp`/`Shift+PageDown` (standard across terminals) and
+/// `Alt+PageUp`/`Alt+PageDown` (`Opt+Fn+↑`/`Opt+Fn+↓` on macOS when the host
+/// terminal intercepts `Shift+PageUp`/`PageDown`).
+fn pty_scrollback_page_dir(key: &KeyEvent) -> Option<PageDir> {
+    if key.modifiers != KeyModifiers::SHIFT && key.modifiers != KeyModifiers::ALT {
+        return None;
+    }
+    match key.code {
+        KeyCode::PageUp => Some(PageDir::Up),
+        KeyCode::PageDown => Some(PageDir::Down),
+        _ => None,
+    }
+}
+
+fn page_index(current: usize, len: usize, step: usize, down: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let current = current.min(len - 1);
+    let step = step.max(1);
+    if down {
+        current.saturating_add(step).min(len - 1)
+    } else {
+        current.saturating_sub(step)
     }
 }
 
@@ -14519,6 +14621,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Queue items list or empty hint
                         if q_list_area.height > 0 {
                             agent_queue_list_area = q_list_area;
+                            app.agent_queue_viewport_height = q_list_area.height;
                             if app.agent_queue.is_empty() {
                                 f.render_widget(
                                     Paragraph::new(Span::styled(
@@ -17001,74 +17104,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
 
                         let matches = app.filtered_context_palette_entries();
-                        match key.code {
-                            KeyCode::Down => {
-                                app.palette_selected =
-                                    cycle_index(app.palette_selected, matches.len(), true);
-                            }
-                            KeyCode::Up => {
-                                app.palette_selected =
-                                    cycle_index(app.palette_selected, matches.len(), false);
-                            }
-                            KeyCode::Enter => {
-                                if let Some(item) = matches
-                                    .get(app.palette_selected.min(matches.len().saturating_sub(1)))
+                        if let Some(dir) = page_nav_direction(&key, true) {
+                            app.palette_selected = page_index(
+                                app.palette_selected,
+                                matches.len(),
+                                10,
+                                dir == PageDir::Down,
+                            );
+                        } else {
+                            match key.code {
+                                KeyCode::Down => {
+                                    app.palette_selected =
+                                        cycle_index(app.palette_selected, matches.len(), true);
+                                }
+                                KeyCode::Up => {
+                                    app.palette_selected =
+                                        cycle_index(app.palette_selected, matches.len(), false);
+                                }
+                                KeyCode::Enter => {
+                                    if let Some(item) = matches.get(
+                                        app.palette_selected.min(matches.len().saturating_sub(1)),
+                                    ) {
+                                        let action = item.action;
+                                        app.palette_open = false;
+                                        app.palette_query.clear();
+                                        app.palette_selected = 0;
+                                        app.execute_palette_action_with_viewport(
+                                            action,
+                                            editor_inner_area,
+                                        );
+                                    }
+                                }
+                                KeyCode::Backspace => {
+                                    app.palette_query.pop();
+                                    app.palette_selected = 0;
+                                }
+                                KeyCode::Char(c @ '0'..='9')
+                                    if app.palette_query.is_empty()
+                                        && app.worktree_modal.is_none()
+                                        && app.project_modal.is_none()
+                                        && app.terminal_commands_modal.is_none()
+                                        && app.branch_diff_modal.is_none()
+                                        && app.commit_detail_modal.is_none()
+                                        && app.editing_file.is_none()
+                                        && !app.commit_popup
+                                        && app.confirm_revert.is_none()
+                                        && app.confirm_push.is_none()
+                                        && app.confirm_history_reset.is_none()
+                                        && app.tag_modal.is_none()
+                                        && app.confirm_agent_queue_delete.is_none()
+                                        && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
+                                        && !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL
+                                                | KeyModifiers::SUPER
+                                                | KeyModifiers::ALT,
+                                        )
+                                        && ((c as usize) - ('0' as usize))
+                                            < app.settings.terminal_commands.len().min(10) =>
                                 {
-                                    let action = item.action;
+                                    let idx = (c as usize) - ('0' as usize);
                                     app.palette_open = false;
                                     app.palette_query.clear();
                                     app.palette_selected = 0;
                                     app.execute_palette_action_with_viewport(
-                                        action,
+                                        PaletteAction::RunTerminalCommand(idx),
                                         editor_inner_area,
                                     );
                                 }
-                            }
-                            KeyCode::Backspace => {
-                                app.palette_query.pop();
-                                app.palette_selected = 0;
-                            }
-                            KeyCode::Char(c @ '0'..='9')
-                                if app.palette_query.is_empty()
-                                    && app.worktree_modal.is_none()
-                                    && app.project_modal.is_none()
-                                    && app.terminal_commands_modal.is_none()
-                                    && app.branch_diff_modal.is_none()
-                                    && app.commit_detail_modal.is_none()
-                                    && app.editing_file.is_none()
-                                    && !app.commit_popup
-                                    && app.confirm_revert.is_none()
-                                    && app.confirm_push.is_none()
-                                    && app.confirm_history_reset.is_none()
-                                    && app.tag_modal.is_none()
-                                    && app.confirm_agent_queue_delete.is_none()
-                                    && matches!(app.focus, Focus::Term | Focus::RemoteTerm)
-                                    && !key.modifiers.intersects(
+                                KeyCode::Char(c)
+                                    if !key.modifiers.intersects(
                                         KeyModifiers::CONTROL
                                             | KeyModifiers::SUPER
                                             | KeyModifiers::ALT,
-                                    )
-                                    && ((c as usize) - ('0' as usize))
-                                        < app.settings.terminal_commands.len().min(10) =>
-                            {
-                                let idx = (c as usize) - ('0' as usize);
-                                app.palette_open = false;
-                                app.palette_query.clear();
-                                app.palette_selected = 0;
-                                app.execute_palette_action_with_viewport(
-                                    PaletteAction::RunTerminalCommand(idx),
-                                    editor_inner_area,
-                                );
+                                    ) =>
+                                {
+                                    app.palette_query.push(c);
+                                    app.palette_selected = 0;
+                                }
+                                _ => {}
                             }
-                            KeyCode::Char(c)
-                                if !key.modifiers.intersects(
-                                    KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::ALT,
-                                ) =>
-                            {
-                                app.palette_query.push(c);
-                                app.palette_selected = 0;
-                            }
-                            _ => {}
                         }
                         if app.should_quit {
                             break;
@@ -17093,81 +17207,97 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     continue;
                                 }
                                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                                match key.code {
-                                    KeyCode::Down => {
-                                        if let Some(ref mut modal) = app.worktree_modal {
-                                            let len = modal.filtered_entries().len();
-                                            modal.selected = cycle_index(modal.selected, len, true);
-                                            modal.error = None;
+                                if let Some(dir) = page_nav_direction(&key, true) {
+                                    if let Some(ref mut modal) = app.worktree_modal {
+                                        let len = modal.filtered_entries().len();
+                                        modal.selected = page_index(
+                                            modal.selected,
+                                            len,
+                                            10,
+                                            dir == PageDir::Down,
+                                        );
+                                        modal.error = None;
+                                    }
+                                } else {
+                                    match key.code {
+                                        KeyCode::Down => {
+                                            if let Some(ref mut modal) = app.worktree_modal {
+                                                let len = modal.filtered_entries().len();
+                                                modal.selected =
+                                                    cycle_index(modal.selected, len, true);
+                                                modal.error = None;
+                                            }
                                         }
-                                    }
-                                    KeyCode::Up => {
-                                        if let Some(ref mut modal) = app.worktree_modal {
-                                            let len = modal.filtered_entries().len();
-                                            modal.selected =
-                                                cycle_index(modal.selected, len, false);
-                                            modal.error = None;
+                                        KeyCode::Up => {
+                                            if let Some(ref mut modal) = app.worktree_modal {
+                                                let len = modal.filtered_entries().len();
+                                                modal.selected =
+                                                    cycle_index(modal.selected, len, false);
+                                                modal.error = None;
+                                            }
                                         }
-                                    }
-                                    KeyCode::Enter => {
-                                        let target = app.worktree_modal.as_ref().and_then(|m| {
-                                            m.selected_entry().map(|e| e.path.clone())
-                                        });
-                                        if let Some(path) = target {
-                                            app.request_switch_worktree(path);
+                                        KeyCode::Enter => {
+                                            let target =
+                                                app.worktree_modal.as_ref().and_then(|m| {
+                                                    m.selected_entry().map(|e| e.path.clone())
+                                                });
+                                            if let Some(path) = target {
+                                                app.request_switch_worktree(path);
+                                            }
                                         }
-                                    }
-                                    KeyCode::Char('o') | KeyCode::Char('O') if ctrl => {
-                                        let target = app.worktree_modal.as_ref().and_then(|m| {
-                                            m.selected_entry().map(|e| e.path.clone())
-                                        });
-                                        if let Some(path) = target {
-                                            app.worktree_modal = None;
-                                            app.launch_new_instance_at(&path);
+                                        KeyCode::Char('o') | KeyCode::Char('O') if ctrl => {
+                                            let target =
+                                                app.worktree_modal.as_ref().and_then(|m| {
+                                                    m.selected_entry().map(|e| e.path.clone())
+                                                });
+                                            if let Some(path) = target {
+                                                app.worktree_modal = None;
+                                                app.launch_new_instance_at(&path);
+                                            }
                                         }
-                                    }
-                                    KeyCode::Char('d') | KeyCode::Char('D') if ctrl => {
-                                        let target = app
-                                            .worktree_modal
-                                            .as_ref()
-                                            .and_then(|m| m.selected_entry().cloned());
-                                        if let Some(entry) = target {
-                                            app.request_delete_worktree(entry);
+                                        KeyCode::Char('d') | KeyCode::Char('D') if ctrl => {
+                                            let target = app
+                                                .worktree_modal
+                                                .as_ref()
+                                                .and_then(|m| m.selected_entry().cloned());
+                                            if let Some(entry) = target {
+                                                app.request_delete_worktree(entry);
+                                            }
                                         }
-                                    }
-                                    KeyCode::Delete => {
-                                        let target = app
-                                            .worktree_modal
-                                            .as_ref()
-                                            .and_then(|m| m.selected_entry().cloned());
-                                        if let Some(entry) = target {
-                                            app.request_delete_worktree(entry);
+                                        KeyCode::Delete => {
+                                            let target = app
+                                                .worktree_modal
+                                                .as_ref()
+                                                .and_then(|m| m.selected_entry().cloned());
+                                            if let Some(entry) = target {
+                                                app.request_delete_worktree(entry);
+                                            }
                                         }
-                                    }
-                                    KeyCode::Char('r') | KeyCode::Char('R') if ctrl => {
-                                        app.refresh_worktree_modal();
-                                    }
-                                    KeyCode::Backspace => {
-                                        if let Some(ref mut modal) = app.worktree_modal {
-                                            modal.query.pop();
-                                            modal.selected = 0;
-                                            modal.error = None;
+                                        KeyCode::Char('r') | KeyCode::Char('R') if ctrl => {
+                                            app.refresh_worktree_modal();
                                         }
-                                    }
-                                    KeyCode::Char(c)
-                                        if !key.modifiers.intersects(
-                                            KeyModifiers::CONTROL
-                                                | KeyModifiers::SUPER
-                                                | KeyModifiers::ALT,
-                                        ) =>
-                                    {
-                                        if let Some(ref mut modal) = app.worktree_modal {
-                                            modal.query.push(c);
-                                            modal.selected = 0;
-                                            modal.error = None;
+                                        KeyCode::Backspace => {
+                                            if let Some(ref mut modal) = app.worktree_modal {
+                                                modal.query.pop();
+                                                modal.selected = 0;
+                                                modal.error = None;
+                                            }
                                         }
+                                        KeyCode::Char(c)
+                                            if !key.modifiers.intersects(
+                                                KeyModifiers::CONTROL
+                                                    | KeyModifiers::SUPER
+                                                    | KeyModifiers::ALT,
+                                            ) =>
+                                        {
+                                            if let Some(ref mut modal) = app.worktree_modal {
+                                                modal.query.push(c);
+                                                modal.selected = 0;
+                                                modal.error = None;
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
                             }
                             WorktreeModalMode::ConfirmUnsavedSwitch { target_path } => {
@@ -17238,6 +17368,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // 0b2. If the commit detail modal is open
                     if app.commit_detail_modal.is_some() {
+                        if let Some(dir) = page_nav_direction(&key, true) {
+                            if let Some(ref mut modal) = app.commit_detail_modal {
+                                match dir {
+                                    PageDir::Up => {
+                                        modal.scroll_y = modal.scroll_y.saturating_sub(10);
+                                    }
+                                    PageDir::Down => {
+                                        modal.scroll_y = modal
+                                            .scroll_y
+                                            .saturating_add(10)
+                                            .min(modal.max_scroll_y);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         match key.code {
                             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
                                 app.commit_detail_modal = None;
@@ -17266,17 +17412,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 {
                                     modal.scroll_x =
                                         modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
-                                }
-                            }
-                            KeyCode::PageUp => {
-                                if let Some(ref mut modal) = app.commit_detail_modal {
-                                    modal.scroll_y = modal.scroll_y.saturating_sub(10);
-                                }
-                            }
-                            KeyCode::PageDown => {
-                                if let Some(ref mut modal) = app.commit_detail_modal {
-                                    modal.scroll_y =
-                                        modal.scroll_y.saturating_add(10).min(modal.max_scroll_y);
                                 }
                             }
                             KeyCode::Char('w') | KeyCode::Char('W') => {
@@ -17308,123 +17443,160 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(mode) = app.branch_diff_modal.as_ref().map(|m| m.mode.clone()) {
                         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                         match mode {
-                            BranchDiffModalMode::View => match key.code {
-                                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
-                                    app.branch_diff_modal = None;
-                                }
-                                KeyCode::Tab | KeyCode::BackTab => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        modal.focus = match modal.focus {
-                                            BranchDiffFocus::Files => BranchDiffFocus::Diff,
-                                            BranchDiffFocus::Diff => BranchDiffFocus::Files,
-                                        };
-                                    }
-                                }
-                                KeyCode::Char('t') | KeyCode::Char('T') => {
-                                    if app.branch_diff_modal.as_ref().is_some_and(|m| {
-                                        m.source == DiffPreviewSource::BranchVsTarget
-                                    }) {
-                                        app.open_branch_diff_target_picker();
-                                    }
-                                }
-                                KeyCode::Char('r') | KeyCode::Char('R') => {
-                                    app.refresh_branch_diff_modal();
-                                }
-                                KeyCode::Char('w') | KeyCode::Char('W') => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        modal.diff_wrap = !modal.diff_wrap;
-                                        modal.diff_scroll_x = 0;
-                                    }
-                                }
-                                KeyCode::PageDown => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        let max_y = modal.max_diff_vertical_scroll();
-                                        modal.diff_scroll_y =
-                                            modal.diff_scroll_y.saturating_add(10).min(max_y);
-                                    }
-                                }
-                                KeyCode::PageUp => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        modal.diff_scroll_y =
-                                            modal.diff_scroll_y.saturating_sub(10);
-                                    }
-                                }
-                                KeyCode::Left => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal
-                                        && modal.focus == BranchDiffFocus::Diff
-                                    {
-                                        modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
-                                    }
-                                }
-                                KeyCode::Right => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal
-                                        && modal.focus == BranchDiffFocus::Diff
-                                    {
-                                        let max_x = modal.max_diff_horizontal_scroll();
-                                        modal.diff_scroll_x =
-                                            modal.diff_scroll_x.saturating_add(4).min(max_x);
-                                    }
-                                }
-                                KeyCode::Enter => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        modal.focus = BranchDiffFocus::Diff;
-                                    }
-                                }
-                                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                            BranchDiffModalMode::View => {
+                                if let Some(dir) = page_nav_direction(&key, true) {
                                     if let Some(ref mut modal) = app.branch_diff_modal {
                                         match modal.focus {
                                             BranchDiffFocus::Files => {
                                                 let len = modal.files.len();
                                                 if len > 0 {
-                                                    modal.selected_file =
-                                                        cycle_index(modal.selected_file, len, true);
-                                                    modal.diff_scroll_y = 0;
-                                                    modal.diff_scroll_x = 0;
-                                                }
-                                            }
-                                            BranchDiffFocus::Diff => {
-                                                let max_y = modal.max_diff_vertical_scroll();
-                                                modal.diff_scroll_y = modal
-                                                    .diff_scroll_y
-                                                    .saturating_add(1)
-                                                    .min(max_y);
-                                            }
-                                        }
-                                    }
-                                }
-                                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        match modal.focus {
-                                            BranchDiffFocus::Files => {
-                                                let len = modal.files.len();
-                                                if len > 0 {
-                                                    modal.selected_file = cycle_index(
+                                                    let step = if branch_diff_list_area.height > 0 {
+                                                        branch_diff_list_area.height as usize
+                                                    } else {
+                                                        10
+                                                    };
+                                                    modal.selected_file = page_index(
                                                         modal.selected_file,
                                                         len,
-                                                        false,
+                                                        step,
+                                                        dir == PageDir::Down,
                                                     );
                                                     modal.diff_scroll_y = 0;
                                                     modal.diff_scroll_x = 0;
                                                 }
                                             }
                                             BranchDiffFocus::Diff => {
-                                                modal.diff_scroll_y =
-                                                    modal.diff_scroll_y.saturating_sub(1);
+                                                let step = if modal.diff_viewport_height > 1 {
+                                                    modal.diff_viewport_height - 1
+                                                } else {
+                                                    10
+                                                };
+                                                match dir {
+                                                    PageDir::Down => {
+                                                        let max_y =
+                                                            modal.max_diff_vertical_scroll();
+                                                        modal.diff_scroll_y = modal
+                                                            .diff_scroll_y
+                                                            .saturating_add(step)
+                                                            .min(max_y);
+                                                    }
+                                                    PageDir::Up => {
+                                                        modal.diff_scroll_y = modal
+                                                            .diff_scroll_y
+                                                            .saturating_sub(step);
+                                                    }
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                _ if ctrl => {}
-                                _ => {}
-                            },
-                            BranchDiffModalMode::SelectTarget { .. } => match key.code {
-                                KeyCode::Esc => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal {
-                                        modal.mode = BranchDiffModalMode::View;
-                                        modal.error = None;
+                                } else {
+                                    match key.code {
+                                        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                            app.branch_diff_modal = None;
+                                        }
+                                        KeyCode::Tab | KeyCode::BackTab => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal {
+                                                modal.focus = match modal.focus {
+                                                    BranchDiffFocus::Files => BranchDiffFocus::Diff,
+                                                    BranchDiffFocus::Diff => BranchDiffFocus::Files,
+                                                };
+                                            }
+                                        }
+                                        KeyCode::Char('t') | KeyCode::Char('T') => {
+                                            if app.branch_diff_modal.as_ref().is_some_and(|m| {
+                                                m.source == DiffPreviewSource::BranchVsTarget
+                                            }) {
+                                                app.open_branch_diff_target_picker();
+                                            }
+                                        }
+                                        KeyCode::Char('r') | KeyCode::Char('R') => {
+                                            app.refresh_branch_diff_modal();
+                                        }
+                                        KeyCode::Char('w') | KeyCode::Char('W') => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal {
+                                                modal.diff_wrap = !modal.diff_wrap;
+                                                modal.diff_scroll_x = 0;
+                                            }
+                                        }
+                                        KeyCode::Left => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal
+                                                && modal.focus == BranchDiffFocus::Diff
+                                            {
+                                                modal.diff_scroll_x =
+                                                    modal.diff_scroll_x.saturating_sub(4);
+                                            }
+                                        }
+                                        KeyCode::Right => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal
+                                                && modal.focus == BranchDiffFocus::Diff
+                                            {
+                                                let max_x = modal.max_diff_horizontal_scroll();
+                                                modal.diff_scroll_x = modal
+                                                    .diff_scroll_x
+                                                    .saturating_add(4)
+                                                    .min(max_x);
+                                            }
+                                        }
+                                        KeyCode::Enter => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal {
+                                                modal.focus = BranchDiffFocus::Diff;
+                                            }
+                                        }
+                                        KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal {
+                                                match modal.focus {
+                                                    BranchDiffFocus::Files => {
+                                                        let len = modal.files.len();
+                                                        if len > 0 {
+                                                            modal.selected_file = cycle_index(
+                                                                modal.selected_file,
+                                                                len,
+                                                                true,
+                                                            );
+                                                            modal.diff_scroll_y = 0;
+                                                            modal.diff_scroll_x = 0;
+                                                        }
+                                                    }
+                                                    BranchDiffFocus::Diff => {
+                                                        let max_y =
+                                                            modal.max_diff_vertical_scroll();
+                                                        modal.diff_scroll_y = modal
+                                                            .diff_scroll_y
+                                                            .saturating_add(1)
+                                                            .min(max_y);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal {
+                                                match modal.focus {
+                                                    BranchDiffFocus::Files => {
+                                                        let len = modal.files.len();
+                                                        if len > 0 {
+                                                            modal.selected_file = cycle_index(
+                                                                modal.selected_file,
+                                                                len,
+                                                                false,
+                                                            );
+                                                            modal.diff_scroll_y = 0;
+                                                            modal.diff_scroll_x = 0;
+                                                        }
+                                                    }
+                                                    BranchDiffFocus::Diff => {
+                                                        modal.diff_scroll_y =
+                                                            modal.diff_scroll_y.saturating_sub(1);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        _ if ctrl => {}
+                                        _ => {}
                                     }
                                 }
-                                KeyCode::Down => {
+                            }
+                            BranchDiffModalMode::SelectTarget { .. } => {
+                                if let Some(dir) = page_nav_direction(&key, true) {
                                     if let Some(ref mut modal) = app.branch_diff_modal
                                         && let BranchDiffModalMode::SelectTarget {
                                             ref query,
@@ -17436,82 +17608,109 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             query, branches,
                                         )
                                         .len();
-                                        *selected = cycle_index(*selected, len, true);
+                                        *selected =
+                                            page_index(*selected, len, 10, dir == PageDir::Down);
                                     }
-                                }
-                                KeyCode::Up => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal
-                                        && let BranchDiffModalMode::SelectTarget {
-                                            ref query,
-                                            ref branches,
-                                            ref mut selected,
-                                        } = modal.mode
-                                    {
-                                        let len = BranchDiffModalState::filtered_target_branches(
-                                            query, branches,
-                                        )
-                                        .len();
-                                        *selected = cycle_index(*selected, len, false);
-                                    }
-                                }
-                                KeyCode::Enter => {
-                                    let chosen = app.branch_diff_modal.as_ref().and_then(|m| {
-                                        if let BranchDiffModalMode::SelectTarget {
-                                            query,
-                                            branches,
-                                            selected,
-                                        } = &m.mode
-                                        {
-                                            let filtered =
+                                } else {
+                                    match key.code {
+                                        KeyCode::Esc => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal {
+                                                modal.mode = BranchDiffModalMode::View;
+                                                modal.error = None;
+                                            }
+                                        }
+                                        KeyCode::Down => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal
+                                                && let BranchDiffModalMode::SelectTarget {
+                                                    ref query,
+                                                    ref branches,
+                                                    ref mut selected,
+                                                } = modal.mode
+                                            {
+                                                let len =
+                                                    BranchDiffModalState::filtered_target_branches(
+                                                        query, branches,
+                                                    )
+                                                    .len();
+                                                *selected = cycle_index(*selected, len, true);
+                                            }
+                                        }
+                                        KeyCode::Up => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal
+                                                && let BranchDiffModalMode::SelectTarget {
+                                                    ref query,
+                                                    ref branches,
+                                                    ref mut selected,
+                                                } = modal.mode
+                                            {
+                                                let len =
+                                                    BranchDiffModalState::filtered_target_branches(
+                                                        query, branches,
+                                                    )
+                                                    .len();
+                                                *selected = cycle_index(*selected, len, false);
+                                            }
+                                        }
+                                        KeyCode::Enter => {
+                                            let chosen =
+                                                app.branch_diff_modal.as_ref().and_then(|m| {
+                                                    if let BranchDiffModalMode::SelectTarget {
+                                                        query,
+                                                        branches,
+                                                        selected,
+                                                    } = &m.mode
+                                                    {
+                                                        let filtered =
                                                 BranchDiffModalState::filtered_target_branches(
                                                     query, branches,
                                                 );
-                                            filtered
-                                                .get(
-                                                    (*selected)
-                                                        .min(filtered.len().saturating_sub(1)),
-                                                )
-                                                .map(|s| (*s).clone())
-                                        } else {
-                                            None
+                                                        filtered
+                                                            .get((*selected).min(
+                                                                filtered.len().saturating_sub(1),
+                                                            ))
+                                                            .map(|s| (*s).clone())
+                                                    } else {
+                                                        None
+                                                    }
+                                                });
+                                            if let Some(target) = chosen {
+                                                app.set_branch_diff_target(target);
+                                            }
                                         }
-                                    });
-                                    if let Some(target) = chosen {
-                                        app.set_branch_diff_target(target);
+                                        KeyCode::Backspace => {
+                                            if let Some(ref mut modal) = app.branch_diff_modal
+                                                && let BranchDiffModalMode::SelectTarget {
+                                                    ref mut query,
+                                                    ref mut selected,
+                                                    ..
+                                                } = modal.mode
+                                            {
+                                                query.pop();
+                                                *selected = 0;
+                                            }
+                                        }
+                                        KeyCode::Char(c)
+                                            if !key.modifiers.intersects(
+                                                KeyModifiers::CONTROL
+                                                    | KeyModifiers::SUPER
+                                                    | KeyModifiers::ALT,
+                                            ) =>
+                                        {
+                                            if let Some(ref mut modal) = app.branch_diff_modal
+                                                && let BranchDiffModalMode::SelectTarget {
+                                                    ref mut query,
+                                                    ref mut selected,
+                                                    ..
+                                                } = modal.mode
+                                            {
+                                                query.push(c);
+                                                *selected = 0;
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                 }
-                                KeyCode::Backspace => {
-                                    if let Some(ref mut modal) = app.branch_diff_modal
-                                        && let BranchDiffModalMode::SelectTarget {
-                                            ref mut query,
-                                            ref mut selected,
-                                            ..
-                                        } = modal.mode
-                                    {
-                                        query.pop();
-                                        *selected = 0;
-                                    }
-                                }
-                                KeyCode::Char(c)
-                                    if !key.modifiers.intersects(
-                                        KeyModifiers::CONTROL
-                                            | KeyModifiers::SUPER
-                                            | KeyModifiers::ALT,
-                                    ) =>
-                                {
-                                    if let Some(ref mut modal) = app.branch_diff_modal
-                                        && let BranchDiffModalMode::SelectTarget {
-                                            ref mut query,
-                                            ref mut selected,
-                                            ..
-                                        } = modal.mode
-                                    {
-                                        query.push(c);
-                                        *selected = 0;
-                                    }
-                                }
-                                _ => {}
-                            },
+                            }
                         }
                         continue;
                     }
@@ -17528,82 +17727,97 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .as_ref()
                                     .map(|m| filtered_project_entries(m).len())
                                     .unwrap_or(0);
-                                match key.code {
-                                    KeyCode::Down => {
-                                        if let Some(ref mut modal) = app.project_modal {
-                                            modal.selected =
-                                                cycle_index(modal.selected, filtered_len, true);
-                                            modal.error = None;
+                                if let Some(dir) = page_nav_direction(&key, true) {
+                                    if let Some(ref mut modal) = app.project_modal {
+                                        modal.selected = page_index(
+                                            modal.selected,
+                                            filtered_len,
+                                            10,
+                                            dir == PageDir::Down,
+                                        );
+                                        modal.error = None;
+                                    }
+                                } else {
+                                    match key.code {
+                                        KeyCode::Down => {
+                                            if let Some(ref mut modal) = app.project_modal {
+                                                modal.selected =
+                                                    cycle_index(modal.selected, filtered_len, true);
+                                                modal.error = None;
+                                            }
                                         }
-                                    }
-                                    KeyCode::Up => {
-                                        if let Some(ref mut modal) = app.project_modal {
-                                            modal.selected =
-                                                cycle_index(modal.selected, filtered_len, false);
-                                            modal.error = None;
+                                        KeyCode::Up => {
+                                            if let Some(ref mut modal) = app.project_modal {
+                                                modal.selected = cycle_index(
+                                                    modal.selected,
+                                                    filtered_len,
+                                                    false,
+                                                );
+                                                modal.error = None;
+                                            }
                                         }
-                                    }
-                                    KeyCode::Enter => {
-                                        let target = app.project_modal.as_ref().and_then(|m| {
-                                            let filtered = filtered_project_entries(m);
-                                            filtered
-                                                .get(
-                                                    m.selected
-                                                        .min(filtered.len().saturating_sub(1)),
-                                                )
-                                                .map(|e| e.path.clone())
-                                        });
-                                        if let Some(path) = target {
-                                            app.request_switch_project(path);
+                                        KeyCode::Enter => {
+                                            let target = app.project_modal.as_ref().and_then(|m| {
+                                                let filtered = filtered_project_entries(m);
+                                                filtered
+                                                    .get(
+                                                        m.selected
+                                                            .min(filtered.len().saturating_sub(1)),
+                                                    )
+                                                    .map(|e| e.path.clone())
+                                            });
+                                            if let Some(path) = target {
+                                                app.request_switch_project(path);
+                                            }
                                         }
-                                    }
-                                    KeyCode::Char('a') | KeyCode::Char('A')
-                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                    {
-                                        app.add_current_project();
-                                    }
-                                    KeyCode::Insert => {
-                                        app.add_current_project();
-                                    }
-                                    KeyCode::Delete => {
-                                        app.request_delete_selected_project();
-                                    }
-                                    KeyCode::Char('d') | KeyCode::Char('D')
-                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                    {
-                                        app.request_delete_selected_project();
-                                    }
-                                    KeyCode::Backspace => {
-                                        let should_delete =
-                                            key.modifiers.contains(KeyModifiers::CONTROL)
-                                                || app
-                                                    .project_modal
-                                                    .as_ref()
-                                                    .is_some_and(|m| m.query.is_empty());
-                                        if should_delete {
+                                        KeyCode::Char('a') | KeyCode::Char('A')
+                                            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                        {
+                                            app.add_current_project();
+                                        }
+                                        KeyCode::Insert => {
+                                            app.add_current_project();
+                                        }
+                                        KeyCode::Delete => {
                                             app.request_delete_selected_project();
-                                        } else if let Some(ref mut modal) = app.project_modal {
-                                            modal.query.pop();
-                                            modal.selected = 0;
-                                            modal.error = None;
-                                            modal.status = None;
                                         }
-                                    }
-                                    KeyCode::Char(c)
-                                        if !key.modifiers.intersects(
-                                            KeyModifiers::CONTROL
-                                                | KeyModifiers::SUPER
-                                                | KeyModifiers::ALT,
-                                        ) =>
-                                    {
-                                        if let Some(ref mut modal) = app.project_modal {
-                                            modal.query.push(c);
-                                            modal.selected = 0;
-                                            modal.error = None;
-                                            modal.status = None;
+                                        KeyCode::Char('d') | KeyCode::Char('D')
+                                            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                        {
+                                            app.request_delete_selected_project();
                                         }
+                                        KeyCode::Backspace => {
+                                            let should_delete =
+                                                key.modifiers.contains(KeyModifiers::CONTROL)
+                                                    || app
+                                                        .project_modal
+                                                        .as_ref()
+                                                        .is_some_and(|m| m.query.is_empty());
+                                            if should_delete {
+                                                app.request_delete_selected_project();
+                                            } else if let Some(ref mut modal) = app.project_modal {
+                                                modal.query.pop();
+                                                modal.selected = 0;
+                                                modal.error = None;
+                                                modal.status = None;
+                                            }
+                                        }
+                                        KeyCode::Char(c)
+                                            if !key.modifiers.intersects(
+                                                KeyModifiers::CONTROL
+                                                    | KeyModifiers::SUPER
+                                                    | KeyModifiers::ALT,
+                                            ) =>
+                                        {
+                                            if let Some(ref mut modal) = app.project_modal {
+                                                modal.query.push(c);
+                                                modal.selected = 0;
+                                                modal.error = None;
+                                                modal.status = None;
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
                             }
                             ProjectModalMode::ConfirmUnsavedSwitch { target_path } => {
@@ -17659,82 +17873,99 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .len()
                                     })
                                     .unwrap_or(0);
-                                match key.code {
-                                    KeyCode::Down => {
-                                        if key
-                                            .modifiers
-                                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
-                                        {
-                                            app.move_selected_terminal_command(false);
-                                        } else if let Some(ref mut modal) =
-                                            app.terminal_commands_modal
-                                        {
-                                            modal.selected =
-                                                cycle_index(modal.selected, filtered_len, true);
-                                            modal.error = None;
+                                if let Some(dir) = page_nav_direction(&key, false) {
+                                    if let Some(ref mut modal) = app.terminal_commands_modal {
+                                        modal.selected = page_index(
+                                            modal.selected,
+                                            filtered_len,
+                                            10,
+                                            dir == PageDir::Down,
+                                        );
+                                        modal.error = None;
+                                    }
+                                } else {
+                                    match key.code {
+                                        KeyCode::Down => {
+                                            if key
+                                                .modifiers
+                                                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                                            {
+                                                app.move_selected_terminal_command(false);
+                                            } else if let Some(ref mut modal) =
+                                                app.terminal_commands_modal
+                                            {
+                                                modal.selected =
+                                                    cycle_index(modal.selected, filtered_len, true);
+                                                modal.error = None;
+                                            }
                                         }
-                                    }
-                                    KeyCode::Up => {
-                                        if key
-                                            .modifiers
-                                            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                                        KeyCode::Up => {
+                                            if key
+                                                .modifiers
+                                                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                                            {
+                                                app.move_selected_terminal_command(true);
+                                            } else if let Some(ref mut modal) =
+                                                app.terminal_commands_modal
+                                            {
+                                                modal.selected = cycle_index(
+                                                    modal.selected,
+                                                    filtered_len,
+                                                    false,
+                                                );
+                                                modal.error = None;
+                                            }
+                                        }
+                                        KeyCode::Enter => {
+                                            app.run_selected_terminal_command();
+                                        }
+                                        KeyCode::Char('a') | KeyCode::Char('A')
+                                            if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                         {
-                                            app.move_selected_terminal_command(true);
-                                        } else if let Some(ref mut modal) =
-                                            app.terminal_commands_modal
+                                            app.start_add_terminal_command();
+                                        }
+                                        KeyCode::Insert => {
+                                            app.start_add_terminal_command();
+                                        }
+                                        KeyCode::Char('e') | KeyCode::Char('E')
+                                            if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                         {
-                                            modal.selected =
-                                                cycle_index(modal.selected, filtered_len, false);
-                                            modal.error = None;
+                                            app.start_edit_selected_terminal_command();
                                         }
-                                    }
-                                    KeyCode::Enter => {
-                                        app.run_selected_terminal_command();
-                                    }
-                                    KeyCode::Char('a') | KeyCode::Char('A')
-                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                    {
-                                        app.start_add_terminal_command();
-                                    }
-                                    KeyCode::Insert => {
-                                        app.start_add_terminal_command();
-                                    }
-                                    KeyCode::Char('e') | KeyCode::Char('E')
-                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                    {
-                                        app.start_edit_selected_terminal_command();
-                                    }
-                                    KeyCode::Delete => {
-                                        app.request_delete_selected_terminal_command();
-                                    }
-                                    KeyCode::Char('d') | KeyCode::Char('D')
-                                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                    {
-                                        app.request_delete_selected_terminal_command();
-                                    }
-                                    KeyCode::Backspace => {
-                                        if let Some(ref mut modal) = app.terminal_commands_modal {
-                                            modal.query.pop();
-                                            modal.selected = 0;
-                                            modal.error = None;
-                                            modal.status = None;
+                                        KeyCode::Delete => {
+                                            app.request_delete_selected_terminal_command();
                                         }
-                                    }
-                                    KeyCode::Char(c)
-                                        if !key.modifiers.intersects(
-                                            KeyModifiers::CONTROL
-                                                | KeyModifiers::SUPER
-                                                | KeyModifiers::ALT,
-                                        ) =>
-                                    {
-                                        if let Some(ref mut modal) = app.terminal_commands_modal {
-                                            modal.query.push(c);
-                                            modal.selected = 0;
-                                            modal.error = None;
-                                            modal.status = None;
+                                        KeyCode::Char('d') | KeyCode::Char('D')
+                                            if key.modifiers.contains(KeyModifiers::CONTROL) =>
+                                        {
+                                            app.request_delete_selected_terminal_command();
                                         }
+                                        KeyCode::Backspace => {
+                                            if let Some(ref mut modal) = app.terminal_commands_modal
+                                            {
+                                                modal.query.pop();
+                                                modal.selected = 0;
+                                                modal.error = None;
+                                                modal.status = None;
+                                            }
+                                        }
+                                        KeyCode::Char(c)
+                                            if !key.modifiers.intersects(
+                                                KeyModifiers::CONTROL
+                                                    | KeyModifiers::SUPER
+                                                    | KeyModifiers::ALT,
+                                            ) =>
+                                        {
+                                            if let Some(ref mut modal) = app.terminal_commands_modal
+                                            {
+                                                modal.query.push(c);
+                                                modal.selected = 0;
+                                                modal.error = None;
+                                                modal.status = None;
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
                                 }
                             }
                             TerminalCommandsModalMode::Form { .. } => match key.code {
@@ -17916,144 +18147,138 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             let tab_size = app.settings.tab_size;
                             let mut moved_or_edited = true;
-                            match key.code {
-                                KeyCode::Esc => {
-                                    if app.editor_buf != app.editor_orig_buf {
-                                        app.editor_prompt = EditorPrompt::ConfirmSave;
-                                        app.editor_prompt_input.clear();
-                                    } else {
-                                        app.editing_file = None;
-                                        app.editor_prompt = EditorPrompt::None;
-                                        app.editor_prompt_input.clear();
-                                        app.status_msg = "Editor closed".into();
+                            if let Some(dir) = page_nav_direction(&key, true) {
+                                let (row, col) = line_col_from_offset(
+                                    &app.editor_buf,
+                                    app.editor_cursor,
+                                    tab_size,
+                                );
+                                let step =
+                                    editor_inner_area.height.saturating_sub(1).max(1) as usize;
+                                let target_row = match dir {
+                                    PageDir::Up => row.saturating_sub(step),
+                                    PageDir::Down => row.saturating_add(step),
+                                };
+                                app.editor_cursor = offset_from_line_col(
+                                    &app.editor_buf,
+                                    target_row,
+                                    col,
+                                    tab_size,
+                                );
+                            } else {
+                                match key.code {
+                                    KeyCode::Esc => {
+                                        if app.editor_buf != app.editor_orig_buf {
+                                            app.editor_prompt = EditorPrompt::ConfirmSave;
+                                            app.editor_prompt_input.clear();
+                                        } else {
+                                            app.editing_file = None;
+                                            app.editor_prompt = EditorPrompt::None;
+                                            app.editor_prompt_input.clear();
+                                            app.status_msg = "Editor closed".into();
+                                        }
+                                        moved_or_edited = false;
                                     }
-                                    moved_or_edited = false;
-                                }
-                                KeyCode::Left => {
-                                    app.editor_cursor =
-                                        prev_char_boundary(&app.editor_buf, app.editor_cursor);
-                                }
-                                KeyCode::Right => {
-                                    app.editor_cursor =
-                                        next_char_boundary(&app.editor_buf, app.editor_cursor);
-                                }
-                                KeyCode::Up => {
-                                    let (row, col) = line_col_from_offset(
-                                        &app.editor_buf,
-                                        app.editor_cursor,
-                                        tab_size,
-                                    );
-                                    app.editor_cursor = offset_from_line_col(
-                                        &app.editor_buf,
-                                        row.saturating_sub(1),
-                                        col,
-                                        tab_size,
-                                    );
-                                }
-                                KeyCode::Down => {
-                                    let (row, col) = line_col_from_offset(
-                                        &app.editor_buf,
-                                        app.editor_cursor,
-                                        tab_size,
-                                    );
-                                    app.editor_cursor = offset_from_line_col(
-                                        &app.editor_buf,
-                                        row + 1,
-                                        col,
-                                        tab_size,
-                                    );
-                                }
-                                KeyCode::Home => {
-                                    let (row, _) = line_col_from_offset(
-                                        &app.editor_buf,
-                                        app.editor_cursor,
-                                        tab_size,
-                                    );
-                                    app.editor_cursor =
-                                        offset_from_line_col(&app.editor_buf, row, 0, tab_size);
-                                }
-                                KeyCode::End => {
-                                    let (row, _) = line_col_from_offset(
-                                        &app.editor_buf,
-                                        app.editor_cursor,
-                                        tab_size,
-                                    );
-                                    app.editor_cursor = offset_from_line_col(
-                                        &app.editor_buf,
-                                        row,
-                                        usize::MAX,
-                                        tab_size,
-                                    );
-                                }
-                                KeyCode::PageUp => {
-                                    let (row, col) = line_col_from_offset(
-                                        &app.editor_buf,
-                                        app.editor_cursor,
-                                        tab_size,
-                                    );
-                                    let step =
-                                        editor_inner_area.height.saturating_sub(1).max(1) as usize;
-                                    app.editor_cursor = offset_from_line_col(
-                                        &app.editor_buf,
-                                        row.saturating_sub(step),
-                                        col,
-                                        tab_size,
-                                    );
-                                }
-                                KeyCode::PageDown => {
-                                    let (row, col) = line_col_from_offset(
-                                        &app.editor_buf,
-                                        app.editor_cursor,
-                                        tab_size,
-                                    );
-                                    let step =
-                                        editor_inner_area.height.saturating_sub(1).max(1) as usize;
-                                    app.editor_cursor = offset_from_line_col(
-                                        &app.editor_buf,
-                                        row + step,
-                                        col,
-                                        tab_size,
-                                    );
-                                }
-                                KeyCode::Char(c)
-                                    if !key
-                                        .modifiers
-                                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-                                {
-                                    app.editor_buf.insert(app.editor_cursor, c);
-                                    app.editor_cursor += c.len_utf8();
-                                }
-                                KeyCode::Enter => {
-                                    app.editor_buf.insert(app.editor_cursor, '\n');
-                                    app.editor_cursor += 1;
-                                }
-                                KeyCode::Tab => {
-                                    if app.settings.insert_spaces {
-                                        let spaces = " ".repeat(tab_size);
-                                        app.editor_buf.insert_str(app.editor_cursor, &spaces);
-                                        app.editor_cursor += spaces.len();
-                                    } else {
-                                        app.editor_buf.insert(app.editor_cursor, '\t');
+                                    KeyCode::Left => {
+                                        app.editor_cursor =
+                                            prev_char_boundary(&app.editor_buf, app.editor_cursor);
+                                    }
+                                    KeyCode::Right => {
+                                        app.editor_cursor =
+                                            next_char_boundary(&app.editor_buf, app.editor_cursor);
+                                    }
+                                    KeyCode::Up => {
+                                        let (row, col) = line_col_from_offset(
+                                            &app.editor_buf,
+                                            app.editor_cursor,
+                                            tab_size,
+                                        );
+                                        app.editor_cursor = offset_from_line_col(
+                                            &app.editor_buf,
+                                            row.saturating_sub(1),
+                                            col,
+                                            tab_size,
+                                        );
+                                    }
+                                    KeyCode::Down => {
+                                        let (row, col) = line_col_from_offset(
+                                            &app.editor_buf,
+                                            app.editor_cursor,
+                                            tab_size,
+                                        );
+                                        app.editor_cursor = offset_from_line_col(
+                                            &app.editor_buf,
+                                            row + 1,
+                                            col,
+                                            tab_size,
+                                        );
+                                    }
+                                    KeyCode::Home => {
+                                        let (row, _) = line_col_from_offset(
+                                            &app.editor_buf,
+                                            app.editor_cursor,
+                                            tab_size,
+                                        );
+                                        app.editor_cursor =
+                                            offset_from_line_col(&app.editor_buf, row, 0, tab_size);
+                                    }
+                                    KeyCode::End => {
+                                        let (row, _) = line_col_from_offset(
+                                            &app.editor_buf,
+                                            app.editor_cursor,
+                                            tab_size,
+                                        );
+                                        app.editor_cursor = offset_from_line_col(
+                                            &app.editor_buf,
+                                            row,
+                                            usize::MAX,
+                                            tab_size,
+                                        );
+                                    }
+                                    KeyCode::Char(c)
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.editor_buf.insert(app.editor_cursor, c);
+                                        app.editor_cursor += c.len_utf8();
+                                    }
+                                    KeyCode::Enter => {
+                                        app.editor_buf.insert(app.editor_cursor, '\n');
                                         app.editor_cursor += 1;
                                     }
-                                }
-                                KeyCode::Backspace => {
-                                    if app.editor_cursor > 0 {
-                                        let prev =
-                                            prev_char_boundary(&app.editor_buf, app.editor_cursor);
-                                        app.editor_buf.drain(prev..app.editor_cursor);
-                                        app.editor_cursor = prev;
+                                    KeyCode::Tab => {
+                                        if app.settings.insert_spaces {
+                                            let spaces = " ".repeat(tab_size);
+                                            app.editor_buf.insert_str(app.editor_cursor, &spaces);
+                                            app.editor_cursor += spaces.len();
+                                        } else {
+                                            app.editor_buf.insert(app.editor_cursor, '\t');
+                                            app.editor_cursor += 1;
+                                        }
                                     }
-                                }
-                                KeyCode::Delete => {
-                                    if app.editor_cursor < app.editor_buf.len() {
-                                        let next =
-                                            next_char_boundary(&app.editor_buf, app.editor_cursor);
-                                        app.editor_buf.drain(app.editor_cursor..next);
+                                    KeyCode::Backspace => {
+                                        if app.editor_cursor > 0 {
+                                            let prev = prev_char_boundary(
+                                                &app.editor_buf,
+                                                app.editor_cursor,
+                                            );
+                                            app.editor_buf.drain(prev..app.editor_cursor);
+                                            app.editor_cursor = prev;
+                                        }
                                     }
-                                }
-                                _ => {
-                                    moved_or_edited = false;
+                                    KeyCode::Delete => {
+                                        if app.editor_cursor < app.editor_buf.len() {
+                                            let next = next_char_boundary(
+                                                &app.editor_buf,
+                                                app.editor_cursor,
+                                            );
+                                            app.editor_buf.drain(app.editor_cursor..next);
+                                        }
+                                    }
+                                    _ => {
+                                        moved_or_edited = false;
+                                    }
                                 }
                             }
                             if moved_or_edited {
@@ -18293,6 +18518,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::Files => {
                             if app.settings.shortcuts.open_folder.matches(&key) {
                                 app.open_repo_folder();
+                            } else if let Some(dir) = page_nav_direction(&key, true) {
+                                let step = if files_list_area.height > 0 {
+                                    files_list_area.height as usize
+                                } else {
+                                    10
+                                };
+                                app.select_file(page_index(
+                                    app.selected_file,
+                                    app.files.len(),
+                                    step,
+                                    dir == PageDir::Down,
+                                ));
                             } else {
                                 match key.code {
                                     KeyCode::Down | KeyCode::Char('k') => {
@@ -18343,6 +18580,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Focus::Diff => {
                             if app.settings.shortcuts.open_folder.matches(&key) {
                                 app.open_repo_folder();
+                            } else if let Some(dir) = page_nav_direction(&key, true) {
+                                let step = app.diff_viewport_height.saturating_sub(1).max(1);
+                                match dir {
+                                    PageDir::Down => app.scroll_diff_down(step),
+                                    PageDir::Up => {
+                                        app.diff_scroll = app.diff_scroll.saturating_sub(step);
+                                    }
+                                }
                             } else {
                                 match key.code {
                                     KeyCode::Down | KeyCode::Char('k') => app.scroll_diff_down(1),
@@ -18372,11 +18617,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         Focus::Term => {
-                            main_pty.write_key(&key);
+                            if let Some(dir) = pty_scrollback_page_dir(&key) {
+                                let step = term_body_area.height.saturating_sub(1).max(1) as usize;
+                                if !main_pty.scroll_page(dir == PageDir::Up, step) {
+                                    main_pty.write_key(&key);
+                                }
+                            } else {
+                                main_pty.write_key(&key);
+                            }
                         }
                         Focus::RemoteTerm => {
                             if let Some(ref mut pty) = remote_pty {
-                                pty.write_key(&key);
+                                if let Some(dir) = pty_scrollback_page_dir(&key) {
+                                    let step =
+                                        remote_body_area.height.saturating_sub(1).max(1) as usize;
+                                    if !pty.scroll_page(dir == PageDir::Up, step) {
+                                        pty.write_key(&key);
+                                    }
+                                } else {
+                                    pty.write_key(&key);
+                                }
                             } else {
                                 match app.remote_term_state.clone() {
                                     RemoteTermState::Exited { host, .. } => match key.code {
@@ -18416,49 +18676,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             app.remote_error = None;
                                         } else {
                                             let total = app.remote_hosts.len() + 2;
-                                            match key.code {
-                                                KeyCode::Down | KeyCode::Char('k') => {
-                                                    app.remote_selected_host = cycle_index(
-                                                        app.remote_selected_host,
-                                                        total,
-                                                        true,
-                                                    );
-                                                }
-                                                KeyCode::Up | KeyCode::Char('j') => {
-                                                    app.remote_selected_host = cycle_index(
-                                                        app.remote_selected_host,
-                                                        total,
-                                                        false,
-                                                    );
-                                                }
-                                                KeyCode::Char('r') => {
-                                                    app.remote_hosts = load_ssh_config_hosts();
-                                                    app.remote_selected_host = 0;
-                                                    app.status_msg = format!(
-                                                        "Reloaded ~/.ssh/config ({} hosts)",
-                                                        app.remote_hosts.len()
-                                                    );
-                                                }
-                                                KeyCode::Enter => {
-                                                    let idx = app
-                                                        .remote_selected_host
-                                                        .min(total.saturating_sub(1));
-                                                    if idx < app.remote_hosts.len() {
-                                                        if let Some(entry) =
-                                                            app.remote_hosts.get(idx)
-                                                        {
-                                                            app.remote_pending_connect =
-                                                                Some(entry.alias.clone());
-                                                        }
-                                                    } else if idx == app.remote_hosts.len() {
-                                                        app.remote_custom_host.clear();
-                                                        app.remote_term_state =
-                                                            RemoteTermState::EnteringHost;
-                                                    } else {
-                                                        app.remote_pending_local = true;
+                                            if let Some(dir) = page_nav_direction(&key, true) {
+                                                let step = remote_body_area
+                                                    .height
+                                                    .saturating_sub(2)
+                                                    .max(1)
+                                                    as usize;
+                                                app.remote_selected_host = page_index(
+                                                    app.remote_selected_host,
+                                                    total,
+                                                    step,
+                                                    dir == PageDir::Down,
+                                                );
+                                            } else {
+                                                match key.code {
+                                                    KeyCode::Down | KeyCode::Char('k') => {
+                                                        app.remote_selected_host = cycle_index(
+                                                            app.remote_selected_host,
+                                                            total,
+                                                            true,
+                                                        );
                                                     }
+                                                    KeyCode::Up | KeyCode::Char('j') => {
+                                                        app.remote_selected_host = cycle_index(
+                                                            app.remote_selected_host,
+                                                            total,
+                                                            false,
+                                                        );
+                                                    }
+                                                    KeyCode::Char('r') => {
+                                                        app.remote_hosts = load_ssh_config_hosts();
+                                                        app.remote_selected_host = 0;
+                                                        app.status_msg = format!(
+                                                            "Reloaded ~/.ssh/config ({} hosts)",
+                                                            app.remote_hosts.len()
+                                                        );
+                                                    }
+                                                    KeyCode::Enter => {
+                                                        let idx = app
+                                                            .remote_selected_host
+                                                            .min(total.saturating_sub(1));
+                                                        if idx < app.remote_hosts.len() {
+                                                            if let Some(entry) =
+                                                                app.remote_hosts.get(idx)
+                                                            {
+                                                                app.remote_pending_connect =
+                                                                    Some(entry.alias.clone());
+                                                            }
+                                                        } else if idx == app.remote_hosts.len() {
+                                                            app.remote_custom_host.clear();
+                                                            app.remote_term_state =
+                                                                RemoteTermState::EnteringHost;
+                                                        } else {
+                                                            app.remote_pending_local = true;
+                                                        }
+                                                    }
+                                                    _ => {}
                                                 }
-                                                _ => {}
                                             }
                                         }
                                     }
@@ -18468,6 +18742,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         Focus::Agent => {
                             if let Some(ref mut pty) = agent_pty {
+                                if !app.is_agent_passthrough_active()
+                                    && let Some(dir) = pty_scrollback_page_dir(&key)
+                                {
+                                    let step =
+                                        agent_body_area.height.saturating_sub(1).max(1) as usize;
+                                    if pty.scroll_page(dir == PageDir::Up, step) {
+                                        continue;
+                                    }
+                                }
                                 pty.write_key(&key);
                                 app.clear_agent_done_notify();
                                 if app.status_msg.ends_with(" finished") {
@@ -18485,82 +18768,107 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 let active = app.settings.active_agent_launchers();
                                 if !active.is_empty() {
                                     let len = active.len();
-                                    match key.code {
-                                        KeyCode::Down | KeyCode::Char('k') => {
-                                            app.agent_selected_launcher =
-                                                cycle_index(app.agent_selected_launcher, len, true);
-                                        }
-                                        KeyCode::Up | KeyCode::Char('j') => {
-                                            app.agent_selected_launcher = cycle_index(
-                                                app.agent_selected_launcher,
-                                                len,
-                                                false,
-                                            );
-                                        }
-                                        KeyCode::Enter => {
-                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
-                                            let real_idx = active[vis_idx].0;
-                                            app.request_launch_agent(real_idx);
-                                        }
-                                        KeyCode::Char('n') => {
-                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
-                                            let real_idx = active[vis_idx].0;
-                                            app.request_launch_agent_with_resume(
-                                                real_idx,
-                                                Some(false),
-                                            );
-                                        }
-                                        KeyCode::Char('r') => {
-                                            let vis_idx = app.agent_selected_launcher.min(len - 1);
-                                            let real_idx = active[vis_idx].0;
-                                            app.request_launch_agent_with_resume(
-                                                real_idx,
-                                                Some(true),
-                                            );
-                                        }
-                                        KeyCode::Char(c @ '1'..='9') => {
-                                            let vis_idx = (c as usize) - ('1' as usize);
-                                            if let Some(&(real_idx, _)) = active.get(vis_idx) {
+                                    if let Some(dir) = page_nav_direction(&key, true) {
+                                        let step = agent_body_area.height.saturating_sub(2).max(1)
+                                            as usize;
+                                        app.agent_selected_launcher = page_index(
+                                            app.agent_selected_launcher,
+                                            len,
+                                            step,
+                                            dir == PageDir::Down,
+                                        );
+                                    } else {
+                                        match key.code {
+                                            KeyCode::Down | KeyCode::Char('k') => {
+                                                app.agent_selected_launcher = cycle_index(
+                                                    app.agent_selected_launcher,
+                                                    len,
+                                                    true,
+                                                );
+                                            }
+                                            KeyCode::Up | KeyCode::Char('j') => {
+                                                app.agent_selected_launcher = cycle_index(
+                                                    app.agent_selected_launcher,
+                                                    len,
+                                                    false,
+                                                );
+                                            }
+                                            KeyCode::Enter => {
+                                                let vis_idx =
+                                                    app.agent_selected_launcher.min(len - 1);
+                                                let real_idx = active[vis_idx].0;
                                                 app.request_launch_agent(real_idx);
                                             }
+                                            KeyCode::Char('n') => {
+                                                let vis_idx =
+                                                    app.agent_selected_launcher.min(len - 1);
+                                                let real_idx = active[vis_idx].0;
+                                                app.request_launch_agent_with_resume(
+                                                    real_idx,
+                                                    Some(false),
+                                                );
+                                            }
+                                            KeyCode::Char('r') => {
+                                                let vis_idx =
+                                                    app.agent_selected_launcher.min(len - 1);
+                                                let real_idx = active[vis_idx].0;
+                                                app.request_launch_agent_with_resume(
+                                                    real_idx,
+                                                    Some(true),
+                                                );
+                                            }
+                                            KeyCode::Char(c @ '1'..='9') => {
+                                                let vis_idx = (c as usize) - ('1' as usize);
+                                                if let Some(&(real_idx, _)) = active.get(vis_idx) {
+                                                    app.request_launch_agent(real_idx);
+                                                }
+                                            }
+                                            _ => {}
                                         }
-                                        _ => {}
                                     }
                                 }
                             }
                         }
                         Focus::AgentQueue => app.handle_agent_queue_key(&key),
-                        Focus::History => match key.code {
-                            KeyCode::Char('b') => app.toggle_history_branch_only(),
-                            KeyCode::Char('i') => app.open_commit_detail_modal(),
-                            KeyCode::Char('d') => app.open_commit_diff_modal(),
-                            KeyCode::Char('w') => app.open_commit_working_tree_diff_modal(),
-                            KeyCode::Char('t') => app.request_tag_commit(),
-                            KeyCode::Char('c') => {
-                                app.copy_selected_history_hash();
-                            }
-                            KeyCode::Char('o') | KeyCode::Enter => {
-                                app.open_selected_history_commit();
-                            }
-                            KeyCode::F(9) if key.modifiers.is_empty() => {
-                                app.open_repo_in_browser();
-                            }
-                            KeyCode::Up | KeyCode::Char('j') => {
-                                app.select_history(app.selected_history.saturating_sub(1));
-                            }
-                            KeyCode::Down | KeyCode::Char('k') => {
-                                app.select_history(app.selected_history + 1);
-                            }
-                            KeyCode::PageUp => {
+                        Focus::History => {
+                            if let Some(dir) = page_nav_direction(&key, true) {
                                 let step = (app.history_viewport_height as usize).max(1);
-                                app.select_history(app.selected_history.saturating_sub(step));
+                                match dir {
+                                    PageDir::Up => {
+                                        app.select_history(
+                                            app.selected_history.saturating_sub(step),
+                                        );
+                                    }
+                                    PageDir::Down => {
+                                        app.select_history(app.selected_history + step);
+                                    }
+                                }
+                            } else {
+                                match key.code {
+                                    KeyCode::Char('b') => app.toggle_history_branch_only(),
+                                    KeyCode::Char('i') => app.open_commit_detail_modal(),
+                                    KeyCode::Char('d') => app.open_commit_diff_modal(),
+                                    KeyCode::Char('w') => app.open_commit_working_tree_diff_modal(),
+                                    KeyCode::Char('t') => app.request_tag_commit(),
+                                    KeyCode::Char('c') => {
+                                        app.copy_selected_history_hash();
+                                    }
+                                    KeyCode::Char('o') | KeyCode::Enter => {
+                                        app.open_selected_history_commit();
+                                    }
+                                    KeyCode::F(9) if key.modifiers.is_empty() => {
+                                        app.open_repo_in_browser();
+                                    }
+                                    KeyCode::Up | KeyCode::Char('j') => {
+                                        app.select_history(app.selected_history.saturating_sub(1));
+                                    }
+                                    KeyCode::Down | KeyCode::Char('k') => {
+                                        app.select_history(app.selected_history + 1);
+                                    }
+                                    _ => {}
+                                }
                             }
-                            KeyCode::PageDown => {
-                                let step = (app.history_viewport_height as usize).max(1);
-                                app.select_history(app.selected_history + step);
-                            }
-                            _ => {}
-                        },
+                        }
                     }
                 }
                 Event::Paste(text) => {
@@ -18705,6 +19013,7 @@ mod tests {
             diff_viewport_height: 0,
             diff_viewport_width: 0,
             history_viewport_height: 0,
+            agent_queue_viewport_height: 0,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
@@ -19531,6 +19840,134 @@ mod tests {
         assert_eq!(super::cycle_index(2, 3, true), 0);
         assert_eq!(super::cycle_index(0, 3, false), 2);
         assert_eq!(super::cycle_index(2, 3, false), 1);
+    }
+
+    #[test]
+    fn page_index_clamps_without_wrapping() {
+        assert_eq!(super::page_index(0, 0, 10, true), 0);
+        assert_eq!(super::page_index(0, 0, 10, false), 0);
+        assert_eq!(super::page_index(0, 25, 10, true), 10);
+        assert_eq!(super::page_index(20, 25, 10, true), 24);
+        assert_eq!(super::page_index(24, 25, 10, false), 14);
+        assert_eq!(super::page_index(5, 25, 10, false), 0);
+        assert_eq!(super::page_index(0, 5, 0, true), 1);
+    }
+
+    #[test]
+    fn page_nav_direction_supports_standard_and_macos_keys() {
+        assert_eq!(
+            super::page_nav_direction(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE), true),
+            Some(super::PageDir::Up)
+        );
+        assert_eq!(
+            super::page_nav_direction(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), true),
+            Some(super::PageDir::Down)
+        );
+        // macOS Terminal.app Shift+Fn+Up/Down sends Shift+PageUp/PageDown
+        assert_eq!(
+            super::page_nav_direction(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT), false),
+            Some(super::PageDir::Up)
+        );
+        assert_eq!(
+            super::page_nav_direction(
+                &KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT),
+                false
+            ),
+            Some(super::PageDir::Down)
+        );
+        // macOS Opt+Up/Down (Alt+Up/Down)
+        assert_eq!(
+            super::page_nav_direction(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), true),
+            Some(super::PageDir::Up)
+        );
+        assert_eq!(
+            super::page_nav_direction(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT), true),
+            Some(super::PageDir::Down)
+        );
+        // Disabled where Alt+Up/Down is used for reordering (AgentQueue, TerminalCommands)
+        assert_eq!(
+            super::page_nav_direction(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT), false),
+            None
+        );
+        assert_eq!(
+            super::page_nav_direction(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT), false),
+            None
+        );
+        // Ctrl+PageUp/Down ignored
+        assert_eq!(
+            super::page_nav_direction(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::CONTROL), true),
+            None
+        );
+    }
+
+    #[test]
+    fn pty_scrollback_page_dir_matches_shift_and_alt_page_keys_only() {
+        assert_eq!(
+            super::pty_scrollback_page_dir(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT)),
+            Some(super::PageDir::Up)
+        );
+        assert_eq!(
+            super::pty_scrollback_page_dir(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT)),
+            Some(super::PageDir::Down)
+        );
+        assert_eq!(
+            super::pty_scrollback_page_dir(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::ALT)),
+            Some(super::PageDir::Up)
+        );
+        assert_eq!(
+            super::pty_scrollback_page_dir(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::ALT)),
+            Some(super::PageDir::Down)
+        );
+        // Plain PageUp/PageDown pass straight to the PTY app
+        assert_eq!(
+            super::pty_scrollback_page_dir(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            super::pty_scrollback_page_dir(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            None
+        );
+    }
+
+    #[test]
+    fn scroll_pty_page_adjusts_normal_scrollback_and_skips_alt_screen() {
+        let parser = std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new(4, 20, 100)));
+        {
+            let mut p = parser.lock().unwrap();
+            for i in 0..20 {
+                p.process(format!("line {i}\r\n").as_bytes());
+            }
+        }
+        assert!(super::scroll_pty_page(&parser, true, 5));
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 5);
+        assert!(super::scroll_pty_page(&parser, false, 3));
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 2);
+        assert!(super::scroll_pty_page(&parser, false, 10));
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
+
+        // Alternate screen should NOT be intercepted so pagers/editors handle it
+        parser.lock().unwrap().process(b"\x1b[?1049h");
+        assert!(!super::scroll_pty_page(&parser, true, 5));
+    }
+
+    #[test]
+    fn agent_queue_supports_page_up_and_page_down_without_breaking_alt_reorder() {
+        let mut app = test_app();
+        app.agent_queue = (0..15).map(|i| format!("item {i}")).collect();
+        app.agent_queue_viewport_height = 5;
+        app.agent_queue_selected = 0;
+
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue_selected, 5);
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT));
+        assert_eq!(app.agent_queue_selected, 10);
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue_selected, 5);
+
+        // Alt+Up still reorders instead of paging
+        app.handle_agent_queue_key(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        assert_eq!(app.agent_queue_selected, 4);
+        assert_eq!(app.agent_queue[4], "item 5");
     }
 
     #[test]
