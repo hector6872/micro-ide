@@ -3455,6 +3455,87 @@ fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
+fn truncate_styled_segments(segments: Vec<(String, Style)>, max_chars: usize) -> Line<'static> {
+    if max_chars == 0 {
+        return Line::default();
+    }
+    let total_chars: usize = segments.iter().map(|(s, _)| s.chars().count()).sum();
+    if total_chars <= max_chars {
+        return Line::from(
+            segments
+                .into_iter()
+                .map(|(s, style)| Span::styled(s, style))
+                .collect::<Vec<_>>(),
+        );
+    }
+    let mut budget = max_chars - 1;
+    let mut spans = Vec::new();
+    for (text, style) in segments {
+        let len = text.chars().count();
+        if len < budget {
+            spans.push(Span::styled(text, style));
+            budget -= len;
+        } else {
+            let mut out: String = text.chars().take(budget).collect();
+            out.push('…');
+            spans.push(Span::styled(out, style));
+            break;
+        }
+    }
+    Line::from(spans)
+}
+
+fn build_agent_launcher_lines(
+    vis_idx: usize,
+    launcher: &AgentLauncher,
+    available: bool,
+    is_selected_focused: bool,
+    max_width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let idx_prefix = format!("[{}] ", vis_idx + 1);
+    let cmd_indent = " ".repeat(idx_prefix.chars().count());
+    let resume_tag = if launcher.auto_resume {
+        ""
+    } else {
+        "  [no-resume]"
+    };
+    let avail_tag = if available { "" } else { "  [not found]" };
+
+    if is_selected_focused {
+        let title_raw = format!("{}{}{}{}", idx_prefix, launcher.name, resume_tag, avail_tag);
+        let cmd_raw = format!("{}{}", cmd_indent, launcher.command);
+        vec![
+            Line::from(truncate_with_ellipsis(&title_raw, max_width)),
+            Line::from(truncate_with_ellipsis(&cmd_raw, max_width)),
+        ]
+    } else {
+        let mut title_segments = vec![
+            (idx_prefix, Style::default().fg(theme.accent_color)),
+            (launcher.name.clone(), Style::default()),
+        ];
+        if !resume_tag.is_empty() {
+            title_segments.push((
+                resume_tag.to_string(),
+                Style::default().fg(theme.muted_color),
+            ));
+        }
+        if !avail_tag.is_empty() {
+            title_segments.push((
+                avail_tag.to_string(),
+                Style::default().fg(theme.muted_color),
+            ));
+        }
+        let title_line = truncate_styled_segments(title_segments, max_width);
+        let cmd_raw = format!("{}{}", cmd_indent, launcher.command);
+        let cmd_line = Line::from(Span::styled(
+            truncate_with_ellipsis(&cmd_raw, max_width),
+            Style::default().fg(theme.muted_color),
+        ));
+        vec![title_line, cmd_line]
+    }
+}
+
 fn parent_summary_line(parent: &ParentDiffStats, max_width: u16, theme: &Theme) -> Line<'static> {
     let count_suffix = format!(" ({})", parent.files_changed);
     let stats_text_len = format!(
@@ -14435,63 +14516,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let selected = app
                             .agent_selected_launcher
                             .min(active_launchers.len() - 1);
+                        let content_width = list_area.width.saturating_sub(2) as usize;
                         let items: Vec<ListItem> = active_launchers
                             .iter()
                             .enumerate()
                             .map(|(vis_idx, (real_idx, launcher))| {
-                                let row_y = list_area.y.saturating_add(vis_idx as u16);
-                                if row_y < list_area.bottom() {
-                                    agent_quick_hits.push((
-                                        Rect::new(list_area.x, row_y, list_area.width, 1),
-                                        Some(*real_idx),
-                                    ));
-                                }
                                 let available = app
                                     .agent_launcher_available
                                     .get(*real_idx)
                                     .copied()
                                     .unwrap_or(true);
-                                let resume_tag = if launcher.auto_resume {
-                                    ""
-                                } else {
-                                    "  [no-resume]"
-                                };
-                                let avail_tag = if available { "" } else { "  [not found]" };
-                                if vis_idx == selected && app.focus == Focus::Agent {
-                                    ListItem::new(format!(
-                                        "[{}] {} ({}){}{}",
-                                        vis_idx + 1,
-                                        launcher.name,
-                                        launcher.command,
-                                        resume_tag,
-                                        avail_tag
-                                    ))
-                                } else {
-                                    let mut spans = vec![
-                                        Span::styled(
-                                            format!("[{}] ", vis_idx + 1),
-                                            Style::default().fg(app.settings.theme.accent_color),
-                                        ),
-                                        Span::raw(launcher.name.as_str()),
-                                        Span::styled(
-                                            format!(" ({})", launcher.command),
-                                            Style::default().fg(app.settings.theme.muted_color),
-                                        ),
-                                    ];
-                                    if !launcher.auto_resume {
-                                        spans.push(Span::styled(
-                                            "  [no-resume]",
-                                            Style::default().fg(app.settings.theme.muted_color),
-                                        ));
-                                    }
-                                    if !available {
-                                        spans.push(Span::styled(
-                                            "  [not found]",
-                                            Style::default().fg(app.settings.theme.muted_color),
-                                        ));
-                                    }
-                                    ListItem::new(Line::from(spans))
-                                }
+                                let lines = build_agent_launcher_lines(
+                                    vis_idx,
+                                    launcher,
+                                    available,
+                                    vis_idx == selected && app.focus == Focus::Agent,
+                                    content_width,
+                                    &app.settings.theme,
+                                );
+                                ListItem::new(lines)
                             })
                             .collect();
                         let list = if app.focus == Focus::Agent {
@@ -14507,6 +14550,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let mut state = ListState::default();
                         state.select(Some(selected));
                         f.render_stateful_widget(list, list_area, &mut state);
+                        let offset = state.offset();
+                        for (slot, (real_idx, _)) in
+                            active_launchers.iter().enumerate().skip(offset)
+                        {
+                            let row_y = list_area.y.saturating_add(((slot - offset) * 2) as u16);
+                            if row_y >= list_area.bottom() {
+                                break;
+                            }
+                            let row_h = (list_area.bottom() - row_y).min(2);
+                            agent_quick_hits.push((
+                                Rect::new(list_area.x, row_y, list_area.width, row_h),
+                                Some(*real_idx),
+                            ));
+                        }
                     }
                 }
 
@@ -23776,6 +23833,55 @@ Host *.internal !excluded
         assert!(!avail[3]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_launcher_two_line_layout_and_truncation() {
+        let theme = Settings::default().theme;
+        let launcher = AgentLauncher {
+            name: "Claude Code".into(),
+            command: "claude --dangerously-skip-permissions".into(),
+            active: true,
+            auto_resume: false,
+        };
+
+        let line_text = |line: &ratatui::text::Line<'_>| -> String {
+            line.spans.iter().map(|s| s.content.as_ref()).collect()
+        };
+
+        // Full width: title + tags on line 1, indented command without parentheses on line 2
+        let full_unselected =
+            super::build_agent_launcher_lines(0, &launcher, false, false, 80, &theme);
+        assert_eq!(full_unselected.len(), 2);
+        assert_eq!(
+            line_text(&full_unselected[0]),
+            "[1] Claude Code  [no-resume]  [not found]"
+        );
+        assert_eq!(
+            line_text(&full_unselected[1]),
+            "    claude --dangerously-skip-permissions"
+        );
+
+        let full_selected =
+            super::build_agent_launcher_lines(0, &launcher, false, true, 80, &theme);
+        assert_eq!(line_text(&full_selected[0]), line_text(&full_unselected[0]));
+        assert_eq!(line_text(&full_selected[1]), line_text(&full_unselected[1]));
+
+        // Narrow width: both lines truncated at the end with ellipsis, matching between selected and unselected
+        let narrow_unselected =
+            super::build_agent_launcher_lines(0, &launcher, false, false, 20, &theme);
+        let narrow_selected =
+            super::build_agent_launcher_lines(0, &launcher, false, true, 20, &theme);
+        assert_eq!(line_text(&narrow_unselected[0]), "[1] Claude Code  [n…");
+        assert_eq!(line_text(&narrow_unselected[1]), "    claude --danger…");
+        assert_eq!(
+            line_text(&narrow_selected[0]),
+            line_text(&narrow_unselected[0])
+        );
+        assert_eq!(
+            line_text(&narrow_selected[1]),
+            line_text(&narrow_unselected[1])
+        );
     }
 
     #[test]
