@@ -13,4 +13,4 @@ tui-term = "0.3"
 notify = "9.0.0"
 
 [target.'cfg(unix)'.dependencies]
-signal-hook = "0.3"
+signal-hook = "0.4"
