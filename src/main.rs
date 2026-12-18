@@ -6643,16 +6643,42 @@ impl App {
         is_projects_parent || !is_last_project || !has_micro_ide_dir
     }
 
-    fn maybe_open_startup_recents_modal(&mut self, has_explicit_startup_dir: bool) -> bool {
+    fn maybe_open_startup_recents_modal(
+        &mut self,
+        has_explicit_startup_dir: bool,
+        override_mode: StartupRecentsOverride,
+    ) -> bool {
         let current_root = resolve_repo_root();
-        self.maybe_open_startup_recents_modal_for(&current_root, has_explicit_startup_dir)
+        self.maybe_open_startup_recents_modal_for(
+            &current_root,
+            has_explicit_startup_dir,
+            override_mode,
+        )
     }
 
     fn maybe_open_startup_recents_modal_for(
         &mut self,
         current_root: &Path,
         has_explicit_startup_dir: bool,
+        override_mode: StartupRecentsOverride,
     ) -> bool {
+        match override_mode {
+            StartupRecentsOverride::ForceSkip => return false,
+            StartupRecentsOverride::ForceOpen => {
+                let entries = self.build_project_entries_for(current_root);
+                self.project_modal = Some(ProjectModalState {
+                    entries,
+                    query: String::new(),
+                    selected: 0,
+                    mode: ProjectModalMode::List,
+                    error: None,
+                    status: None,
+                    is_recents: true,
+                });
+                return true;
+            }
+            StartupRecentsOverride::Auto => {}
+        }
         if !self.should_open_recents_on_startup(current_root, has_explicit_startup_dir) {
             return false;
         }
@@ -13259,10 +13285,18 @@ enum CliCommand {
     PrintVersion,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupRecentsOverride {
+    Auto,
+    ForceOpen,
+    ForceSkip,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct CliArgs {
     command: CliCommand,
     startup_dir: Option<PathBuf>,
+    recents_override: StartupRecentsOverride,
 }
 
 fn version_output() -> &'static str {
@@ -13271,7 +13305,7 @@ fn version_output() -> &'static str {
 
 fn help_output() -> String {
     format!(
-        "{version}\nLightweight terminal IDE for Git workflows and AI coding agents\n\nUSAGE:\n  micro-ide [OPTIONS] [PATH]\n\nARGS:\n  [PATH]          Directory to open on startup (defaults to current directory)\n\nOPTIONS:\n  -h, --help      Print this help message and exit\n  -V, --version   Print version information and exit",
+        "{version}\nLightweight terminal IDE for Git workflows and AI coding agents\n\nUSAGE:\n  micro-ide [OPTIONS] [PATH]\n\nARGS:\n  [PATH]             Directory to open on startup (defaults to current directory)\n\nOPTIONS:\n  -r, --recents      Always open the Recents modal on startup\n  -R, --no-recents   Do not open the Recents modal on startup\n  -h, --help         Print this help message and exit\n  -V, --version      Print version information and exit",
         version = version_output()
     )
 }
@@ -13283,6 +13317,7 @@ where
 {
     let mut command = CliCommand::Run;
     let mut startup_dir: Option<PathBuf> = None;
+    let mut recents_override = StartupRecentsOverride::Auto;
     let mut positional_only = false;
 
     for raw in args {
@@ -13298,6 +13333,14 @@ where
             }
             if os == "-V" || os == "--version" {
                 command = CliCommand::PrintVersion;
+                continue;
+            }
+            if os == "-r" || os == "--recents" {
+                recents_override = StartupRecentsOverride::ForceOpen;
+                continue;
+            }
+            if os == "-R" || os == "--no-recents" {
+                recents_override = StartupRecentsOverride::ForceSkip;
                 continue;
             }
             if let Some(s) = os.to_str()
@@ -13317,6 +13360,7 @@ where
     Ok(CliArgs {
         command,
         startup_dir,
+        recents_override,
     })
 }
 
@@ -13343,7 +13387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let has_explicit_startup_dir = apply_startup_dir(cli.startup_dir);
     let mut app = App::new();
-    app.maybe_open_startup_recents_modal(has_explicit_startup_dir);
+    app.maybe_open_startup_recents_modal(has_explicit_startup_dir, cli.recents_override);
 
     // Start PTY with the system's default shell
     let shell_cmd = default_shell();
@@ -22836,23 +22880,54 @@ Host *.internal !excluded
         let mut app = test_app();
         assert!(app.settings.open_recents_on_startup);
 
-        // No projects and no last_project -> never opens
-        assert!(!app.maybe_open_startup_recents_modal_for(&other_dir, false));
+        // No projects and no last_project -> never opens in Auto mode
+        assert!(!app.maybe_open_startup_recents_modal_for(
+            &other_dir,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
         assert!(app.project_modal.is_none());
+
+        // ForceOpen opens even with no projects, no last_project, explicit path, and setting disabled
+        app.settings.open_recents_on_startup = false;
+        assert!(app.maybe_open_startup_recents_modal_for(
+            &other_dir,
+            true,
+            super::StartupRecentsOverride::ForceOpen
+        ));
+        assert!(app.project_modal.as_ref().unwrap().is_recents);
+        app.project_modal = None;
+        app.settings.open_recents_on_startup = true;
 
         // Only last_project equal to current_root -> no entries to show -> does not open
         app.settings.last_project = Some(other_dir.to_string_lossy().to_string());
-        assert!(!app.maybe_open_startup_recents_modal_for(&other_dir, false));
+        assert!(!app.maybe_open_startup_recents_modal_for(
+            &other_dir,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
         assert!(app.project_modal.is_none());
 
         // Only last_project pointing elsewhere -> opens as Recents with [LAST] entry
         app.settings.last_project = Some(proj_a.to_string_lossy().to_string());
-        assert!(app.maybe_open_startup_recents_modal_for(&other_dir, false));
+        assert!(app.maybe_open_startup_recents_modal_for(
+            &other_dir,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
         let modal = app.project_modal.as_ref().unwrap();
         assert!(modal.is_recents);
         assert_eq!(modal.entries.len(), 1);
         assert!(modal.entries[0].is_last);
         app.project_modal = None;
+
+        // ForceSkip prevents opening even when Auto mode would open it
+        assert!(!app.maybe_open_startup_recents_modal_for(
+            &other_dir,
+            false,
+            super::StartupRecentsOverride::ForceSkip
+        ));
+        assert!(app.project_modal.is_none());
 
         // Configure projects list
         app.settings.projects = vec![
@@ -22861,35 +22936,59 @@ Host *.internal !excluded
         ];
         app.settings.last_project = Some(proj_a.to_string_lossy().to_string());
 
-        // Explicit startup path given -> never opens
-        assert!(!app.maybe_open_startup_recents_modal_for(&other_dir, true));
+        // Explicit startup path given -> never opens in Auto mode
+        assert!(!app.maybe_open_startup_recents_modal_for(
+            &other_dir,
+            true,
+            super::StartupRecentsOverride::Auto
+        ));
         assert!(app.project_modal.is_none());
 
-        // Setting disabled -> never opens
+        // Setting disabled -> never opens in Auto mode
         app.settings.open_recents_on_startup = false;
-        assert!(!app.maybe_open_startup_recents_modal_for(&other_dir, false));
+        assert!(!app.maybe_open_startup_recents_modal_for(
+            &other_dir,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
         assert!(app.project_modal.is_none());
         app.settings.open_recents_on_startup = true;
 
-        // In last_project with .micro-ide and not a parent of projects -> does not open
-        assert!(!app.maybe_open_startup_recents_modal_for(&proj_a, false));
+        // In last_project with .micro-ide and not a parent of projects -> does not open in Auto
+        assert!(!app.maybe_open_startup_recents_modal_for(
+            &proj_a,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
         assert!(app.project_modal.is_none());
 
         // Not in last_project (even with .micro-ide) -> opens
-        assert!(app.maybe_open_startup_recents_modal_for(&proj_b, false));
+        assert!(app.maybe_open_startup_recents_modal_for(
+            &proj_b,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
         assert!(app.project_modal.is_some());
         app.project_modal = None;
 
         // In last_project WITHOUT .micro-ide -> opens
         std::fs::remove_dir_all(proj_a.join(".micro-ide")).unwrap();
-        assert!(app.maybe_open_startup_recents_modal_for(&proj_a, false));
+        assert!(app.maybe_open_startup_recents_modal_for(
+            &proj_a,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
         assert!(app.project_modal.is_some());
         app.project_modal = None;
 
         // In parent folder of projects (even if it is last_project and has .micro-ide) -> opens
         std::fs::create_dir_all(projects_root.join(".micro-ide")).unwrap();
         app.settings.last_project = Some(projects_root.to_string_lossy().to_string());
-        assert!(app.maybe_open_startup_recents_modal_for(&projects_root, false));
+        assert!(app.maybe_open_startup_recents_modal_for(
+            &projects_root,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
         assert!(app.project_modal.is_some());
 
         let _ = std::fs::remove_dir_all(&base);
@@ -25750,7 +25849,7 @@ Host *.internal !excluded
 
     #[test]
     fn cli_args_parse_flags_paths_and_errors() {
-        use super::{CliArgs, CliCommand, parse_cli_args};
+        use super::{CliArgs, CliCommand, StartupRecentsOverride, parse_cli_args};
         use std::path::PathBuf;
 
         assert_eq!(
@@ -25758,6 +25857,7 @@ Host *.internal !excluded
             Ok(CliArgs {
                 command: CliCommand::Run,
                 startup_dir: None,
+                recents_override: StartupRecentsOverride::Auto,
             })
         );
         assert_eq!(
@@ -25765,6 +25865,47 @@ Host *.internal !excluded
             Ok(CliArgs {
                 command: CliCommand::Run,
                 startup_dir: Some(PathBuf::from(".")),
+                recents_override: StartupRecentsOverride::Auto,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--recents"]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: None,
+                recents_override: StartupRecentsOverride::ForceOpen,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["-r", "/tmp/repo"]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: Some(PathBuf::from("/tmp/repo")),
+                recents_override: StartupRecentsOverride::ForceOpen,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--no-recents"]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: None,
+                recents_override: StartupRecentsOverride::ForceSkip,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["-R"]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: None,
+                recents_override: StartupRecentsOverride::ForceSkip,
+            })
+        );
+        assert_eq!(
+            parse_cli_args(["--no-recents", "--recents"]),
+            Ok(CliArgs {
+                command: CliCommand::Run,
+                startup_dir: None,
+                recents_override: StartupRecentsOverride::ForceOpen,
             })
         );
         assert_eq!(
@@ -25772,6 +25913,7 @@ Host *.internal !excluded
             Ok(CliArgs {
                 command: CliCommand::PrintHelp,
                 startup_dir: None,
+                recents_override: StartupRecentsOverride::Auto,
             })
         );
         assert_eq!(
@@ -25779,6 +25921,7 @@ Host *.internal !excluded
             Ok(CliArgs {
                 command: CliCommand::PrintHelp,
                 startup_dir: None,
+                recents_override: StartupRecentsOverride::Auto,
             })
         );
         assert_eq!(
@@ -25786,6 +25929,7 @@ Host *.internal !excluded
             Ok(CliArgs {
                 command: CliCommand::PrintVersion,
                 startup_dir: None,
+                recents_override: StartupRecentsOverride::Auto,
             })
         );
         assert_eq!(
@@ -25793,6 +25937,7 @@ Host *.internal !excluded
             Ok(CliArgs {
                 command: CliCommand::PrintVersion,
                 startup_dir: None,
+                recents_override: StartupRecentsOverride::Auto,
             })
         );
         assert_eq!(
@@ -25800,6 +25945,7 @@ Host *.internal !excluded
             Ok(CliArgs {
                 command: CliCommand::Run,
                 startup_dir: Some(PathBuf::from("-weird-dir")),
+                recents_override: StartupRecentsOverride::Auto,
             })
         );
         assert!(parse_cli_args(["--unknown"]).is_err());
@@ -25809,6 +25955,8 @@ Host *.internal !excluded
             super::version_output(),
             format!("micro-ide {}", env!("CARGO_PKG_VERSION"))
         );
+        assert!(super::help_output().contains("--recents"));
+        assert!(super::help_output().contains("--no-recents"));
         assert!(super::help_output().contains("--help"));
         assert!(super::help_output().contains("--version"));
     }
