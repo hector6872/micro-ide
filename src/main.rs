@@ -1733,6 +1733,7 @@ struct Settings {
     git_commit_url: Option<String>,
     projects: Vec<String>,
     last_project: Option<String>,
+    open_recents_on_startup: bool,
     tab_size: usize,
     insert_spaces: bool,
     diff_ignore_whitespace: bool,
@@ -1801,6 +1802,7 @@ impl Default for Settings {
             git_commit_url: None,
             projects: Vec::new(),
             last_project: None,
+            open_recents_on_startup: true,
             tab_size: 2,
             insert_spaces: true,
             diff_ignore_whitespace: true,
@@ -1851,6 +1853,7 @@ impl Settings {
   "open_folder_command": null,
   "projects": [],
   "last_project": null,
+  "open_recents_on_startup": true,
   "tab_size": 2,
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
@@ -1894,6 +1897,7 @@ const KNOWN_SETTING_KEYS: &[&str] = &[
     "git_commit_url",
     "projects",
     "last_project",
+    "open_recents_on_startup",
     "tab_size",
     "insert_spaces",
     "diff_ignore_whitespace",
@@ -2171,6 +2175,17 @@ impl Settings {
                                 Some(raw_path)
                             };
                         }
+                    }
+                    "open_recents_on_startup" => {
+                        self.open_recents_on_startup = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for open_recents_on_startup: {val}"
+                                ));
+                            }
+                        };
                     }
                     "tab_size" => {
                         let n: usize = val
@@ -3934,6 +3949,7 @@ struct ProjectModalState {
     mode: ProjectModalMode,
     error: Option<String>,
     status: Option<String>,
+    is_recents: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -6537,12 +6553,16 @@ impl App {
 
     fn build_project_entries(&self) -> Vec<ProjectEntry> {
         let current_root = resolve_repo_root();
+        self.build_project_entries_for(&current_root)
+    }
+
+    fn build_project_entries_for(&self, current_root: &Path) -> Vec<ProjectEntry> {
         let last_proj = self
             .settings
             .last_project
             .as_deref()
             .map(expand_project_path)
-            .filter(|lp| !paths_refer_to_same_dir(lp, &current_root));
+            .filter(|lp| !paths_refer_to_same_dir(lp, current_root));
 
         let mut entries: Vec<ProjectEntry> = Vec::new();
         for raw in &self.settings.projects {
@@ -6553,7 +6573,7 @@ impl App {
             {
                 continue;
             }
-            let is_current = paths_refer_to_same_dir(&path, &current_root);
+            let is_current = paths_refer_to_same_dir(&path, current_root);
             let is_last = last_proj
                 .as_ref()
                 .is_some_and(|lp| paths_refer_to_same_dir(&path, lp));
@@ -6599,6 +6619,81 @@ impl App {
         entries
     }
 
+    fn should_open_recents_on_startup(
+        &self,
+        current_root: &Path,
+        has_explicit_startup_dir: bool,
+    ) -> bool {
+        if has_explicit_startup_dir || !self.settings.open_recents_on_startup {
+            return false;
+        }
+        if self.settings.projects.is_empty() && self.settings.last_project.is_none() {
+            return false;
+        }
+        let is_projects_parent = self.settings.projects.iter().any(|raw| {
+            let path = expand_project_path(raw);
+            is_strict_parent_dir(current_root, &path)
+        });
+        let is_last_project = self.settings.last_project.as_deref().is_some_and(|raw| {
+            let path = expand_project_path(raw);
+            paths_refer_to_same_dir(&path, current_root)
+        });
+        let has_micro_ide_dir = current_root.join(".micro-ide").is_dir();
+
+        is_projects_parent || !is_last_project || !has_micro_ide_dir
+    }
+
+    fn maybe_open_startup_recents_modal(&mut self, has_explicit_startup_dir: bool) -> bool {
+        let current_root = resolve_repo_root();
+        self.maybe_open_startup_recents_modal_for(&current_root, has_explicit_startup_dir)
+    }
+
+    fn maybe_open_startup_recents_modal_for(
+        &mut self,
+        current_root: &Path,
+        has_explicit_startup_dir: bool,
+    ) -> bool {
+        if !self.should_open_recents_on_startup(current_root, has_explicit_startup_dir) {
+            return false;
+        }
+        let entries = self.build_project_entries_for(current_root);
+        if entries.is_empty() {
+            return false;
+        }
+        self.project_modal = Some(ProjectModalState {
+            entries,
+            query: String::new(),
+            selected: 0,
+            mode: ProjectModalMode::List,
+            error: None,
+            status: None,
+            is_recents: true,
+        });
+        true
+    }
+
+    fn persist_current_folder_as_last_on_exit(&mut self) {
+        let current_root = resolve_repo_root();
+        self.persist_current_folder_as_last_on_exit_for(&current_root);
+    }
+
+    fn persist_current_folder_as_last_on_exit_for(&mut self, current_root: &Path) {
+        if self.project_modal.is_some() {
+            return;
+        }
+        let target = normalize_path(current_root);
+        let unchanged = self
+            .settings
+            .last_project
+            .as_deref()
+            .is_some_and(|prev| paths_refer_to_same_dir(&expand_project_path(prev), &target));
+        if unchanged {
+            return;
+        }
+        self.settings.last_project = Some(target.to_string_lossy().to_string());
+        self.persist_last_project();
+    }
+
     fn open_project_modal(&mut self) {
         let entries = self.build_project_entries();
         self.project_modal = Some(ProjectModalState {
@@ -6608,6 +6703,7 @@ impl App {
             mode: ProjectModalMode::List,
             error: None,
             status: None,
+            is_recents: false,
         });
     }
 
@@ -7035,6 +7131,10 @@ impl App {
 
         if std::env::set_current_dir(&new_root).is_err() {
             return false;
+        }
+        if !paths_refer_to_same_dir(&old_root, &new_root) {
+            self.settings.last_project = Some(old_root.to_string_lossy().to_string());
+            self.persist_last_project();
         }
 
         let has_unsaved = self.has_unsaved_editor_changes();
@@ -8526,6 +8626,18 @@ fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
     }
     match (fs::canonicalize(a), fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn is_strict_parent_dir(parent: &Path, child: &Path) -> bool {
+    let norm_parent = normalize_path(parent);
+    let norm_child = normalize_path(child);
+    if norm_child.starts_with(&norm_parent) && norm_child != norm_parent {
+        return true;
+    }
+    match (fs::canonicalize(parent), fs::canonicalize(child)) {
+        (Ok(cp), Ok(cc)) => cc.starts_with(&cp) && cc != cp,
         _ => false,
     }
 }
@@ -13127,15 +13239,17 @@ fn wrapped_line_count(text: &str, width: u16) -> u16 {
         .max(1)
 }
 
-fn apply_startup_dir(arg_dir: Option<PathBuf>) {
+fn apply_startup_dir(arg_dir: Option<PathBuf>) -> bool {
     let env_dir = std::env::var_os("MICRO_IDE_CWD").map(PathBuf::from);
     // FIXME: Audit that the environment access only happens in single-threaded code.
     unsafe { std::env::remove_var("MICRO_IDE_CWD") };
+    let has_explicit_dir = arg_dir.is_some() || env_dir.is_some();
     for candidate in [arg_dir, env_dir].into_iter().flatten() {
         if candidate.is_dir() && std::env::set_current_dir(&candidate).is_ok() {
-            return;
+            return true;
         }
     }
+    has_explicit_dir
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -13227,8 +13341,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         CliCommand::Run => {}
     }
 
-    apply_startup_dir(cli.startup_dir);
+    let has_explicit_startup_dir = apply_startup_dir(cli.startup_dir);
     let mut app = App::new();
+    app.maybe_open_startup_recents_modal(has_explicit_startup_dir);
 
     // Start PTY with the system's default shell
     let shell_cmd = default_shell();
@@ -16033,8 +16148,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
+                        let title = if modal.is_recents {
+                            "RECENTS"
+                        } else {
+                            "PROJECTS"
+                        };
                         let block = popup_block(
-                            "PROJECTS",
+                            title,
                             Some("Ctrl+A: add current | Del/Backspace/Ctrl+D: remove"),
                             app.settings.theme.accent_color,
                             app.settings.theme.muted_color,
@@ -18918,6 +19038,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    app.persist_current_folder_as_last_on_exit();
     drop(_cleanup_guard);
     Ok(())
 }
@@ -22688,6 +22809,131 @@ Host *.internal !excluded
         let updated_last = super::upsert_json_value(&updated, "last_project", "null").unwrap();
         let reparsed2 = Settings::from_json_str(&updated_last).unwrap();
         assert_eq!(reparsed2.last_project, None);
+        assert!(reparsed2.open_recents_on_startup);
+
+        let disabled = Settings::from_json_str(r#"{ "open_recents_on_startup": false }"#).unwrap();
+        assert!(!disabled.open_recents_on_startup);
+        assert!(Settings::from_json_str(r#"{ "open_recents_on_startup": "yes" }"#).is_err());
+    }
+
+    #[test]
+    fn startup_recents_modal_respects_setting_explicit_path_entries_and_dir_rules() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_startup_recents_modal_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let projects_root = base.join("Developer");
+        let proj_a = projects_root.join("proj-a");
+        let proj_b = projects_root.join("proj-b");
+        let other_dir = base.join("other");
+        std::fs::create_dir_all(proj_a.join(".micro-ide")).unwrap();
+        std::fs::create_dir_all(proj_b.join(".micro-ide")).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+
+        let mut app = test_app();
+        assert!(app.settings.open_recents_on_startup);
+
+        // No projects and no last_project -> never opens
+        assert!(!app.maybe_open_startup_recents_modal_for(&other_dir, false));
+        assert!(app.project_modal.is_none());
+
+        // Only last_project equal to current_root -> no entries to show -> does not open
+        app.settings.last_project = Some(other_dir.to_string_lossy().to_string());
+        assert!(!app.maybe_open_startup_recents_modal_for(&other_dir, false));
+        assert!(app.project_modal.is_none());
+
+        // Only last_project pointing elsewhere -> opens as Recents with [LAST] entry
+        app.settings.last_project = Some(proj_a.to_string_lossy().to_string());
+        assert!(app.maybe_open_startup_recents_modal_for(&other_dir, false));
+        let modal = app.project_modal.as_ref().unwrap();
+        assert!(modal.is_recents);
+        assert_eq!(modal.entries.len(), 1);
+        assert!(modal.entries[0].is_last);
+        app.project_modal = None;
+
+        // Configure projects list
+        app.settings.projects = vec![
+            proj_a.to_string_lossy().to_string(),
+            proj_b.to_string_lossy().to_string(),
+        ];
+        app.settings.last_project = Some(proj_a.to_string_lossy().to_string());
+
+        // Explicit startup path given -> never opens
+        assert!(!app.maybe_open_startup_recents_modal_for(&other_dir, true));
+        assert!(app.project_modal.is_none());
+
+        // Setting disabled -> never opens
+        app.settings.open_recents_on_startup = false;
+        assert!(!app.maybe_open_startup_recents_modal_for(&other_dir, false));
+        assert!(app.project_modal.is_none());
+        app.settings.open_recents_on_startup = true;
+
+        // In last_project with .micro-ide and not a parent of projects -> does not open
+        assert!(!app.maybe_open_startup_recents_modal_for(&proj_a, false));
+        assert!(app.project_modal.is_none());
+
+        // Not in last_project (even with .micro-ide) -> opens
+        assert!(app.maybe_open_startup_recents_modal_for(&proj_b, false));
+        assert!(app.project_modal.is_some());
+        app.project_modal = None;
+
+        // In last_project WITHOUT .micro-ide -> opens
+        std::fs::remove_dir_all(proj_a.join(".micro-ide")).unwrap();
+        assert!(app.maybe_open_startup_recents_modal_for(&proj_a, false));
+        assert!(app.project_modal.is_some());
+        app.project_modal = None;
+
+        // In parent folder of projects (even if it is last_project and has .micro-ide) -> opens
+        std::fs::create_dir_all(projects_root.join(".micro-ide")).unwrap();
+        app.settings.last_project = Some(projects_root.to_string_lossy().to_string());
+        assert!(app.maybe_open_startup_recents_modal_for(&projects_root, false));
+        assert!(app.project_modal.is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn persist_current_folder_as_last_on_exit_saves_any_folder_unless_modal_open() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_last_folder_exit_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plain_folder = base.join("plain-notes");
+        let other_folder = base.join("other-folder");
+        let global_settings = base.join("global_settings.json");
+        std::fs::create_dir_all(&plain_folder).unwrap();
+        std::fs::create_dir_all(&other_folder).unwrap();
+        std::fs::write(&global_settings, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.settings_path = global_settings.clone();
+        app.global_settings_path = global_settings.clone();
+
+        // Exiting in a plain non-project folder saves it as last_project
+        app.persist_current_folder_as_last_on_exit_for(&plain_folder);
+        let saved = Settings::load_from_file(&global_settings).unwrap().0;
+        assert_eq!(
+            saved.last_project.as_deref(),
+            Some(plain_folder.to_string_lossy().as_ref())
+        );
+
+        // If the project modal is still open (e.g., user quit immediately on startup modal),
+        // do NOT overwrite last_project
+        app.open_project_modal();
+        app.persist_current_folder_as_last_on_exit_for(&other_folder);
+        let unchanged = Settings::load_from_file(&global_settings).unwrap().0;
+        assert_eq!(
+            unchanged.last_project.as_deref(),
+            Some(plain_folder.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
