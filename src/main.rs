@@ -10566,6 +10566,36 @@ fn format_diff_lines(
         .collect()
 }
 
+fn has_unignored_diff_lines(
+    repo: &Repository,
+    head_tree: Option<&git2::Tree<'_>>,
+    selected_path: Option<&str>,
+    context_lines: u32,
+) -> bool {
+    let mut opts = DiffOptions::new();
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .show_untracked_content(true)
+        .context_lines(context_lines)
+        .ignore_whitespace(false);
+    if let Some(path) = selected_path {
+        opts.disable_pathspec_match(true).pathspec(path);
+    }
+    let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree, Some(&mut opts)) else {
+        return false;
+    };
+    let mut found = false;
+    let _ = diff.print(DiffFormat::Patch, |_, _, line| {
+        if matches!(line.origin(), '+' | '-') {
+            found = true;
+            false
+        } else {
+            true
+        }
+    });
+    found
+}
+
 fn compute_git_diff(
     repo: &Repository,
     settings: &Settings,
@@ -10594,7 +10624,20 @@ fn compute_git_diff(
     });
     let mut lines = format_diff_lines(&raw_lines, settings.tab_size, &settings.theme);
     if lines.is_empty() {
-        if let Some(path) = selected_path {
+        let whitespace_only = settings.diff_ignore_whitespace
+            && diff.deltas().len() > 0
+            && has_unignored_diff_lines(
+                repo,
+                head_tree.as_ref(),
+                selected_path,
+                settings.diff_context_lines,
+            );
+        if whitespace_only {
+            lines.push(Line::from(Span::styled(
+                "Whitespace-only changes (hidden by ignore-ws)",
+                Style::default().fg(settings.theme.muted_color),
+            )));
+        } else if let Some(path) = selected_path {
             lines.push(Line::from(Span::styled(
                 format!("No diff for {path}"),
                 Style::default().fg(settings.theme.muted_color),
@@ -10676,6 +10719,7 @@ fn resolve_branch_target_oid(repo: &Repository, target: &str) -> Result<git2::Oi
 fn collect_branch_diff_files(
     diff: &git2::Diff,
     settings: &Settings,
+    ignore_whitespace: bool,
 ) -> (Vec<BranchDiffFileEntry>, usize, usize) {
     let mut files = Vec::new();
     let mut total_insertions = 0usize;
@@ -10719,8 +10763,20 @@ fn collect_branch_diff_files(
 
         let mut diff_lines = format_diff_lines(&raw_lines, settings.tab_size, &settings.theme);
         if diff_lines.is_empty() {
+            let whitespace_only = ignore_whitespace
+                && !delta.flags().is_binary()
+                && matches!(
+                    delta.status(),
+                    git2::Delta::Modified | git2::Delta::Renamed | git2::Delta::Copied
+                )
+                && delta.old_file().id() != delta.new_file().id();
+            let empty_msg = if whitespace_only {
+                "Whitespace-only changes (hidden by ignore-ws)"
+            } else {
+                "Binary file or no text diff"
+            };
             diff_lines.push(Line::from(Span::styled(
-                "Binary file or no text diff",
+                empty_msg,
                 Style::default().fg(settings.theme.muted_color),
             )));
         }
@@ -10745,7 +10801,10 @@ fn build_diff_modal_from_diff(
     settings: &Settings,
 ) -> BranchDiffModalState {
     let _ = diff.find_similar(None);
-    let (files, total_insertions, total_deletions) = collect_branch_diff_files(diff, settings);
+    let ignore_whitespace = !matches!(source, DiffPreviewSource::BranchVsTarget)
+        && settings.diff_ignore_whitespace;
+    let (files, total_insertions, total_deletions) =
+        collect_branch_diff_files(diff, settings, ignore_whitespace);
     BranchDiffModalState {
         source,
         current_branch: current_branch.into(),
@@ -22014,6 +22073,67 @@ mod tests {
     }
 
     #[test]
+    fn compute_git_diff_shows_whitespace_only_notice_when_ignore_ws_enabled() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("micro-ide-git-diff-ws-{nanos}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = Repository::init(&dir).unwrap();
+        let sig = git2::Signature::now("Test", "test@example.com").unwrap();
+
+        std::fs::write(dir.join("ws.txt"), "hello world\n").unwrap();
+        let tree_oid = {
+            let mut idx = repo.index().unwrap();
+            idx.add_path(Path::new("ws.txt")).unwrap();
+            idx.write_tree().unwrap()
+        };
+        let tree = repo.find_tree(tree_oid).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
+
+        let line_text = |lines: &[ratatui::text::Line<'static>]| -> String {
+            lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let mut settings = Settings {
+            diff_ignore_whitespace: true,
+            ..Settings::default()
+        };
+
+        // Clean file should still say "No diff for ..." / "Clean working tree"
+        let clean_file = line_text(&super::compute_git_diff(&repo, &settings, Some("ws.txt")));
+        assert_eq!(clean_file, "No diff for ws.txt");
+        let clean_repo = line_text(&super::compute_git_diff(&repo, &settings, None));
+        assert_eq!(clean_repo, "Clean working tree");
+
+        // Whitespace-only edit with ignore-ws enabled shows explicit notice
+        std::fs::write(dir.join("ws.txt"), "hello    world\n").unwrap();
+        let ws_file = line_text(&super::compute_git_diff(&repo, &settings, Some("ws.txt")));
+        assert_eq!(ws_file, "Whitespace-only changes (hidden by ignore-ws)");
+        let ws_repo = line_text(&super::compute_git_diff(&repo, &settings, None));
+        assert_eq!(ws_repo, "Whitespace-only changes (hidden by ignore-ws)");
+
+        // With ignore-ws disabled, the actual diff is shown
+        settings.diff_ignore_whitespace = false;
+        let shown = line_text(&super::compute_git_diff(&repo, &settings, Some("ws.txt")));
+        assert!(shown.contains("-hello world"), "shown got: {shown}");
+        assert!(shown.contains("+hello    world"), "shown got: {shown}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn compute_parent_diff_stats_uses_merge_base_to_workdir_and_detects_stacked_branches() {
         let dir =
             std::env::temp_dir().join(format!("micro-ide-parent-diff-test-{}", std::process::id()));
@@ -26827,6 +26947,15 @@ Host *.internal !excluded
         assert!(parent_ignored.error.is_none());
         assert_eq!(parent_ignored.total_insertions, 0);
         assert_eq!(parent_ignored.total_deletions, 0);
+        let parent_ws_text: String = parent_ignored.files[0].diff_lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(
+            parent_ws_text,
+            "Whitespace-only changes (hidden by ignore-ws)"
+        );
 
         let wt_ignored = super::build_commit_working_tree_diff_modal_state(
             &repo,
@@ -26836,6 +26965,12 @@ Host *.internal !excluded
         assert!(wt_ignored.error.is_none());
         assert_eq!(wt_ignored.total_insertions, 0);
         assert_eq!(wt_ignored.total_deletions, 0);
+        let wt_ws_text: String = wt_ignored.files[0].diff_lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(wt_ws_text, "Whitespace-only changes (hidden by ignore-ws)");
 
         settings.diff_ignore_whitespace = false;
         let parent_shown =
