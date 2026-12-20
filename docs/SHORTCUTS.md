@@ -21,7 +21,8 @@
 | `↑` / `↓` or `j` / `k` | Navigate lists (`Files`, `History`, `Remote SSH`, `Agent` launchers, Command Palette `↑` / `↓`), or scroll the Git Diff vertically (`j` = up, `k` = down) |
 | `←` / `→` or `h` / `l` (in `Diff`) | Scroll the Git Diff horizontally (when line wrap is off) |
 | `w` (in `Diff`) | Toggle line wrap ON/OFF in `Git Diff` (off by default; also available as `Diff: Toggle Line Wrap` in the Command Palette) |
-| `PageUp` / `PageDown` (in `History`) | Jump a page up/down in `History` (automatically loads more commits at the bottom) |
+| `PageUp` / `PageDown` (macOS: `Fn+↑`/`↓`, `Shift+Fn+↑`/`↓`, or `Opt+↑`/`↓`) | Jump a page up/down in scrollable panels (`Files`, `History` with auto-load, `Git Diff`, `Agent Queue`, `Remote SSH` & `Agent` selectors), the floating Editor, Command Palette, and modals (`Commit Message`, `Branch Diff / PR Preview`, `Worktrees`, `Projects`, `Terminal Commands`). Note: `Opt+↑`/`↓` is kept for reordering in `Agent Queue` and `Terminal Commands` |
+| `Shift+PageUp` / `Shift+PageDown` or `Alt+PageUp` / `Alt+PageDown` (macOS: `Shift+Fn+↑`/`↓` or `Opt+Fn+↑`/`↓`, in Terminal / Agent) | Scroll a page up/down through PTY scrollback in `Local Terminal`, `Remote Terminal`, and `Agent` (normal screen mode; plain `PageUp`/`PageDown` passes through to apps inside the PTY) |
 | `i` (in `History`) | Open the **Commit Message** modal to view the full commit message on demand (`↑`/`↓`/`j`/`k`/`PageUp`/`PageDown` or mouse wheel: scroll vertically, `c`: copy hash, `w`: toggle line wrap [on by default], `←`/`→`/`h`/`l` or `Shift + Mouse Wheel` when wrap is off: scroll horizontally, `Esc`/`q`: close) |
 | `d` (in `History`) | Open **Commit Diff (vs Parent)** modal (`Git: Commit Diff (vs Parent)`) to inspect the selected commit's changes against its parent (or empty tree for root commits); inherits `diff_ignore_whitespace` (`[ignore-ws]` in title) and `diff_wrap` |
 | `w` (in `History`) | Open **Compare Commit with Working Tree** modal (`Git: Compare Commit with Working Tree`) to diff the selected commit against your current working tree + index; inherits `diff_ignore_whitespace` (`[ignore-ws]` in title) and `diff_wrap` |
@@ -37,6 +38,10 @@
 | `a`/`+`/`n`, `e`, `d`/`Del`/`Backspace`, `Alt+X`, `Enter`, `1`–`9`, `Alt+Enter`/`s`, `c`, `j`/`k` / `Shift+↑`/`↓` / `Alt+↑`/`↓` (in `Agent Queue`) | Add, edit, remove (with confirmation), clear all (with confirmation), insert into agent input (`Enter` or `1`–`9`), send to agent and focus it (`Alt+Enter`/`s`), copy, or reorder queued messages in `LOCAL QUEUE` (`j` = up, `k` = down) |
 | `Enter` | Open the floating quick editor (in `Files` / `Diff`, also `e`), open the commit in the web browser (in `History`), connect/reconnect SSH (in `Remote Terminal`), launch the selected agent (in `Agent`), run the selected command (in Command Palette), or confirm commit |
 | `Ctrl+S` (in Editor) | Save changes and close the floating editor |
+| `Ctrl+A` / `Shift+Arrows` / `Shift+Home`/`End` / `Shift+PageUp`/`PageDown` / `Shift+Click` / `Left Drag` (in Editor) | Select all or extend text selection (typing, `Backspace`, `Delete`, or pasting replaces the selection; `Esc` clears selection first) |
+| `Alt+←`/`→` or `Ctrl+←`/`→` / `Alt+Backspace`/`Delete` / `Ctrl+W` (in Editor, Commit Popup, and Agent Queue) | Navigate or delete by word (add `Shift` to extend selection) |
+| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` or terminal paste (in Editor, Commit Popup, and Agent Queue) | Copy, cut, or paste via system clipboard (in Editor, copies/cuts the current line when nothing is selected; bracketed paste also works in modals and search/go-to-line prompts) |
+| `Ctrl+Z` / `Ctrl+Y` or `Ctrl+Shift+Z` (in Editor) | Undo and redo edits |
 | `Ctrl+F` (in Editor) | Open the search prompt to find text (case-insensitive) |
 | `F3` or `Ctrl+N` (in Editor) | Jump to the next search match (wraps around) |
 | `Ctrl+G` (in Editor) | Open the go-to-line prompt |
@@ -60,6 +65,8 @@
 | `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
 > **Tip (native terminal selection):** While mouse capture is ON, dragging selects text inside the active panel (`micro-ide` copies on release by default, or on `Alt+C` if `auto_copy_selection` is `false`). To use your terminal's native selection instead, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging, or run `View: Toggle Mouse Capture` from the Command Palette (`Ctrl+P`).
+
+> **Note (macOS `Cmd` shortcuts in editors):** Standard macOS terminal emulators (Terminal.app, iTerm2, Ghostty, VS Code, etc.) intercept `Cmd+C`, `Cmd+X`, `Cmd+A`, and `Cmd+Z` at the window/menu level before `micro-ide` receives them. Use `Ctrl+C`, `Ctrl+X`, `Ctrl+V`, `Ctrl+A`, and `Ctrl+Z`/`Ctrl+Y` inside the floating Editor, Commit Message popup, and Agent Queue editor. Native `Cmd+V` works directly via bracketed paste (`Event::Paste`), and `Cmd+C`/`X`/`A`/`Z` also work if your terminal is configured to forward `Cmd` (`Super`) keys.
 
 ---
 

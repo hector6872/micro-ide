@@ -146,7 +146,9 @@ micro-ide
 You can also pass a target directory or CLI flags:
 
 ```bash
-micro-ide [PATH]              # Open a specific directory (defaults to terminal_default_dir or current directory)
+micro-ide [PATH]              # Open a specific directory (defaults to current directory)
+micro-ide --recents           # or: -r — always open the Recents modal on startup
+micro-ide --no-recents        # or: -R — do not open the Recents modal on startup
 micro-ide --help              # or: -h — show CLI usage and exit
 micro-ide --version           # or: -V — print installed version and exit
 ```
