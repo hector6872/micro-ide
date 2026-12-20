@@ -4435,7 +4435,11 @@ impl App {
     }
 
     fn editor_selection_range(&self) -> Option<(usize, usize)> {
-        normalized_selection_range(&self.editor_buf, self.editor_selection_anchor, self.editor_cursor)
+        normalized_selection_range(
+            &self.editor_buf,
+            self.editor_selection_anchor,
+            self.editor_cursor,
+        )
     }
 
     fn editor_selected_text(&self) -> Option<&str> {
@@ -4672,10 +4676,10 @@ impl App {
                     self.editor_prompt_input.pop();
                 }
                 KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-                        && (self.editor_prompt != EditorPrompt::GotoLine || c.is_ascii_digit()) =>
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) && (self.editor_prompt != EditorPrompt::GotoLine
+                        || c.is_ascii_digit()) =>
                 {
                     self.editor_prompt_input.push(c);
                 }
@@ -4855,8 +4859,7 @@ impl App {
                 PageDir::Up => row.saturating_sub(step),
                 PageDir::Down => row.saturating_add(step),
             };
-            self.editor_cursor =
-                offset_from_line_col(&self.editor_buf, target_row, col, tab_size);
+            self.editor_cursor = offset_from_line_col(&self.editor_buf, target_row, col, tab_size);
         } else {
             match key.code {
                 KeyCode::Esc => {
@@ -4882,8 +4885,11 @@ impl App {
                             self.editor_selection_anchor = Some(self.editor_cursor);
                         }
                         self.editor_cursor = if super_mod {
-                            let (row, _) =
-                                line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                            let (row, _) = line_col_from_offset(
+                                &self.editor_buf,
+                                self.editor_cursor,
+                                tab_size,
+                            );
                             offset_from_line_col(&self.editor_buf, row, 0, tab_size)
                         } else if word_mod {
                             prev_word_boundary(&self.editor_buf, self.editor_cursor)
@@ -4899,8 +4905,11 @@ impl App {
                     } else {
                         self.editor_selection_anchor = None;
                         self.editor_cursor = if super_mod {
-                            let (row, _) =
-                                line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                            let (row, _) = line_col_from_offset(
+                                &self.editor_buf,
+                                self.editor_cursor,
+                                tab_size,
+                            );
                             offset_from_line_col(&self.editor_buf, row, 0, tab_size)
                         } else if word_mod {
                             prev_word_boundary(&self.editor_buf, self.editor_cursor)
@@ -4915,8 +4924,11 @@ impl App {
                             self.editor_selection_anchor = Some(self.editor_cursor);
                         }
                         self.editor_cursor = if super_mod {
-                            let (row, _) =
-                                line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                            let (row, _) = line_col_from_offset(
+                                &self.editor_buf,
+                                self.editor_cursor,
+                                tab_size,
+                            );
                             offset_from_line_col(&self.editor_buf, row, usize::MAX, tab_size)
                         } else if word_mod {
                             next_word_boundary(&self.editor_buf, self.editor_cursor)
@@ -4932,8 +4944,11 @@ impl App {
                     } else {
                         self.editor_selection_anchor = None;
                         self.editor_cursor = if super_mod {
-                            let (row, _) =
-                                line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                            let (row, _) = line_col_from_offset(
+                                &self.editor_buf,
+                                self.editor_cursor,
+                                tab_size,
+                            );
                             offset_from_line_col(&self.editor_buf, row, usize::MAX, tab_size)
                         } else if word_mod {
                             next_word_boundary(&self.editor_buf, self.editor_cursor)
@@ -5007,9 +5022,9 @@ impl App {
                     }
                 }
                 KeyCode::Char(c)
-                    if !key
-                        .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                    if !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
                 {
                     self.editor_push_undo();
                     self.editor_delete_selection();
@@ -6210,9 +6225,9 @@ impl App {
                 }
             }
             KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
             {
                 self.agent_queue_delete_selection();
                 let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
@@ -9656,9 +9671,9 @@ impl App {
                 }
             }
             KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
             {
                 self.commit_delete_selection();
                 let cursor = clamp_char_boundary(&self.commit_msg, self.commit_cursor);
@@ -10801,8 +10816,8 @@ fn build_diff_modal_from_diff(
     settings: &Settings,
 ) -> BranchDiffModalState {
     let _ = diff.find_similar(None);
-    let ignore_whitespace = !matches!(source, DiffPreviewSource::BranchVsTarget)
-        && settings.diff_ignore_whitespace;
+    let ignore_whitespace =
+        !matches!(source, DiffPreviewSource::BranchVsTarget) && settings.diff_ignore_whitespace;
     let (files, total_insertions, total_deletions) =
         collect_branch_diff_files(diff, settings, ignore_whitespace);
     BranchDiffModalState {
@@ -11412,7 +11427,8 @@ fn read_from_clipboard() -> Result<String, String> {
     #[cfg(target_os = "macos")]
     let candidates: &[(&str, &[&str])] = &[("pbpaste", &[])];
     #[cfg(target_os = "windows")]
-    let candidates: &[(&str, &[&str])] = &[("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])];
+    let candidates: &[(&str, &[&str])] =
+        &[("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])];
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let candidates: &[(&str, &[&str])] = &[
         ("wl-paste", &["--no-newline"]),
@@ -13127,7 +13143,10 @@ fn build_queue_input_line(
             Style::default()
         };
         if spans.len() > 1
-            && let Some(Span { content, style: last_style }) = spans.last_mut()
+            && let Some(Span {
+                content,
+                style: last_style,
+            }) = spans.last_mut()
             && *last_style == style
         {
             content.to_mut().push(ch);
@@ -13225,7 +13244,10 @@ fn highlight_editor_line_with_selection(
         };
         let ch = &line[pos..next];
         let rendered = if ch == "\t" { tab_spaces.as_str() } else { ch };
-        if let Some(Span { content, style: last_style }) = spans.last_mut()
+        if let Some(Span {
+            content,
+            style: last_style,
+        }) = spans.last_mut()
             && *last_style == style
         {
             content.to_mut().push_str(rendered);
@@ -13237,7 +13259,10 @@ fn highlight_editor_line_with_selection(
 
     // Highlight trailing newline selection indicator (especially helpful on blank lines).
     if sel_end > line.len() {
-        if let Some(Span { content, style: last_style }) = spans.last_mut()
+        if let Some(Span {
+            content,
+            style: last_style,
+        }) = spans.last_mut()
             && *last_style == sel_style
         {
             content.to_mut().push(' ');
@@ -20270,7 +20295,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Event::Paste(text) => {
                     needs_redraw = true;
                     if app.palette_open {
-                        app.palette_query.push_str(&sanitize_single_line_paste(&text));
+                        app.palette_query
+                            .push_str(&sanitize_single_line_paste(&text));
                         app.palette_selected = 0;
                     } else if let Some(ref mut modal) = app.worktree_modal {
                         if matches!(modal.mode, WorktreeModalMode::List) {
@@ -27426,24 +27452,34 @@ Host *.internal !excluded
     fn editor_selection_highlighting_renders_reversed_spans() {
         use ratatui::style::Modifier;
         let theme = Theme::default();
-        let line = super::highlight_editor_line_with_selection(
-            "hello world",
-            "",
-            Some((0, 5)),
-            4,
-            &theme,
-        );
+        let line =
+            super::highlight_editor_line_with_selection("hello world", "", Some((0, 5)), 4, &theme);
         assert_eq!(line.spans.len(), 2);
         assert_eq!(line.spans[0].content.as_ref(), "hello");
-        assert!(line.spans[0].style.add_modifier.contains(Modifier::REVERSED));
+        assert!(
+            line.spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
         assert_eq!(line.spans[1].content.as_ref(), " world");
-        assert!(!line.spans[1].style.add_modifier.contains(Modifier::REVERSED));
+        assert!(
+            !line.spans[1]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
 
         // Blank line with newline selected gets a single reversed space indicator
         let blank = super::highlight_editor_line_with_selection("", "", Some((0, 1)), 4, &theme);
         assert_eq!(blank.spans.len(), 1);
         assert_eq!(blank.spans[0].content.as_ref(), " ");
-        assert!(blank.spans[0].style.add_modifier.contains(Modifier::REVERSED));
+        assert!(
+            blank.spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::REVERSED)
+        );
     }
 
     #[test]
