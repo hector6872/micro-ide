@@ -4116,6 +4116,8 @@ struct App {
     status_msg: String,
     commit_popup: bool,
     commit_msg: String,
+    commit_cursor: usize,
+    commit_selection_anchor: Option<usize>,
     commit_and_push: bool,
     pending_commit_push: bool,
     confirm_revert: Option<RevertTarget>,
@@ -4152,6 +4154,9 @@ struct App {
     editor_orig_buf: String,
     editor_validation_errors: Vec<SettingsValidationError>,
     editor_cursor: usize,
+    editor_selection_anchor: Option<usize>,
+    editor_undo_stack: Vec<(String, usize)>,
+    editor_redo_stack: Vec<(String, usize)>,
     editor_scroll: (u16, u16),
     editor_prompt: EditorPrompt,
     editor_prompt_input: String,
@@ -4195,6 +4200,7 @@ struct App {
     agent_queue_editing: Option<AgentQueueEditMode>,
     agent_queue_input: String,
     agent_queue_cursor: usize,
+    agent_queue_selection_anchor: Option<usize>,
     agent_queue_pending_send: Option<PendingAgentQueueSend>,
     terminal_maximized: TerminalMaximized,
     remote_hosts: Vec<SshHostEntry>,
@@ -4252,6 +4258,8 @@ impl App {
             status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
+            commit_cursor: 0,
+            commit_selection_anchor: None,
             commit_and_push: false,
             pending_commit_push: false,
             confirm_revert: None,
@@ -4285,6 +4293,9 @@ impl App {
             editor_orig_buf: String::new(),
             editor_validation_errors: Vec::new(),
             editor_cursor: 0,
+            editor_selection_anchor: None,
+            editor_undo_stack: Vec::new(),
+            editor_redo_stack: Vec::new(),
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
             editor_prompt_input: String::new(),
@@ -4328,6 +4339,7 @@ impl App {
             agent_queue_editing: None,
             agent_queue_input: String::new(),
             agent_queue_cursor: 0,
+            agent_queue_selection_anchor: None,
             agent_queue_pending_send: None,
             terminal_maximized: settings.terminal_maximized,
             remote_hosts,
@@ -4411,12 +4423,688 @@ impl App {
         self.editor_buf = content.replace("\r\n", "\n");
         self.editor_orig_buf = self.editor_buf.clone();
         self.editor_cursor = 0;
+        self.editor_selection_anchor = None;
+        self.editor_undo_stack.clear();
+        self.editor_redo_stack.clear();
         self.editor_scroll = (0, 0);
         self.editor_prompt = EditorPrompt::None;
         self.editor_prompt_input.clear();
         self.editor_cursor_blink = std::time::Instant::now();
         self.editing_file = Some(path);
         self.refresh_editor_validation();
+    }
+
+    fn editor_selection_range(&self) -> Option<(usize, usize)> {
+        normalized_selection_range(&self.editor_buf, self.editor_selection_anchor, self.editor_cursor)
+    }
+
+    fn editor_selected_text(&self) -> Option<&str> {
+        let (start, end) = self.editor_selection_range()?;
+        Some(&self.editor_buf[start..end])
+    }
+
+    fn editor_current_line_range(&self) -> (usize, usize) {
+        let cursor = clamp_char_boundary(&self.editor_buf, self.editor_cursor);
+        let start = self.editor_buf[..cursor]
+            .rfind('\n')
+            .map(|idx| idx + 1)
+            .unwrap_or(0);
+        let end = self.editor_buf[cursor..]
+            .find('\n')
+            .map(|rel| cursor + rel)
+            .unwrap_or(self.editor_buf.len());
+        (start, end)
+    }
+
+    fn editor_push_undo(&mut self) {
+        const MAX_UNDO: usize = 200;
+        if self.editor_undo_stack.len() >= MAX_UNDO {
+            self.editor_undo_stack.remove(0);
+        }
+        self.editor_undo_stack
+            .push((self.editor_buf.clone(), self.editor_cursor));
+        self.editor_redo_stack.clear();
+    }
+
+    fn editor_delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.editor_selection_range() else {
+            self.editor_selection_anchor = None;
+            return false;
+        };
+        self.editor_buf.drain(start..end);
+        self.editor_cursor = start;
+        self.editor_selection_anchor = None;
+        true
+    }
+
+    fn editor_paste_str(&mut self, text: &str) {
+        let normalized = normalize_newlines(text);
+        if normalized.is_empty() && self.editor_selection_range().is_none() {
+            return;
+        }
+        self.editor_push_undo();
+        self.editor_delete_selection();
+        let cursor = clamp_char_boundary(&self.editor_buf, self.editor_cursor);
+        self.editor_buf.insert_str(cursor, &normalized);
+        self.editor_cursor = cursor + normalized.len();
+        self.editor_selection_anchor = None;
+        self.refresh_editor_validation();
+    }
+
+    fn editor_copy_to_clipboard(&mut self) -> bool {
+        let (text, is_line) = if let Some(sel) = self.editor_selected_text() {
+            (sel.to_string(), false)
+        } else {
+            let (ls, le) = self.editor_current_line_range();
+            if ls == le {
+                return false;
+            }
+            (self.editor_buf[ls..le].to_string(), true)
+        };
+        match copy_to_clipboard(&text) {
+            Ok(()) => {
+                let chars = text.chars().count();
+                self.status_msg = if is_line {
+                    format!("Copied line ({chars} chars)")
+                } else {
+                    format!("Copied {chars} chars")
+                };
+                true
+            }
+            Err(err) => {
+                self.status_msg = format!("Copy failed: {err}");
+                false
+            }
+        }
+    }
+
+    fn editor_cut_to_clipboard(&mut self) -> bool {
+        if let Some((start, end)) = self.editor_selection_range() {
+            let text = self.editor_buf[start..end].to_string();
+            let copy_res = copy_to_clipboard(&text);
+            self.editor_push_undo();
+            self.editor_buf.drain(start..end);
+            self.editor_cursor = start;
+            self.editor_selection_anchor = None;
+            self.refresh_editor_validation();
+            let chars = text.chars().count();
+            self.status_msg = match copy_res {
+                Ok(()) => format!("Cut {chars} chars"),
+                Err(err) => format!("Cut ({chars} chars; clipboard error: {err})"),
+            };
+            true
+        } else {
+            let (ls, le) = self.editor_current_line_range();
+            let delete_end = if le < self.editor_buf.len() {
+                le + 1
+            } else {
+                le
+            };
+            if ls == delete_end {
+                return false;
+            }
+            let text = self.editor_buf[ls..le].to_string();
+            let copy_res = copy_to_clipboard(&text);
+            self.editor_push_undo();
+            self.editor_buf.drain(ls..delete_end);
+            self.editor_cursor = ls.min(self.editor_buf.len());
+            self.editor_selection_anchor = None;
+            self.refresh_editor_validation();
+            let chars = text.chars().count();
+            self.status_msg = match copy_res {
+                Ok(()) => format!("Cut line ({chars} chars)"),
+                Err(err) => format!("Cut line (clipboard error: {err})"),
+            };
+            true
+        }
+    }
+
+    fn editor_paste_from_clipboard(&mut self) -> bool {
+        match read_from_clipboard() {
+            Ok(text) => {
+                let chars = text.chars().count();
+                self.editor_paste_str(&text);
+                self.status_msg = format!("Pasted {chars} chars");
+                true
+            }
+            Err(err) => {
+                self.status_msg = format!("Paste failed: {err}");
+                false
+            }
+        }
+    }
+
+    fn editor_undo(&mut self) -> bool {
+        let Some((prev_buf, prev_cursor)) = self.editor_undo_stack.pop() else {
+            self.status_msg = "Nothing to undo".to_string();
+            return false;
+        };
+        self.editor_redo_stack
+            .push((self.editor_buf.clone(), self.editor_cursor));
+        self.editor_buf = prev_buf;
+        self.editor_cursor = clamp_char_boundary(&self.editor_buf, prev_cursor);
+        self.editor_selection_anchor = None;
+        self.refresh_editor_validation();
+        self.status_msg = "Undo".to_string();
+        true
+    }
+
+    fn editor_redo(&mut self) -> bool {
+        let Some((next_buf, next_cursor)) = self.editor_redo_stack.pop() else {
+            self.status_msg = "Nothing to redo".to_string();
+            return false;
+        };
+        self.editor_undo_stack
+            .push((self.editor_buf.clone(), self.editor_cursor));
+        self.editor_buf = next_buf;
+        self.editor_cursor = clamp_char_boundary(&self.editor_buf, next_cursor);
+        self.editor_selection_anchor = None;
+        self.refresh_editor_validation();
+        self.status_msg = "Redo".to_string();
+        true
+    }
+
+    fn handle_editor_key(&mut self, key: &KeyEvent, path: &str, editor_inner_area: Rect) {
+        self.editor_cursor_blink = std::time::Instant::now();
+        let ctrl_or_super = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+        if self.editor_prompt == EditorPrompt::ConfirmSave {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.save_and_close_editor(path);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.editing_file = None;
+                    self.editor_selection_anchor = None;
+                    self.editor_undo_stack.clear();
+                    self.editor_redo_stack.clear();
+                    self.editor_prompt = EditorPrompt::None;
+                    self.editor_prompt_input.clear();
+                    self.editor_validation_errors.clear();
+                    self.status_msg = "Edit canceled".into();
+                }
+                KeyCode::Esc => {
+                    self.editor_prompt = EditorPrompt::None;
+                    self.editor_prompt_input.clear();
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.editor_prompt != EditorPrompt::None {
+            if ctrl_or_super
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+            {
+                if let Ok(text) = read_from_clipboard() {
+                    self.editor_paste_into_prompt(&text);
+                }
+                return;
+            }
+            match key.code {
+                KeyCode::Esc => {
+                    self.editor_prompt = EditorPrompt::None;
+                    self.editor_prompt_input.clear();
+                }
+                KeyCode::Enter => {
+                    let input = self.editor_prompt_input.trim().to_string();
+                    match self.editor_prompt {
+                        EditorPrompt::GotoLine => {
+                            if let Ok(line_num) = input.parse::<usize>() {
+                                self.editor_goto_line(line_num, editor_inner_area);
+                            } else if !input.is_empty() {
+                                self.status_msg = format!("Invalid line number: {input}");
+                            }
+                        }
+                        EditorPrompt::Search => {
+                            self.editor_search_query = self.editor_prompt_input.clone();
+                            if !self.editor_search_query.is_empty() {
+                                self.editor_find_next(false, editor_inner_area);
+                            }
+                        }
+                        EditorPrompt::None | EditorPrompt::ConfirmSave => {}
+                    }
+                    self.editor_prompt = EditorPrompt::None;
+                    self.editor_prompt_input.clear();
+                }
+                KeyCode::Backspace => {
+                    self.editor_prompt_input.pop();
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+                        && (self.editor_prompt != EditorPrompt::GotoLine || c.is_ascii_digit()) =>
+                {
+                    self.editor_prompt_input.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let tab_size = self.settings.tab_size;
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+        {
+            self.save_and_close_editor(path);
+            return;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && key.code == KeyCode::Char('g')
+        {
+            self.editor_prompt = EditorPrompt::GotoLine;
+            self.editor_prompt_input.clear();
+            return;
+        }
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F'))
+        {
+            self.editor_prompt = EditorPrompt::Search;
+            self.editor_prompt_input.clear();
+            return;
+        }
+        if key.code == KeyCode::F(3)
+            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT)
+                && key.code == KeyCode::Char('n'))
+        {
+            if self.editor_search_query.is_empty() {
+                self.editor_prompt = EditorPrompt::Search;
+                self.editor_prompt_input.clear();
+            } else {
+                self.editor_find_next(true, editor_inner_area);
+            }
+            return;
+        }
+        // Select All: Ctrl+A / Super+A
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
+        {
+            if !self.editor_buf.is_empty() {
+                self.editor_selection_anchor = Some(0);
+                self.editor_cursor = self.editor_buf.len();
+            }
+            return;
+        }
+        // Copy: Ctrl+C / Super+C / Alt+C
+        if (ctrl_or_super || key.modifiers == KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            self.editor_copy_to_clipboard();
+            return;
+        }
+        // Cut: Ctrl+X / Super+X
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+        {
+            if self.editor_cut_to_clipboard() {
+                ensure_editor_cursor_visible(
+                    &self.editor_buf,
+                    self.editor_cursor,
+                    &mut self.editor_scroll,
+                    editor_inner_area,
+                    tab_size,
+                );
+            }
+            return;
+        }
+        // Paste: Ctrl+V / Super+V
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            if self.editor_paste_from_clipboard() {
+                ensure_editor_cursor_visible(
+                    &self.editor_buf,
+                    self.editor_cursor,
+                    &mut self.editor_scroll,
+                    editor_inner_area,
+                    tab_size,
+                );
+            }
+            return;
+        }
+        // Undo / Redo: Ctrl+Z / Super+Z / Ctrl+Y / Ctrl+Shift+Z / Super+Shift+Z
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z'))
+        {
+            let changed = if key.modifiers.contains(KeyModifiers::SHIFT) {
+                self.editor_redo()
+            } else {
+                self.editor_undo()
+            };
+            if changed {
+                ensure_editor_cursor_visible(
+                    &self.editor_buf,
+                    self.editor_cursor,
+                    &mut self.editor_scroll,
+                    editor_inner_area,
+                    tab_size,
+                );
+            }
+            return;
+        }
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y'))
+        {
+            if self.editor_redo() {
+                ensure_editor_cursor_visible(
+                    &self.editor_buf,
+                    self.editor_cursor,
+                    &mut self.editor_scroll,
+                    editor_inner_area,
+                    tab_size,
+                );
+            }
+            return;
+        }
+        // Delete previous word: Ctrl+W
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+        {
+            if self.editor_selection_range().is_some() {
+                self.editor_push_undo();
+                self.editor_delete_selection();
+            } else if self.editor_cursor > 0 {
+                let prev = prev_word_boundary(&self.editor_buf, self.editor_cursor);
+                if prev < self.editor_cursor {
+                    self.editor_push_undo();
+                    self.editor_buf.drain(prev..self.editor_cursor);
+                    self.editor_cursor = prev;
+                }
+            }
+            self.refresh_editor_validation();
+            ensure_editor_cursor_visible(
+                &self.editor_buf,
+                self.editor_cursor,
+                &mut self.editor_scroll,
+                editor_inner_area,
+                tab_size,
+            );
+            return;
+        }
+
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let word_mod = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+        let super_mod = key.modifiers.contains(KeyModifiers::SUPER);
+        let mut moved_or_edited = true;
+
+        if let Some(dir) = page_nav_direction(key, true) {
+            if shift {
+                if self.editor_selection_anchor.is_none() {
+                    self.editor_selection_anchor = Some(self.editor_cursor);
+                }
+            } else {
+                self.editor_selection_anchor = None;
+            }
+            let (row, col) = line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+            let step = editor_inner_area.height.saturating_sub(1).max(1) as usize;
+            let target_row = match dir {
+                PageDir::Up => row.saturating_sub(step),
+                PageDir::Down => row.saturating_add(step),
+            };
+            self.editor_cursor =
+                offset_from_line_col(&self.editor_buf, target_row, col, tab_size);
+        } else {
+            match key.code {
+                KeyCode::Esc => {
+                    if self.editor_selection_range().is_some() {
+                        self.editor_selection_anchor = None;
+                    } else if self.editor_buf != self.editor_orig_buf {
+                        self.editor_prompt = EditorPrompt::ConfirmSave;
+                        self.editor_prompt_input.clear();
+                    } else {
+                        self.editing_file = None;
+                        self.editor_selection_anchor = None;
+                        self.editor_undo_stack.clear();
+                        self.editor_redo_stack.clear();
+                        self.editor_prompt = EditorPrompt::None;
+                        self.editor_prompt_input.clear();
+                        self.status_msg = "Editor closed".into();
+                    }
+                    moved_or_edited = false;
+                }
+                KeyCode::Left => {
+                    if shift {
+                        if self.editor_selection_anchor.is_none() {
+                            self.editor_selection_anchor = Some(self.editor_cursor);
+                        }
+                        self.editor_cursor = if super_mod {
+                            let (row, _) =
+                                line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                            offset_from_line_col(&self.editor_buf, row, 0, tab_size)
+                        } else if word_mod {
+                            prev_word_boundary(&self.editor_buf, self.editor_cursor)
+                        } else {
+                            prev_char_boundary(&self.editor_buf, self.editor_cursor)
+                        };
+                    } else if let Some((start, _)) = self.editor_selection_range()
+                        && !word_mod
+                        && !super_mod
+                    {
+                        self.editor_cursor = start;
+                        self.editor_selection_anchor = None;
+                    } else {
+                        self.editor_selection_anchor = None;
+                        self.editor_cursor = if super_mod {
+                            let (row, _) =
+                                line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                            offset_from_line_col(&self.editor_buf, row, 0, tab_size)
+                        } else if word_mod {
+                            prev_word_boundary(&self.editor_buf, self.editor_cursor)
+                        } else {
+                            prev_char_boundary(&self.editor_buf, self.editor_cursor)
+                        };
+                    }
+                }
+                KeyCode::Right => {
+                    if shift {
+                        if self.editor_selection_anchor.is_none() {
+                            self.editor_selection_anchor = Some(self.editor_cursor);
+                        }
+                        self.editor_cursor = if super_mod {
+                            let (row, _) =
+                                line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                            offset_from_line_col(&self.editor_buf, row, usize::MAX, tab_size)
+                        } else if word_mod {
+                            next_word_boundary(&self.editor_buf, self.editor_cursor)
+                        } else {
+                            next_char_boundary(&self.editor_buf, self.editor_cursor)
+                        };
+                    } else if let Some((_, end)) = self.editor_selection_range()
+                        && !word_mod
+                        && !super_mod
+                    {
+                        self.editor_cursor = end;
+                        self.editor_selection_anchor = None;
+                    } else {
+                        self.editor_selection_anchor = None;
+                        self.editor_cursor = if super_mod {
+                            let (row, _) =
+                                line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                            offset_from_line_col(&self.editor_buf, row, usize::MAX, tab_size)
+                        } else if word_mod {
+                            next_word_boundary(&self.editor_buf, self.editor_cursor)
+                        } else {
+                            next_char_boundary(&self.editor_buf, self.editor_cursor)
+                        };
+                    }
+                }
+                KeyCode::Up => {
+                    if shift {
+                        if self.editor_selection_anchor.is_none() {
+                            self.editor_selection_anchor = Some(self.editor_cursor);
+                        }
+                    } else {
+                        self.editor_selection_anchor = None;
+                    }
+                    let (row, col) =
+                        line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                    self.editor_cursor = offset_from_line_col(
+                        &self.editor_buf,
+                        row.saturating_sub(1),
+                        col,
+                        tab_size,
+                    );
+                }
+                KeyCode::Down => {
+                    if shift {
+                        if self.editor_selection_anchor.is_none() {
+                            self.editor_selection_anchor = Some(self.editor_cursor);
+                        }
+                    } else {
+                        self.editor_selection_anchor = None;
+                    }
+                    let (row, col) =
+                        line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                    self.editor_cursor =
+                        offset_from_line_col(&self.editor_buf, row + 1, col, tab_size);
+                }
+                KeyCode::Home => {
+                    if shift {
+                        if self.editor_selection_anchor.is_none() {
+                            self.editor_selection_anchor = Some(self.editor_cursor);
+                        }
+                    } else {
+                        self.editor_selection_anchor = None;
+                    }
+                    if ctrl_or_super {
+                        self.editor_cursor = 0;
+                    } else {
+                        let (row, _) =
+                            line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                        self.editor_cursor =
+                            offset_from_line_col(&self.editor_buf, row, 0, tab_size);
+                    }
+                }
+                KeyCode::End => {
+                    if shift {
+                        if self.editor_selection_anchor.is_none() {
+                            self.editor_selection_anchor = Some(self.editor_cursor);
+                        }
+                    } else {
+                        self.editor_selection_anchor = None;
+                    }
+                    if ctrl_or_super {
+                        self.editor_cursor = self.editor_buf.len();
+                    } else {
+                        let (row, _) =
+                            line_col_from_offset(&self.editor_buf, self.editor_cursor, tab_size);
+                        self.editor_cursor =
+                            offset_from_line_col(&self.editor_buf, row, usize::MAX, tab_size);
+                    }
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+                {
+                    self.editor_push_undo();
+                    self.editor_delete_selection();
+                    self.editor_buf.insert(self.editor_cursor, c);
+                    self.editor_cursor += c.len_utf8();
+                }
+                KeyCode::Enter => {
+                    self.editor_push_undo();
+                    self.editor_delete_selection();
+                    self.editor_buf.insert(self.editor_cursor, '\n');
+                    self.editor_cursor += 1;
+                }
+                KeyCode::Tab => {
+                    self.editor_push_undo();
+                    self.editor_delete_selection();
+                    if self.settings.insert_spaces {
+                        let spaces = " ".repeat(tab_size);
+                        self.editor_buf.insert_str(self.editor_cursor, &spaces);
+                        self.editor_cursor += spaces.len();
+                    } else {
+                        self.editor_buf.insert(self.editor_cursor, '\t');
+                        self.editor_cursor += 1;
+                    }
+                }
+                KeyCode::Backspace => {
+                    if self.editor_selection_range().is_some() {
+                        self.editor_push_undo();
+                        self.editor_delete_selection();
+                    } else if self.editor_cursor > 0 {
+                        let prev = if super_mod {
+                            let (ls, _) = self.editor_current_line_range();
+                            ls
+                        } else if word_mod {
+                            prev_word_boundary(&self.editor_buf, self.editor_cursor)
+                        } else {
+                            prev_char_boundary(&self.editor_buf, self.editor_cursor)
+                        };
+                        if prev < self.editor_cursor {
+                            self.editor_push_undo();
+                            self.editor_buf.drain(prev..self.editor_cursor);
+                            self.editor_cursor = prev;
+                        }
+                    }
+                }
+                KeyCode::Delete => {
+                    if self.editor_selection_range().is_some() {
+                        self.editor_push_undo();
+                        self.editor_delete_selection();
+                    } else if self.editor_cursor < self.editor_buf.len() {
+                        let next = if word_mod {
+                            next_word_boundary(&self.editor_buf, self.editor_cursor)
+                        } else {
+                            next_char_boundary(&self.editor_buf, self.editor_cursor)
+                        };
+                        if next > self.editor_cursor {
+                            self.editor_push_undo();
+                            self.editor_buf.drain(self.editor_cursor..next);
+                        }
+                    }
+                }
+                _ => {
+                    moved_or_edited = false;
+                }
+            }
+        }
+        if moved_or_edited {
+            if self.editor_selection_anchor == Some(self.editor_cursor) {
+                self.editor_selection_anchor = None;
+            }
+            self.refresh_editor_validation();
+            ensure_editor_cursor_visible(
+                &self.editor_buf,
+                self.editor_cursor,
+                &mut self.editor_scroll,
+                editor_inner_area,
+                tab_size,
+            );
+        }
+    }
+
+    fn editor_paste_into_prompt(&mut self, text: &str) {
+        match self.editor_prompt {
+            EditorPrompt::GotoLine => {
+                for c in text.chars() {
+                    if c.is_ascii_digit() {
+                        self.editor_prompt_input.push(c);
+                    }
+                }
+            }
+            EditorPrompt::Search => {
+                self.editor_prompt_input
+                    .push_str(&sanitize_single_line_paste(text));
+            }
+            EditorPrompt::None | EditorPrompt::ConfirmSave => {}
+        }
     }
 
     fn save_and_close_editor(&mut self, path: &str) {
@@ -4433,6 +5121,9 @@ impl App {
             self.status_msg = format!("Failed to save {path}: {err}");
         } else {
             self.editing_file = None;
+            self.editor_selection_anchor = None;
+            self.editor_undo_stack.clear();
+            self.editor_redo_stack.clear();
             self.editor_prompt = EditorPrompt::None;
             self.editor_prompt_input.clear();
             self.editor_validation_errors.clear();
@@ -4450,6 +5141,7 @@ impl App {
         let target_row = line_num_1based.clamp(1, total_lines) - 1;
         self.editor_cursor =
             offset_from_line_col(&self.editor_buf, target_row, 0, self.settings.tab_size);
+        self.editor_selection_anchor = None;
         ensure_editor_cursor_visible(
             &self.editor_buf,
             self.editor_cursor,
@@ -4474,6 +5166,7 @@ impl App {
         };
         if let Some(pos) = find_next_match(&self.editor_buf, &self.editor_search_query, start) {
             self.editor_cursor = pos;
+            self.editor_selection_anchor = None;
             ensure_editor_cursor_visible(
                 &self.editor_buf,
                 self.editor_cursor,
@@ -4887,6 +5580,7 @@ impl App {
         self.agent_queue_editing = Some(AgentQueueEditMode::Adding);
         self.agent_queue_input.clear();
         self.agent_queue_cursor = 0;
+        self.agent_queue_selection_anchor = None;
     }
 
     fn start_agent_queue_edit(&mut self) {
@@ -4898,6 +5592,7 @@ impl App {
         self.set_focus(Focus::AgentQueue);
         self.agent_queue_editing = Some(AgentQueueEditMode::Editing(idx));
         self.agent_queue_cursor = msg.len();
+        self.agent_queue_selection_anchor = None;
         self.agent_queue_input = msg;
     }
 
@@ -4927,6 +5622,7 @@ impl App {
         }
         self.agent_queue_input.clear();
         self.agent_queue_cursor = 0;
+        self.agent_queue_selection_anchor = None;
         if changed {
             self.persist_agent_queue();
         }
@@ -4936,6 +5632,38 @@ impl App {
         self.agent_queue_editing = None;
         self.agent_queue_input.clear();
         self.agent_queue_cursor = 0;
+        self.agent_queue_selection_anchor = None;
+    }
+
+    fn agent_queue_selection_range(&self) -> Option<(usize, usize)> {
+        normalized_selection_range(
+            &self.agent_queue_input,
+            self.agent_queue_selection_anchor,
+            self.agent_queue_cursor,
+        )
+    }
+
+    fn agent_queue_delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.agent_queue_selection_range() else {
+            self.agent_queue_selection_anchor = None;
+            return false;
+        };
+        self.agent_queue_input.drain(start..end);
+        self.agent_queue_cursor = start;
+        self.agent_queue_selection_anchor = None;
+        true
+    }
+
+    fn agent_queue_paste_str(&mut self, text: &str) {
+        let sanitized = sanitize_single_line_paste(text);
+        if sanitized.is_empty() && self.agent_queue_selection_range().is_none() {
+            return;
+        }
+        self.agent_queue_delete_selection();
+        let cursor = clamp_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+        self.agent_queue_input.insert_str(cursor, &sanitized);
+        self.agent_queue_cursor = cursor + sanitized.len();
+        self.agent_queue_selection_anchor = None;
     }
 
     fn set_focus(&mut self, focus: Focus) {
@@ -5177,47 +5905,176 @@ impl App {
     }
 
     fn handle_agent_queue_input_key(&mut self, key: &KeyEvent) {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl_or_super = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+        let word_mod = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+        let super_mod = key.modifiers.contains(KeyModifiers::SUPER);
+
+        // Super+A: select all (Ctrl+A stays move-to-start for readline compatibility)
+        if super_mod
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
+        {
+            if !self.agent_queue_input.is_empty() {
+                self.agent_queue_selection_anchor = Some(0);
+                self.agent_queue_cursor = self.agent_queue_input.len();
+            }
+            return;
+        }
+        // Copy: Ctrl+C / Super+C
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            let text = if let Some((s, e)) = self.agent_queue_selection_range() {
+                self.agent_queue_input[s..e].to_string()
+            } else {
+                self.agent_queue_input.clone()
+            };
+            if !text.is_empty() {
+                match copy_to_clipboard(&text) {
+                    Ok(()) => {
+                        self.status_msg = format!("Copied {} chars", text.chars().count());
+                    }
+                    Err(err) => {
+                        self.status_msg = format!("Copy failed: {err}");
+                    }
+                }
+            }
+            return;
+        }
+        // Cut: Ctrl+X / Super+X
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+        {
+            let (start, end) = self
+                .agent_queue_selection_range()
+                .unwrap_or((0, self.agent_queue_input.len()));
+            if start < end {
+                let text = self.agent_queue_input[start..end].to_string();
+                let copy_res = copy_to_clipboard(&text);
+                self.agent_queue_input.drain(start..end);
+                self.agent_queue_cursor = start;
+                self.agent_queue_selection_anchor = None;
+                let chars = text.chars().count();
+                self.status_msg = match copy_res {
+                    Ok(()) => format!("Cut {chars} chars"),
+                    Err(err) => format!("Cut ({chars} chars; clipboard error: {err})"),
+                };
+            }
+            return;
+        }
+        // Paste: Ctrl+V / Super+V
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            match read_from_clipboard() {
+                Ok(text) => {
+                    let chars = text.chars().count();
+                    self.agent_queue_paste_str(&text);
+                    self.status_msg = format!("Pasted {chars} chars");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Paste failed: {err}");
+                }
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Enter => self.commit_agent_queue_input(),
             KeyCode::Esc => self.cancel_agent_queue_input(),
-            KeyCode::Left if key.modifiers.contains(KeyModifiers::SUPER) => {
-                self.agent_queue_cursor = 0;
+            KeyCode::Left => {
+                if shift {
+                    if self.agent_queue_selection_anchor.is_none() {
+                        self.agent_queue_selection_anchor = Some(self.agent_queue_cursor);
+                    }
+                    self.agent_queue_cursor = if super_mod {
+                        0
+                    } else if word_mod {
+                        prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor)
+                    } else if self.agent_queue_cursor > 0 {
+                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor)
+                    } else {
+                        0
+                    };
+                } else if let Some((start, _)) = self.agent_queue_selection_range()
+                    && !word_mod
+                    && !super_mod
+                {
+                    self.agent_queue_cursor = start;
+                    self.agent_queue_selection_anchor = None;
+                } else {
+                    self.agent_queue_selection_anchor = None;
+                    self.agent_queue_cursor = if super_mod {
+                        0
+                    } else if word_mod {
+                        prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor)
+                    } else if self.agent_queue_cursor > 0 {
+                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor)
+                    } else {
+                        0
+                    };
+                }
             }
-            KeyCode::Right if key.modifiers.contains(KeyModifiers::SUPER) => {
-                self.agent_queue_cursor = self.agent_queue_input.len();
-            }
-            KeyCode::Left
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
-            {
-                self.agent_queue_cursor =
-                    prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
-            }
-            KeyCode::Right
-                if key
-                    .modifiers
-                    .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
-            {
-                self.agent_queue_cursor =
-                    next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            KeyCode::Right => {
+                if shift {
+                    if self.agent_queue_selection_anchor.is_none() {
+                        self.agent_queue_selection_anchor = Some(self.agent_queue_cursor);
+                    }
+                    self.agent_queue_cursor = if super_mod {
+                        self.agent_queue_input.len()
+                    } else if word_mod {
+                        next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor)
+                    } else if self.agent_queue_cursor < self.agent_queue_input.len() {
+                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor)
+                    } else {
+                        self.agent_queue_input.len()
+                    };
+                } else if let Some((_, end)) = self.agent_queue_selection_range()
+                    && !word_mod
+                    && !super_mod
+                {
+                    self.agent_queue_cursor = end;
+                    self.agent_queue_selection_anchor = None;
+                } else {
+                    self.agent_queue_selection_anchor = None;
+                    self.agent_queue_cursor = if super_mod {
+                        self.agent_queue_input.len()
+                    } else if word_mod {
+                        next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor)
+                    } else if self.agent_queue_cursor < self.agent_queue_input.len() {
+                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor)
+                    } else {
+                        self.agent_queue_input.len()
+                    };
+                }
             }
             KeyCode::Char('a') | KeyCode::Char('A')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
+                self.agent_queue_selection_anchor = None;
                 self.agent_queue_cursor = 0;
             }
             KeyCode::Char('e') | KeyCode::Char('E')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
+                self.agent_queue_selection_anchor = None;
                 self.agent_queue_cursor = self.agent_queue_input.len();
             }
             KeyCode::Char('b') | KeyCode::Char('B')
                 if key.modifiers.contains(KeyModifiers::ALT)
                     && !key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
+                self.agent_queue_selection_anchor = None;
                 self.agent_queue_cursor =
                     prev_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
             }
@@ -5225,6 +6082,7 @@ impl App {
                 if key.modifiers.contains(KeyModifiers::ALT)
                     && !key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
+                self.agent_queue_selection_anchor = None;
                 self.agent_queue_cursor =
                     next_word_boundary(&self.agent_queue_input, self.agent_queue_cursor);
             }
@@ -5232,6 +6090,7 @@ impl App {
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
+                self.agent_queue_selection_anchor = None;
                 if self.agent_queue_cursor > 0 {
                     self.agent_queue_cursor =
                         prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
@@ -5241,70 +6100,88 @@ impl App {
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
+                self.agent_queue_selection_anchor = None;
                 if self.agent_queue_cursor < self.agent_queue_input.len() {
                     self.agent_queue_cursor =
                         next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
                 }
             }
-            KeyCode::Left => {
-                if self.agent_queue_cursor > 0 {
-                    self.agent_queue_cursor =
-                        prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
+            KeyCode::Home => {
+                if shift {
+                    if self.agent_queue_selection_anchor.is_none() {
+                        self.agent_queue_selection_anchor = Some(self.agent_queue_cursor);
+                    }
+                } else {
+                    self.agent_queue_selection_anchor = None;
                 }
-            }
-            KeyCode::Right => {
-                if self.agent_queue_cursor < self.agent_queue_input.len() {
-                    self.agent_queue_cursor =
-                        next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
-                }
-            }
-            KeyCode::Home => self.agent_queue_cursor = 0,
-            KeyCode::End => self.agent_queue_cursor = self.agent_queue_input.len(),
-            KeyCode::Backspace if key.modifiers.contains(KeyModifiers::SUPER) => {
-                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
-                self.agent_queue_input.drain(..cursor);
                 self.agent_queue_cursor = 0;
+            }
+            KeyCode::End => {
+                if shift {
+                    if self.agent_queue_selection_anchor.is_none() {
+                        self.agent_queue_selection_anchor = Some(self.agent_queue_cursor);
+                    }
+                } else {
+                    self.agent_queue_selection_anchor = None;
+                }
+                self.agent_queue_cursor = self.agent_queue_input.len();
+            }
+            KeyCode::Backspace if key.modifiers.contains(KeyModifiers::SUPER) => {
+                if !self.agent_queue_delete_selection() {
+                    let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                    self.agent_queue_input.drain(..cursor);
+                    self.agent_queue_cursor = 0;
+                }
             }
             KeyCode::Backspace
                 if key
                     .modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
             {
-                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
-                let prev = prev_word_boundary(&self.agent_queue_input, cursor);
-                self.agent_queue_input.drain(prev..cursor);
-                self.agent_queue_cursor = prev;
+                if !self.agent_queue_delete_selection() {
+                    let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                    let prev = prev_word_boundary(&self.agent_queue_input, cursor);
+                    self.agent_queue_input.drain(prev..cursor);
+                    self.agent_queue_cursor = prev;
+                }
             }
             KeyCode::Char('w') | KeyCode::Char('W')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
-                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
-                let prev = prev_word_boundary(&self.agent_queue_input, cursor);
-                self.agent_queue_input.drain(prev..cursor);
-                self.agent_queue_cursor = prev;
+                if !self.agent_queue_delete_selection() {
+                    let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                    let prev = prev_word_boundary(&self.agent_queue_input, cursor);
+                    self.agent_queue_input.drain(prev..cursor);
+                    self.agent_queue_cursor = prev;
+                }
             }
             KeyCode::Delete
                 if key
                     .modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) =>
             {
-                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
-                let next = next_word_boundary(&self.agent_queue_input, cursor);
-                self.agent_queue_input.drain(cursor..next);
+                if !self.agent_queue_delete_selection() {
+                    let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                    let next = next_word_boundary(&self.agent_queue_input, cursor);
+                    self.agent_queue_input.drain(cursor..next);
+                }
             }
             KeyCode::Char('d') | KeyCode::Char('D')
                 if key.modifiers.contains(KeyModifiers::ALT)
                     && !key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
-                let next = next_word_boundary(&self.agent_queue_input, cursor);
-                self.agent_queue_input.drain(cursor..next);
+                if !self.agent_queue_delete_selection() {
+                    let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
+                    let next = next_word_boundary(&self.agent_queue_input, cursor);
+                    self.agent_queue_input.drain(cursor..next);
+                }
             }
             KeyCode::Char('u') | KeyCode::Char('U')
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
+                self.agent_queue_selection_anchor = None;
                 let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
                 self.agent_queue_input.drain(..cursor);
                 self.agent_queue_cursor = 0;
@@ -5313,18 +6190,21 @@ impl App {
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.contains(KeyModifiers::ALT) =>
             {
+                self.agent_queue_selection_anchor = None;
                 let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
                 self.agent_queue_input.drain(cursor..);
             }
             KeyCode::Backspace => {
-                if self.agent_queue_cursor > 0 {
+                if !self.agent_queue_delete_selection() && self.agent_queue_cursor > 0 {
                     let prev = prev_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
                     self.agent_queue_input.drain(prev..self.agent_queue_cursor);
                     self.agent_queue_cursor = prev;
                 }
             }
             KeyCode::Delete => {
-                if self.agent_queue_cursor < self.agent_queue_input.len() {
+                if !self.agent_queue_delete_selection()
+                    && self.agent_queue_cursor < self.agent_queue_input.len()
+                {
                     let next = next_char_boundary(&self.agent_queue_input, self.agent_queue_cursor);
                     self.agent_queue_input.drain(self.agent_queue_cursor..next);
                 }
@@ -5332,13 +6212,17 @@ impl App {
             KeyCode::Char(c)
                 if !key
                     .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
             {
+                self.agent_queue_delete_selection();
                 let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
                 self.agent_queue_input.insert(cursor, c);
                 self.agent_queue_cursor = cursor + c.len_utf8();
             }
             _ => {}
+        }
+        if self.agent_queue_selection_anchor == Some(self.agent_queue_cursor) {
+            self.agent_queue_selection_anchor = None;
         }
     }
 
@@ -5994,7 +6878,11 @@ impl App {
         editor_viewport: Rect,
     ) {
         match action {
-            PaletteAction::CommitAll => self.commit_popup = true,
+            PaletteAction::CommitAll => {
+                self.commit_popup = true;
+                self.commit_cursor = clamp_char_boundary(&self.commit_msg, self.commit_msg.len());
+                self.commit_selection_anchor = None;
+            }
             PaletteAction::GitPush => self.request_push(),
             PaletteAction::GitPull => self.run_git_cmd(&["pull"]),
             PaletteAction::GitRefresh => self.request_git_refresh(),
@@ -6419,6 +7307,8 @@ impl App {
             PaletteAction::CommitCancel => {
                 self.commit_popup = false;
                 self.commit_msg.clear();
+                self.commit_cursor = 0;
+                self.commit_selection_anchor = None;
             }
             PaletteAction::RevertConfirm => {
                 if let Some(target) = self.confirm_revert.take() {
@@ -8518,10 +9408,276 @@ impl App {
         Ok(oid.to_string()[..7].to_string())
     }
 
+    fn commit_selection_range(&self) -> Option<(usize, usize)> {
+        normalized_selection_range(
+            &self.commit_msg,
+            self.commit_selection_anchor,
+            self.commit_cursor,
+        )
+    }
+
+    fn commit_delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.commit_selection_range() else {
+            self.commit_selection_anchor = None;
+            return false;
+        };
+        self.commit_msg.drain(start..end);
+        self.commit_cursor = start;
+        self.commit_selection_anchor = None;
+        true
+    }
+
+    fn commit_paste_str(&mut self, text: &str) {
+        let sanitized = sanitize_single_line_paste(text);
+        if sanitized.is_empty() && self.commit_selection_range().is_none() {
+            return;
+        }
+        self.commit_delete_selection();
+        let cursor = clamp_char_boundary(&self.commit_msg, self.commit_cursor);
+        self.commit_msg.insert_str(cursor, &sanitized);
+        self.commit_cursor = cursor + sanitized.len();
+        self.commit_selection_anchor = None;
+        self.editor_cursor_blink = std::time::Instant::now();
+    }
+
+    fn handle_commit_popup_key(&mut self, key: &KeyEvent) {
+        self.editor_cursor_blink = std::time::Instant::now();
+        self.commit_cursor = clamp_char_boundary(&self.commit_msg, self.commit_cursor);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl_or_super = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+        let word_mod = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+        let super_mod = key.modifiers.contains(KeyModifiers::SUPER);
+
+        // Select All: Ctrl+A / Super+A
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
+        {
+            if !self.commit_msg.is_empty() {
+                self.commit_selection_anchor = Some(0);
+                self.commit_cursor = self.commit_msg.len();
+            }
+            return;
+        }
+        // Copy: Ctrl+C / Super+C
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            let text = if let Some((s, e)) = self.commit_selection_range() {
+                self.commit_msg[s..e].to_string()
+            } else {
+                self.commit_msg.clone()
+            };
+            if !text.is_empty() {
+                match copy_to_clipboard(&text) {
+                    Ok(()) => {
+                        self.status_msg = format!("Copied {} chars", text.chars().count());
+                    }
+                    Err(err) => {
+                        self.status_msg = format!("Copy failed: {err}");
+                    }
+                }
+            }
+            return;
+        }
+        // Cut: Ctrl+X / Super+X
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+        {
+            let (start, end) = self
+                .commit_selection_range()
+                .unwrap_or((0, self.commit_msg.len()));
+            if start < end {
+                let text = self.commit_msg[start..end].to_string();
+                let copy_res = copy_to_clipboard(&text);
+                self.commit_msg.drain(start..end);
+                self.commit_cursor = start;
+                self.commit_selection_anchor = None;
+                let chars = text.chars().count();
+                self.status_msg = match copy_res {
+                    Ok(()) => format!("Cut {chars} chars"),
+                    Err(err) => format!("Cut ({chars} chars; clipboard error: {err})"),
+                };
+            }
+            return;
+        }
+        // Paste: Ctrl+V / Super+V
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            match read_from_clipboard() {
+                Ok(text) => {
+                    let chars = text.chars().count();
+                    self.commit_paste_str(&text);
+                    self.status_msg = format!("Pasted {chars} chars");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Paste failed: {err}");
+                }
+            }
+            return;
+        }
+        // Delete previous word: Ctrl+W
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+        {
+            if !self.commit_delete_selection() && self.commit_cursor > 0 {
+                let prev = prev_word_boundary(&self.commit_msg, self.commit_cursor);
+                self.commit_msg.drain(prev..self.commit_cursor);
+                self.commit_cursor = prev;
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Enter => {
+                self.submit_commit_popup();
+            }
+            KeyCode::F(8) => {
+                self.commit_and_push = !self.commit_and_push;
+            }
+            KeyCode::Esc => {
+                if self.commit_selection_range().is_some() {
+                    self.commit_selection_anchor = None;
+                } else {
+                    self.commit_popup = false;
+                    self.commit_msg.clear();
+                    self.commit_cursor = 0;
+                    self.commit_selection_anchor = None;
+                }
+            }
+            KeyCode::Left => {
+                if shift {
+                    if self.commit_selection_anchor.is_none() {
+                        self.commit_selection_anchor = Some(self.commit_cursor);
+                    }
+                    self.commit_cursor = if super_mod {
+                        0
+                    } else if word_mod {
+                        prev_word_boundary(&self.commit_msg, self.commit_cursor)
+                    } else {
+                        prev_char_boundary(&self.commit_msg, self.commit_cursor)
+                    };
+                } else if let Some((start, _)) = self.commit_selection_range()
+                    && !word_mod
+                    && !super_mod
+                {
+                    self.commit_cursor = start;
+                    self.commit_selection_anchor = None;
+                } else {
+                    self.commit_selection_anchor = None;
+                    self.commit_cursor = if super_mod {
+                        0
+                    } else if word_mod {
+                        prev_word_boundary(&self.commit_msg, self.commit_cursor)
+                    } else {
+                        prev_char_boundary(&self.commit_msg, self.commit_cursor)
+                    };
+                }
+            }
+            KeyCode::Right => {
+                if shift {
+                    if self.commit_selection_anchor.is_none() {
+                        self.commit_selection_anchor = Some(self.commit_cursor);
+                    }
+                    self.commit_cursor = if super_mod {
+                        self.commit_msg.len()
+                    } else if word_mod {
+                        next_word_boundary(&self.commit_msg, self.commit_cursor)
+                    } else {
+                        next_char_boundary(&self.commit_msg, self.commit_cursor)
+                    };
+                } else if let Some((_, end)) = self.commit_selection_range()
+                    && !word_mod
+                    && !super_mod
+                {
+                    self.commit_cursor = end;
+                    self.commit_selection_anchor = None;
+                } else {
+                    self.commit_selection_anchor = None;
+                    self.commit_cursor = if super_mod {
+                        self.commit_msg.len()
+                    } else if word_mod {
+                        next_word_boundary(&self.commit_msg, self.commit_cursor)
+                    } else {
+                        next_char_boundary(&self.commit_msg, self.commit_cursor)
+                    };
+                }
+            }
+            KeyCode::Home => {
+                if shift {
+                    if self.commit_selection_anchor.is_none() {
+                        self.commit_selection_anchor = Some(self.commit_cursor);
+                    }
+                } else {
+                    self.commit_selection_anchor = None;
+                }
+                self.commit_cursor = 0;
+            }
+            KeyCode::End => {
+                if shift {
+                    if self.commit_selection_anchor.is_none() {
+                        self.commit_selection_anchor = Some(self.commit_cursor);
+                    }
+                } else {
+                    self.commit_selection_anchor = None;
+                }
+                self.commit_cursor = self.commit_msg.len();
+            }
+            KeyCode::Backspace => {
+                if !self.commit_delete_selection() && self.commit_cursor > 0 {
+                    let prev = if super_mod {
+                        0
+                    } else if word_mod {
+                        prev_word_boundary(&self.commit_msg, self.commit_cursor)
+                    } else {
+                        prev_char_boundary(&self.commit_msg, self.commit_cursor)
+                    };
+                    self.commit_msg.drain(prev..self.commit_cursor);
+                    self.commit_cursor = prev;
+                }
+            }
+            KeyCode::Delete => {
+                if !self.commit_delete_selection() && self.commit_cursor < self.commit_msg.len() {
+                    let next = if word_mod {
+                        next_word_boundary(&self.commit_msg, self.commit_cursor)
+                    } else {
+                        next_char_boundary(&self.commit_msg, self.commit_cursor)
+                    };
+                    self.commit_msg.drain(self.commit_cursor..next);
+                }
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+            {
+                self.commit_delete_selection();
+                let cursor = clamp_char_boundary(&self.commit_msg, self.commit_cursor);
+                self.commit_msg.insert(cursor, c);
+                self.commit_cursor = cursor + c.len_utf8();
+            }
+            _ => {}
+        }
+        if self.commit_selection_anchor == Some(self.commit_cursor) {
+            self.commit_selection_anchor = None;
+        }
+    }
+
     fn submit_commit_popup(&mut self) {
         self.commit_popup = false;
+        self.commit_selection_anchor = None;
         if self.commit_msg.trim().is_empty() {
             self.commit_msg.clear();
+            self.commit_cursor = 0;
             self.status_msg = "Commit message cannot be empty".into();
             return;
         }
@@ -8553,6 +9709,8 @@ impl App {
                 let push_after = self.pending_commit_push;
                 self.pending_commit_push = false;
                 self.commit_msg.clear();
+                self.commit_cursor = 0;
+                self.commit_selection_anchor = None;
                 self.start_git_refresh_async(true, None);
                 if push_after {
                     self.status_msg = format!("Commit {hash} created — pushing...");
@@ -10189,9 +11347,84 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     Err(last_err)
 }
 
+fn read_from_clipboard() -> Result<String, String> {
+    use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    let candidates: &[(&str, &[&str])] = &[("pbpaste", &[])];
+    #[cfg(target_os = "windows")]
+    let candidates: &[(&str, &[&str])] = &[("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])];
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-paste", &["--no-newline"]),
+        ("xclip", &["-selection", "clipboard", "-o"]),
+        ("xsel", &["--clipboard", "--output"]),
+    ];
+
+    let mut last_err = "no clipboard tool available".to_string();
+    for (cmd, args) in candidates {
+        match Command::new(cmd)
+            .args(*args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                #[cfg(target_os = "windows")]
+                let text = text
+                    .strip_suffix("\r\n")
+                    .or_else(|| text.strip_suffix('\n'))
+                    .unwrap_or(&text)
+                    .to_string();
+                return Ok(text);
+            }
+            Ok(output) => last_err = format!("{cmd} exited with {}", output.status),
+            Err(err) => last_err = err.to_string(),
+        }
+    }
+    Err(last_err)
+}
+
+fn clamp_char_boundary(s: &str, offset: usize) -> usize {
+    let mut pos = offset.min(s.len());
+    while pos > 0 && !s.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
+fn normalized_selection_range(
+    s: &str,
+    anchor: Option<usize>,
+    cursor: usize,
+) -> Option<(usize, usize)> {
+    let anchor = clamp_char_boundary(s, anchor?);
+    let cursor = clamp_char_boundary(s, cursor);
+    if anchor == cursor {
+        None
+    } else if anchor < cursor {
+        Some((anchor, cursor))
+    } else {
+        Some((cursor, anchor))
+    }
+}
+
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn sanitize_single_line_paste(text: &str) -> String {
+    text.chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectionTarget {
     ScreenOnly,
+    #[cfg_attr(not(test), allow(dead_code))]
     Editor,
     Diff,
     LocalPty,
@@ -11675,6 +12908,7 @@ struct AgentQueueListParams<'a> {
     editing_idx: Option<usize>,
     edit_input: &'a str,
     edit_cursor: usize,
+    edit_selection: Option<(usize, usize)>,
     list_width: u16,
     list_height: u16,
     q_active: bool,
@@ -11692,6 +12926,7 @@ fn build_agent_queue_list_items(
         editing_idx,
         edit_input,
         edit_cursor,
+        edit_selection,
         list_width,
         list_height,
         q_active,
@@ -11710,6 +12945,7 @@ fn build_agent_queue_list_items(
                     &format!("[{}] ✎ ", i + 1),
                     edit_input,
                     edit_cursor,
+                    edit_selection,
                     list_width.saturating_sub(2),
                     q_active,
                     theme.accent_color,
@@ -11782,47 +13018,70 @@ fn build_queue_input_line(
     prefix: &str,
     input: &str,
     cursor: usize,
+    selection: Option<(usize, usize)>,
     width: u16,
     active: bool,
     accent_color: Color,
 ) -> Line<'static> {
     let prefix_w = prefix.chars().count();
     let avail_w = (width as usize).saturating_sub(prefix_w + 1);
-    let cursor_byte = cursor.min(input.len());
-    let before_chars: Vec<char> = input[..cursor_byte].chars().collect();
-    let after_chars: Vec<char> = input[cursor_byte..].chars().collect();
+    let cursor_byte = clamp_char_boundary(input, cursor);
+    let chars_with_bytes: Vec<(usize, char)> = input.char_indices().collect();
+    let cursor_char_idx = chars_with_bytes
+        .iter()
+        .position(|&(b, _)| b >= cursor_byte)
+        .unwrap_or(chars_with_bytes.len());
     let scroll_chars = if avail_w == 0 {
-        before_chars.len()
+        cursor_char_idx
     } else {
-        before_chars.len().saturating_sub(avail_w.saturating_sub(1))
+        cursor_char_idx.saturating_sub(avail_w.saturating_sub(1))
     };
-    let vis_before: String = before_chars[scroll_chars..].iter().collect();
-    let (cursor_ch, rest_start) = if let Some(&ch) = after_chars.first() {
-        (ch.to_string(), 1)
-    } else {
-        (" ".to_string(), 0)
-    };
-    let rem_w = avail_w.saturating_sub(before_chars.len() - scroll_chars + 1);
-    let vis_after: String = after_chars[rest_start..].iter().take(rem_w).collect();
 
-    Line::from(vec![
-        Span::styled(
-            prefix.to_string(),
+    let mut spans = vec![Span::styled(
+        prefix.to_string(),
+        Style::default()
+            .fg(accent_color)
+            .add_modifier(Modifier::BOLD),
+    )];
+
+    let sel_style = Style::default().bg(accent_color).fg(Color::Black);
+    let cursor_style = if active {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default()
+    };
+
+    let visible_end = (scroll_chars + avail_w).min(chars_with_bytes.len());
+    for (idx, &(byte_pos, ch)) in chars_with_bytes
+        .iter()
+        .enumerate()
+        .take(visible_end)
+        .skip(scroll_chars)
+    {
+        let is_cursor = idx == cursor_char_idx;
+        let is_selected = selection.is_some_and(|(s, e)| byte_pos >= s && byte_pos < e);
+        let style = if is_cursor {
+            cursor_style
+        } else if is_selected {
+            sel_style
+        } else {
             Style::default()
-                .fg(accent_color)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(vis_before),
-        Span::styled(
-            cursor_ch,
-            if active {
-                Style::default().add_modifier(Modifier::REVERSED)
-            } else {
-                Style::default()
-            },
-        ),
-        Span::raw(vis_after),
-    ])
+        };
+        if spans.len() > 1
+            && let Some(Span { content, style: last_style }) = spans.last_mut()
+            && *last_style == style
+        {
+            content.to_mut().push(ch);
+        } else {
+            spans.push(Span::styled(ch.to_string(), style));
+        }
+    }
+
+    if cursor_char_idx == chars_with_bytes.len() {
+        spans.push(Span::styled(" ".to_string(), cursor_style));
+    }
+
+    Line::from(spans)
 }
 
 fn editor_gutter_width(total_lines: usize) -> u16 {
@@ -11849,11 +13108,94 @@ fn find_next_match(buf: &str, query: &str, start: usize) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme) -> Line<'static> {
+    highlight_editor_line_with_selection(line, query, None, tab_size, theme)
+}
+
+fn highlight_editor_line_with_selection(
+    line: &str,
+    query: &str,
+    selection: Option<(usize, usize)>,
+    tab_size: usize,
+    theme: &Theme,
+) -> Line<'static> {
     let tab_spaces = " ".repeat(tab_size);
-    if query.is_empty() || line.len() < query.len() {
-        return Line::from(line.replace('\t', &tab_spaces));
+    let has_query = !query.is_empty() && line.len() >= query.len();
+    let Some((sel_start, sel_end)) = selection else {
+        if !has_query {
+            return Line::from(line.replace('\t', &tab_spaces));
+        }
+        return highlight_editor_line_search_only(line, query, &tab_spaces, theme);
+    };
+
+    let b = line.as_bytes();
+    let q = query.as_bytes();
+    let mut in_match = vec![false; line.len()];
+    if has_query {
+        let mut pos = 0;
+        while pos + q.len() <= line.len() {
+            if line.is_char_boundary(pos) && b[pos..pos + q.len()].eq_ignore_ascii_case(q) {
+                for flag in &mut in_match[pos..pos + q.len()] {
+                    *flag = true;
+                }
+                pos += q.len();
+            } else {
+                pos = next_char_boundary(line, pos);
+            }
+        }
     }
+
+    let sel_style = Style::default().add_modifier(Modifier::REVERSED);
+    let match_style = Style::default()
+        .bg(theme.accent_color)
+        .fg(Color::Black)
+        .add_modifier(Modifier::BOLD);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut pos = 0;
+    while pos < line.len() {
+        let next = next_char_boundary(line, pos);
+        let is_sel = pos >= sel_start && pos < sel_end;
+        let style = if is_sel {
+            sel_style
+        } else if in_match[pos] {
+            match_style
+        } else {
+            Style::default()
+        };
+        let ch = &line[pos..next];
+        let rendered = if ch == "\t" { tab_spaces.as_str() } else { ch };
+        if let Some(Span { content, style: last_style }) = spans.last_mut()
+            && *last_style == style
+        {
+            content.to_mut().push_str(rendered);
+        } else {
+            spans.push(Span::styled(rendered.to_string(), style));
+        }
+        pos = next;
+    }
+
+    // Highlight trailing newline selection indicator (especially helpful on blank lines).
+    if sel_end > line.len() {
+        if let Some(Span { content, style: last_style }) = spans.last_mut()
+            && *last_style == sel_style
+        {
+            content.to_mut().push(' ');
+        } else {
+            spans.push(Span::styled(" ".to_string(), sel_style));
+        }
+    }
+
+    Line::from(spans)
+}
+
+fn highlight_editor_line_search_only(
+    line: &str,
+    query: &str,
+    tab_spaces: &str,
+    theme: &Theme,
+) -> Line<'static> {
     let b = line.as_bytes();
     let q = query.as_bytes();
     let mut spans = Vec::new();
@@ -11862,7 +13204,7 @@ fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme
         if line.is_char_boundary(pos) && b[pos..pos + q.len()].eq_ignore_ascii_case(q) {
             let matched = &line[pos..pos + q.len()];
             spans.push(Span::styled(
-                matched.replace('\t', &tab_spaces),
+                matched.replace('\t', tab_spaces),
                 Style::default()
                     .bg(theme.accent_color)
                     .fg(Color::Black)
@@ -11876,7 +13218,7 @@ fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme
             {
                 let ch = &line[pos..next];
                 if ch == "\t" {
-                    content.to_mut().push_str(&tab_spaces);
+                    content.to_mut().push_str(tab_spaces);
                 } else {
                     content.to_mut().push_str(ch);
                 }
@@ -11885,7 +13227,7 @@ fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme
             }
             let ch = &line[pos..next];
             spans.push(Span::raw(if ch == "\t" {
-                tab_spaces.clone()
+                tab_spaces.to_string()
             } else {
                 ch.to_string()
             }));
@@ -11893,7 +13235,7 @@ fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme
         }
     }
     if pos < line.len() {
-        spans.push(Span::raw(line[pos..].replace('\t', &tab_spaces)));
+        spans.push(Span::raw(line[pos..].replace('\t', tab_spaces)));
     }
     Line::from(spans)
 }
@@ -14804,6 +16146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         editing_idx,
                                         edit_input: &app.agent_queue_input,
                                         edit_cursor: app.agent_queue_cursor,
+                                        edit_selection: app.agent_queue_selection_range(),
                                         list_width: q_list_area.width,
                                         list_height: q_list_area.height,
                                         q_active,
@@ -14857,6 +16200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "+ ",
                                 &app.agent_queue_input,
                                 app.agent_queue_cursor,
+                                app.agent_queue_selection_range(),
                                 q_input_area.width,
                                 q_active,
                                 app.settings.theme.accent_color,
@@ -14956,8 +16300,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     format!("EDITING · {path}")
                 };
+                let sel_range = app.editor_selection_range();
+                let sel_info = sel_range
+                    .map(|(s, e)| format!("  ·  {} sel", app.editor_buf[s..e].chars().count()))
+                    .unwrap_or_default();
                 let bottom_info = format!(
-                    " Ln {}/{total_lines}, Col {}  ·  {indent_label} ",
+                    " Ln {}/{total_lines}, Col {}{sel_info}  ·  {indent_label} ",
                     cur_row + 1,
                     cur_col + 1
                 );
@@ -15062,18 +16410,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let gutter = Paragraph::new(gutter_lines).scroll((app.editor_scroll.0, 0));
                 f.render_widget(gutter, gutter_area);
 
+                let mut line_start_offset = 0usize;
                 let editor_lines: Vec<Line> = app
                     .editor_buf
                     .split('\n')
                     .enumerate()
                     .map(|(idx, line)| {
+                        let line_end_offset = line_start_offset + line.len();
+                        let line_sel = sel_range.and_then(|(s, e)| {
+                            if e <= line_start_offset || s > line_end_offset {
+                                None
+                            } else if s == line_end_offset && e > line_end_offset {
+                                Some((line.len(), line.len() + 1))
+                            } else {
+                                let ls = s.saturating_sub(line_start_offset).min(line.len());
+                                let le = if e > line_end_offset {
+                                    line.len() + 1
+                                } else {
+                                    (e - line_start_offset).min(line.len())
+                                };
+                                if ls < le { Some((ls, le)) } else { None }
+                            }
+                        });
+                        line_start_offset = line_end_offset + 1;
                         let has_error = app
                             .editor_validation_errors
                             .iter()
                             .any(|e| e.line == idx + 1);
-                        let rendered = highlight_editor_line(
+                        let rendered = highlight_editor_line_with_selection(
                             line,
                             &app.editor_search_query,
+                            line_sel,
                             tab_size,
                             &app.settings.theme,
                         );
@@ -15168,12 +16535,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     let w = input_area.width.max(1) as usize;
                     let h = input_area.height.max(1) as usize;
-                    let char_count = app.commit_msg.chars().count();
+                    let cursor_byte = clamp_char_boundary(&app.commit_msg, app.commit_cursor);
+                    let char_count = app.commit_msg[..cursor_byte].chars().count();
                     let cur_row = char_count / w;
                     let cur_col = char_count % w;
                     let scroll_y = cur_row.saturating_sub(h.saturating_sub(1));
 
-                    let input = Paragraph::new(app.commit_msg.as_str())
+                    let commit_line = if let Some((s, e)) = app.commit_selection_range() {
+                        Line::from(vec![
+                            Span::raw(app.commit_msg[..s].to_string()),
+                            Span::styled(
+                                app.commit_msg[s..e].to_string(),
+                                Style::default().add_modifier(Modifier::REVERSED),
+                            ),
+                            Span::raw(app.commit_msg[e..].to_string()),
+                        ])
+                    } else {
+                        Line::from(app.commit_msg.as_str())
+                    };
+                    let input = Paragraph::new(commit_line)
                         .wrap(Wrap { trim: false })
                         .scroll((scroll_y as u16, 0));
                     f.render_widget(input, input_area);
@@ -16887,20 +18267,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
                                 if editor_inner_area.contains(pos) {
-                                    let scroll = selection_scroll_offset(
-                                        SelectionTarget::Editor,
-                                        &app,
-                                        &main_pty,
-                                        remote_pty.as_ref(),
-                                        agent_pty.as_ref(),
-                                    );
-                                    app.panel_selection = Some(PanelSelection::start(
-                                        editor_inner_area,
-                                        SelectionTarget::Editor,
-                                        mouse.column,
-                                        mouse.row,
-                                        scroll,
-                                    ));
+                                    let prev_cursor = app.editor_cursor;
                                     let clicked_row = app.editor_scroll.0 as usize
                                         + (mouse.row - editor_inner_area.y) as usize;
                                     let clicked_col = app.editor_scroll.1 as usize
@@ -16911,6 +18278,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         clicked_col,
                                         app.settings.tab_size,
                                     );
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if app.editor_selection_anchor.is_none() {
+                                            app.editor_selection_anchor = Some(prev_cursor);
+                                        }
+                                    } else {
+                                        app.editor_selection_anchor = Some(app.editor_cursor);
+                                    }
                                     app.editor_cursor_blink = std::time::Instant::now();
                                     ensure_editor_cursor_visible(
                                         &app.editor_buf,
@@ -16922,17 +18296,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                update_panel_selection_on_drag(
-                                    mouse.column,
-                                    mouse.row,
-                                    &mut app,
-                                    &mut main_pty,
-                                    remote_pty.as_mut(),
-                                    agent_pty.as_mut(),
-                                );
+                                if app.editor_selection_anchor.is_some()
+                                    && editor_inner_area.width > 0
+                                    && editor_inner_area.height > 0
+                                {
+                                    if mouse.row < editor_inner_area.y {
+                                        app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(1);
+                                    } else if mouse.row >= editor_inner_area.bottom() {
+                                        app.scroll_editor_down(1, editor_inner_area.height);
+                                    }
+                                    let clamped = clamp_pos_to_rect(
+                                        mouse.column,
+                                        mouse.row,
+                                        editor_inner_area,
+                                    );
+                                    let drag_row = app.editor_scroll.0 as usize
+                                        + (clamped.1 - editor_inner_area.y) as usize;
+                                    let drag_col = app.editor_scroll.1 as usize
+                                        + (clamped.0 - editor_inner_area.x) as usize;
+                                    app.editor_cursor = offset_from_line_col(
+                                        &app.editor_buf,
+                                        drag_row,
+                                        drag_col,
+                                        app.settings.tab_size,
+                                    );
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
-                                app.finish_panel_selection(&mut last_selected_text);
+                                if app.editor_selection_anchor == Some(app.editor_cursor) {
+                                    app.editor_selection_anchor = None;
+                                } else if let Some(text) =
+                                    app.editor_selected_text().map(str::to_string)
+                                    && app.settings.auto_copy_selection
+                                {
+                                    app.status_msg = copy_panel_selection_status(&text);
+                                }
                             }
                             MouseEventKind::ScrollUp => {
                                 app.editor_scroll.0 = app.editor_scroll.0.saturating_sub(3);
@@ -18222,266 +19621,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // 1. If the floating editor is open
                     if let Some(path) = app.editing_file.clone() {
-                        app.editor_cursor_blink = std::time::Instant::now();
-                        if app.editor_prompt == EditorPrompt::ConfirmSave {
-                            match key.code {
-                                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                                    app.save_and_close_editor(&path);
-                                }
-                                KeyCode::Char('n') | KeyCode::Char('N') => {
-                                    app.editing_file = None;
-                                    app.editor_prompt = EditorPrompt::None;
-                                    app.editor_prompt_input.clear();
-                                    app.editor_validation_errors.clear();
-                                    app.status_msg = "Edit canceled".into();
-                                }
-                                KeyCode::Esc => {
-                                    app.editor_prompt = EditorPrompt::None;
-                                    app.editor_prompt_input.clear();
-                                }
-                                _ => {}
-                            }
-                        } else if app.editor_prompt != EditorPrompt::None {
-                            match key.code {
-                                KeyCode::Esc => {
-                                    app.editor_prompt = EditorPrompt::None;
-                                    app.editor_prompt_input.clear();
-                                }
-                                KeyCode::Enter => {
-                                    let input = app.editor_prompt_input.trim().to_string();
-                                    match app.editor_prompt {
-                                        EditorPrompt::GotoLine => {
-                                            if let Ok(line_num) = input.parse::<usize>() {
-                                                app.editor_goto_line(line_num, editor_inner_area);
-                                            } else if !input.is_empty() {
-                                                app.status_msg =
-                                                    format!("Invalid line number: {input}");
-                                            }
-                                        }
-                                        EditorPrompt::Search => {
-                                            app.editor_search_query =
-                                                app.editor_prompt_input.clone();
-                                            if !app.editor_search_query.is_empty() {
-                                                app.editor_find_next(false, editor_inner_area);
-                                            }
-                                        }
-                                        EditorPrompt::None | EditorPrompt::ConfirmSave => {}
-                                    }
-                                    app.editor_prompt = EditorPrompt::None;
-                                    app.editor_prompt_input.clear();
-                                }
-                                KeyCode::Backspace => {
-                                    app.editor_prompt_input.pop();
-                                }
-                                KeyCode::Char(c)
-                                    if !key
-                                        .modifiers
-                                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                                        && (app.editor_prompt != EditorPrompt::GotoLine
-                                            || c.is_ascii_digit()) =>
-                                {
-                                    app.editor_prompt_input.push(c);
-                                }
-                                _ => {}
-                            }
-                        } else if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
-                        {
-                            app.save_and_close_editor(&path);
-                        } else if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && key.code == KeyCode::Char('g')
-                        {
-                            app.editor_prompt = EditorPrompt::GotoLine;
-                            app.editor_prompt_input.clear();
-                        } else if key.modifiers.contains(KeyModifiers::CONTROL)
-                            && key.code == KeyCode::Char('f')
-                        {
-                            app.editor_prompt = EditorPrompt::Search;
-                            app.editor_prompt_input.clear();
-                        } else if key.code == KeyCode::F(3)
-                            || (key.modifiers.contains(KeyModifiers::CONTROL)
-                                && key.code == KeyCode::Char('n'))
-                        {
-                            if app.editor_search_query.is_empty() {
-                                app.editor_prompt = EditorPrompt::Search;
-                                app.editor_prompt_input.clear();
-                            } else {
-                                app.editor_find_next(true, editor_inner_area);
-                            }
-                        } else {
-                            let tab_size = app.settings.tab_size;
-                            let mut moved_or_edited = true;
-                            if let Some(dir) = page_nav_direction(&key, true) {
-                                let (row, col) = line_col_from_offset(
-                                    &app.editor_buf,
-                                    app.editor_cursor,
-                                    tab_size,
-                                );
-                                let step =
-                                    editor_inner_area.height.saturating_sub(1).max(1) as usize;
-                                let target_row = match dir {
-                                    PageDir::Up => row.saturating_sub(step),
-                                    PageDir::Down => row.saturating_add(step),
-                                };
-                                app.editor_cursor = offset_from_line_col(
-                                    &app.editor_buf,
-                                    target_row,
-                                    col,
-                                    tab_size,
-                                );
-                            } else {
-                                match key.code {
-                                    KeyCode::Esc => {
-                                        if app.editor_buf != app.editor_orig_buf {
-                                            app.editor_prompt = EditorPrompt::ConfirmSave;
-                                            app.editor_prompt_input.clear();
-                                        } else {
-                                            app.editing_file = None;
-                                            app.editor_prompt = EditorPrompt::None;
-                                            app.editor_prompt_input.clear();
-                                            app.status_msg = "Editor closed".into();
-                                        }
-                                        moved_or_edited = false;
-                                    }
-                                    KeyCode::Left => {
-                                        app.editor_cursor =
-                                            prev_char_boundary(&app.editor_buf, app.editor_cursor);
-                                    }
-                                    KeyCode::Right => {
-                                        app.editor_cursor =
-                                            next_char_boundary(&app.editor_buf, app.editor_cursor);
-                                    }
-                                    KeyCode::Up => {
-                                        let (row, col) = line_col_from_offset(
-                                            &app.editor_buf,
-                                            app.editor_cursor,
-                                            tab_size,
-                                        );
-                                        app.editor_cursor = offset_from_line_col(
-                                            &app.editor_buf,
-                                            row.saturating_sub(1),
-                                            col,
-                                            tab_size,
-                                        );
-                                    }
-                                    KeyCode::Down => {
-                                        let (row, col) = line_col_from_offset(
-                                            &app.editor_buf,
-                                            app.editor_cursor,
-                                            tab_size,
-                                        );
-                                        app.editor_cursor = offset_from_line_col(
-                                            &app.editor_buf,
-                                            row + 1,
-                                            col,
-                                            tab_size,
-                                        );
-                                    }
-                                    KeyCode::Home => {
-                                        let (row, _) = line_col_from_offset(
-                                            &app.editor_buf,
-                                            app.editor_cursor,
-                                            tab_size,
-                                        );
-                                        app.editor_cursor =
-                                            offset_from_line_col(&app.editor_buf, row, 0, tab_size);
-                                    }
-                                    KeyCode::End => {
-                                        let (row, _) = line_col_from_offset(
-                                            &app.editor_buf,
-                                            app.editor_cursor,
-                                            tab_size,
-                                        );
-                                        app.editor_cursor = offset_from_line_col(
-                                            &app.editor_buf,
-                                            row,
-                                            usize::MAX,
-                                            tab_size,
-                                        );
-                                    }
-                                    KeyCode::Char(c)
-                                        if !key.modifiers.intersects(
-                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
-                                        ) =>
-                                    {
-                                        app.editor_buf.insert(app.editor_cursor, c);
-                                        app.editor_cursor += c.len_utf8();
-                                    }
-                                    KeyCode::Enter => {
-                                        app.editor_buf.insert(app.editor_cursor, '\n');
-                                        app.editor_cursor += 1;
-                                    }
-                                    KeyCode::Tab => {
-                                        if app.settings.insert_spaces {
-                                            let spaces = " ".repeat(tab_size);
-                                            app.editor_buf.insert_str(app.editor_cursor, &spaces);
-                                            app.editor_cursor += spaces.len();
-                                        } else {
-                                            app.editor_buf.insert(app.editor_cursor, '\t');
-                                            app.editor_cursor += 1;
-                                        }
-                                    }
-                                    KeyCode::Backspace => {
-                                        if app.editor_cursor > 0 {
-                                            let prev = prev_char_boundary(
-                                                &app.editor_buf,
-                                                app.editor_cursor,
-                                            );
-                                            app.editor_buf.drain(prev..app.editor_cursor);
-                                            app.editor_cursor = prev;
-                                        }
-                                    }
-                                    KeyCode::Delete => {
-                                        if app.editor_cursor < app.editor_buf.len() {
-                                            let next = next_char_boundary(
-                                                &app.editor_buf,
-                                                app.editor_cursor,
-                                            );
-                                            app.editor_buf.drain(app.editor_cursor..next);
-                                        }
-                                    }
-                                    _ => {
-                                        moved_or_edited = false;
-                                    }
-                                }
-                            }
-                            if moved_or_edited {
-                                app.refresh_editor_validation();
-                                ensure_editor_cursor_visible(
-                                    &app.editor_buf,
-                                    app.editor_cursor,
-                                    &mut app.editor_scroll,
-                                    editor_inner_area,
-                                    tab_size,
-                                );
-                            }
-                        }
+                        app.handle_editor_key(&key, &path, editor_inner_area);
                         continue;
                     }
 
                     // 2. If the commit popup is open
                     if app.commit_popup {
-                        match key.code {
-                            KeyCode::Enter => {
-                                app.submit_commit_popup();
-                            }
-                            KeyCode::F(8) => {
-                                app.commit_and_push = !app.commit_and_push;
-                            }
-                            KeyCode::Esc => {
-                                app.commit_popup = false;
-                                app.commit_msg.clear();
-                            }
-                            KeyCode::Char(c) => {
-                                app.commit_msg.push(c);
-                                app.editor_cursor_blink = std::time::Instant::now();
-                            }
-                            KeyCode::Backspace => {
-                                app.commit_msg.pop();
-                                app.editor_cursor_blink = std::time::Instant::now();
-                            }
-                            _ => {}
-                        }
+                        app.handle_commit_popup_key(&key);
                         continue;
                     }
 
@@ -18556,6 +19702,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             KeyCode::Esc => {
                                 app.cancel_tag_modal();
+                            }
+                            KeyCode::Char('v') | KeyCode::Char('V')
+                                if key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+                                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+                            {
+                                if let Ok(text) = read_from_clipboard()
+                                    && let Some(ref mut modal) = app.tag_modal
+                                {
+                                    let sanitized: String = text
+                                        .chars()
+                                        .filter(|c| !matches!(c, '\n' | '\r'))
+                                        .collect();
+                                    match modal.active_field {
+                                        TagModalField::Name => {
+                                            modal.tag_name.push_str(sanitized.trim());
+                                        }
+                                        TagModalField::Message => {
+                                            modal.tag_message.push_str(&sanitized);
+                                        }
+                                    }
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
                             }
                             KeyCode::Char(c) => {
                                 if !key.modifiers.intersects(
@@ -18645,6 +19815,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if app.settings.shortcuts.commit.matches(&key) {
                             app.commit_popup = true;
+                            app.commit_cursor =
+                                clamp_char_boundary(&app.commit_msg, app.commit_msg.len());
+                            app.commit_selection_anchor = None;
                             continue;
                         }
                         if app.settings.shortcuts.push.matches(&key) {
@@ -19037,7 +20210,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Event::Paste(text) => {
                     needs_redraw = true;
-                    if let Some(ref mut modal) = app.tag_modal {
+                    if app.palette_open {
+                        app.palette_query.push_str(&sanitize_single_line_paste(&text));
+                        app.palette_selected = 0;
+                    } else if let Some(ref mut modal) = app.worktree_modal {
+                        if matches!(modal.mode, WorktreeModalMode::List) {
+                            modal.query.push_str(&sanitize_single_line_paste(&text));
+                            modal.selected = 0;
+                        }
+                    } else if let Some(ref mut modal) = app.project_modal {
+                        if matches!(modal.mode, ProjectModalMode::List) {
+                            modal.query.push_str(&sanitize_single_line_paste(&text));
+                            modal.selected = 0;
+                        }
+                    } else if let Some(ref mut modal) = app.terminal_commands_modal {
+                        let sanitized = sanitize_single_line_paste(&text);
+                        match modal.mode {
+                            TerminalCommandsModalMode::List => {
+                                modal.query.push_str(&sanitized);
+                                modal.selected = 0;
+                                modal.error = None;
+                                modal.status = None;
+                            }
+                            TerminalCommandsModalMode::Form {
+                                ref mut command,
+                                ref mut alias,
+                                focus_alias,
+                                ..
+                            } => {
+                                if focus_alias {
+                                    alias.push_str(&sanitized);
+                                } else {
+                                    command.push_str(&sanitized);
+                                }
+                                modal.error = None;
+                            }
+                            TerminalCommandsModalMode::ConfirmDelete { .. } => {}
+                        }
+                    } else if app.editing_file.is_some() {
+                        app.editor_cursor_blink = std::time::Instant::now();
+                        if app.editor_prompt != EditorPrompt::None {
+                            app.editor_paste_into_prompt(&text);
+                        } else {
+                            app.editor_paste_str(&text);
+                            ensure_editor_cursor_visible(
+                                &app.editor_buf,
+                                app.editor_cursor,
+                                &mut app.editor_scroll,
+                                editor_inner_area,
+                                app.settings.tab_size,
+                            );
+                        }
+                    } else if app.commit_popup {
+                        app.commit_paste_str(&text);
+                    } else if let Some(ref mut modal) = app.tag_modal {
                         let sanitized: String =
                             text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
                         match modal.active_field {
@@ -19046,13 +20272,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         app.editor_cursor_blink = std::time::Instant::now();
                     } else if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
-                        let sanitized: String = text
-                            .chars()
-                            .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-                            .collect();
-                        let cursor = app.agent_queue_cursor.min(app.agent_queue_input.len());
-                        app.agent_queue_input.insert_str(cursor, &sanitized);
-                        app.agent_queue_cursor = cursor + sanitized.len();
+                        app.agent_queue_paste_str(&text);
+                    } else if app.focus == Focus::RemoteTerm
+                        && app.remote_term_state == RemoteTermState::EnteringHost
+                    {
+                        app.remote_custom_host
+                            .push_str(sanitize_single_line_paste(&text).trim());
                     } else if app.focus == Focus::Agent {
                         if let Some(ref mut pty) = agent_pty {
                             pty.write_paste(&text);
@@ -19134,6 +20359,8 @@ mod tests {
             status_msg: String::new(),
             commit_popup: false,
             commit_msg: String::new(),
+            commit_cursor: 0,
+            commit_selection_anchor: None,
             commit_and_push: false,
             pending_commit_push: false,
             confirm_revert: None,
@@ -19167,6 +20394,9 @@ mod tests {
             editor_orig_buf: String::new(),
             editor_validation_errors: Vec::new(),
             editor_cursor: 0,
+            editor_selection_anchor: None,
+            editor_undo_stack: Vec::new(),
+            editor_redo_stack: Vec::new(),
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
             editor_prompt_input: String::new(),
@@ -19210,6 +20440,7 @@ mod tests {
             agent_queue_editing: None,
             agent_queue_input: String::new(),
             agent_queue_cursor: 0,
+            agent_queue_selection_anchor: None,
             agent_queue_pending_send: None,
             terminal_maximized: super::TerminalMaximized::None,
             remote_hosts: Vec::new(),
@@ -24655,6 +25886,7 @@ Host *.internal !excluded
                 editing_idx: None,
                 edit_input: "",
                 edit_cursor: 0,
+                edit_selection: None,
                 list_width: 18,
                 list_height: 5,
                 q_active: true,
@@ -24694,6 +25926,7 @@ Host *.internal !excluded
                 editing_idx: None,
                 edit_input: "",
                 edit_cursor: 0,
+                edit_selection: None,
                 list_width: 18,
                 list_height: 5,
                 q_active: true,
@@ -24717,6 +25950,7 @@ Host *.internal !excluded
                 editing_idx: None,
                 edit_input: "",
                 edit_cursor: 0,
+                edit_selection: None,
                 list_width: 18,
                 list_height: 2,
                 q_active: true,
@@ -25959,5 +27193,181 @@ Host *.internal !excluded
         assert!(super::help_output().contains("--no-recents"));
         assert!(super::help_output().contains("--help"));
         assert!(super::help_output().contains("--version"));
+    }
+
+    #[test]
+    fn editor_selection_word_nav_replace_paste_and_undo_redo() {
+        let mut app = test_app();
+        let vp = Rect::new(0, 0, 40, 10);
+        app.open_editor("test.txt".into(), "hello world\nsecond line".into());
+
+        // Shift+Alt+Right selects first word ("hello")
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Right, KeyModifiers::ALT | KeyModifiers::SHIFT),
+            "test.txt",
+            vp,
+        );
+        assert_eq!(app.editor_selected_text(), Some("hello"));
+
+        // Typing replaces selection
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('H'), KeyModifiers::NONE),
+            "test.txt",
+            vp,
+        );
+        assert_eq!(app.editor_buf, "H world\nsecond line");
+        assert_eq!(app.editor_selection_range(), None);
+
+        // Undo restores original buffer
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('z'), KeyModifiers::CONTROL),
+            "test.txt",
+            vp,
+        );
+        assert_eq!(app.editor_buf, "hello world\nsecond line");
+
+        // Redo reapplies edit
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+            "test.txt",
+            vp,
+        );
+        assert_eq!(app.editor_buf, "H world\nsecond line");
+
+        // Ctrl+A selects all; Left collapses to start
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            "test.txt",
+            vp,
+        );
+        assert_eq!(app.editor_selected_text(), Some("H world\nsecond line"));
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            "test.txt",
+            vp,
+        );
+        assert_eq!(app.editor_cursor, 0);
+        assert_eq!(app.editor_selection_range(), None);
+
+        // Paste normalizes CRLF and replaces selection
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            "test.txt",
+            vp,
+        );
+        app.editor_paste_str("one\r\ntwo\rthree");
+        assert_eq!(app.editor_buf, "one\ntwo\nthree");
+        assert_eq!(app.editor_selection_range(), None);
+
+        // Esc clears active selection first before prompting/closing
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL),
+            "test.txt",
+            vp,
+        );
+        assert!(app.editor_selection_range().is_some());
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            "test.txt",
+            vp,
+        );
+        assert_eq!(app.editor_selection_range(), None);
+        assert!(app.editing_file.is_some());
+        assert_eq!(app.editor_prompt, EditorPrompt::None);
+
+        // Prompt paste sanitizes Search and filters digits for GotoLine
+        app.editor_prompt = EditorPrompt::Search;
+        app.editor_prompt_input.clear();
+        app.editor_paste_into_prompt("foo\nbar");
+        assert_eq!(app.editor_prompt_input, "foo bar");
+
+        app.editor_prompt = EditorPrompt::GotoLine;
+        app.editor_prompt_input.clear();
+        app.editor_paste_into_prompt("L42\n");
+        assert_eq!(app.editor_prompt_input, "42");
+    }
+
+    #[test]
+    fn editor_selection_highlighting_renders_reversed_spans() {
+        use ratatui::style::Modifier;
+        let theme = Theme::default();
+        let line = super::highlight_editor_line_with_selection(
+            "hello world",
+            "",
+            Some((0, 5)),
+            4,
+            &theme,
+        );
+        assert_eq!(line.spans.len(), 2);
+        assert_eq!(line.spans[0].content.as_ref(), "hello");
+        assert!(line.spans[0].style.add_modifier.contains(Modifier::REVERSED));
+        assert_eq!(line.spans[1].content.as_ref(), " world");
+        assert!(!line.spans[1].style.add_modifier.contains(Modifier::REVERSED));
+
+        // Blank line with newline selected gets a single reversed space indicator
+        let blank = super::highlight_editor_line_with_selection("", "", Some((0, 1)), 4, &theme);
+        assert_eq!(blank.spans.len(), 1);
+        assert_eq!(blank.spans[0].content.as_ref(), " ");
+        assert!(blank.spans[0].style.add_modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn agent_queue_editor_selection_replace_and_paste() {
+        let mut app = test_app();
+        app.start_agent_queue_add();
+        app.agent_queue_input = "fix bug now".to_string();
+        app.agent_queue_cursor = app.agent_queue_input.len();
+
+        // Alt+Shift+Left selects "now"
+        app.handle_agent_queue_input_key(&KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(app.agent_queue_selection_range(), Some((8, 11)));
+
+        // Paste replaces selected "now" and flattens newlines
+        app.agent_queue_paste_str("right\naway");
+        assert_eq!(app.agent_queue_input, "fix bug right away");
+        assert_eq!(app.agent_queue_selection_range(), None);
+
+        // Super+A selects all and Backspace clears it
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::SUPER));
+        assert_eq!(
+            app.agent_queue_selection_range(),
+            Some((0, app.agent_queue_input.len()))
+        );
+        app.handle_agent_queue_input_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        assert_eq!(app.agent_queue_input, "");
+        assert_eq!(app.agent_queue_cursor, 0);
+    }
+
+    #[test]
+    fn commit_popup_cursor_selection_word_ops_and_paste() {
+        let mut app = test_app();
+        app.commit_popup = true;
+        app.commit_paste_str("feat: add\nclipboard");
+        assert_eq!(app.commit_msg, "feat: add clipboard");
+        assert_eq!(app.commit_cursor, app.commit_msg.len());
+
+        // Alt+Shift+Left selects "clipboard", typing replaces it
+        app.handle_commit_popup_key(&KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(app.commit_selection_range(), Some((10, 19)));
+        app.commit_paste_str("selection");
+        assert_eq!(app.commit_msg, "feat: add selection");
+
+        // Ctrl+A selects all; Esc clears selection without closing popup
+        app.handle_commit_popup_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(app.commit_selection_range().is_some());
+        app.handle_commit_popup_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.commit_selection_range(), None);
+        assert!(app.commit_popup);
+
+        // Second Esc closes and clears commit popup
+        app.handle_commit_popup_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.commit_popup);
+        assert!(app.commit_msg.is_empty());
     }
 }
