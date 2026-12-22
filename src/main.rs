@@ -5369,6 +5369,10 @@ impl App {
         self.agent_passthrough && self.focus == Focus::Agent
     }
 
+    fn matches_agent_passthrough_shortcut(&self, key: &KeyEvent) -> bool {
+        self.focus == Focus::Agent && self.settings.shortcuts.toggle_agent_passthrough.matches(key)
+    }
+
     fn toggle_agent_passthrough(&mut self) {
         self.agent_passthrough = !self.agent_passthrough;
         let key_hint = {
@@ -6266,6 +6270,7 @@ impl App {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
             }
+            PaletteAction::ToggleAgentPassthrough => self.focus == Focus::Agent,
             PaletteAction::LaunchSelectedAgent
             | PaletteAction::LaunchSelectedAgentNew
             | PaletteAction::LaunchSelectedAgentResume => {
@@ -19862,12 +19867,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    if app
-                        .settings
-                        .shortcuts
-                        .toggle_agent_passthrough
-                        .matches(&key)
-                    {
+                    if app.matches_agent_passthrough_shortcut(&key) {
                         app.toggle_agent_passthrough();
                         continue;
                     }
@@ -25620,6 +25620,30 @@ Host *.internal !excluded
         app.set_focus(Focus::Files);
         assert!(!app.is_agent_passthrough_active());
         assert!(app.agent_passthrough);
+
+        // Shortcut is contextual to Focus::Agent (regardless of whether an agent is running).
+        let alt_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+        app.agent_active_launcher = None;
+        for focus in [
+            Focus::Files,
+            Focus::History,
+            Focus::Diff,
+            Focus::Term,
+            Focus::RemoteTerm,
+            Focus::AgentQueue,
+        ] {
+            app.focus = focus;
+            assert!(!app.matches_agent_passthrough_shortcut(&alt_a));
+            assert_eq!(
+                app.contextual_palette_shortcut(PaletteAction::ToggleAgentPassthrough, ""),
+                ""
+            );
+        }
+        app.focus = Focus::Agent;
+        assert!(app.matches_agent_passthrough_shortcut(&alt_a));
+        assert!(!app
+            .contextual_palette_shortcut(PaletteAction::ToggleAgentPassthrough, "")
+            .is_empty());
     }
 
     #[test]
