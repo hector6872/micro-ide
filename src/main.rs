@@ -5393,7 +5393,12 @@ impl App {
     }
 
     fn matches_agent_passthrough_shortcut(&self, key: &KeyEvent) -> bool {
-        self.focus == Focus::Agent && self.settings.shortcuts.toggle_agent_passthrough.matches(key)
+        self.focus == Focus::Agent
+            && self
+                .settings
+                .shortcuts
+                .toggle_agent_passthrough
+                .matches(key)
     }
 
     fn toggle_agent_passthrough(&mut self) {
@@ -18926,12 +18931,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 )
                                         {
                                             let sel = PanelSelection::word(
-                                                rect,
-                                                target,
-                                                start_col,
-                                                end_col,
-                                                mouse.row,
-                                                scroll,
+                                                rect, target, start_col, end_col, mouse.row, scroll,
                                             );
                                             last_selected_text =
                                                 Some(extract_panel_selection_text_with_sources(
@@ -21731,7 +21731,8 @@ mod tests {
 
     #[test]
     fn scroll_pty_page_adjusts_normal_scrollback_and_skips_alt_screen() {
-        let parser = std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
+        let parser =
+            std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 0..20 {
@@ -21752,7 +21753,8 @@ mod tests {
 
     #[test]
     fn csi_3j_clears_pty_scrollback() {
-        let parser = std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
+        let parser =
+            std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 0..20 {
@@ -25781,9 +25783,7 @@ Host *.internal !excluded
         // Copy flash persists briefly after copy and expires cleanly.
         let flash_start = std::time::Instant::now();
         app.panel_copy_flash = Some((rev_sel, flash_start));
-        assert!(!app.clear_expired_copy_flash(
-            flash_start + std::time::Duration::from_millis(50)
-        ));
+        assert!(!app.clear_expired_copy_flash(flash_start + std::time::Duration::from_millis(50)));
         assert!(app.panel_copy_flash.is_some());
         assert!(app.clear_expired_copy_flash(
             flash_start + super::COPY_FLASH_DURATION + std::time::Duration::from_millis(1)
@@ -26154,9 +26154,10 @@ Host *.internal !excluded
         }
         app.focus = Focus::Agent;
         assert!(app.matches_agent_passthrough_shortcut(&alt_a));
-        assert!(!app
-            .contextual_palette_shortcut(PaletteAction::ToggleAgentPassthrough, "")
-            .is_empty());
+        assert!(
+            !app.contextual_palette_shortcut(PaletteAction::ToggleAgentPassthrough, "")
+                .is_empty()
+        );
     }
 
     #[test]
