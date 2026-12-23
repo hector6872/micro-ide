@@ -4227,6 +4227,13 @@ struct App {
 }
 
 impl App {
+    fn initial_focus_for_terminal_maximized(maximized: TerminalMaximized) -> Focus {
+        match maximized {
+            TerminalMaximized::Remote => Focus::RemoteTerm,
+            TerminalMaximized::None | TerminalMaximized::Local => Focus::Term,
+        }
+    }
+
     fn new() -> Self {
         let settings_path = absolutize_settings_path(settings_file_path());
         let global_settings_path = global_settings_file_path()
@@ -4263,7 +4270,7 @@ impl App {
             history_has_more: false,
             history_branch_only: false,
             history_branch_commit_count: 0,
-            focus: Focus::Term,
+            focus: Self::initial_focus_for_terminal_maximized(settings.terminal_maximized),
             status_msg: init_status,
             commit_popup: false,
             commit_msg: String::new(),
@@ -6822,7 +6829,7 @@ impl App {
                     self.status_msg = "Remote terminal maximized".into();
                 } else {
                     self.terminal_maximized = TerminalMaximized::Local;
-                    self.focus = Focus::Term;
+                    self.set_focus(Focus::Term);
                     self.status_msg = "Local terminal maximized".into();
                 }
             }
@@ -8894,6 +8901,7 @@ impl App {
     }
 
     fn focus_prev(&mut self) {
+        let local_minimized = self.terminal_maximized == TerminalMaximized::Remote;
         let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
         let next = match self.focus {
             Focus::Files => {
@@ -8908,7 +8916,13 @@ impl App {
             Focus::History => Focus::Files,
             Focus::Diff => Focus::History,
             Focus::Term => Focus::Diff,
-            Focus::RemoteTerm => Focus::Term,
+            Focus::RemoteTerm => {
+                if local_minimized {
+                    Focus::Diff
+                } else {
+                    Focus::Term
+                }
+            }
             Focus::Agent => {
                 if remote_minimized {
                     Focus::Term
@@ -8923,11 +8937,18 @@ impl App {
     }
 
     fn focus_next(&mut self) {
+        let local_minimized = self.terminal_maximized == TerminalMaximized::Remote;
         let remote_minimized = self.terminal_maximized == TerminalMaximized::Local;
         let next = match self.focus {
             Focus::Files => Focus::History,
             Focus::History => Focus::Diff,
-            Focus::Diff => Focus::Term,
+            Focus::Diff => {
+                if local_minimized {
+                    Focus::RemoteTerm
+                } else {
+                    Focus::Term
+                }
+            }
             Focus::Term => {
                 if !remote_minimized {
                     Focus::RemoteTerm
@@ -24220,9 +24241,60 @@ Host *.internal !excluded
         app.toggle_term_maximize();
         assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
 
-        // Toggling again restores 50/50 split
+        // Alt+J / Alt+K (focus_prev / focus_next) skip minimized Local Term
+        app.focus_prev();
+        assert_eq!(app.focus, Focus::Diff);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
+        app.focus_next();
+        assert_eq!(app.focus, Focus::RemoteTerm);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
+
+        // With agent panel open, focus_next / focus_prev also preserve Remote maximized
+        app.agent_panel_open = true;
+        app.focus_next();
+        assert_eq!(app.focus, Focus::Agent);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
+        app.focus_prev();
+        assert_eq!(app.focus, Focus::RemoteTerm);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
+        app.agent_panel_open = false;
+
+        // Focusing Local Term directly auto-restores split
+        app.focus_local_term();
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+
+        // Maximizing Remote again and toggling restores 50/50 split
+        app.focus_remote_term();
+        app.toggle_term_maximize();
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
         app.toggle_term_maximize();
         assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+
+        // Initial focus matches persisted maximized terminal
+        assert_eq!(
+            App::initial_focus_for_terminal_maximized(super::TerminalMaximized::None),
+            Focus::Term
+        );
+        assert_eq!(
+            App::initial_focus_for_terminal_maximized(super::TerminalMaximized::Local),
+            Focus::Term
+        );
+        assert_eq!(
+            App::initial_focus_for_terminal_maximized(super::TerminalMaximized::Remote),
+            Focus::RemoteTerm
+        );
+
+        // Maximizing Local from AgentQueue cancels empty queue draft via set_focus
+        app.agent_panel_open = true;
+        app.focus = Focus::AgentQueue;
+        app.agent_queue_editing = Some(super::AgentQueueEditMode::Adding);
+        app.agent_queue_input.clear();
+        app.toggle_term_maximize();
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+        assert!(app.agent_queue_editing.is_none());
+        assert_eq!(app.status_msg, "Local terminal maximized");
     }
 
     #[test]
