@@ -6,11 +6,10 @@ edition = "2024"
 [dependencies]
 ratatui = "0.30"
 crossterm = "0.29"
-git2 = { version = "0.21", default-features = false }
+git2 = { version = "0.22", default-features = false }
 portable-pty = "0.9"
-vt100 = "0.16"
-tui-term = "0.3"
-notify = "9.0.0"
+vt100 = "0.18"
+notify = "9.0.1"
 
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4"

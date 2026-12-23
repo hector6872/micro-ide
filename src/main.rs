@@ -23,6 +23,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{Read, Write},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -32,8 +33,15 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tui_term::widget::PseudoTerminal;
 use vt100::Parser;
+
+fn vt100_dim(v: u16) -> NonZeroU16 {
+    NonZeroU16::new(v).unwrap_or(NonZeroU16::MIN)
+}
+
+fn new_vt100_parser(rows: u16, cols: u16, scrollback: usize) -> Parser {
+    Parser::new(vt100_dim(rows), vt100_dim(cols), scrollback)
+}
 
 fn default_shell() -> String {
     #[cfg(windows)]
@@ -10188,7 +10196,10 @@ fn revert_file_in_repo(repo: &Repository, path: &str) -> Result<(), String> {
         let _ = repo.reset_default(Some(commit.as_object()), [path]);
     }
     let mut checkout_opts = git2::build::CheckoutBuilder::new();
-    checkout_opts.path(path).force();
+    checkout_opts
+        .path(path)
+        .map_err(|e| e.message().to_string())?
+        .force();
     repo.checkout_head(Some(&mut checkout_opts))
         .map_err(|e| e.message().to_string())
 }
@@ -10419,7 +10430,7 @@ fn resolve_parent_branch(repo: &Repository) -> Option<(String, git2::Oid)> {
             let Ok((branch, _)) = branch_res else {
                 continue;
             };
-            let Ok(Some(name)) = branch.name() else {
+            let Ok(name) = branch.name() else {
                 continue;
             };
             if current_branch.as_deref() == Some(name) || name == default_name {
@@ -10617,7 +10628,7 @@ fn has_unignored_diff_lines(
         .context_lines(context_lines)
         .ignore_whitespace(false);
     if let Some(path) = selected_path {
-        opts.disable_pathspec_match(true).pathspec(path);
+        let _ = opts.disable_pathspec_match(true).pathspec(path);
     }
     let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree, Some(&mut opts)) else {
         return false;
@@ -10647,7 +10658,7 @@ fn compute_git_diff(
         .context_lines(settings.diff_context_lines)
         .ignore_whitespace(settings.diff_ignore_whitespace);
     if let Some(path) = selected_path {
-        opts.disable_pathspec_match(true).pathspec(path);
+        let _ = opts.disable_pathspec_match(true).pathspec(path);
     }
     let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts)) else {
         return vec![Line::from("No changes")];
@@ -10702,14 +10713,14 @@ fn list_git_branches_for_diff(repo: &Repository) -> Vec<String> {
     let mut remote_branches = Vec::new();
     if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
         for (branch, _) in branches.flatten() {
-            if let Ok(Some(name)) = branch.name() {
+            if let Ok(name) = branch.name() {
                 local_branches.push(name.to_string());
             }
         }
     }
     if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
         for (branch, _) in branches.flatten() {
-            if let Ok(Some(name)) = branch.name()
+            if let Ok(name) = branch.name()
                 && !name.ends_with("/HEAD")
             {
                 remote_branches.push(name.to_string());
@@ -11986,9 +11997,7 @@ fn extract_pty_selection_text(parser: &Arc<Mutex<Parser>>, sel: &PanelSelection)
     let mut parser = parser.lock().unwrap();
     let orig_sb = parser.screen().scrollback();
     let (rows, cols) = parser.screen().size();
-    if rows == 0 || cols == 0 {
-        return String::new();
-    }
+    let (rows, cols) = (rows.get(), cols.get());
     let max_col = cols.saturating_sub(1);
     let start_y = start.1;
     let end_y = end.1;
@@ -12284,7 +12293,7 @@ fn get_git_history_from_repo(
             .and_then(|name| repo.find_branch(name, git2::BranchType::Local).ok())
             .and_then(|branch| branch.upstream().ok())
             .and_then(|upstream| {
-                upstream_name = upstream.name().ok().flatten().map(|s| s.to_string());
+                upstream_name = upstream.name().ok().map(|s| s.to_string());
                 upstream.get().target()
             })
     } else {
@@ -12294,7 +12303,7 @@ fn get_git_history_from_repo(
     let mut local_branches: Vec<(String, git2::Oid)> = Vec::new();
     if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
         for (branch, _) in branches.flatten() {
-            if let (Ok(Some(name)), Some(oid)) = (branch.name(), branch.get().target()) {
+            if let (Ok(name), Some(oid)) = (branch.name(), branch.get().target()) {
                 local_branches.push((name.to_string(), oid));
             }
         }
@@ -12634,6 +12643,50 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     Line::from(spans)
 }
 
+fn map_vt100_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+fn draw_vt100_screen(screen: &vt100::Screen, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+    for row in 0..area.height {
+        for col in 0..area.width {
+            let Some(screen_cell) = screen.cell(row, col) else {
+                continue;
+            };
+            let buf_cell = &mut buf[(area.x + col, area.y + row)];
+            if screen_cell.has_contents() {
+                buf_cell.set_symbol(screen_cell.contents());
+            }
+            let mut modifier = Modifier::empty();
+            if screen_cell.bold() {
+                modifier |= Modifier::BOLD;
+            }
+            if screen_cell.italic() {
+                modifier |= Modifier::ITALIC;
+            }
+            if screen_cell.underline() {
+                modifier |= Modifier::UNDERLINED;
+            }
+            if screen_cell.inverse() {
+                modifier |= Modifier::REVERSED;
+            }
+            if screen_cell.dim() {
+                modifier |= Modifier::DIM;
+            }
+            buf_cell.set_style(
+                Style::reset()
+                    .fg(map_vt100_color(screen_cell.fgcolor()))
+                    .bg(map_vt100_color(screen_cell.bgcolor()))
+                    .add_modifier(modifier),
+            );
+        }
+    }
+}
+
 fn render_pty_screen(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -12660,14 +12713,12 @@ fn render_pty_screen(
         f.set_cursor_position(pos);
         use_real_cursor = true;
     }
-    // Never let tui-term write a block glyph ('█', '▁', '▏') into the buffer:
+    // Never write a block glyph ('█', '▁', '▏') into the buffer:
     // selecting/copying from the terminal would copy that glyph instead of the
     // underlying character or space. Highlight the unfocused cursor cell with
     // a subtle underline instead of a solid background so it is clearly distinct
     // from the active native cursor on both light and dark themes.
-    let widget =
-        PseudoTerminal::new(screen).cursor(tui_term::widget::Cursor::default().visibility(false));
-    f.render_widget(widget, area);
+    draw_vt100_screen(screen, area, f.buffer_mut());
     if !use_real_cursor
         && let Some(pos) = cursor_pos
         && let Some(cell) = f.buffer_mut().cell_mut(pos)
@@ -13871,6 +13922,7 @@ fn process_vt100_bytes_with_state(parser: &mut Parser, state: &mut Vt100StreamSt
                             let (_, col) = parser.screen().cursor_position();
                             let col = col as usize;
                             let (_, cols) = parser.screen().size();
+                            let cols = cols.get();
                             let target_col = if final_byte == b'Z' {
                                 if col == 0 {
                                     0
@@ -14365,7 +14417,7 @@ impl PtySession {
         let writer = Arc::new(Mutex::new(master.take_writer()?));
         let writer_clone = Arc::clone(&writer);
         const PTY_SCROLLBACK_LEN: usize = 10_000;
-        let parser = Arc::new(Mutex::new(Parser::new(rows, cols, PTY_SCROLLBACK_LEN)));
+        let parser = Arc::new(Mutex::new(new_vt100_parser(rows, cols, PTY_SCROLLBACK_LEN)));
         let parser_clone = Arc::clone(&parser);
         let reader_done = Arc::new(AtomicBool::new(false));
         let reader_done_clone = Arc::clone(&reader_done);
@@ -14503,7 +14555,7 @@ impl PtySession {
                 .lock()
                 .unwrap()
                 .screen_mut()
-                .set_size(rows, cols);
+                .set_size(vt100_dim(rows), vt100_dim(cols));
         }
     }
 
@@ -21679,7 +21731,7 @@ mod tests {
 
     #[test]
     fn scroll_pty_page_adjusts_normal_scrollback_and_skips_alt_screen() {
-        let parser = std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new(4, 20, 100)));
+        let parser = std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 0..20 {
@@ -21696,6 +21748,28 @@ mod tests {
         // Alternate screen should NOT be intercepted so pagers/editors handle it
         parser.lock().unwrap().process(b"\x1b[?1049h");
         assert!(!super::scroll_pty_page(&parser, true, 5));
+    }
+
+    #[test]
+    fn csi_3j_clears_pty_scrollback() {
+        let parser = std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
+        {
+            let mut p = parser.lock().unwrap();
+            for i in 0..20 {
+                super::process_vt100_bytes(&mut p, format!("line {i}\r\n").as_bytes());
+            }
+        }
+        assert!(super::scroll_pty_page(&parser, true, 5));
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 5);
+
+        {
+            let mut p = parser.lock().unwrap();
+            super::process_vt100_bytes(&mut p, b"\x1b[2J\x1b[3J\x1b[H");
+        }
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
+        // After CSI 3 J, scrollback is empty so scrolling up stays at 0.
+        assert!(super::scroll_pty_page(&parser, true, 5));
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
     }
 
     #[test]
@@ -25375,7 +25449,7 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_maps_csi_save_restore_cursor() {
-        let mut parser = vt100::Parser::new(5, 20, 0);
+        let mut parser = super::new_vt100_parser(5, 20, 0);
         let raw = b"> /\x1b[s\r\n  /help\r\n  /clear\x1b[uc";
         let norm = super::normalize_vt100_sequences(raw);
         parser.process(&norm);
@@ -25385,7 +25459,7 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_handles_colon_truecolor_underline_and_underline_color() {
-        let mut parser = vt100::Parser::new(3, 30, 0);
+        let mut parser = super::new_vt100_parser(3, 30, 0);
         // Colon-separated truecolor fg+bg + curly underline, then underline color 58;2;0;128;255
         // (which without normalization would trigger dim=2 and reset=0 in vt100 0.16), then 4:0.
         let raw = b"\x1b[38:2::100:150:200;48:2::20:30:40;4:3mA\x1b[58;2;0;128;255mB\x1b[4:0;59mC";
@@ -25433,7 +25507,7 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_maps_ecma48_cursor_aliases() {
-        let mut parser = vt100::Parser::new(4, 30, 0);
+        let mut parser = super::new_vt100_parser(4, 30, 0);
         // Write "auto mode", then use HPA (`) + EL (K) to replace the line, and HVP (f) to move.
         let raw = b"auto mode\x1b[1`\x1b[2Kplan mode\x1b[2;3fhi\x1b[2e\x1b[1k\x1b[4a\x1b[2j!";
         let norm = super::normalize_vt100_sequences(raw);
@@ -25448,7 +25522,7 @@ Host *.internal !excluded
 
     #[test]
     fn process_vt100_bytes_handles_cbt_and_cht_tab_stops() {
-        let mut parser = vt100::Parser::new(4, 30, 0);
+        let mut parser = super::new_vt100_parser(4, 30, 0);
         // Write 23 chars (cursor at col 23), then CBT 3 (\x1b[3Z) -> 23 -> 16 -> 8 -> 0.
         super::process_vt100_bytes(&mut parser, b"> ok esto es una preuba\x1b[3Z");
         assert_eq!(parser.screen().cursor_position(), (0, 0));
@@ -25466,7 +25540,7 @@ Host *.internal !excluded
 
     #[test]
     fn process_vt100_bytes_emulates_irm_insert_mode_for_nano() {
-        let mut parser = vt100::Parser::new(4, 30, 0);
+        let mut parser = super::new_vt100_parser(4, 30, 0);
         let mut state = super::Vt100StreamState::default();
 
         // Initial text on row 0: "hola mundo"
@@ -25502,7 +25576,7 @@ Host *.internal !excluded
     #[test]
     fn sync_output_buffer_holds_split_csi_sequences_for_normalization() {
         let mut sync = super::SyncOutputBuffer::new();
-        let mut parser = vt100::Parser::new(4, 20, 0);
+        let mut parser = super::new_vt100_parser(4, 20, 0);
 
         // Split "\x1b[s" and "\x1b[u" across read chunks.
         for chunk in [
@@ -25724,7 +25798,7 @@ Host *.internal !excluded
         use ratatui::backend::TestBackend;
         use ratatui::style::{Color, Modifier};
 
-        let mut parser = vt100::Parser::new(4, 20, 0);
+        let mut parser = super::new_vt100_parser(4, 20, 0);
         parser.process(b"$ ls");
         let backend = TestBackend::new(20, 4);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -25856,7 +25930,7 @@ Host *.internal !excluded
         use super::{PanelSelection, SelectionTarget, extract_pty_selection_text};
         use std::sync::{Arc, Mutex};
 
-        let mut parser = vt100::Parser::new(3, 20, 50);
+        let mut parser = super::new_vt100_parser(3, 20, 50);
         for i in 0..8 {
             parser.process(format!("row_{i}\r\n").as_bytes());
         }
@@ -26107,7 +26181,7 @@ Host *.internal !excluded
         let shared = SharedBuf::default();
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(shared.clone())));
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(4, 20, 100)));
+        let parser = Arc::new(Mutex::new(super::new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 1..=10 {
