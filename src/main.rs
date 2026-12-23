@@ -23,6 +23,7 @@ use std::{
     collections::HashSet,
     fs,
     io::{Read, Write},
+    num::NonZeroU16,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -32,8 +33,15 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use tui_term::widget::PseudoTerminal;
 use vt100::Parser;
+
+fn vt100_dim(v: u16) -> NonZeroU16 {
+    NonZeroU16::new(v).unwrap_or(NonZeroU16::MIN)
+}
+
+fn new_vt100_parser(rows: u16, cols: u16, scrollback: usize) -> Parser {
+    Parser::new(vt100_dim(rows), vt100_dim(cols), scrollback)
+}
 
 fn default_shell() -> String {
     #[cfg(windows)]
@@ -4174,6 +4182,7 @@ struct App {
     palette_selected: usize,
     mouse_enabled: bool,
     panel_selection: Option<PanelSelection>,
+    panel_copy_flash: Option<(PanelSelection, Instant)>,
     window_focused: bool,
     should_quit: bool,
     agent_panel_open: bool,
@@ -4313,6 +4322,7 @@ impl App {
             palette_selected: 0,
             mouse_enabled: settings.mouse_capture,
             panel_selection: None,
+            panel_copy_flash: None,
             window_focused: true,
             should_quit: false,
             agent_panel_open: settings.agent_panel_open,
@@ -5277,20 +5287,33 @@ impl App {
         };
     }
 
+    fn clear_expired_copy_flash(&mut self, now: Instant) -> bool {
+        if let Some((_, started)) = self.panel_copy_flash
+            && now.saturating_duration_since(started) >= COPY_FLASH_DURATION
+        {
+            self.panel_copy_flash = None;
+            return true;
+        }
+        false
+    }
+
     fn finish_panel_selection(&mut self, last_selected_text: &mut Option<String>) {
         let Some(sel) = self.panel_selection.as_ref() else {
             *last_selected_text = None;
             return;
         };
-        if sel.anchor == sel.cursor {
+        if sel.is_empty() {
             self.panel_selection = None;
             *last_selected_text = None;
             return;
         }
         if self.settings.auto_copy_selection {
-            self.panel_selection = None;
+            let copied_sel = self.panel_selection.take();
             if let Some(text) = last_selected_text.take() {
                 self.status_msg = copy_panel_selection_status(&text);
+                if !text.is_empty() {
+                    self.panel_copy_flash = copied_sel.map(|s| (s, Instant::now()));
+                }
             }
         } else if let Some(ref mut sel) = self.panel_selection {
             sel.is_dragging = false;
@@ -5298,14 +5321,14 @@ impl App {
     }
 
     fn copy_active_panel_selection(&mut self, last_selected_text: &mut Option<String>) -> bool {
-        if self.panel_selection.is_none() {
+        let Some(copied_sel) = self.panel_selection.take() else {
             return false;
-        }
-        self.panel_selection = None;
+        };
         if let Some(text) = last_selected_text.take()
             && !text.is_empty()
         {
             self.status_msg = copy_panel_selection_status(&text);
+            self.panel_copy_flash = Some((copied_sel, Instant::now()));
             return true;
         }
         false
@@ -5367,6 +5390,15 @@ impl App {
 
     fn is_agent_passthrough_active(&self) -> bool {
         self.agent_passthrough && self.focus == Focus::Agent
+    }
+
+    fn matches_agent_passthrough_shortcut(&self, key: &KeyEvent) -> bool {
+        self.focus == Focus::Agent
+            && self
+                .settings
+                .shortcuts
+                .toggle_agent_passthrough
+                .matches(key)
     }
 
     fn toggle_agent_passthrough(&mut self) {
@@ -6266,6 +6298,7 @@ impl App {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
             }
+            PaletteAction::ToggleAgentPassthrough => self.focus == Focus::Agent,
             PaletteAction::LaunchSelectedAgent
             | PaletteAction::LaunchSelectedAgentNew
             | PaletteAction::LaunchSelectedAgentResume => {
@@ -7539,13 +7572,16 @@ impl App {
             let path = expand_project_path(raw);
             is_strict_parent_dir(current_root, &path)
         });
-        let is_last_project = self.settings.last_project.as_deref().is_some_and(|raw| {
+        if is_projects_parent {
+            return true;
+        }
+        let is_configured_project = self.settings.projects.iter().any(|raw| {
             let path = expand_project_path(raw);
             paths_refer_to_same_dir(&path, current_root)
         });
         let has_micro_ide_dir = current_root.join(".micro-ide").is_dir();
 
-        is_projects_parent || !is_last_project || !has_micro_ide_dir
+        !(is_configured_project || has_micro_ide_dir)
     }
 
     fn maybe_open_startup_recents_modal(
@@ -10165,7 +10201,10 @@ fn revert_file_in_repo(repo: &Repository, path: &str) -> Result<(), String> {
         let _ = repo.reset_default(Some(commit.as_object()), [path]);
     }
     let mut checkout_opts = git2::build::CheckoutBuilder::new();
-    checkout_opts.path(path).force();
+    checkout_opts
+        .path(path)
+        .map_err(|e| e.message().to_string())?
+        .force();
     repo.checkout_head(Some(&mut checkout_opts))
         .map_err(|e| e.message().to_string())
 }
@@ -10396,7 +10435,7 @@ fn resolve_parent_branch(repo: &Repository) -> Option<(String, git2::Oid)> {
             let Ok((branch, _)) = branch_res else {
                 continue;
             };
-            let Ok(Some(name)) = branch.name() else {
+            let Ok(name) = branch.name() else {
                 continue;
             };
             if current_branch.as_deref() == Some(name) || name == default_name {
@@ -10594,7 +10633,7 @@ fn has_unignored_diff_lines(
         .context_lines(context_lines)
         .ignore_whitespace(false);
     if let Some(path) = selected_path {
-        opts.disable_pathspec_match(true).pathspec(path);
+        let _ = opts.disable_pathspec_match(true).pathspec(path);
     }
     let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree, Some(&mut opts)) else {
         return false;
@@ -10624,7 +10663,7 @@ fn compute_git_diff(
         .context_lines(settings.diff_context_lines)
         .ignore_whitespace(settings.diff_ignore_whitespace);
     if let Some(path) = selected_path {
-        opts.disable_pathspec_match(true).pathspec(path);
+        let _ = opts.disable_pathspec_match(true).pathspec(path);
     }
     let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts)) else {
         return vec![Line::from("No changes")];
@@ -10679,14 +10718,14 @@ fn list_git_branches_for_diff(repo: &Repository) -> Vec<String> {
     let mut remote_branches = Vec::new();
     if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
         for (branch, _) in branches.flatten() {
-            if let Ok(Some(name)) = branch.name() {
+            if let Ok(name) = branch.name() {
                 local_branches.push(name.to_string());
             }
         }
     }
     if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
         for (branch, _) in branches.flatten() {
-            if let Ok(Some(name)) = branch.name()
+            if let Ok(name) = branch.name()
                 && !name.ends_with("/HEAD")
             {
                 remote_branches.push(name.to_string());
@@ -11507,6 +11546,130 @@ enum SelectionTarget {
     AgentPty,
 }
 
+const DOUBLE_CLICK_TIMEOUT: Duration = Duration::from_millis(400);
+const COPY_FLASH_DURATION: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Copy, Debug)]
+struct ClickTracker {
+    last_time: Instant,
+    last_col: u16,
+    last_row: u16,
+}
+
+fn register_left_click(
+    tracker: &mut Option<ClickTracker>,
+    col: u16,
+    row: u16,
+    now: Instant,
+) -> bool {
+    if let Some(prev) = *tracker
+        && prev.last_col == col
+        && prev.last_row == row
+        && now.saturating_duration_since(prev.last_time) <= DOUBLE_CLICK_TIMEOUT
+    {
+        *tracker = None;
+        return true;
+    }
+    *tracker = Some(ClickTracker {
+        last_time: now,
+        last_col: col,
+        last_row: row,
+    });
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordCharClass {
+    Word,
+    Punct,
+    Space,
+}
+
+fn classify_word_char(c: char) -> WordCharClass {
+    if is_word_char(c) {
+        WordCharClass::Word
+    } else if c.is_whitespace() {
+        WordCharClass::Space
+    } else {
+        WordCharClass::Punct
+    }
+}
+
+fn word_col_bounds_in_buffer(
+    buf: &ratatui::buffer::Buffer,
+    rect: Rect,
+    col: u16,
+    row: u16,
+) -> Option<(u16, u16)> {
+    if rect.width == 0 || rect.height == 0 {
+        return None;
+    }
+    let buf_area = buf.area;
+    let min_x = rect.left().max(buf_area.left());
+    let max_x = rect.right().min(buf_area.right()).saturating_sub(1);
+    let min_y = rect.top().max(buf_area.top());
+    let max_y = rect.bottom().min(buf_area.bottom()).saturating_sub(1);
+    if min_x > max_x || min_y > max_y || col < min_x || col > max_x || row < min_y || row > max_y {
+        return None;
+    }
+    let cell_class = |x: u16| -> WordCharClass {
+        buf[(x, row)]
+            .symbol()
+            .chars()
+            .next()
+            .map(classify_word_char)
+            .unwrap_or(WordCharClass::Space)
+    };
+    let target = cell_class(col);
+    if target == WordCharClass::Space {
+        return None;
+    }
+    let mut start = col;
+    while start > min_x && cell_class(start - 1) == target {
+        start -= 1;
+    }
+    let mut end = col;
+    while end < max_x && cell_class(end + 1) == target {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+fn word_byte_bounds_at_offset(buf: &str, offset: usize) -> Option<(usize, usize)> {
+    if buf.is_empty() {
+        return None;
+    }
+    let mut idx = offset.min(buf.len());
+    while idx > 0 && !buf.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    let ch = buf[idx..].chars().next()?;
+    if ch == '\n' {
+        return None;
+    }
+    let target = classify_word_char(ch);
+    if target == WordCharClass::Space {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 {
+        let prev = buf[..start].chars().next_back().unwrap();
+        if prev == '\n' || classify_word_char(prev) != target {
+            break;
+        }
+        start -= prev.len_utf8();
+    }
+    let mut end = idx + ch.len_utf8();
+    while end < buf.len() {
+        let next = buf[end..].chars().next().unwrap();
+        if next == '\n' || classify_word_char(next) != target {
+            break;
+        }
+        end += next.len_utf8();
+    }
+    Some((start, end))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PanelSelection {
     panel_rect: Rect,
@@ -11516,9 +11679,14 @@ struct PanelSelection {
     /// Cursor in content coordinates `(scroll_x + rel_col, scroll_y + rel_row)`.
     cursor: (isize, isize),
     is_dragging: bool,
+    include_single_cell: bool,
 }
 
 impl PanelSelection {
+    fn is_empty(&self) -> bool {
+        !self.include_single_cell && self.anchor == self.cursor
+    }
+
     #[cfg(test)]
     fn screen_only(panel_rect: Rect, anchor: (u16, u16), cursor: (u16, u16)) -> Self {
         let a = clamp_pos_to_rect(anchor.0, anchor.1, panel_rect);
@@ -11529,6 +11697,7 @@ impl PanelSelection {
             anchor: screen_to_content(a, panel_rect, (0, 0)),
             cursor: screen_to_content(c, panel_rect, (0, 0)),
             is_dragging: false,
+            include_single_cell: false,
         }
     }
 
@@ -11547,6 +11716,27 @@ impl PanelSelection {
             anchor: content_pos,
             cursor: content_pos,
             is_dragging: true,
+            include_single_cell: false,
+        }
+    }
+
+    fn word(
+        panel_rect: Rect,
+        target: SelectionTarget,
+        start_col: u16,
+        end_col: u16,
+        row: u16,
+        scroll: (isize, isize),
+    ) -> Self {
+        let a = clamp_pos_to_rect(start_col, row, panel_rect);
+        let c = clamp_pos_to_rect(end_col, row, panel_rect);
+        Self {
+            panel_rect,
+            target,
+            anchor: screen_to_content(a, panel_rect, scroll),
+            cursor: screen_to_content(c, panel_rect, scroll),
+            is_dragging: false,
+            include_single_cell: true,
         }
     }
 }
@@ -11616,7 +11806,7 @@ fn highlight_panel_selection(
     sel: &PanelSelection,
     scroll: (isize, isize),
 ) {
-    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+    if sel.is_empty() || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return;
     }
     let (c_start, c_end) = normalized_content_bounds(sel);
@@ -11638,7 +11828,7 @@ fn highlight_panel_selection(
             let x_start = col_start.max(buf_area.left());
             let x_end = col_end.min(buf_area.right().saturating_sub(1));
             for x in x_start..=x_end {
-                buf[(x, y)].modifier.insert(Modifier::REVERSED);
+                buf[(x, y)].modifier.toggle(Modifier::REVERSED);
             }
         }
     }
@@ -11649,7 +11839,7 @@ fn extract_panel_selection_text(
     sel: &PanelSelection,
     scroll: (isize, isize),
 ) -> String {
-    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+    if sel.is_empty() || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return String::new();
     }
     let (c_start, c_end) = normalized_content_bounds(sel);
@@ -11735,7 +11925,7 @@ fn extract_editor_selection_text(
     tab_size: usize,
     sel: &PanelSelection,
 ) -> String {
-    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+    if sel.is_empty() || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return String::new();
     }
     let (start, end) = normalized_content_bounds(sel);
@@ -11752,7 +11942,7 @@ fn extract_diff_selection_text(
     diff_wrap: bool,
     sel: &PanelSelection,
 ) -> String {
-    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+    if sel.is_empty() || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return String::new();
     }
     let (start, end) = normalized_content_bounds(sel);
@@ -11805,16 +11995,14 @@ fn extract_diff_selection_text(
 }
 
 fn extract_pty_selection_text(parser: &Arc<Mutex<Parser>>, sel: &PanelSelection) -> String {
-    if sel.anchor == sel.cursor || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+    if sel.is_empty() || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
         return String::new();
     }
     let (start, end) = normalized_content_bounds(sel);
     let mut parser = parser.lock().unwrap();
     let orig_sb = parser.screen().scrollback();
     let (rows, cols) = parser.screen().size();
-    if rows == 0 || cols == 0 {
-        return String::new();
-    }
+    let (rows, cols) = (rows.get(), cols.get());
     let max_col = cols.saturating_sub(1);
     let start_y = start.1;
     let end_y = end.1;
@@ -11968,6 +12156,9 @@ fn update_panel_selection_on_drag(
     let Some(sel) = app.panel_selection else {
         return;
     };
+    if !sel.is_dragging {
+        return;
+    }
     if mouse_row < sel.panel_rect.top() {
         let lines = (sel.panel_rect.top() - mouse_row).min(3);
         scroll_selection_target_vertically(
@@ -12058,16 +12249,23 @@ fn extract_panel_selection_text_with_sources(
     }
 }
 
+fn format_copied_selection_status(text: &str) -> String {
+    let line_count = text.lines().count().max(1);
+    if line_count > 1 {
+        format!("Copied {line_count} lines")
+    } else {
+        let chars = text.chars().count();
+        let noun = if chars == 1 { "char" } else { "chars" };
+        format!("Copied {chars} {noun}")
+    }
+}
+
 fn copy_panel_selection_status(text: &str) -> String {
     if text.is_empty() {
         return "Nothing selected to copy".to_string();
     }
     match copy_to_clipboard(text) {
-        Ok(()) => {
-            let line_count = text.lines().count().max(1);
-            let noun = if line_count == 1 { "line" } else { "lines" };
-            format!("Copied {line_count} {noun} from panel")
-        }
+        Ok(()) => format_copied_selection_status(text),
         Err(err) => format!("Copy failed: {err}"),
     }
 }
@@ -12100,7 +12298,7 @@ fn get_git_history_from_repo(
             .and_then(|name| repo.find_branch(name, git2::BranchType::Local).ok())
             .and_then(|branch| branch.upstream().ok())
             .and_then(|upstream| {
-                upstream_name = upstream.name().ok().flatten().map(|s| s.to_string());
+                upstream_name = upstream.name().ok().map(|s| s.to_string());
                 upstream.get().target()
             })
     } else {
@@ -12110,7 +12308,7 @@ fn get_git_history_from_repo(
     let mut local_branches: Vec<(String, git2::Oid)> = Vec::new();
     if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
         for (branch, _) in branches.flatten() {
-            if let (Ok(Some(name)), Some(oid)) = (branch.name(), branch.get().target()) {
+            if let (Ok(name), Some(oid)) = (branch.name(), branch.get().target()) {
                 local_branches.push((name.to_string(), oid));
             }
         }
@@ -12450,6 +12648,50 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     Line::from(spans)
 }
 
+fn map_vt100_color(color: vt100::Color) -> Color {
+    match color {
+        vt100::Color::Default => Color::Reset,
+        vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    }
+}
+
+fn draw_vt100_screen(screen: &vt100::Screen, area: Rect, buf: &mut ratatui::buffer::Buffer) {
+    for row in 0..area.height {
+        for col in 0..area.width {
+            let Some(screen_cell) = screen.cell(row, col) else {
+                continue;
+            };
+            let buf_cell = &mut buf[(area.x + col, area.y + row)];
+            if screen_cell.has_contents() {
+                buf_cell.set_symbol(screen_cell.contents());
+            }
+            let mut modifier = Modifier::empty();
+            if screen_cell.bold() {
+                modifier |= Modifier::BOLD;
+            }
+            if screen_cell.italic() {
+                modifier |= Modifier::ITALIC;
+            }
+            if screen_cell.underline() {
+                modifier |= Modifier::UNDERLINED;
+            }
+            if screen_cell.inverse() {
+                modifier |= Modifier::REVERSED;
+            }
+            if screen_cell.dim() {
+                modifier |= Modifier::DIM;
+            }
+            buf_cell.set_style(
+                Style::reset()
+                    .fg(map_vt100_color(screen_cell.fgcolor()))
+                    .bg(map_vt100_color(screen_cell.bgcolor()))
+                    .add_modifier(modifier),
+            );
+        }
+    }
+}
+
 fn render_pty_screen(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -12476,14 +12718,12 @@ fn render_pty_screen(
         f.set_cursor_position(pos);
         use_real_cursor = true;
     }
-    // Never let tui-term write a block glyph ('█', '▁', '▏') into the buffer:
+    // Never write a block glyph ('█', '▁', '▏') into the buffer:
     // selecting/copying from the terminal would copy that glyph instead of the
     // underlying character or space. Highlight the unfocused cursor cell with
     // a subtle underline instead of a solid background so it is clearly distinct
     // from the active native cursor on both light and dark themes.
-    let widget =
-        PseudoTerminal::new(screen).cursor(tui_term::widget::Cursor::default().visibility(false));
-    f.render_widget(widget, area);
+    draw_vt100_screen(screen, area, f.buffer_mut());
     if !use_real_cursor
         && let Some(pos) = cursor_pos
         && let Some(cell) = f.buffer_mut().cell_mut(pos)
@@ -13687,6 +13927,7 @@ fn process_vt100_bytes_with_state(parser: &mut Parser, state: &mut Vt100StreamSt
                             let (_, col) = parser.screen().cursor_position();
                             let col = col as usize;
                             let (_, cols) = parser.screen().size();
+                            let cols = cols.get();
                             let target_col = if final_byte == b'Z' {
                                 if col == 0 {
                                     0
@@ -14181,7 +14422,7 @@ impl PtySession {
         let writer = Arc::new(Mutex::new(master.take_writer()?));
         let writer_clone = Arc::clone(&writer);
         const PTY_SCROLLBACK_LEN: usize = 10_000;
-        let parser = Arc::new(Mutex::new(Parser::new(rows, cols, PTY_SCROLLBACK_LEN)));
+        let parser = Arc::new(Mutex::new(new_vt100_parser(rows, cols, PTY_SCROLLBACK_LEN)));
         let parser_clone = Arc::clone(&parser);
         let reader_done = Arc::new(AtomicBool::new(false));
         let reader_done_clone = Arc::clone(&reader_done);
@@ -14319,7 +14560,7 @@ impl PtySession {
                 .lock()
                 .unwrap()
                 .screen_mut()
-                .set_size(rows, cols);
+                .set_size(vt100_dim(rows), vt100_dim(cols));
         }
     }
 
@@ -14901,6 +15142,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_queue_item_heights: Vec<u16> = Vec::new();
     let mut editor_inner_area = Rect::default();
     let mut last_selected_text: Option<String> = None;
+    let mut last_frame_buffer: Option<ratatui::buffer::Buffer> = None;
+    let mut last_left_click: Option<ClickTracker> = None;
+    let mut editor_double_click_active = false;
     let mut last_main_seq = main_pty.output_seq();
     let mut last_cwd_check = Instant::now();
     let mut pending_cwd_check: Option<std::sync::mpsc::Receiver<Option<PathBuf>>> = None;
@@ -15264,6 +15508,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let agent_done_blink = app.should_blink_agent_done(Instant::now());
         if agent_done_blink != last_agent_done_blink {
+            needs_redraw = true;
+        }
+        if app.clear_expired_copy_flash(Instant::now()) {
             needs_redraw = true;
         }
 
@@ -18148,6 +18395,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 f.render_stateful_widget(list, chunks[1], &mut state);
             }
+            last_frame_buffer = Some(f.buffer_mut().clone());
             if !app.has_modal_open() {
                 if let Some(ref sel) = app.panel_selection {
                     let scroll = selection_scroll_offset(
@@ -18169,9 +18417,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     highlight_panel_selection(f.buffer_mut(), sel, scroll);
                 } else {
                     last_selected_text = None;
+                    if let Some((ref flash_sel, _)) = app.panel_copy_flash {
+                        let scroll = selection_scroll_offset(
+                            flash_sel.target,
+                            &app,
+                            &main_pty,
+                            remote_pty.as_ref(),
+                            agent_pty.as_ref(),
+                        );
+                        highlight_panel_selection(f.buffer_mut(), flash_sel, scroll);
+                    }
                 }
             } else {
                 last_selected_text = None;
+                app.panel_copy_flash = None;
             }
                 if !outer_supports_truecolor() {
                     quantize_buffer_rgb_to_256(f.buffer_mut());
@@ -18350,24 +18609,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
+                                editor_double_click_active = false;
+                                let is_double_click =
+                                    !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                        && register_left_click(
+                                            &mut last_left_click,
+                                            mouse.column,
+                                            mouse.row,
+                                            Instant::now(),
+                                        );
                                 if editor_inner_area.contains(pos) {
                                     let prev_cursor = app.editor_cursor;
                                     let clicked_row = app.editor_scroll.0 as usize
                                         + (mouse.row - editor_inner_area.y) as usize;
                                     let clicked_col = app.editor_scroll.1 as usize
                                         + (mouse.column - editor_inner_area.x) as usize;
-                                    app.editor_cursor = offset_from_line_col(
+                                    let clicked_offset = offset_from_line_col(
                                         &app.editor_buf,
                                         clicked_row,
                                         clicked_col,
                                         app.settings.tab_size,
                                     );
-                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                                        if app.editor_selection_anchor.is_none() {
-                                            app.editor_selection_anchor = Some(prev_cursor);
+                                    if is_double_click {
+                                        if let Some((start, end)) = word_byte_bounds_at_offset(
+                                            &app.editor_buf,
+                                            clicked_offset,
+                                        ) {
+                                            app.editor_selection_anchor = Some(start);
+                                            app.editor_cursor = end;
+                                            editor_double_click_active = true;
+                                        } else {
+                                            app.editor_cursor = clicked_offset;
+                                            app.editor_selection_anchor = None;
                                         }
                                     } else {
-                                        app.editor_selection_anchor = Some(app.editor_cursor);
+                                        app.editor_cursor = clicked_offset;
+                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                            if app.editor_selection_anchor.is_none() {
+                                                app.editor_selection_anchor = Some(prev_cursor);
+                                            }
+                                        } else {
+                                            app.editor_selection_anchor = Some(app.editor_cursor);
+                                        }
                                     }
                                     app.editor_cursor_blink = std::time::Instant::now();
                                     ensure_editor_cursor_visible(
@@ -18380,7 +18663,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
-                                if app.editor_selection_anchor.is_some()
+                                last_left_click = None;
+                                if !editor_double_click_active
+                                    && app.editor_selection_anchor.is_some()
                                     && editor_inner_area.width > 0
                                     && editor_inner_area.height > 0
                                 {
@@ -18408,6 +18693,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
+                                editor_double_click_active = false;
                                 if app.editor_selection_anchor == Some(app.editor_cursor) {
                                     app.editor_selection_anchor = None;
                                 } else if let Some(text) =
@@ -18485,6 +18771,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match mouse.kind {
                             MouseEventKind::Down(MouseButton::Left) => {
                                 app.panel_selection = None;
+                                app.panel_copy_flash = None;
+                                let is_double_click = register_left_click(
+                                    &mut last_left_click,
+                                    mouse.column,
+                                    mouse.row,
+                                    Instant::now(),
+                                );
                                 let mut selection_rect: Option<(Rect, SelectionTarget)> = None;
                                 if agent_passthrough_hit.contains(pos)
                                     || status_passthrough_hit.contains(pos)
@@ -18627,16 +18920,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         remote_pty.as_ref(),
                                         agent_pty.as_ref(),
                                     );
-                                    app.panel_selection = Some(PanelSelection::start(
-                                        rect,
-                                        target,
-                                        mouse.column,
-                                        mouse.row,
-                                        scroll,
-                                    ));
+                                    if is_double_click {
+                                        if let Some(ref frame_buf) = last_frame_buffer
+                                            && let Some((start_col, end_col)) =
+                                                word_col_bounds_in_buffer(
+                                                    frame_buf,
+                                                    rect,
+                                                    mouse.column,
+                                                    mouse.row,
+                                                )
+                                        {
+                                            let sel = PanelSelection::word(
+                                                rect, target, start_col, end_col, mouse.row, scroll,
+                                            );
+                                            last_selected_text =
+                                                Some(extract_panel_selection_text_with_sources(
+                                                    frame_buf,
+                                                    &sel,
+                                                    scroll,
+                                                    &app,
+                                                    &main_pty,
+                                                    remote_pty.as_ref(),
+                                                    agent_pty.as_ref(),
+                                                ));
+                                            app.panel_selection = Some(sel);
+                                        } else {
+                                            last_selected_text = None;
+                                        }
+                                    } else {
+                                        app.panel_selection = Some(PanelSelection::start(
+                                            rect,
+                                            target,
+                                            mouse.column,
+                                            mouse.row,
+                                            scroll,
+                                        ));
+                                    }
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
+                                last_left_click = None;
                                 update_panel_selection_on_drag(
                                     mouse.column,
                                     mouse.row,
@@ -19862,12 +20185,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
 
-                    if app
-                        .settings
-                        .shortcuts
-                        .toggle_agent_passthrough
-                        .matches(&key)
-                    {
+                    if app.matches_agent_passthrough_shortcut(&key) {
                         app.toggle_agent_passthrough();
                         continue;
                     }
@@ -20499,6 +20817,7 @@ mod tests {
             palette_selected: 0,
             mouse_enabled: true,
             panel_selection: None,
+            panel_copy_flash: None,
             window_focused: true,
             should_quit: false,
             agent_panel_open: false,
@@ -21412,7 +21731,8 @@ mod tests {
 
     #[test]
     fn scroll_pty_page_adjusts_normal_scrollback_and_skips_alt_screen() {
-        let parser = std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new(4, 20, 100)));
+        let parser =
+            std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 0..20 {
@@ -21429,6 +21749,29 @@ mod tests {
         // Alternate screen should NOT be intercepted so pagers/editors handle it
         parser.lock().unwrap().process(b"\x1b[?1049h");
         assert!(!super::scroll_pty_page(&parser, true, 5));
+    }
+
+    #[test]
+    fn csi_3j_clears_pty_scrollback() {
+        let parser =
+            std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
+        {
+            let mut p = parser.lock().unwrap();
+            for i in 0..20 {
+                super::process_vt100_bytes(&mut p, format!("line {i}\r\n").as_bytes());
+            }
+        }
+        assert!(super::scroll_pty_page(&parser, true, 5));
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 5);
+
+        {
+            let mut p = parser.lock().unwrap();
+            super::process_vt100_bytes(&mut p, b"\x1b[2J\x1b[3J\x1b[H");
+        }
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
+        // After CSI 3 J, scrollback is empty so scrolling up stays at 0.
+        assert!(super::scroll_pty_page(&parser, true, 5));
+        assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
     }
 
     #[test]
@@ -24331,7 +24674,7 @@ Host *.internal !excluded
         assert!(app.project_modal.is_none());
         app.settings.open_recents_on_startup = true;
 
-        // In last_project with .micro-ide and not a parent of projects -> does not open in Auto
+        // In configured project (last_project) with .micro-ide and not a parent -> does not open
         assert!(!app.maybe_open_startup_recents_modal_for(
             &proj_a,
             false,
@@ -24339,19 +24682,36 @@ Host *.internal !excluded
         ));
         assert!(app.project_modal.is_none());
 
-        // Not in last_project (even with .micro-ide) -> opens
-        assert!(app.maybe_open_startup_recents_modal_for(
+        // In another configured project (even if not last_project) -> does not open
+        assert!(!app.maybe_open_startup_recents_modal_for(
             &proj_b,
             false,
             super::StartupRecentsOverride::Auto
         ));
-        assert!(app.project_modal.is_some());
-        app.project_modal = None;
+        assert!(app.project_modal.is_none());
 
-        // In last_project WITHOUT .micro-ide -> opens
+        // In a configured project WITHOUT .micro-ide -> still does not open
         std::fs::remove_dir_all(proj_a.join(".micro-ide")).unwrap();
-        assert!(app.maybe_open_startup_recents_modal_for(
+        assert!(!app.maybe_open_startup_recents_modal_for(
             &proj_a,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
+        assert!(app.project_modal.is_none());
+
+        // In a non-configured directory WITH .micro-ide -> does not open
+        let local_proj = base.join("local-proj");
+        std::fs::create_dir_all(local_proj.join(".micro-ide")).unwrap();
+        assert!(!app.maybe_open_startup_recents_modal_for(
+            &local_proj,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
+        assert!(app.project_modal.is_none());
+
+        // In a non-configured directory WITHOUT .micro-ide -> opens
+        assert!(app.maybe_open_startup_recents_modal_for(
+            &other_dir,
             false,
             super::StartupRecentsOverride::Auto
         ));
@@ -25091,7 +25451,7 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_maps_csi_save_restore_cursor() {
-        let mut parser = vt100::Parser::new(5, 20, 0);
+        let mut parser = super::new_vt100_parser(5, 20, 0);
         let raw = b"> /\x1b[s\r\n  /help\r\n  /clear\x1b[uc";
         let norm = super::normalize_vt100_sequences(raw);
         parser.process(&norm);
@@ -25101,7 +25461,7 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_handles_colon_truecolor_underline_and_underline_color() {
-        let mut parser = vt100::Parser::new(3, 30, 0);
+        let mut parser = super::new_vt100_parser(3, 30, 0);
         // Colon-separated truecolor fg+bg + curly underline, then underline color 58;2;0;128;255
         // (which without normalization would trigger dim=2 and reset=0 in vt100 0.16), then 4:0.
         let raw = b"\x1b[38:2::100:150:200;48:2::20:30:40;4:3mA\x1b[58;2;0;128;255mB\x1b[4:0;59mC";
@@ -25149,7 +25509,7 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_maps_ecma48_cursor_aliases() {
-        let mut parser = vt100::Parser::new(4, 30, 0);
+        let mut parser = super::new_vt100_parser(4, 30, 0);
         // Write "auto mode", then use HPA (`) + EL (K) to replace the line, and HVP (f) to move.
         let raw = b"auto mode\x1b[1`\x1b[2Kplan mode\x1b[2;3fhi\x1b[2e\x1b[1k\x1b[4a\x1b[2j!";
         let norm = super::normalize_vt100_sequences(raw);
@@ -25164,7 +25524,7 @@ Host *.internal !excluded
 
     #[test]
     fn process_vt100_bytes_handles_cbt_and_cht_tab_stops() {
-        let mut parser = vt100::Parser::new(4, 30, 0);
+        let mut parser = super::new_vt100_parser(4, 30, 0);
         // Write 23 chars (cursor at col 23), then CBT 3 (\x1b[3Z) -> 23 -> 16 -> 8 -> 0.
         super::process_vt100_bytes(&mut parser, b"> ok esto es una preuba\x1b[3Z");
         assert_eq!(parser.screen().cursor_position(), (0, 0));
@@ -25182,7 +25542,7 @@ Host *.internal !excluded
 
     #[test]
     fn process_vt100_bytes_emulates_irm_insert_mode_for_nano() {
-        let mut parser = vt100::Parser::new(4, 30, 0);
+        let mut parser = super::new_vt100_parser(4, 30, 0);
         let mut state = super::Vt100StreamState::default();
 
         // Initial text on row 0: "hola mundo"
@@ -25218,7 +25578,7 @@ Host *.internal !excluded
     #[test]
     fn sync_output_buffer_holds_split_csi_sequences_for_normalization() {
         let mut sync = super::SyncOutputBuffer::new();
-        let mut parser = vt100::Parser::new(4, 20, 0);
+        let mut parser = super::new_vt100_parser(4, 20, 0);
 
         // Split "\x1b[s" and "\x1b[u" across read chunks.
         for chunk in [
@@ -25281,13 +25641,164 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn double_click_tracker_detects_same_cell_within_timeout_only() {
+        use super::{ClickTracker, DOUBLE_CLICK_TIMEOUT, register_left_click};
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut tracker: Option<ClickTracker> = None;
+
+        // First click is never a double click.
+        assert!(!register_left_click(&mut tracker, 5, 2, t0));
+        // Second click on same cell within timeout triggers double click and resets tracker.
+        assert!(register_left_click(
+            &mut tracker,
+            5,
+            2,
+            t0 + Duration::from_millis(200)
+        ));
+        // Third immediate click starts a new sequence rather than re-triggering.
+        assert!(!register_left_click(
+            &mut tracker,
+            5,
+            2,
+            t0 + Duration::from_millis(250)
+        ));
+        // Clicking a different cell does not trigger double click.
+        assert!(!register_left_click(
+            &mut tracker,
+            6,
+            2,
+            t0 + Duration::from_millis(300)
+        ));
+        // Exceeding timeout does not trigger double click.
+        assert!(!register_left_click(
+            &mut tracker,
+            6,
+            2,
+            t0 + Duration::from_millis(300) + DOUBLE_CLICK_TIMEOUT + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn double_click_word_selection_in_panel_and_editor_respects_bounds_and_auto_copy() {
+        use super::{
+            PanelSelection, SelectionTarget, extract_panel_selection_text,
+            highlight_panel_selection, word_byte_bounds_at_offset, word_col_bounds_in_buffer,
+        };
+        use ratatui::style::{Modifier, Style};
+
+        let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 24, 2));
+        buf.set_string(0, 0, "LEFT|let x = foo_bar::z", Style::default());
+        let panel_rect = Rect::new(5, 0, 19, 2);
+
+        // Word inside panel ("foo_bar")
+        let (s, e) = word_col_bounds_in_buffer(&buf, panel_rect, 15, 0).unwrap();
+        let sel = PanelSelection::word(panel_rect, SelectionTarget::ScreenOnly, s, e, 0, (0, 0));
+        assert_eq!(extract_panel_selection_text(&buf, &sel, (0, 0)), "foo_bar");
+
+        // Single-character word ("x") is highlighted and extracted
+        let (sx, ex) = word_col_bounds_in_buffer(&buf, panel_rect, 9, 0).unwrap();
+        assert_eq!((sx, ex), (9, 9));
+        let sel_x =
+            PanelSelection::word(panel_rect, SelectionTarget::ScreenOnly, sx, ex, 0, (0, 0));
+        assert_eq!(extract_panel_selection_text(&buf, &sel_x, (0, 0)), "x");
+        highlight_panel_selection(&mut buf, &sel_x, (0, 0));
+        assert!(buf[(9, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(8, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(10, 0)].modifier.contains(Modifier::REVERSED));
+
+        // Punctuation run ("::")
+        let (sp, ep) = word_col_bounds_in_buffer(&buf, panel_rect, 20, 0).unwrap();
+        let sel_p =
+            PanelSelection::word(panel_rect, SelectionTarget::ScreenOnly, sp, ep, 0, (0, 0));
+        assert_eq!(extract_panel_selection_text(&buf, &sel_p, (0, 0)), "::");
+
+        // Whitespace returns None
+        assert_eq!(word_col_bounds_in_buffer(&buf, panel_rect, 8, 0), None);
+
+        // Word selection stops at panel boundary ("let" does not include "|")
+        let (sl, el) = word_col_bounds_in_buffer(&buf, panel_rect, 5, 0).unwrap();
+        assert_eq!((sl, el), (5, 7));
+
+        // Respects auto_copy_selection = false (keeps 1-char word selection visible)
+        let mut app = test_app();
+        app.settings.auto_copy_selection = false;
+        app.panel_selection = Some(sel_x);
+        let mut selected = Some("x".to_string());
+        app.finish_panel_selection(&mut selected);
+        assert!(app.panel_selection.is_some());
+        assert_eq!(selected.as_deref(), Some("x"));
+
+        // Editor byte bounds: ASCII, single-char, UTF-8, punctuation, whitespace/newline
+        let text = "let x = señal::ok\n";
+        assert_eq!(word_byte_bounds_at_offset(text, 1), Some((0, 3))); // "let"
+        assert_eq!(word_byte_bounds_at_offset(text, 4), Some((4, 5))); // "x"
+        let senal_pos = text.find("señal").unwrap();
+        assert_eq!(
+            word_byte_bounds_at_offset(text, senal_pos + 2).map(|(a, b)| &text[a..b]),
+            Some("señal")
+        );
+        let colons_pos = text.find("::").unwrap();
+        assert_eq!(
+            word_byte_bounds_at_offset(text, colons_pos).map(|(a, b)| &text[a..b]),
+            Some("::")
+        );
+        assert_eq!(word_byte_bounds_at_offset(text, 3), None); // space
+        assert_eq!(word_byte_bounds_at_offset(text, text.len() - 1), None); // newline
+
+        // Status message uses char count for single-line selections and line count for multi-line.
+        assert_eq!(super::format_copied_selection_status("x"), "Copied 1 char");
+        assert_eq!(
+            super::format_copied_selection_status("foo_bar"),
+            "Copied 7 chars"
+        );
+        assert_eq!(
+            super::format_copied_selection_status("a\nb\nc"),
+            "Copied 3 lines"
+        );
+
+        // Highlighting toggles REVERSED so it remains visible even on already-reversed rows
+        // (such as focused Files / History / Agent Queue items).
+        let mut rev_buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 1));
+        rev_buf.set_string(
+            0,
+            0,
+            "hello rust",
+            Style::default().add_modifier(Modifier::REVERSED),
+        );
+        let rev_sel = PanelSelection::word(
+            Rect::new(0, 0, 10, 1),
+            SelectionTarget::ScreenOnly,
+            6,
+            9,
+            0,
+            (0, 0),
+        );
+        highlight_panel_selection(&mut rev_buf, &rev_sel, (0, 0));
+        assert!(rev_buf[(0, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!rev_buf[(6, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!rev_buf[(9, 0)].modifier.contains(Modifier::REVERSED));
+
+        // Copy flash persists briefly after copy and expires cleanly.
+        let flash_start = std::time::Instant::now();
+        app.panel_copy_flash = Some((rev_sel, flash_start));
+        assert!(!app.clear_expired_copy_flash(flash_start + std::time::Duration::from_millis(50)));
+        assert!(app.panel_copy_flash.is_some());
+        assert!(app.clear_expired_copy_flash(
+            flash_start + super::COPY_FLASH_DURATION + std::time::Duration::from_millis(1)
+        ));
+        assert!(app.panel_copy_flash.is_none());
+    }
+
+    #[test]
     fn unfocused_pty_render_uses_underline_without_cursor_glyph() {
         use super::{PanelSelection, extract_panel_selection_text, render_pty_screen};
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         use ratatui::style::{Color, Modifier};
 
-        let mut parser = vt100::Parser::new(4, 20, 0);
+        let mut parser = super::new_vt100_parser(4, 20, 0);
         parser.process(b"$ ls");
         let backend = TestBackend::new(20, 4);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -25406,6 +25917,7 @@ Host *.internal !excluded
             anchor: (5, 1),
             cursor: (8, 5),
             is_dragging: false,
+            include_single_cell: false,
         };
         assert_eq!(
             extract_diff_selection_text(&diff_lines, false, &diff_sel),
@@ -25418,7 +25930,7 @@ Host *.internal !excluded
         use super::{PanelSelection, SelectionTarget, extract_pty_selection_text};
         use std::sync::{Arc, Mutex};
 
-        let mut parser = vt100::Parser::new(3, 20, 50);
+        let mut parser = super::new_vt100_parser(3, 20, 50);
         for i in 0..8 {
             parser.process(format!("row_{i}\r\n").as_bytes());
         }
@@ -25433,6 +25945,7 @@ Host *.internal !excluded
             anchor: (0, -4),
             cursor: (4, 0),
             is_dragging: false,
+            include_single_cell: false,
         };
         let extracted = extract_pty_selection_text(&parser, &sel);
         assert_eq!(extracted, "row_2\nrow_3\nrow_4\nrow_5\nrow_6");
@@ -25620,6 +26133,31 @@ Host *.internal !excluded
         app.set_focus(Focus::Files);
         assert!(!app.is_agent_passthrough_active());
         assert!(app.agent_passthrough);
+
+        // Shortcut is contextual to Focus::Agent (regardless of whether an agent is running).
+        let alt_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT);
+        app.agent_active_launcher = None;
+        for focus in [
+            Focus::Files,
+            Focus::History,
+            Focus::Diff,
+            Focus::Term,
+            Focus::RemoteTerm,
+            Focus::AgentQueue,
+        ] {
+            app.focus = focus;
+            assert!(!app.matches_agent_passthrough_shortcut(&alt_a));
+            assert_eq!(
+                app.contextual_palette_shortcut(PaletteAction::ToggleAgentPassthrough, ""),
+                ""
+            );
+        }
+        app.focus = Focus::Agent;
+        assert!(app.matches_agent_passthrough_shortcut(&alt_a));
+        assert!(
+            !app.contextual_palette_shortcut(PaletteAction::ToggleAgentPassthrough, "")
+                .is_empty()
+        );
     }
 
     #[test]
@@ -25644,7 +26182,7 @@ Host *.internal !excluded
         let shared = SharedBuf::default();
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(shared.clone())));
-        let parser = Arc::new(Mutex::new(vt100::Parser::new(4, 20, 100)));
+        let parser = Arc::new(Mutex::new(super::new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 1..=10 {
