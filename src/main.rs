@@ -7544,13 +7544,16 @@ impl App {
             let path = expand_project_path(raw);
             is_strict_parent_dir(current_root, &path)
         });
-        let is_last_project = self.settings.last_project.as_deref().is_some_and(|raw| {
+        if is_projects_parent {
+            return true;
+        }
+        let is_configured_project = self.settings.projects.iter().any(|raw| {
             let path = expand_project_path(raw);
             paths_refer_to_same_dir(&path, current_root)
         });
         let has_micro_ide_dir = current_root.join(".micro-ide").is_dir();
 
-        is_projects_parent || !is_last_project || !has_micro_ide_dir
+        !(is_configured_project || has_micro_ide_dir)
     }
 
     fn maybe_open_startup_recents_modal(
@@ -24331,7 +24334,7 @@ Host *.internal !excluded
         assert!(app.project_modal.is_none());
         app.settings.open_recents_on_startup = true;
 
-        // In last_project with .micro-ide and not a parent of projects -> does not open in Auto
+        // In configured project (last_project) with .micro-ide and not a parent -> does not open
         assert!(!app.maybe_open_startup_recents_modal_for(
             &proj_a,
             false,
@@ -24339,19 +24342,36 @@ Host *.internal !excluded
         ));
         assert!(app.project_modal.is_none());
 
-        // Not in last_project (even with .micro-ide) -> opens
-        assert!(app.maybe_open_startup_recents_modal_for(
+        // In another configured project (even if not last_project) -> does not open
+        assert!(!app.maybe_open_startup_recents_modal_for(
             &proj_b,
             false,
             super::StartupRecentsOverride::Auto
         ));
-        assert!(app.project_modal.is_some());
-        app.project_modal = None;
+        assert!(app.project_modal.is_none());
 
-        // In last_project WITHOUT .micro-ide -> opens
+        // In a configured project WITHOUT .micro-ide -> still does not open
         std::fs::remove_dir_all(proj_a.join(".micro-ide")).unwrap();
-        assert!(app.maybe_open_startup_recents_modal_for(
+        assert!(!app.maybe_open_startup_recents_modal_for(
             &proj_a,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
+        assert!(app.project_modal.is_none());
+
+        // In a non-configured directory WITH .micro-ide -> does not open
+        let local_proj = base.join("local-proj");
+        std::fs::create_dir_all(local_proj.join(".micro-ide")).unwrap();
+        assert!(!app.maybe_open_startup_recents_modal_for(
+            &local_proj,
+            false,
+            super::StartupRecentsOverride::Auto
+        ));
+        assert!(app.project_modal.is_none());
+
+        // In a non-configured directory WITHOUT .micro-ide -> opens
+        assert!(app.maybe_open_startup_recents_modal_for(
+            &other_dir,
             false,
             super::StartupRecentsOverride::Auto
         ));
