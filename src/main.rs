@@ -528,6 +528,7 @@ enum PaletteAction {
     ToggleHistoryBranchOnly,
     EditSelected,
     PreviewMarkdown,
+    PreviewReadme,
     OpenSelectedInApp,
     OpenFolder,
     FocusFiles,
@@ -781,6 +782,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "File: Preview Markdown (.md)",
         shortcut: "p",
         action: PaletteAction::PreviewMarkdown,
+    },
+    PaletteItem {
+        label: "File: Preview README.md",
+        shortcut: "",
+        action: PaletteAction::PreviewReadme,
     },
     PaletteItem {
         label: "File: Open Selected in App",
@@ -8441,6 +8447,7 @@ impl App {
                 PaletteAction::RevertSelectedFile,
                 PaletteAction::RevertAllChanges,
                 PaletteAction::PreviewMarkdown,
+                PaletteAction::PreviewReadme,
                 PaletteAction::BranchDiffPreview,
             ],
             Focus::History => &[
@@ -8826,6 +8833,7 @@ impl App {
             }
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::PreviewMarkdown => self.open_selected_markdown_preview(),
+            PaletteAction::PreviewReadme => self.open_readme_markdown_preview(),
             PaletteAction::OpenSelectedInApp => self.open_selected_file_in_app(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::TerminalCommands => self.open_terminal_commands_modal(),
@@ -11120,6 +11128,44 @@ impl App {
             self.settings.markdown_preview_summary,
         ));
         self.clear_panel_selection();
+    }
+
+    fn open_readme_markdown_preview(&mut self) {
+        let candidates = ["README.md", "readme.md", "Readme.md", "README.MD", "README.markdown"];
+        let found_path = candidates
+            .iter()
+            .find(|p| Path::new(p).is_file())
+            .map(|p| (*p).to_string())
+            .or_else(|| {
+                fs::read_dir(".").ok().and_then(|entries| {
+                    entries.flatten().find_map(|entry| {
+                        let path = entry.path();
+                        if !path.is_file() {
+                            return None;
+                        }
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.eq_ignore_ascii_case("readme.md")
+                            || name.eq_ignore_ascii_case("readme.markdown")
+                        {
+                            Some(name)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
+        let Some(path) = found_path else {
+            self.status_msg = "README.md not found in current folder".into();
+            return;
+        };
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                self.open_markdown_preview(path, MarkdownPreviewSource::WorkingTree, content);
+            }
+            Err(err) => {
+                self.status_msg = format!("Cannot preview {path}: {err}");
+            }
+        }
     }
 
     fn open_selected_markdown_preview(&mut self) {
@@ -31917,6 +31963,19 @@ fn main() {}
         .map(|s| s.content.as_ref())
         .collect();
         assert!(bar_md.contains("p Preview"));
+
+        // Files context palette prioritizes PreviewReadme and opens README.md directly
+        let files_entries = app.context_palette_entries();
+        assert!(files_entries
+            .iter()
+            .take(8)
+            .any(|e| e.action == PaletteAction::PreviewReadme));
+        app.execute_palette_action(PaletteAction::PreviewReadme);
+        assert!(app
+            .markdown_preview_modal
+            .as_ref()
+            .is_some_and(|m| m.path.eq_ignore_ascii_case("README.md")));
+        app.markdown_preview_modal = None;
 
         // BranchDiffModal exposes Markdown preview action when a .md file is selected
         app.branch_diff_modal = Some(super::BranchDiffModalState {
