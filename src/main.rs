@@ -6970,6 +6970,37 @@ impl App {
         false
     }
 
+    fn clear_panel_selection(&mut self) {
+        self.panel_selection = None;
+        self.panel_copy_flash = None;
+    }
+
+    fn supports_panel_selection(&self) -> bool {
+        if !self.has_modal_open() {
+            return true;
+        }
+        let no_blocking_modal = !self.palette_open
+            && !self.commit_popup
+            && self.editing_file.is_none()
+            && self.tag_modal.is_none()
+            && self.worktree_modal.is_none()
+            && self.project_modal.is_none()
+            && self.terminal_commands_modal.is_none()
+            && self.confirm_revert.is_none()
+            && self.confirm_push.is_none()
+            && self.confirm_history_reset.is_none()
+            && self.confirm_agent_queue_delete.is_none();
+        if !no_blocking_modal {
+            return false;
+        }
+        if self.commit_detail_modal.is_some() {
+            return true;
+        }
+        self.branch_diff_modal
+            .as_ref()
+            .is_some_and(|m| matches!(m.mode, BranchDiffModalMode::View))
+    }
+
     fn has_modal_open(&self) -> bool {
         self.palette_open
             || self.worktree_modal.is_some()
@@ -7044,7 +7075,10 @@ impl App {
                     modal.diff_scroll_x = 0;
                 }
             }
-            PaletteAction::BranchDiffClose => self.branch_diff_modal = None,
+            PaletteAction::BranchDiffClose => {
+                self.branch_diff_modal = None;
+                self.clear_panel_selection();
+            }
             PaletteAction::BranchDiffTargetConfirm => {
                 let chosen = self.branch_diff_modal.as_ref().and_then(|m| {
                     if let BranchDiffModalMode::SelectTarget {
@@ -8240,6 +8274,7 @@ impl App {
             return;
         }
         modal.diff_wrap = self.diff_wrap;
+        self.clear_panel_selection();
         self.branch_diff_modal = Some(modal);
     }
 
@@ -8263,6 +8298,7 @@ impl App {
             return;
         }
         modal.diff_wrap = self.diff_wrap;
+        self.clear_panel_selection();
         self.branch_diff_modal = Some(modal);
     }
 
@@ -8286,6 +8322,7 @@ impl App {
             return;
         }
         modal.diff_wrap = self.diff_wrap;
+        self.clear_panel_selection();
         self.branch_diff_modal = Some(modal);
     }
 
@@ -8338,10 +8375,12 @@ impl App {
         {
             next.selected_file = idx;
         }
+        self.clear_panel_selection();
         self.branch_diff_modal = Some(next);
     }
 
     fn open_branch_diff_target_picker(&mut self) {
+        self.clear_panel_selection();
         let branches = Repository::open(".")
             .map(|repo| list_git_branches_for_diff(&repo))
             .unwrap_or_default();
@@ -9340,6 +9379,7 @@ impl App {
             max_scroll_y: 0,
             max_scroll_x: 0,
         });
+        self.clear_panel_selection();
     }
 
     fn open_repo_in_browser(&mut self) {
@@ -11635,6 +11675,8 @@ enum SelectionTarget {
     #[cfg_attr(not(test), allow(dead_code))]
     Editor,
     Diff,
+    BranchDiff,
+    CommitDetail,
     LocalPty,
     RemotePty,
     AgentPty,
@@ -12164,6 +12206,30 @@ fn selection_scroll_offset(
             },
             app.diff_scroll as isize,
         ),
+        SelectionTarget::BranchDiff => app
+            .branch_diff_modal
+            .as_ref()
+            .map(|m| {
+                (
+                    if m.diff_wrap {
+                        0
+                    } else {
+                        m.diff_scroll_x as isize
+                    },
+                    m.diff_scroll_y as isize,
+                )
+            })
+            .unwrap_or((0, 0)),
+        SelectionTarget::CommitDetail => app
+            .commit_detail_modal
+            .as_ref()
+            .map(|m| {
+                (
+                    if m.wrap { 0 } else { m.scroll_x as isize },
+                    m.scroll_y as isize,
+                )
+            })
+            .unwrap_or((0, 0)),
         SelectionTarget::LocalPty => (
             0,
             -(main_pty.parser.lock().unwrap().screen().scrollback() as isize),
@@ -12223,6 +12289,25 @@ fn scroll_selection_target_vertically(
                 app.diff_scroll = app.diff_scroll.saturating_sub(lines);
             } else {
                 app.scroll_diff_down(lines);
+            }
+        }
+        SelectionTarget::BranchDiff => {
+            if let Some(ref mut modal) = app.branch_diff_modal {
+                if up {
+                    modal.diff_scroll_y = modal.diff_scroll_y.saturating_sub(lines);
+                } else {
+                    let max_y = modal.max_diff_vertical_scroll();
+                    modal.diff_scroll_y = modal.diff_scroll_y.saturating_add(lines).min(max_y);
+                }
+            }
+        }
+        SelectionTarget::CommitDetail => {
+            if let Some(ref mut modal) = app.commit_detail_modal {
+                if up {
+                    modal.scroll_y = modal.scroll_y.saturating_sub(lines);
+                } else {
+                    modal.scroll_y = modal.scroll_y.saturating_add(lines).min(modal.max_scroll_y);
+                }
             }
         }
         SelectionTarget::LocalPty => scroll_pty_if_normal(main_pty),
@@ -12311,6 +12396,60 @@ fn update_dragging_selection_cursor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn start_panel_selection(
+    rect: Rect,
+    target: SelectionTarget,
+    col: u16,
+    row: u16,
+    is_double_click: bool,
+    last_frame_buffer: Option<&ratatui::buffer::Buffer>,
+    last_selected_text: &mut Option<String>,
+    app: &mut App,
+    main_pty: &PtySession,
+    remote_pty: Option<&PtySession>,
+    agent_pty: Option<&PtySession>,
+) {
+    let scroll = selection_scroll_offset(target, app, main_pty, remote_pty, agent_pty);
+    if is_double_click {
+        if let Some(frame_buf) = last_frame_buffer
+            && let Some((start_col, end_col)) = word_col_bounds_in_buffer(frame_buf, rect, col, row)
+        {
+            let sel = PanelSelection::word(rect, target, start_col, end_col, row, scroll);
+            *last_selected_text = Some(extract_panel_selection_text_with_sources(
+                frame_buf, &sel, scroll, app, main_pty, remote_pty, agent_pty,
+            ));
+            app.panel_selection = Some(sel);
+        } else {
+            *last_selected_text = None;
+        }
+    } else {
+        app.panel_selection = Some(PanelSelection::start(rect, target, col, row, scroll));
+    }
+}
+
+fn wrapped_single_line_byte_offset(
+    text: &str,
+    area: Rect,
+    scroll_y: usize,
+    col: u16,
+    row: u16,
+) -> usize {
+    if area.width == 0 || area.height == 0 {
+        return text.len();
+    }
+    let clamped = clamp_pos_to_rect(col, row, area);
+    let rel_row = (clamped.1 - area.y) as usize + scroll_y;
+    let rel_col = (clamped.0 - area.x) as usize;
+    let target_char = rel_row
+        .saturating_mul(area.width as usize)
+        .saturating_add(rel_col);
+    text.char_indices()
+        .nth(target_char)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len())
+}
+
 fn extract_panel_selection_text_with_sources(
     buf: &ratatui::buffer::Buffer,
     sel: &PanelSelection,
@@ -12330,6 +12469,27 @@ fn extract_panel_selection_text_with_sources(
         SelectionTarget::Diff if !fits_viewport => {
             extract_diff_selection_text(&app.diff_lines, app.diff_wrap, sel)
         }
+        SelectionTarget::BranchDiff if !fits_viewport => app
+            .branch_diff_modal
+            .as_ref()
+            .and_then(|m| m.selected_entry().map(|e| (&e.diff_lines, m.diff_wrap)))
+            .map(|(lines, wrap)| extract_diff_selection_text(lines, wrap, sel))
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
+        SelectionTarget::CommitDetail if !fits_viewport => app
+            .commit_detail_modal
+            .as_ref()
+            .map(|m| {
+                let lines: Vec<Line<'static>> = if m.message.is_empty() {
+                    vec![Line::from("")]
+                } else {
+                    m.message
+                        .lines()
+                        .map(|l| Line::from(l.to_string()))
+                        .collect()
+                };
+                extract_diff_selection_text(&lines, m.wrap, sel)
+            })
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
         SelectionTarget::LocalPty if !fits_viewport => {
             extract_pty_selection_text(&main_pty.parser, sel)
         }
@@ -15228,6 +15388,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut branch_diff_files_area = Rect::default();
     let mut branch_diff_list_area = Rect::default();
     let mut branch_diff_pane_area = Rect::default();
+    let mut branch_diff_body_area = Rect::default();
+    let mut commit_detail_meta_area = Rect::default();
+    let mut commit_detail_body_area = Rect::default();
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut history_list_area = Rect::default();
@@ -15248,6 +15411,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_passthrough_hit = Rect::default();
     let mut status_passthrough_hit = Rect::default();
     let mut commit_push_checkbox_hit = Rect::default();
+    let mut commit_input_area = Rect::default();
+    let mut commit_input_scroll_y: usize = 0;
     let mut push_force_checkbox_hit = Rect::default();
     let mut tag_push_checkbox_hit = Rect::default();
     let mut tag_name_field_hit = Rect::default();
@@ -15261,6 +15426,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_frame_buffer: Option<ratatui::buffer::Buffer> = None;
     let mut last_left_click: Option<ClickTracker> = None;
     let mut editor_double_click_active = false;
+    let mut commit_double_click_active = false;
     let mut last_main_seq = main_pty.output_seq();
     let mut last_cwd_check = Instant::now();
     let mut pending_cwd_check: Option<std::sync::mpsc::Receiver<Option<PathBuf>>> = None;
@@ -16297,6 +16463,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent_passthrough_hit = Rect::default();
             status_passthrough_hit = Rect::default();
             commit_push_checkbox_hit = Rect::default();
+            commit_input_area = Rect::default();
+            commit_input_scroll_y = 0;
             push_force_checkbox_hit = Rect::default();
             tag_push_checkbox_hit = Rect::default();
             tag_name_field_hit = Rect::default();
@@ -17001,6 +17169,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let cur_row = char_count / w;
                     let cur_col = char_count % w;
                     let scroll_y = cur_row.saturating_sub(h.saturating_sub(1));
+                    commit_input_area = input_area;
+                    commit_input_scroll_y = scroll_y;
 
                     let commit_line = if let Some((s, e)) = app.commit_selection_range() {
                         Line::from(vec![
@@ -17642,6 +17812,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             branch_diff_files_area = Rect::default();
             branch_diff_list_area = Rect::default();
             branch_diff_pane_area = Rect::default();
+            branch_diff_body_area = Rect::default();
             if let Some(ref mut modal) = app.branch_diff_modal {
                 match &modal.mode {
                     BranchDiffModalMode::View => {
@@ -17809,6 +17980,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Right pane: selected file diff (minimalist, no box border or duplicate header)
                         let right_container = Block::default().padding(Padding::new(1, 0, 0, 0));
                         let right_inner = right_container.inner(panes[1]);
+                        branch_diff_body_area = right_inner;
                         f.render_widget(right_container, panes[1]);
                         modal.diff_viewport_height = right_inner.height;
                         modal.diff_viewport_width = right_inner.width;
@@ -17916,6 +18088,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Commit detail modal popup
+            commit_detail_meta_area = Rect::default();
+            commit_detail_body_area = Rect::default();
             if let Some(ref mut modal) = app.commit_detail_modal {
                 let area = centered_rect(72, 65, f.area());
                 f.render_widget(Clear, area);
@@ -17944,6 +18118,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .direction(Direction::Vertical)
                     .constraints([Constraint::Length(3), Constraint::Fill(1)])
                     .split(inner);
+                commit_detail_meta_area = Rect::new(
+                    chunks[0].x,
+                    chunks[0].y,
+                    chunks[0].width,
+                    chunks[0].height.saturating_sub(1),
+                );
+                commit_detail_body_area = chunks[1];
 
                 let meta_lines = vec![
                     Line::from(vec![
@@ -18526,7 +18707,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_stateful_widget(list, chunks[1], &mut state);
             }
             last_frame_buffer = Some(f.buffer_mut().clone());
-            if !app.has_modal_open() {
+            if app.supports_panel_selection() {
                 if let Some(ref sel) = app.panel_selection {
                     let scroll = selection_scroll_offset(
                         sel.target,
@@ -18598,9 +18779,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.terminal_commands_modal.is_none()
                         && app.branch_diff_modal.is_none()
                     {
-                        if let Some(ref mut modal) = app.commit_detail_modal {
-                            match mouse.kind {
-                                MouseEventKind::ScrollUp => {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                app.clear_panel_selection();
+                                let is_double_click = register_left_click(
+                                    &mut last_left_click,
+                                    mouse.column,
+                                    mouse.row,
+                                    Instant::now(),
+                                );
+                                let selection_rect = if commit_detail_body_area.contains(pos) {
+                                    Some((commit_detail_body_area, SelectionTarget::CommitDetail))
+                                } else if commit_detail_meta_area.contains(pos) {
+                                    Some((commit_detail_meta_area, SelectionTarget::ScreenOnly))
+                                } else {
+                                    None
+                                };
+                                if let Some((rect, target)) = selection_rect {
+                                    start_panel_selection(
+                                        rect,
+                                        target,
+                                        mouse.column,
+                                        mouse.row,
+                                        is_double_click,
+                                        last_frame_buffer.as_ref(),
+                                        &mut last_selected_text,
+                                        &mut app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                last_left_click = None;
+                                update_panel_selection_on_drag(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &mut main_pty,
+                                    remote_pty.as_mut(),
+                                    agent_pty.as_mut(),
+                                );
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                app.finish_panel_selection(&mut last_selected_text);
+                            }
+                            MouseEventKind::ScrollUp => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
                                     if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                         if !modal.wrap {
                                             modal.scroll_x = modal.scroll_x.saturating_sub(4);
@@ -18609,7 +18836,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         modal.scroll_y = modal.scroll_y.saturating_sub(3);
                                     }
                                 }
-                                MouseEventKind::ScrollDown => {
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
                                     if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                         if !modal.wrap {
                                             modal.scroll_x = modal
@@ -18624,17 +18861,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             .min(modal.max_scroll_y);
                                     }
                                 }
-                                MouseEventKind::ScrollLeft => {
-                                    if !modal.wrap {
-                                        modal.scroll_x = modal.scroll_x.saturating_sub(4);
-                                    }
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollLeft => {
+                                if let Some(ref mut modal) = app.commit_detail_modal
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x = modal.scroll_x.saturating_sub(4);
                                 }
-                                MouseEventKind::ScrollRight if !modal.wrap => {
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollRight => {
+                                if let Some(ref mut modal) = app.commit_detail_modal
+                                    && !modal.wrap
+                                {
                                     modal.scroll_x =
                                         modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
                                 }
-                                _ => {}
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
                             }
+                            _ => {}
                         }
                     } else if app.branch_diff_modal.is_some()
                         && !app.commit_popup
@@ -18645,82 +18912,198 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.terminal_commands_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
-                        if let Some(ref mut modal) = app.branch_diff_modal
-                            && matches!(modal.mode, BranchDiffModalMode::View)
-                        {
+                        let is_view_mode = app
+                            .branch_diff_modal
+                            .as_ref()
+                            .is_some_and(|m| matches!(m.mode, BranchDiffModalMode::View));
+                        if is_view_mode {
                             match mouse.kind {
                                 MouseEventKind::Down(MouseButton::Left) => {
-                                    if branch_diff_files_area.contains(pos) {
-                                        modal.focus = BranchDiffFocus::Files;
-                                        if branch_diff_list_area.contains(pos) {
-                                            let clicked = modal.files_list_state.offset()
-                                                + (mouse.row - branch_diff_list_area.y) as usize;
-                                            if clicked < modal.files.len()
-                                                && clicked != modal.selected_file
-                                            {
-                                                modal.selected_file = clicked;
-                                                modal.diff_scroll_y = 0;
-                                                modal.diff_scroll_x = 0;
+                                    app.clear_panel_selection();
+                                    let is_double_click = register_left_click(
+                                        &mut last_left_click,
+                                        mouse.column,
+                                        mouse.row,
+                                        Instant::now(),
+                                    );
+                                    let mut selection_rect: Option<(Rect, SelectionTarget)> = None;
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if branch_diff_files_area.contains(pos) {
+                                            modal.focus = BranchDiffFocus::Files;
+                                            if branch_diff_list_area.contains(pos) {
+                                                selection_rect = Some((
+                                                    branch_diff_list_area,
+                                                    SelectionTarget::ScreenOnly,
+                                                ));
+                                                let clicked = modal.files_list_state.offset()
+                                                    + (mouse.row - branch_diff_list_area.y)
+                                                        as usize;
+                                                if clicked < modal.files.len()
+                                                    && clicked != modal.selected_file
+                                                {
+                                                    modal.selected_file = clicked;
+                                                    modal.diff_scroll_y = 0;
+                                                    modal.diff_scroll_x = 0;
+                                                }
+                                            }
+                                        } else if branch_diff_pane_area.contains(pos) {
+                                            modal.focus = BranchDiffFocus::Diff;
+                                            if branch_diff_body_area.contains(pos) {
+                                                selection_rect = Some((
+                                                    branch_diff_body_area,
+                                                    SelectionTarget::BranchDiff,
+                                                ));
                                             }
                                         }
-                                    } else if branch_diff_pane_area.contains(pos) {
-                                        modal.focus = BranchDiffFocus::Diff;
+                                    }
+                                    if let Some((rect, target)) = selection_rect {
+                                        start_panel_selection(
+                                            rect,
+                                            target,
+                                            mouse.column,
+                                            mouse.row,
+                                            is_double_click,
+                                            last_frame_buffer.as_ref(),
+                                            &mut last_selected_text,
+                                            &mut app,
+                                            &main_pty,
+                                            remote_pty.as_ref(),
+                                            agent_pty.as_ref(),
+                                        );
                                     }
                                 }
+                                MouseEventKind::Drag(MouseButton::Left) => {
+                                    last_left_click = None;
+                                    update_panel_selection_on_drag(
+                                        mouse.column,
+                                        mouse.row,
+                                        &mut app,
+                                        &mut main_pty,
+                                        remote_pty.as_mut(),
+                                        agent_pty.as_mut(),
+                                    );
+                                }
+                                MouseEventKind::Up(MouseButton::Left) => {
+                                    app.finish_panel_selection(&mut last_selected_text);
+                                }
                                 MouseEventKind::ScrollUp => {
-                                    if branch_diff_pane_area.contains(pos) {
-                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                                            if !modal.diff_wrap {
-                                                modal.diff_scroll_x =
-                                                    modal.diff_scroll_x.saturating_sub(4);
+                                    let mut file_changed = false;
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if branch_diff_pane_area.contains(pos) {
+                                            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                                if !modal.diff_wrap {
+                                                    modal.diff_scroll_x =
+                                                        modal.diff_scroll_x.saturating_sub(4);
+                                                }
+                                            } else {
+                                                modal.diff_scroll_y =
+                                                    modal.diff_scroll_y.saturating_sub(3);
                                             }
-                                        } else {
-                                            modal.diff_scroll_y =
-                                                modal.diff_scroll_y.saturating_sub(3);
+                                        } else if branch_diff_files_area.contains(pos)
+                                            && !modal.files.is_empty()
+                                        {
+                                            let next = modal.selected_file.saturating_sub(1);
+                                            if next != modal.selected_file {
+                                                modal.selected_file = next;
+                                                modal.diff_scroll_y = 0;
+                                                modal.diff_scroll_x = 0;
+                                                file_changed = true;
+                                            }
                                         }
-                                    } else if branch_diff_files_area.contains(pos)
-                                        && !modal.files.is_empty()
-                                    {
-                                        modal.selected_file = modal.selected_file.saturating_sub(1);
-                                        modal.diff_scroll_y = 0;
-                                        modal.diff_scroll_x = 0;
+                                    }
+                                    if file_changed {
+                                        app.clear_panel_selection();
+                                    } else {
+                                        update_dragging_selection_cursor(
+                                            mouse.column,
+                                            mouse.row,
+                                            &mut app,
+                                            &main_pty,
+                                            remote_pty.as_ref(),
+                                            agent_pty.as_ref(),
+                                        );
                                     }
                                 }
                                 MouseEventKind::ScrollDown => {
-                                    if branch_diff_pane_area.contains(pos) {
-                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                                            if !modal.diff_wrap {
-                                                let max_x = modal.max_diff_horizontal_scroll();
-                                                modal.diff_scroll_x = modal
-                                                    .diff_scroll_x
-                                                    .saturating_add(4)
-                                                    .min(max_x);
+                                    let mut file_changed = false;
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if branch_diff_pane_area.contains(pos) {
+                                            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                                if !modal.diff_wrap {
+                                                    let max_x = modal.max_diff_horizontal_scroll();
+                                                    modal.diff_scroll_x = modal
+                                                        .diff_scroll_x
+                                                        .saturating_add(4)
+                                                        .min(max_x);
+                                                }
+                                            } else {
+                                                let max_y = modal.max_diff_vertical_scroll();
+                                                modal.diff_scroll_y = modal
+                                                    .diff_scroll_y
+                                                    .saturating_add(3)
+                                                    .min(max_y);
                                             }
-                                        } else {
-                                            let max_y = modal.max_diff_vertical_scroll();
-                                            modal.diff_scroll_y =
-                                                modal.diff_scroll_y.saturating_add(3).min(max_y);
+                                        } else if branch_diff_files_area.contains(pos)
+                                            && !modal.files.is_empty()
+                                        {
+                                            let next = (modal.selected_file + 1)
+                                                .min(modal.files.len().saturating_sub(1));
+                                            if next != modal.selected_file {
+                                                modal.selected_file = next;
+                                                modal.diff_scroll_y = 0;
+                                                modal.diff_scroll_x = 0;
+                                                file_changed = true;
+                                            }
                                         }
-                                    } else if branch_diff_files_area.contains(pos)
-                                        && !modal.files.is_empty()
-                                    {
-                                        modal.selected_file = (modal.selected_file + 1)
-                                            .min(modal.files.len().saturating_sub(1));
-                                        modal.diff_scroll_y = 0;
-                                        modal.diff_scroll_x = 0;
+                                    }
+                                    if file_changed {
+                                        app.clear_panel_selection();
+                                    } else {
+                                        update_dragging_selection_cursor(
+                                            mouse.column,
+                                            mouse.row,
+                                            &mut app,
+                                            &main_pty,
+                                            remote_pty.as_ref(),
+                                            agent_pty.as_ref(),
+                                        );
                                     }
                                 }
                                 MouseEventKind::ScrollLeft
-                                    if branch_diff_pane_area.contains(pos) && !modal.diff_wrap =>
+                                    if branch_diff_pane_area.contains(pos) =>
                                 {
-                                    modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
+                                    if let Some(ref mut modal) = app.branch_diff_modal
+                                        && !modal.diff_wrap
+                                    {
+                                        modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
+                                    }
+                                    update_dragging_selection_cursor(
+                                        mouse.column,
+                                        mouse.row,
+                                        &mut app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
                                 }
                                 MouseEventKind::ScrollRight
-                                    if branch_diff_pane_area.contains(pos) && !modal.diff_wrap =>
+                                    if branch_diff_pane_area.contains(pos) =>
                                 {
-                                    let max_x = modal.max_diff_horizontal_scroll();
-                                    modal.diff_scroll_x =
-                                        modal.diff_scroll_x.saturating_add(4).min(max_x);
+                                    if let Some(ref mut modal) = app.branch_diff_modal
+                                        && !modal.diff_wrap
+                                    {
+                                        let max_x = modal.max_diff_horizontal_scroll();
+                                        modal.diff_scroll_x =
+                                            modal.diff_scroll_x.saturating_add(4).min(max_x);
+                                    }
+                                    update_dragging_selection_cursor(
+                                        mouse.column,
+                                        mouse.row,
+                                        &mut app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
                                 }
                                 _ => {}
                             }
@@ -18859,10 +19242,85 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else if app.commit_popup && !app.palette_open {
                         let pos = Position::new(mouse.column, mouse.row);
-                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
-                            && commit_push_checkbox_hit.contains(pos)
-                        {
-                            app.commit_and_push = !app.commit_and_push;
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                commit_double_click_active = false;
+                                if commit_push_checkbox_hit.contains(pos) {
+                                    app.commit_and_push = !app.commit_and_push;
+                                } else if commit_input_area.contains(pos) {
+                                    let is_double_click =
+                                        !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                            && register_left_click(
+                                                &mut last_left_click,
+                                                mouse.column,
+                                                mouse.row,
+                                                Instant::now(),
+                                            );
+                                    let prev_cursor = clamp_char_boundary(
+                                        &app.commit_msg,
+                                        app.commit_cursor,
+                                    );
+                                    let clicked_offset = wrapped_single_line_byte_offset(
+                                        &app.commit_msg,
+                                        commit_input_area,
+                                        commit_input_scroll_y,
+                                        mouse.column,
+                                        mouse.row,
+                                    );
+                                    if is_double_click {
+                                        if let Some((start, end)) = word_byte_bounds_at_offset(
+                                            &app.commit_msg,
+                                            clicked_offset,
+                                        ) {
+                                            app.commit_selection_anchor = Some(start);
+                                            app.commit_cursor = end;
+                                            commit_double_click_active = true;
+                                        } else {
+                                            app.commit_cursor = clicked_offset;
+                                            app.commit_selection_anchor = None;
+                                        }
+                                    } else {
+                                        app.commit_cursor = clicked_offset;
+                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                            if app.commit_selection_anchor.is_none() {
+                                                app.commit_selection_anchor = Some(prev_cursor);
+                                            }
+                                        } else {
+                                            app.commit_selection_anchor = Some(app.commit_cursor);
+                                        }
+                                    }
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                last_left_click = None;
+                                if !commit_double_click_active
+                                    && app.commit_selection_anchor.is_some()
+                                    && commit_input_area.width > 0
+                                    && commit_input_area.height > 0
+                                {
+                                    app.commit_cursor = wrapped_single_line_byte_offset(
+                                        &app.commit_msg,
+                                        commit_input_area,
+                                        commit_input_scroll_y,
+                                        mouse.column,
+                                        mouse.row,
+                                    );
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                commit_double_click_active = false;
+                                if app.commit_selection_anchor == Some(app.commit_cursor) {
+                                    app.commit_selection_anchor = None;
+                                } else if let Some((s, e)) = app.commit_selection_range()
+                                    && app.settings.auto_copy_selection
+                                {
+                                    let text = app.commit_msg[s..e].to_string();
+                                    app.status_msg = copy_panel_selection_status(&text);
+                                }
+                            }
+                            _ => {}
                         }
                     } else if app.confirm_push.is_some() && !app.palette_open {
                         let pos = Position::new(mouse.column, mouse.row);
@@ -19043,49 +19501,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 if let Some((rect, target)) = selection_rect {
-                                    let scroll = selection_scroll_offset(
+                                    start_panel_selection(
+                                        rect,
                                         target,
-                                        &app,
+                                        mouse.column,
+                                        mouse.row,
+                                        is_double_click,
+                                        last_frame_buffer.as_ref(),
+                                        &mut last_selected_text,
+                                        &mut app,
                                         &main_pty,
                                         remote_pty.as_ref(),
                                         agent_pty.as_ref(),
                                     );
-                                    if is_double_click {
-                                        if let Some(ref frame_buf) = last_frame_buffer
-                                            && let Some((start_col, end_col)) =
-                                                word_col_bounds_in_buffer(
-                                                    frame_buf,
-                                                    rect,
-                                                    mouse.column,
-                                                    mouse.row,
-                                                )
-                                        {
-                                            let sel = PanelSelection::word(
-                                                rect, target, start_col, end_col, mouse.row, scroll,
-                                            );
-                                            last_selected_text =
-                                                Some(extract_panel_selection_text_with_sources(
-                                                    frame_buf,
-                                                    &sel,
-                                                    scroll,
-                                                    &app,
-                                                    &main_pty,
-                                                    remote_pty.as_ref(),
-                                                    agent_pty.as_ref(),
-                                                ));
-                                            app.panel_selection = Some(sel);
-                                        } else {
-                                            last_selected_text = None;
-                                        }
-                                    } else {
-                                        app.panel_selection = Some(PanelSelection::start(
-                                            rect,
-                                            target,
-                                            mouse.column,
-                                            mouse.row,
-                                            scroll,
-                                        ));
-                                    }
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
@@ -19468,6 +19896,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // 0b2. If the commit detail modal is open
                     if app.commit_detail_modal.is_some() {
+                        if app.panel_selection.is_some()
+                            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                            && matches!(key.modifiers, KeyModifiers::ALT | KeyModifiers::CONTROL)
+                        {
+                            app.copy_active_panel_selection(&mut last_selected_text);
+                            continue;
+                        }
                         if let Some(dir) = page_nav_direction(&key, true) {
                             if let Some(ref mut modal) = app.commit_detail_modal {
                                 match dir {
@@ -19487,6 +19922,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match key.code {
                             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
                                 app.commit_detail_modal = None;
+                                app.clear_panel_selection();
                             }
                             KeyCode::Up | KeyCode::Char('k') => {
                                 if let Some(ref mut modal) = app.commit_detail_modal {
@@ -19521,6 +19957,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         modal.scroll_x = 0;
                                     }
                                 }
+                                app.clear_panel_selection();
                             }
                             KeyCode::Char('c') | KeyCode::Char('C') => {
                                 if let Some(ref modal) = app.commit_detail_modal {
@@ -19544,7 +19981,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                         match mode {
                             BranchDiffModalMode::View => {
+                                if app.panel_selection.is_some()
+                                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                                    && matches!(
+                                        key.modifiers,
+                                        KeyModifiers::ALT | KeyModifiers::CONTROL
+                                    )
+                                {
+                                    app.copy_active_panel_selection(&mut last_selected_text);
+                                    continue;
+                                }
                                 if let Some(dir) = page_nav_direction(&key, true) {
+                                    let mut file_changed = false;
                                     if let Some(ref mut modal) = app.branch_diff_modal {
                                         match modal.focus {
                                             BranchDiffFocus::Files => {
@@ -19555,14 +20003,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     } else {
                                                         10
                                                     };
-                                                    modal.selected_file = page_index(
+                                                    let next = page_index(
                                                         modal.selected_file,
                                                         len,
                                                         step,
                                                         dir == PageDir::Down,
                                                     );
-                                                    modal.diff_scroll_y = 0;
-                                                    modal.diff_scroll_x = 0;
+                                                    if next != modal.selected_file {
+                                                        modal.selected_file = next;
+                                                        modal.diff_scroll_y = 0;
+                                                        modal.diff_scroll_x = 0;
+                                                        file_changed = true;
+                                                    }
                                                 }
                                             }
                                             BranchDiffFocus::Diff => {
@@ -19589,10 +20041,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                     }
+                                    if file_changed {
+                                        app.clear_panel_selection();
+                                    }
                                 } else {
                                     match key.code {
                                         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
                                             app.branch_diff_modal = None;
+                                            app.clear_panel_selection();
                                         }
                                         KeyCode::Tab | KeyCode::BackTab => {
                                             if let Some(ref mut modal) = app.branch_diff_modal {
@@ -19617,6 +20073,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 modal.diff_wrap = !modal.diff_wrap;
                                                 modal.diff_scroll_x = 0;
                                             }
+                                            app.clear_panel_selection();
                                         }
                                         KeyCode::Left => {
                                             if let Some(ref mut modal) = app.branch_diff_modal
@@ -19643,6 +20100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                         KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                                            let mut file_changed = false;
                                             if let Some(ref mut modal) = app.branch_diff_modal {
                                                 match modal.focus {
                                                     BranchDiffFocus::Files => {
@@ -19655,6 +20113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             );
                                                             modal.diff_scroll_y = 0;
                                                             modal.diff_scroll_x = 0;
+                                                            file_changed = true;
                                                         }
                                                     }
                                                     BranchDiffFocus::Diff => {
@@ -19667,8 +20126,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     }
                                                 }
                                             }
+                                            if file_changed {
+                                                app.clear_panel_selection();
+                                            }
                                         }
                                         KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                                            let mut file_changed = false;
                                             if let Some(ref mut modal) = app.branch_diff_modal {
                                                 match modal.focus {
                                                     BranchDiffFocus::Files => {
@@ -19681,6 +20144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             );
                                                             modal.diff_scroll_y = 0;
                                                             modal.diff_scroll_x = 0;
+                                                            file_changed = true;
                                                         }
                                                     }
                                                     BranchDiffFocus::Diff => {
@@ -19688,6 +20152,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             modal.diff_scroll_y.saturating_sub(1);
                                                     }
                                                 }
+                                            }
+                                            if file_changed {
+                                                app.clear_panel_selection();
                                             }
                                         }
                                         _ if ctrl => {}
@@ -26312,6 +26779,107 @@ Host *.internal !excluded
         let extracted = extract_pty_selection_text(&parser, &sel);
         assert_eq!(extracted, "row_2\nrow_3\nrow_4\nrow_5\nrow_6");
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 3);
+    }
+
+    #[test]
+    fn preview_modals_support_panel_selection_and_wrapped_commit_offset() {
+        use super::{
+            BranchDiffFileEntry, BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState,
+            CommitDetailModalState, DiffPreviewSource, Line, ListState, PanelSelection,
+            SelectionTarget, extract_diff_selection_text, wrapped_single_line_byte_offset,
+        };
+
+        let mut app = test_app();
+        assert!(app.supports_panel_selection());
+
+        app.branch_diff_modal = Some(BranchDiffModalState {
+            source: DiffPreviewSource::BranchVsTarget,
+            current_branch: "feat".to_string(),
+            target_branch: "main".to_string(),
+            files: vec![BranchDiffFileEntry {
+                path: "src/lib.rs".to_string(),
+                badge: 'M',
+                insertions: 2,
+                deletions: 0,
+                diff_lines: vec![
+                    Line::from("@@ -1,2 +1,4 @@"),
+                    Line::from("+let alpha = 1;"),
+                    Line::from("+let beta = 2;"),
+                    Line::from(" let gamma = 3;"),
+                ],
+            }],
+            selected_file: 0,
+            focus: BranchDiffFocus::Diff,
+            diff_scroll_y: 1,
+            diff_scroll_x: 0,
+            diff_wrap: false,
+            total_insertions: 2,
+            total_deletions: 0,
+            diff_viewport_height: 2,
+            diff_viewport_width: 30,
+            files_list_state: ListState::default(),
+            error: None,
+            mode: BranchDiffModalMode::View,
+        });
+        assert!(app.supports_panel_selection());
+
+        let branch_sel = PanelSelection {
+            panel_rect: Rect::new(0, 0, 30, 2),
+            target: SelectionTarget::BranchDiff,
+            anchor: (1, 1),
+            cursor: (13, 2),
+            is_dragging: false,
+            include_single_cell: false,
+        };
+        let entry = app
+            .branch_diff_modal
+            .as_ref()
+            .unwrap()
+            .selected_entry()
+            .unwrap();
+        assert_eq!(
+            extract_diff_selection_text(&entry.diff_lines, false, &branch_sel),
+            "let alpha = 1;\n+let beta = 2;"
+        );
+
+        app.branch_diff_modal.as_mut().unwrap().mode = BranchDiffModalMode::SelectTarget {
+            query: String::new(),
+            branches: vec!["main".to_string()],
+            selected: 0,
+        };
+        assert!(!app.supports_panel_selection());
+
+        app.branch_diff_modal = None;
+        app.commit_detail_modal = Some(CommitDetailModalState {
+            hash: "abcdef1234567890".to_string(),
+            author: "Dev".to_string(),
+            date: "2026-01-01".to_string(),
+            branch: "main".to_string(),
+            message: "feat: title\n\nDetailed body line".to_string(),
+            wrap: false,
+            scroll_y: 0,
+            scroll_x: 0,
+            max_scroll_y: 1,
+            max_scroll_x: 0,
+        });
+        assert!(app.supports_panel_selection());
+
+        app.palette_open = true;
+        assert!(!app.supports_panel_selection());
+        app.palette_open = false;
+
+        let area = Rect::new(10, 5, 5, 3);
+        let msg = "abcde12345ñxy";
+        assert_eq!(wrapped_single_line_byte_offset(msg, area, 0, 10, 5), 0);
+        assert_eq!(wrapped_single_line_byte_offset(msg, area, 0, 12, 6), 7);
+        assert_eq!(
+            wrapped_single_line_byte_offset(msg, area, 0, 11, 7),
+            "abcde12345ñ".len()
+        );
+        assert_eq!(
+            wrapped_single_line_byte_offset(msg, area, 0, 14, 7),
+            msg.len()
+        );
     }
 
     #[test]
