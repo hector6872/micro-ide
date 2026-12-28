@@ -631,6 +631,8 @@ enum PaletteAction {
     MarkdownPreviewFind,
     MarkdownPreviewFindNext,
     MarkdownPreviewGotoLine,
+    MarkdownPreviewToggleSummary,
+    MarkdownPreviewToggleFocus,
     MarkdownPreviewToggleWrap,
     MarkdownPreviewClose,
     CommitDiffPreview,
@@ -1768,6 +1770,7 @@ struct Settings {
     diff_ignore_whitespace: bool,
     diff_context_lines: u32,
     diff_wrap: bool,
+    markdown_preview_summary: bool,
     auto_copy_selection: bool,
     mouse_capture: bool,
     shortcuts: ShortcutsConfig,
@@ -1842,6 +1845,7 @@ impl Default for Settings {
             diff_ignore_whitespace: true,
             diff_context_lines: 3,
             diff_wrap: false,
+            markdown_preview_summary: true,
             auto_copy_selection: true,
             mouse_capture: true,
             shortcuts: ShortcutsConfig::default(),
@@ -1893,6 +1897,7 @@ impl Settings {
   "diff_ignore_whitespace": true,
   "diff_context_lines": 3,
   "diff_wrap": false,
+  "markdown_preview_summary": true,
   "auto_copy_selection": true,
   "mouse_capture": true
 }
@@ -1937,6 +1942,7 @@ const KNOWN_SETTING_KEYS: &[&str] = &[
     "diff_ignore_whitespace",
     "diff_context_lines",
     "diff_wrap",
+    "markdown_preview_summary",
     "auto_copy_selection",
     "mouse_capture",
 ];
@@ -2256,6 +2262,17 @@ impl Settings {
                             "true" => true,
                             "false" => false,
                             _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
+                        };
+                    }
+                    "markdown_preview_summary" => {
+                        self.markdown_preview_summary = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for markdown_preview_summary: {val}"
+                                ));
+                            }
                         };
                     }
                     "auto_copy_selection" => {
@@ -3888,12 +3905,30 @@ enum MarkdownPreviewPrompt {
     GotoLine,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MarkdownPreviewFocus {
+    Summary,
+    Content,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarkdownHeading {
+    level: usize,
+    title: String,
+    line_index: usize,
+}
+
 #[derive(Clone, Debug)]
 struct MarkdownPreviewModalState {
     path: String,
     source: MarkdownPreviewSource,
     raw_content: String,
     wrap: bool,
+    show_summary: bool,
+    focus: MarkdownPreviewFocus,
+    headings: Vec<MarkdownHeading>,
+    selected_heading: usize,
+    summary_list_state: ListState,
     rendered_width: u16,
     rendered_wrap: bool,
     rendered_lines: Vec<Line<'static>>,
@@ -3910,12 +3945,26 @@ struct MarkdownPreviewModalState {
 }
 
 impl MarkdownPreviewModalState {
-    fn new(path: String, source: MarkdownPreviewSource, raw_content: String) -> Self {
+    fn new(
+        path: String,
+        source: MarkdownPreviewSource,
+        raw_content: String,
+        show_summary: bool,
+    ) -> Self {
         Self {
             path,
             source,
             raw_content,
             wrap: true,
+            show_summary,
+            focus: if show_summary {
+                MarkdownPreviewFocus::Summary
+            } else {
+                MarkdownPreviewFocus::Content
+            },
+            headings: Vec::new(),
+            selected_heading: 0,
+            summary_list_state: ListState::default(),
             rendered_width: 0,
             rendered_wrap: true,
             rendered_lines: Vec::new(),
@@ -3938,6 +3987,7 @@ impl MarkdownPreviewModalState {
         self.scroll_y = u16::try_from(target)
             .unwrap_or(u16::MAX)
             .min(self.max_scroll_y);
+        self.sync_selected_heading_to_scroll();
     }
 
     fn ensure_rendered(&mut self, width: u16, theme: &Theme) {
@@ -3950,9 +4000,46 @@ impl MarkdownPreviewModalState {
         }
         self.rendered_width = target_width;
         self.rendered_wrap = self.wrap;
-        self.rendered_lines =
-            render_markdown_lines(&self.raw_content, target_width as usize, self.wrap, theme);
+        let (lines, headings) = render_markdown_with_headings(
+            &self.raw_content,
+            target_width as usize,
+            self.wrap,
+            theme,
+        );
+        self.rendered_lines = lines;
+        self.headings = headings;
+        if self.headings.is_empty() {
+            self.selected_heading = 0;
+        } else {
+            self.selected_heading = self.selected_heading.min(self.headings.len() - 1);
+        }
         self.recompute_search_matches();
+    }
+
+    fn sync_selected_heading_to_scroll(&mut self) {
+        if self.headings.is_empty() {
+            self.selected_heading = 0;
+            return;
+        }
+        let top = self.scroll_y as usize;
+        let mut active = 0usize;
+        for (idx, h) in self.headings.iter().enumerate() {
+            if h.line_index <= top {
+                active = idx;
+            } else {
+                break;
+            }
+        }
+        self.selected_heading = active;
+    }
+
+    fn jump_to_heading(&mut self, heading_idx: usize) {
+        if let Some(h) = self.headings.get(heading_idx) {
+            self.selected_heading = heading_idx;
+            self.scroll_y = u16::try_from(h.line_index)
+                .unwrap_or(u16::MAX)
+                .min(self.max_scroll_y);
+        }
     }
 
     fn recompute_search_matches(&mut self) {
@@ -4876,15 +4963,26 @@ fn md_format_spans(
     }
 }
 
+#[cfg(test)]
 fn render_markdown_lines(
     content: &str,
     width: usize,
     wrap: bool,
     theme: &Theme,
 ) -> Vec<Line<'static>> {
+    render_markdown_with_headings(content, width, wrap, theme).0
+}
+
+fn render_markdown_with_headings(
+    content: &str,
+    width: usize,
+    wrap: bool,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<MarkdownHeading>) {
     let width = width.max(20);
     let raw_lines: Vec<&str> = content.lines().collect();
     let mut out: Vec<Line<'static>> = Vec::new();
+    let mut headings: Vec<MarkdownHeading> = Vec::new();
     let mut i = 0usize;
 
     // Optional YAML frontmatter at top of file (--- ... ---)
@@ -5053,6 +5151,15 @@ fn render_markdown_lines(
                 vec![Span::raw("  ")]
             };
             let spans = md_parse_inline(title, heading_style, theme);
+            let plain_title: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            let heading_line_index = out.len();
+            if !plain_title.trim().is_empty() {
+                headings.push(MarkdownHeading {
+                    level,
+                    title: plain_title.trim().to_string(),
+                    line_index: heading_line_index,
+                });
+            }
             let heading_lines = md_format_spans(prefix, cont, spans, width, wrap);
             let rule_w = heading_lines
                 .iter()
@@ -5258,6 +5365,15 @@ fn render_markdown_lines(
                     })
                     .add_modifier(Modifier::BOLD);
                 let spans = md_parse_inline(trimmed, style, theme);
+                let plain_title: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                let heading_line_index = out.len();
+                if !plain_title.trim().is_empty() {
+                    headings.push(MarkdownHeading {
+                        level: if is_h1 { 1 } else { 2 },
+                        title: plain_title.trim().to_string(),
+                        line_index: heading_line_index,
+                    });
+                }
                 let heading_lines = md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
                 let rule_w = heading_lines
                     .iter()
@@ -5326,7 +5442,7 @@ fn render_markdown_lines(
                 .add_modifier(Modifier::ITALIC),
         )));
     }
-    out
+    (out, headings)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -8047,6 +8163,21 @@ impl App {
             ));
             entries.push(make_entry(
                 &format!(
+                    "Markdown Preview: Toggle Summary ({})",
+                    if modal.show_summary { "ON" } else { "OFF" }
+                ),
+                "s",
+                PaletteAction::MarkdownPreviewToggleSummary,
+            ));
+            if modal.show_summary {
+                entries.push(make_entry(
+                    "Markdown Preview: Switch Pane (Summary / Preview)",
+                    "Tab",
+                    PaletteAction::MarkdownPreviewToggleFocus,
+                ));
+            }
+            entries.push(make_entry(
+                &format!(
                     "Markdown Preview: Toggle Wrap ({})",
                     if modal.wrap { "ON" } else { "OFF" }
                 ),
@@ -8631,6 +8762,19 @@ impl App {
                 if let Some(ref mut modal) = self.markdown_preview_modal {
                     modal.prompt = MarkdownPreviewPrompt::GotoLine;
                     modal.prompt_input.clear();
+                }
+            }
+            PaletteAction::MarkdownPreviewToggleSummary => {
+                self.toggle_markdown_preview_summary();
+            }
+            PaletteAction::MarkdownPreviewToggleFocus => {
+                if let Some(ref mut modal) = self.markdown_preview_modal
+                    && modal.show_summary
+                {
+                    modal.focus = match modal.focus {
+                        MarkdownPreviewFocus::Summary => MarkdownPreviewFocus::Content,
+                        MarkdownPreviewFocus::Content => MarkdownPreviewFocus::Summary,
+                    };
                 }
             }
             PaletteAction::MarkdownPreviewToggleWrap => {
@@ -10962,7 +11106,12 @@ impl App {
         source: MarkdownPreviewSource,
         content: String,
     ) {
-        self.markdown_preview_modal = Some(MarkdownPreviewModalState::new(path, source, content));
+        self.markdown_preview_modal = Some(MarkdownPreviewModalState::new(
+            path,
+            source,
+            content,
+            self.settings.markdown_preview_summary,
+        ));
         self.clear_panel_selection();
     }
 
@@ -11074,6 +11223,22 @@ impl App {
                 self.status_msg = format!("Cannot preview {path}: file not readable");
             }
         }
+    }
+
+    fn toggle_markdown_preview_summary(&mut self) {
+        let next = if let Some(ref mut modal) = self.markdown_preview_modal {
+            modal.show_summary = !modal.show_summary;
+            if !modal.show_summary {
+                modal.focus = MarkdownPreviewFocus::Content;
+            }
+            modal.show_summary
+        } else {
+            !self.settings.markdown_preview_summary
+        };
+        self.settings.markdown_preview_summary = next;
+        let val_json = if next { "true" } else { "false" };
+        self.persist_settings_value("markdown_preview_summary", val_json);
+        self.clear_panel_selection();
     }
 
     fn markdown_preview_find_next(&mut self, advance: bool) {
@@ -17147,6 +17312,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut commit_detail_meta_area = Rect::default();
     let mut commit_detail_body_area = Rect::default();
     let mut markdown_preview_body_area = Rect::default();
+    let mut markdown_preview_summary_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut history_list_area = Rect::default();
@@ -19973,6 +20139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Markdown preview modal popup (renders on top of branch/commit diff modals too)
             markdown_preview_body_area = Rect::default();
+            markdown_preview_summary_list_area = Rect::default();
             if let Some(ref mut modal) = app.markdown_preview_modal {
                 let area = centered_rect(82, 82, f.area());
                 f.render_widget(Clear, area);
@@ -19996,19 +20163,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 modal.viewport_height = body_h;
 
+                let summary_visible = modal.show_summary && inner_probe.width >= 48;
+                let right_probe_w = if summary_visible {
+                    let panes = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
+                        .split(inner_probe);
+                    panes[1].width
+                } else {
+                    inner_probe.width
+                };
+
                 let est_lines = modal
                     .rendered_lines
                     .len()
                     .max(modal.raw_content.lines().count())
                     .max(1);
-                let mut gutter_w = editor_gutter_width(est_lines).min(inner_probe.width);
-                let mut content_w = inner_probe.width.saturating_sub(gutter_w).max(20);
+                let mut gutter_w = editor_gutter_width(est_lines).min(right_probe_w);
+                let mut content_w = right_probe_w.saturating_sub(gutter_w).max(20);
                 modal.ensure_rendered(content_w, &app.settings.theme);
                 let actual_gutter_w =
-                    editor_gutter_width(modal.rendered_lines.len().max(1)).min(inner_probe.width);
+                    editor_gutter_width(modal.rendered_lines.len().max(1)).min(right_probe_w);
                 if actual_gutter_w != gutter_w {
                     gutter_w = actual_gutter_w;
-                    content_w = inner_probe.width.saturating_sub(gutter_w).max(20);
+                    content_w = right_probe_w.saturating_sub(gutter_w).max(20);
                     modal.ensure_rendered(content_w, &app.settings.theme);
                 }
 
@@ -20046,10 +20224,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     "w: wrap [off]"
                 };
-                let bottom_left = if modal.is_editable() {
-                    format!(" e: edit | Ctrl+F: find | F3: next | Ctrl+G: line | {wrap_hint} ")
+                let summary_hint = if modal.show_summary {
+                    "s: summary [on]"
                 } else {
-                    format!(" Ctrl+F: find | F3: next | Ctrl+G: line | {wrap_hint} ")
+                    "s: summary [off]"
+                };
+                let bottom_left = if modal.is_editable() {
+                    format!(
+                        " e: edit | Ctrl+F: find | F3: next | Ctrl+G: line | {summary_hint} | {wrap_hint} "
+                    )
+                } else {
+                    format!(
+                        " Ctrl+F: find | F3: next | Ctrl+G: line | {summary_hint} | {wrap_hint} "
+                    )
                 };
                 let total_rendered = modal.rendered_lines.len().max(1);
                 let current_line = (modal.scroll_y as usize + body_h as usize).min(total_rendered);
@@ -20091,10 +20278,86 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (inner, None)
                 };
 
+                let right_pane_rect = if summary_visible {
+                    let panes = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
+                        .split(body_rect);
+                    let summary_pane = panes[0];
+                    let summary_active = modal.focus == MarkdownPreviewFocus::Summary;
+                    let summary_block = Block::default()
+                        .borders(Borders::RIGHT)
+                        .border_style(Style::default().fg(app.settings.theme.divider_color))
+                        .padding(Padding::new(0, 1, 0, 0));
+                    let summary_inner = summary_block.inner(summary_pane);
+                    f.render_widget(summary_block, summary_pane);
+
+                    markdown_preview_summary_list_area = summary_inner;
+                    let list_w = summary_inner.width.saturating_sub(2) as usize;
+                    let items: Vec<ListItem> = if modal.headings.is_empty() {
+                        vec![ListItem::new(Span::styled(
+                            "No headings",
+                            Style::default()
+                                .fg(app.settings.theme.muted_color)
+                                .add_modifier(Modifier::ITALIC),
+                        ))]
+                    } else {
+                        modal
+                            .headings
+                            .iter()
+                            .map(|h| {
+                                let indent = "  ".repeat(h.level.saturating_sub(1).min(4));
+                                let full = format!("{indent}{}", h.title);
+                                let truncated = if list_w > 1 && md_span_width(&full) > list_w {
+                                    let mut s = String::new();
+                                    let mut w = 0usize;
+                                    for ch in full.chars() {
+                                        let cw = md_span_width(&ch.to_string()).max(1);
+                                        if w + cw + 1 > list_w {
+                                            break;
+                                        }
+                                        s.push(ch);
+                                        w += cw;
+                                    }
+                                    s.push('…');
+                                    s
+                                } else {
+                                    full
+                                };
+                                let style = Style::default().fg(app.settings.theme.fg_color);
+                                ListItem::new(Line::from(Span::styled(truncated, style)))
+                            })
+                            .collect()
+                    };
+                    let highlight_style = if summary_active {
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    if modal.headings.is_empty() {
+                        modal.summary_list_state.select(None);
+                    } else {
+                        modal
+                            .summary_list_state
+                            .select(Some(modal.selected_heading.min(modal.headings.len() - 1)));
+                    }
+                    let summary_list = List::new(items)
+                        .highlight_style(highlight_style)
+                        .highlight_symbol("› ");
+                    f.render_stateful_widget(
+                        summary_list,
+                        summary_inner,
+                        &mut modal.summary_list_state,
+                    );
+                    panes[1]
+                } else {
+                    body_rect
+                };
+
                 let cols = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([Constraint::Length(gutter_w), Constraint::Min(0)])
-                    .split(body_rect);
+                    .split(right_pane_rect);
                 let gutter_rect = cols[0];
                 let content_rect = cols[1];
                 markdown_preview_body_area = content_rect;
@@ -20757,7 +21020,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     mouse.row,
                                     Instant::now(),
                                 );
-                                if markdown_preview_body_area.contains(pos) {
+                                if markdown_preview_summary_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.focus = MarkdownPreviewFocus::Summary;
+                                        let rel_y =
+                                            mouse.row.saturating_sub(markdown_preview_summary_list_area.y)
+                                                as usize;
+                                        let idx = modal.summary_list_state.offset() + rel_y;
+                                        if idx < modal.headings.len() {
+                                            modal.jump_to_heading(idx);
+                                        }
+                                    }
+                                } else if markdown_preview_body_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.focus = MarkdownPreviewFocus::Content;
+                                    }
                                     start_panel_selection(
                                         markdown_preview_body_area,
                                         SelectionTarget::MarkdownPreview,
@@ -20788,13 +21065,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.finish_panel_selection(&mut last_selected_text);
                             }
                             MouseEventKind::ScrollUp => {
-                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                if markdown_preview_summary_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal
+                                        && !modal.headings.is_empty()
+                                    {
+                                        let next = modal.selected_heading.saturating_sub(1);
+                                        modal.jump_to_heading(next);
+                                    }
+                                } else if let Some(ref mut modal) = app.markdown_preview_modal {
                                     if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                         if !modal.wrap {
                                             modal.scroll_x = modal.scroll_x.saturating_sub(4);
                                         }
                                     } else {
                                         modal.scroll_y = modal.scroll_y.saturating_sub(3);
+                                        modal.sync_selected_heading_to_scroll();
                                     }
                                 }
                                 update_dragging_selection_cursor(
@@ -20807,7 +21092,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                             MouseEventKind::ScrollDown => {
-                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                if markdown_preview_summary_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal
+                                        && !modal.headings.is_empty()
+                                    {
+                                        let next = (modal.selected_heading + 1)
+                                            .min(modal.headings.len() - 1);
+                                        modal.jump_to_heading(next);
+                                    }
+                                } else if let Some(ref mut modal) = app.markdown_preview_modal {
                                     if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                         if !modal.wrap {
                                             modal.scroll_x = modal
@@ -20820,6 +21113,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             .scroll_y
                                             .saturating_add(3)
                                             .min(modal.max_scroll_y);
+                                        modal.sync_selected_heading_to_scroll();
                                     }
                                 }
                                 update_dragging_selection_cursor(
@@ -22115,16 +22409,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(dir) = page_nav_direction(&key, true) {
                             let step = markdown_preview_body_area.height.saturating_sub(2).max(10);
                             if let Some(ref mut modal) = app.markdown_preview_modal {
-                                match dir {
-                                    PageDir::Up => {
-                                        modal.scroll_y = modal.scroll_y.saturating_sub(step);
+                                if modal.show_summary
+                                    && modal.focus == MarkdownPreviewFocus::Summary
+                                    && !modal.headings.is_empty()
+                                {
+                                    let list_step = if markdown_preview_summary_list_area.height > 0
+                                    {
+                                        markdown_preview_summary_list_area.height as usize
+                                    } else {
+                                        10
+                                    };
+                                    let next = page_index(
+                                        modal.selected_heading,
+                                        modal.headings.len(),
+                                        list_step,
+                                        dir == PageDir::Down,
+                                    );
+                                    modal.jump_to_heading(next);
+                                } else {
+                                    match dir {
+                                        PageDir::Up => {
+                                            modal.scroll_y = modal.scroll_y.saturating_sub(step);
+                                        }
+                                        PageDir::Down => {
+                                            modal.scroll_y = modal
+                                                .scroll_y
+                                                .saturating_add(step)
+                                                .min(modal.max_scroll_y);
+                                        }
                                     }
-                                    PageDir::Down => {
-                                        modal.scroll_y = modal
-                                            .scroll_y
-                                            .saturating_add(step)
-                                            .min(modal.max_scroll_y);
-                                    }
+                                    modal.sync_selected_heading_to_scroll();
                                 }
                             }
                             continue;
@@ -22134,19 +22448,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.markdown_preview_modal = None;
                                 app.clear_panel_selection();
                             }
+                            KeyCode::Tab | KeyCode::BackTab => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal
+                                    && modal.show_summary
+                                {
+                                    modal.focus = match modal.focus {
+                                        MarkdownPreviewFocus::Summary => {
+                                            MarkdownPreviewFocus::Content
+                                        }
+                                        MarkdownPreviewFocus::Content => {
+                                            MarkdownPreviewFocus::Summary
+                                        }
+                                    };
+                                }
+                            }
+                            KeyCode::Enter => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal
+                                    && modal.show_summary
+                                    && modal.focus == MarkdownPreviewFocus::Summary
+                                {
+                                    let idx = modal.selected_heading;
+                                    modal.jump_to_heading(idx);
+                                    modal.focus = MarkdownPreviewFocus::Content;
+                                }
+                            }
                             KeyCode::Up | KeyCode::Char('k') => {
                                 if let Some(ref mut modal) = app.markdown_preview_modal {
-                                    modal.scroll_y = modal.scroll_y.saturating_sub(1);
+                                    if modal.show_summary
+                                        && modal.focus == MarkdownPreviewFocus::Summary
+                                        && !modal.headings.is_empty()
+                                    {
+                                        let next = cycle_index(
+                                            modal.selected_heading,
+                                            modal.headings.len(),
+                                            false,
+                                        );
+                                        modal.jump_to_heading(next);
+                                    } else {
+                                        modal.scroll_y = modal.scroll_y.saturating_sub(1);
+                                        modal.sync_selected_heading_to_scroll();
+                                    }
                                 }
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
                                 if let Some(ref mut modal) = app.markdown_preview_modal {
-                                    modal.scroll_y =
-                                        modal.scroll_y.saturating_add(1).min(modal.max_scroll_y);
+                                    if modal.show_summary
+                                        && modal.focus == MarkdownPreviewFocus::Summary
+                                        && !modal.headings.is_empty()
+                                    {
+                                        let next = cycle_index(
+                                            modal.selected_heading,
+                                            modal.headings.len(),
+                                            true,
+                                        );
+                                        modal.jump_to_heading(next);
+                                    } else {
+                                        modal.scroll_y = modal
+                                            .scroll_y
+                                            .saturating_add(1)
+                                            .min(modal.max_scroll_y);
+                                        modal.sync_selected_heading_to_scroll();
+                                    }
                                 }
                             }
                             KeyCode::Left | KeyCode::Char('h') => {
                                 if let Some(ref mut modal) = app.markdown_preview_modal
+                                    && modal.focus == MarkdownPreviewFocus::Content
                                     && !modal.wrap
                                 {
                                     modal.scroll_x = modal.scroll_x.saturating_sub(4);
@@ -22154,11 +22521,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             KeyCode::Right | KeyCode::Char('l') => {
                                 if let Some(ref mut modal) = app.markdown_preview_modal
+                                    && modal.focus == MarkdownPreviewFocus::Content
                                     && !modal.wrap
                                 {
                                     modal.scroll_x =
                                         modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
                                 }
+                            }
+                            KeyCode::Char('s') | KeyCode::Char('S') => {
+                                app.toggle_markdown_preview_summary();
                             }
                             KeyCode::Char('w') | KeyCode::Char('W') => {
                                 if let Some(ref mut modal) = app.markdown_preview_modal {
@@ -31641,5 +32012,61 @@ fn main() {}
             modal.goto_line(0);
             assert_eq!(modal.scroll_y, 0);
         }
+    }
+
+    #[test]
+    fn markdown_preview_summary_extracts_headings_jumps_and_persists_setting() {
+        let md = "# Top Title\n\nIntro\n\n## Section **One**\n\nBody\n\n### Subsection `A`\n\nEnd";
+        let theme = Theme::default();
+        let (lines, headings) = super::render_markdown_with_headings(md, 80, true, &theme);
+        assert_eq!(headings.len(), 3);
+        assert_eq!(headings[0].level, 1);
+        assert_eq!(headings[0].title, "Top Title");
+        assert_eq!(headings[1].level, 2);
+        assert_eq!(headings[1].title, "Section One");
+        assert_eq!(headings[2].level, 3);
+        assert_eq!(headings[2].title, "Subsection A");
+        assert!(headings[0].line_index < headings[1].line_index);
+        assert!(headings[1].line_index < headings[2].line_index);
+        assert!(headings[2].line_index < lines.len());
+
+        // Setting parses cleanly and persists on toggle
+        let parsed = Settings::from_json_str(r#"{ "markdown_preview_summary": false }"#).unwrap();
+        assert!(!parsed.markdown_preview_summary);
+
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-md-summary-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, "{}\n").unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        app.open_markdown_preview(
+            "README.md".into(),
+            super::MarkdownPreviewSource::WorkingTree,
+            md.into(),
+        );
+        if let Some(ref mut modal) = app.markdown_preview_modal {
+            assert!(modal.show_summary);
+            modal.ensure_rendered(80, &theme);
+            modal.max_scroll_y = modal.rendered_lines.len() as u16;
+            modal.jump_to_heading(2);
+            assert_eq!(modal.selected_heading, 2);
+            assert_eq!(modal.scroll_y as usize, modal.headings[2].line_index);
+        }
+
+        app.toggle_markdown_preview_summary();
+        assert!(!app.settings.markdown_preview_summary);
+        assert!(app
+            .markdown_preview_modal
+            .as_ref()
+            .is_some_and(|m| !m.show_summary));
+        let saved = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(saved.contains("\"markdown_preview_summary\": false"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
