@@ -153,7 +153,7 @@ micro-ide --help              # or: -h — show CLI usage and exit
 micro-ide --version           # or: -V — print installed version and exit
 ```
 
-> **Tip:** `micro-ide` stores per-project state (such as the Agent Local Queue in `.micro-ide/queue.json`, and optional local overrides in `.micro-ide/settings.json`) inside `.micro-ide/`. Adding `.micro-ide/` to your repository's `.gitignore` (or global gitignore) is recommended so these files are not tracked by Git.
+> **Tip:** `micro-ide` stores per-project state (such as local settings in `.micro-ide/settings.json` and the Agent Local Queue in `.micro-ide/queue.json`) inside `.micro-ide/`. Adding `.micro-ide/` to your repository's `.gitignore` (or global gitignore) is recommended so these files are not tracked by Git.
 
 > **Tip (macOS):** If you launch `micro-ide` by double-clicking the binary in Finder, `Terminal.app` keeps the window open (`[Process completed]`) after you quit. To close it automatically, go to **Terminal → Settings → Profiles → Shell → When the shell exits** and select **Close if the shell exited cleanly** (or **Close the window**). Also, `micro-ide` updates the terminal window title to `micro-ide — <repo-or-folder>` whenever you switch projects, worktrees, or folders; in `Terminal.app`, you can customize which extra details appear alongside it (such as active process name or dimensions) under **Terminal → Settings → Profiles → Window → Title**.
 

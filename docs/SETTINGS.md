@@ -5,9 +5,9 @@
 2. Global `settings.json` (created automatically if missing):
    - **macOS / Linux**: `~/.config/micro-ide/settings.json`
    - **Windows**: `%APPDATA%\micro-ide\settings.json`
-3. Optional per-repository overrides in `.micro-ide/settings.json` (only keys defined in the local file override the global configuration; missing keys fall back to global, then built-in defaults).
+3. Optional per-repository overrides in `.micro-ide/settings.json` (only keys defined in the local file override the global configuration; missing keys fall back to global, then built-in defaults). Switching projects, folders (via terminal `cd`), or Git worktrees automatically reloads settings for the new directory.
 
-> **Tip:** Because `micro-ide` also persists per-project state inside `.micro-ide/` (such as `.micro-ide/queue.json` for the Agent Local Queue), it is recommended to add `.micro-ide/` to your `.gitignore`.
+> **Tip:** Runtime UI/layout changes (such as maximizing a terminal, toggling the Agent panel, diff wrap, mouse capture, auto-copy selection, or favorite terminal commands) are persisted to the local `.micro-ide/settings.json` when possible, leaving the global `settings.json` as read-only defaults (only `projects`, `last_project`, and explicit edits via `Settings: Edit Global` modify the global file). Because `micro-ide` also persists per-project state inside `.micro-ide/` (such as `.micro-ide/queue.json` for the Agent Local Queue), it is recommended to add `.micro-ide/` to your `.gitignore`.
 
 Changes saved from the built-in editor (`Ctrl+S`) apply immediately — you can choose between `Settings: Edit Global (settings.json)` and `Settings: Edit Local (.micro-ide/settings.json)` in the Command Palette (`Ctrl+P`). Creating a local file via `Settings: Edit Local` initializes an empty `{}` object so you only override what you need, while any new default keys introduced in updates are automatically added to your global `settings.json` without overwriting existing settings.
 

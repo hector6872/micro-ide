@@ -3108,12 +3108,12 @@ fn global_settings_file_path() -> Option<PathBuf> {
     None
 }
 
+fn project_settings_path(project_root: &Path) -> PathBuf {
+    absolutize_settings_path(project_root.join(".micro-ide/settings.json"))
+}
+
 fn settings_file_path() -> PathBuf {
-    let local = PathBuf::from(".micro-ide/settings.json");
-    if local.exists() {
-        return local;
-    }
-    global_settings_file_path().unwrap_or(local)
+    project_settings_path(&resolve_repo_root())
 }
 
 fn absolutize_settings_path(path: PathBuf) -> PathBuf {
@@ -4376,53 +4376,86 @@ impl App {
         app
     }
 
+    fn apply_settings_for_root(
+        &mut self,
+        root: &Path,
+        refresh_diff: bool,
+        force_check_agents: bool,
+    ) -> Result<Option<String>, String> {
+        self.settings_path = project_settings_path(root);
+        if self.global_settings_path.as_os_str().is_empty() {
+            self.global_settings_path = global_settings_file_path()
+                .map(absolutize_settings_path)
+                .unwrap_or_else(|| self.settings_path.clone());
+        }
+        let (s, theme_warn) =
+            load_settings_with_global_projects(&self.settings_path, &self.global_settings_path)?;
+        self.agent_panel_open = s.agent_panel_open;
+        if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
+            self.focus = Focus::Files;
+        }
+        self.terminal_maximized = s.terminal_maximized;
+        if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
+            || (self.focus == Focus::RemoteTerm
+                && self.terminal_maximized == TerminalMaximized::Local)
+        {
+            self.focus = Focus::Files;
+        }
+        if self.mouse_enabled != s.mouse_capture {
+            self.mouse_enabled = s.mouse_capture;
+            if self.mouse_enabled {
+                let _ = execute!(std::io::stdout(), EnableMouseCapture);
+            } else {
+                let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            }
+        }
+        if self.diff_wrap != s.diff_wrap {
+            self.diff_wrap = s.diff_wrap;
+            if self.diff_wrap {
+                self.diff_h_scroll = 0;
+            }
+            self.clamp_diff_scroll();
+        }
+        let launchers_changed = self.settings.agent_launchers != s.agent_launchers;
+        self.settings = s;
+        if force_check_agents || launchers_changed {
+            self.agent_launcher_available =
+                check_agent_launchers_available(&self.settings.agent_launchers);
+        }
+        if refresh_diff {
+            self.start_diff_load_async(false, false);
+        }
+        Ok(theme_warn)
+    }
+
     fn reload_settings(&mut self) {
-        self.settings_path = absolutize_settings_path(settings_file_path());
-        self.global_settings_path = global_settings_file_path()
-            .map(absolutize_settings_path)
-            .unwrap_or_else(|| self.settings_path.clone());
-        match load_settings_with_global_projects(&self.settings_path, &self.global_settings_path) {
-            Ok((s, theme_warn)) => {
-                self.agent_panel_open = s.agent_panel_open;
-                if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue)
-                {
-                    self.focus = Focus::Files;
-                }
-                self.terminal_maximized = s.terminal_maximized;
-                if (self.focus == Focus::Term
-                    && self.terminal_maximized == TerminalMaximized::Remote)
-                    || (self.focus == Focus::RemoteTerm
-                        && self.terminal_maximized == TerminalMaximized::Local)
-                {
-                    self.focus = Focus::Files;
-                }
-                if self.mouse_enabled != s.mouse_capture {
-                    self.mouse_enabled = s.mouse_capture;
-                    if self.mouse_enabled {
-                        let _ = execute!(std::io::stdout(), EnableMouseCapture);
-                    } else {
-                        let _ = execute!(std::io::stdout(), DisableMouseCapture);
-                    }
-                }
-                if self.diff_wrap != s.diff_wrap {
-                    self.diff_wrap = s.diff_wrap;
-                    if self.diff_wrap {
-                        self.diff_h_scroll = 0;
-                    }
-                    self.clamp_diff_scroll();
-                }
-                self.settings = s;
-                self.agent_launcher_available =
-                    check_agent_launchers_available(&self.settings.agent_launchers);
-                self.start_diff_load_async(false, false);
+        let root = resolve_repo_root();
+        match self.apply_settings_for_root(&root, true, true) {
+            Ok(theme_warn) => {
+                let shown_path = if self.settings_path.exists() {
+                    &self.settings_path
+                } else {
+                    &self.global_settings_path
+                };
                 self.status_msg = match theme_warn {
                     Some(warn) => warn,
-                    None => format!("Settings reloaded ({})", self.settings_path.display()),
+                    None => format!("Settings reloaded ({})", shown_path.display()),
                 };
             }
             Err(e) => {
                 self.status_msg = format!("Settings error: {e}");
             }
+        }
+    }
+
+    fn switch_settings_project(&mut self, new_root: &Path) {
+        if self.settings_path.as_os_str().is_empty()
+            && self.global_settings_path.as_os_str().is_empty()
+        {
+            return;
+        }
+        if let Err(e) = self.apply_settings_for_root(new_root, false, false) {
+            self.status_msg = format!("Settings error: {e}");
         }
     }
 
@@ -5222,7 +5255,7 @@ impl App {
     }
 
     fn local_settings_file_path(&self) -> PathBuf {
-        absolutize_settings_path(resolve_repo_root().join(".micro-ide/settings.json"))
+        project_settings_path(&resolve_repo_root())
     }
 
     fn is_settings_file_path(&self, path: &Path) -> bool {
@@ -5345,9 +5378,18 @@ impl App {
         if self.settings_path.as_os_str().is_empty() {
             return;
         }
-        if let Ok(raw) = fs::read_to_string(&self.settings_path)
-            && let Some(updated) = upsert_json_value(&raw, key, value_json)
-        {
+        let raw = match fs::read_to_string(&self.settings_path) {
+            Ok(existing) => existing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{\n}\n".to_string(),
+            Err(_) => return,
+        };
+        if let Some(updated) = upsert_json_value(&raw, key, value_json) {
+            if let Some(parent) = self.settings_path.parent()
+                && !parent.as_os_str().is_empty()
+                && fs::create_dir_all(parent).is_err()
+            {
+                return;
+            }
             let _ = fs::write(&self.settings_path, updated);
         }
     }
@@ -8045,7 +8087,7 @@ impl App {
                 return;
             }
             self.editor_orig_buf = self.editor_buf.clone();
-            if Path::new(&path) == self.settings_path {
+            if self.is_settings_file_path(Path::new(&path)) {
                 self.reload_settings();
             }
         }
@@ -8083,8 +8125,10 @@ impl App {
         self.pending_worktree_cd = Some(target_path.to_path_buf());
         self.pending_worktree_refresh =
             Some(format!("Switched project to {}", target_path.display()));
-        self.switch_agent_queue_project(&resolve_repo_root());
+        let new_root = resolve_repo_root();
+        self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching project to {}...", target_path.display());
+        self.switch_settings_project(&new_root);
     }
 
     fn sync_terminal_cwd(&mut self, new_cwd: PathBuf) -> bool {
@@ -8112,13 +8156,17 @@ impl App {
         }
 
         let has_unsaved = self.has_unsaved_editor_changes();
+        let is_editing_settings = self
+            .editing_file
+            .as_deref()
+            .is_some_and(|p| self.is_settings_file_path(Path::new(p)));
         if let Some(ref mut path) = self.editing_file {
             if has_unsaved {
                 let p = Path::new(path.as_str());
                 if p.is_relative() {
                     *path = old_root.join(p).to_string_lossy().to_string();
                 }
-            } else if Path::new(path.as_str()) != self.settings_path {
+            } else if !is_editing_settings {
                 self.editing_file = None;
                 self.editor_buf.clear();
                 self.editor_orig_buf.clear();
@@ -8134,6 +8182,7 @@ impl App {
         self.history_limit = 25;
         self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching to {}...", new_root.display());
+        self.switch_settings_project(&new_root);
         self.start_git_refresh_async(true, Some(format!("Switched to {}", new_root.display())));
         if self.project_modal.is_some() {
             let new_entries = self.build_project_entries();
@@ -8453,7 +8502,7 @@ impl App {
                 return;
             }
             self.editor_orig_buf = self.editor_buf.clone();
-            if Path::new(&path) == self.settings_path {
+            if self.is_settings_file_path(Path::new(&path)) {
                 self.reload_settings();
             }
         }
@@ -8491,8 +8540,10 @@ impl App {
         self.pending_worktree_cd = Some(target_path.to_path_buf());
         self.pending_worktree_refresh =
             Some(format!("Switched worktree to {}", target_path.display()));
-        self.switch_agent_queue_project(&resolve_repo_root());
+        let new_root = resolve_repo_root();
+        self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching worktree to {}...", target_path.display());
+        self.switch_settings_project(&new_root);
     }
 
     fn request_delete_worktree(&mut self, entry: WorktreeEntry) {
@@ -24347,6 +24398,162 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn persist_settings_value_creates_local_file_without_touching_global() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_local_persist_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = base.join("global").join("settings.json");
+        let project_dir = base.join("project");
+        let local_path = project_dir.join(".micro-ide").join("settings.json");
+        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(&global_path, Settings::default_json()).unwrap();
+        let global_before = std::fs::read_to_string(&global_path).unwrap();
+
+        let (loaded, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert!(!local_path.exists());
+        assert_eq!(loaded.terminal_maximized, super::TerminalMaximized::None);
+
+        let mut app = test_app();
+        app.settings = loaded;
+        app.settings_path = local_path.clone();
+        app.global_settings_path = global_path.clone();
+        app.focus = Focus::Term;
+
+        app.toggle_term_maximize();
+        app.toggle_diff_wrap();
+
+        assert!(local_path.exists());
+        let local_raw = std::fs::read_to_string(&local_path).unwrap();
+        assert!(local_raw.contains("\"terminal_maximized\": \"local\""));
+        assert!(local_raw.contains("\"diff_wrap\": true"));
+        assert_eq!(
+            std::fs::read_to_string(&global_path).unwrap(),
+            global_before
+        );
+
+        let (reloaded, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(reloaded.terminal_maximized, super::TerminalMaximized::Local);
+        assert!(reloaded.diff_wrap);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    static CWD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn switching_project_worktree_or_cwd_reloads_and_persists_local_settings() {
+        let _cwd_guard = CWD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let orig_cwd = std::env::current_dir().unwrap();
+        let _restore = RestoreCwd(orig_cwd);
+
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_switch_settings_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = base.join("global").join("settings.json");
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        let repo_c = base.join("repo_c");
+        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(repo_a.join(".micro-ide")).unwrap();
+        std::fs::create_dir_all(repo_b.join(".micro-ide")).unwrap();
+        std::fs::create_dir_all(&repo_c).unwrap();
+        git2::Repository::init(&repo_a).unwrap();
+        git2::Repository::init(&repo_b).unwrap();
+        git2::Repository::init(&repo_c).unwrap();
+
+        std::fs::write(&global_path, Settings::default_json()).unwrap();
+        std::fs::write(
+            repo_a.join(".micro-ide/settings.json"),
+            "{\n  \"terminal_maximized\": \"local\",\n  \"diff_wrap\": true\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b.join(".micro-ide/settings.json"),
+            "{\n  \"terminal_maximized\": \"remote\",\n  \"agent_panel_open\": false\n}\n",
+        )
+        .unwrap();
+
+        std::env::set_current_dir(&repo_a).unwrap();
+        let mut app = test_app();
+        app.global_settings_path = global_path.clone();
+        app.reload_settings();
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+        assert!(app.diff_wrap);
+        assert!(app.agent_panel_open);
+
+        // Switching project loads repo_b local settings
+        app.switch_to_project(&repo_b);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
+        assert!(!app.diff_wrap);
+        assert!(!app.agent_panel_open);
+        assert!(super::paths_refer_to_same_dir(
+            &app.settings_path,
+            &repo_b.join(".micro-ide/settings.json")
+        ));
+
+        // Switching via terminal cwd to repo_c (no local file) falls back to global defaults
+        app.local_term_cwd = Some(repo_b.clone());
+        assert!(app.sync_terminal_cwd(repo_c.clone()));
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+        assert!(app.agent_panel_open);
+        assert!(app.settings_path.ends_with(".micro-ide/settings.json"));
+        assert!(super::paths_refer_to_same_dir(
+            app.settings_path.parent().unwrap().parent().unwrap(),
+            &repo_c
+        ));
+        assert!(!repo_c.join(".micro-ide/settings.json").exists());
+
+        // Maximizing terminal in repo_c creates repo_c's local settings without modifying global
+        app.focus = Focus::Term;
+        app.toggle_term_maximize();
+        assert!(repo_c.join(".micro-ide/settings.json").exists());
+        let (reloaded_c, _) = super::load_settings_with_global_projects(
+            &repo_c.join(".micro-ide/settings.json"),
+            &global_path,
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded_c.terminal_maximized,
+            super::TerminalMaximized::Local
+        );
+        let (global_after, _) = Settings::load_from_file(&global_path).unwrap();
+        assert_eq!(
+            global_after.terminal_maximized,
+            super::TerminalMaximized::None
+        );
+
+        // Switching worktree reloads target settings
+        app.switch_to_worktree(&repo_a);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+        assert!(app.diff_wrap);
+        assert!(super::paths_refer_to_same_dir(
+            &app.settings_path,
+            &repo_a.join(".micro-ide/settings.json")
+        ));
+
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn parses_terminal_commands_and_caps_at_ten() {
         let json = r#"{
           "terminal_commands": [
@@ -25402,6 +25609,7 @@ Host *.internal !excluded
 
     #[test]
     fn sync_terminal_cwd_refreshes_panels_on_repo_change() {
+        let _cwd_guard = CWD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RestoreCwd(PathBuf);
         impl Drop for RestoreCwd {
             fn drop(&mut self) {
