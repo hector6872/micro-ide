@@ -1163,6 +1163,7 @@ struct AgentLauncher {
     command: String,
     active: bool,
     auto_resume: bool,
+    width_percent: Option<u16>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1778,30 +1779,35 @@ impl Default for Settings {
                     command: "claude".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Antigravity".to_string(),
                     command: "agy".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Codex".to_string(),
                     command: "codex".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "OpenCode".to_string(),
                     command: "opencode".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Pi".to_string(),
                     command: "pi".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
             ],
             terminal_commands: Vec::new(),
@@ -2490,6 +2496,7 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
         let mut command: Option<String> = None;
         let mut active = true;
         let mut auto_resume = true;
+        let mut width_percent: Option<u16> = None;
         for field in split_json_top_level(obj_inner, ',')? {
             let field = field.trim();
             if field.is_empty() {
@@ -2523,6 +2530,13 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
                         }
                     };
                 }
+                "width_percent" => {
+                    if v_trimmed == "null" {
+                        width_percent = None;
+                    } else {
+                        width_percent = Some(parse_percent(v_trimmed, "width_percent")?);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2537,6 +2551,7 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
             command,
             active,
             auto_resume,
+            width_percent,
         });
     }
     Ok(launchers)
@@ -5493,6 +5508,13 @@ impl App {
         }
         self.persist_agent_panel_position();
         self.status_msg = format!("Agent panel positioned on {side}");
+    }
+
+    fn effective_agent_panel_width_percent(&self) -> u16 {
+        self.agent_active_launcher
+            .and_then(|i| self.settings.agent_launchers.get(i))
+            .and_then(|l| l.width_percent)
+            .unwrap_or(self.settings.agent_panel_width_percent)
     }
 
     fn request_launch_agent(&mut self, index: usize) {
@@ -12807,6 +12829,28 @@ fn render_pty_screen(
     }
 }
 
+fn compute_agent_panel_body_width(
+    term_width: u16,
+    width_percent: u16,
+    position: AgentPanelPosition,
+) -> u16 {
+    let area = Rect::new(0, 0, term_width, 1);
+    let constraints = match position {
+        AgentPanelPosition::Left => [Constraint::Percentage(width_percent), Constraint::Fill(1)],
+        AgentPanelPosition::Right => [Constraint::Fill(1), Constraint::Percentage(width_percent)],
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
+    let panel_w = match position {
+        AgentPanelPosition::Left => chunks[0].width,
+        AgentPanelPosition::Right => chunks[1].width,
+    };
+    // 1 side border + 2 horizontal padding columns
+    panel_w.saturating_sub(3).max(1)
+}
+
 fn render_pty_widget(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -15467,9 +15511,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let resume_last = resume_override.unwrap_or(launcher.auto_resume);
                 let launch_cmd = resolve_agent_launch_command(&launcher.command, resume_last);
+                let spawn_size = if let Some(override_w) = launcher.width_percent
+                    && let Ok(term_size) = terminal.size()
+                {
+                    (
+                        agent_last_size.0,
+                        compute_agent_panel_body_width(
+                            term_size.width,
+                            override_w,
+                            app.settings.agent_panel_position,
+                        ),
+                    )
+                } else {
+                    agent_last_size
+                };
                 match PtySession::spawn_in_dir(
                     Some(&launch_cmd),
-                    agent_last_size,
+                    spawn_size,
                     launch_cwd.as_deref(),
                 ) {
                     Ok(pty) => {
@@ -15620,7 +15678,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .split(f.area());
 
             let (ide_area, opt_agent_area) = if app.agent_panel_open {
-                let w = app.settings.agent_panel_width_percent;
+                let w = app.effective_agent_panel_width_percent();
                 match app.settings.agent_panel_position {
                     AgentPanelPosition::Left => {
                         let h = Layout::default()
@@ -21290,7 +21348,9 @@ mod tests {
             "agent_panel_position": "left",
             "agent_launchers": [
                 { "name": "Claude", "command": "claude --continue" },
-                { "name": "Antigravity", "command": "agy", "active": false, "auto_resume": false }
+                { "name": "Antigravity", "command": "agy", "active": false, "auto_resume": false, "width_percent": 55 },
+                { "name": "Wide", "command": "wide", "width_percent": 99 },
+                { "name": "NullWidth", "command": "nw", "width_percent": null }
             ]
         }"#;
         let s = Settings::from_json_str(json).unwrap();
@@ -21304,16 +21364,32 @@ mod tests {
                     command: "claude --continue".into(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Antigravity".into(),
                     command: "agy".into(),
                     active: false,
                     auto_resume: false,
+                    width_percent: Some(55),
+                },
+                AgentLauncher {
+                    name: "Wide".into(),
+                    command: "wide".into(),
+                    active: true,
+                    auto_resume: true,
+                    width_percent: Some(80),
+                },
+                AgentLauncher {
+                    name: "NullWidth".into(),
+                    command: "nw".into(),
+                    active: true,
+                    auto_resume: true,
+                    width_percent: None,
                 },
             ]
         );
-        assert_eq!(s.active_agent_launchers().len(), 1);
+        assert_eq!(s.active_agent_launchers().len(), 3);
         assert_eq!(s.active_agent_launchers()[0].0, 0);
 
         assert!(Settings::from_json_str(r#"{ "agent_panel_position": "top" }"#).is_err());
@@ -21330,6 +21406,12 @@ mod tests {
         assert!(
             Settings::from_json_str(
                 r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "auto_resume": "yes" }] }"#
+            )
+            .is_err()
+        );
+        assert!(
+            Settings::from_json_str(
+                r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "width_percent": "wide" }] }"#
             )
             .is_err()
         );
@@ -26613,12 +26695,14 @@ Host *.internal !excluded
                     command: "claude".into(),
                     active: true,
                     auto_resume: false,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Codex".into(),
                     command: "codex".into(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
             ]
         );
@@ -26670,24 +26754,28 @@ Host *.internal !excluded
                 command: format!("\"{}\" --flag", exec_path.display()),
                 active: true,
                 auto_resume: true,
+                width_percent: None,
             },
             AgentLauncher {
                 name: "MissingPath".into(),
                 command: missing_path.display().to_string(),
                 active: true,
                 auto_resume: true,
+                width_percent: None,
             },
             AgentLauncher {
                 name: "MissingCmd".into(),
                 command: "definitely_nonexistent_agent_binary_xyz_123".into(),
                 active: true,
                 auto_resume: true,
+                width_percent: None,
             },
             AgentLauncher {
                 name: "NonExec".into(),
                 command: non_exec_path.display().to_string(),
                 active: true,
                 auto_resume: true,
+                width_percent: None,
             },
         ];
 
@@ -26702,6 +26790,38 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn agent_panel_width_override_uses_launcher_width_when_active() {
+        let mut app = test_app();
+        app.settings.agent_panel_width_percent = 32;
+        app.settings.agent_launchers[0].width_percent = None;
+        app.settings.agent_launchers[1].width_percent = Some(55);
+
+        // No active agent -> default width
+        assert_eq!(app.effective_agent_panel_width_percent(), 32);
+
+        // Active launcher without override -> default width
+        app.agent_active_launcher = Some(0);
+        assert_eq!(app.effective_agent_panel_width_percent(), 32);
+
+        // Active launcher with override -> overridden width
+        app.agent_active_launcher = Some(1);
+        assert_eq!(app.effective_agent_panel_width_percent(), 55);
+
+        // Stopped agent -> back to default width
+        app.agent_active_launcher = None;
+        assert_eq!(app.effective_agent_panel_width_percent(), 32);
+
+        // Body width helper reflects override width
+        let w_default =
+            super::compute_agent_panel_body_width(200, 32, AgentPanelPosition::Right);
+        let w_override =
+            super::compute_agent_panel_body_width(200, 55, AgentPanelPosition::Right);
+        assert!(w_override > w_default);
+        assert_eq!(w_default, 61);
+        assert_eq!(w_override, 107);
+    }
+
+    #[test]
     fn agent_launcher_two_line_layout_and_truncation() {
         let theme = Settings::default().theme;
         let launcher = AgentLauncher {
@@ -26709,6 +26829,7 @@ Host *.internal !excluded
             command: "claude --dangerously-skip-permissions".into(),
             active: true,
             auto_resume: false,
+            width_percent: None,
         };
 
         let line_text = |line: &ratatui::text::Line<'_>| -> String {

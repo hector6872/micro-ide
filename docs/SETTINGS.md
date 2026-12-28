@@ -68,7 +68,7 @@ On startup and `Settings: Reload`, `micro-ide` automatically migrates both globa
 
 - **Theme**: set `"theme"` to a theme JSON file path — see [Theme Configuration](THEME.md) for details and color keys.
 - **Layout percentages**: `top_height_percent`, `sidebar_width_percent`, `files_height_percent`, `status_left_width_percent`, and `agent_panel_width_percent` are clamped to `20`–`80` (popups `editor_*`, `commit_*`, `palette_*` are clamped to `10`–`95`).
-- **Agent panel**: `agent_panel_open`, `agent_panel_position`, `agent_panel_width_percent`, and `agent_launchers` (including per-agent `active` and `auto_resume`) — see [Agents](#agents) below for how to add, remove, hide, and configure agents.
+- **Agent panel**: `agent_panel_open`, `agent_panel_position`, `agent_panel_width_percent`, and `agent_launchers` (including per-agent `active`, `auto_resume`, and optional `width_percent` override) — see [Agents](#agents) below for how to add, remove, hide, and configure agents.
 - **Terminal layout**: `terminal_maximized` (`"none"`, `"local"`, or `"remote"`) persists which terminal is maximized (also updated automatically when toggling with `F12`).
 - **Terminal commands**: `terminal_commands` (array of `{ "name": "...", "command": "..." }` entries) can be managed from the `Terminal: Favorite Commands` modal in the Command Palette (filter, run in `Local Terminal`, add, edit, delete, and reorder). The first 10 entries also appear in the Command Palette when `Local Terminal` or `Remote Terminal` is focused and can be executed immediately with `0`–`9` (or `Enter`) in the active terminal.
 - **Open folder command**: `open_folder_command` (`null` by default) opens the repository root using the OS file manager (`open` on macOS, `explorer` on Windows, `xdg-open` on Linux) when pressing `F9` in `Files` / `Diff` (or clicking `↗ Finder` / `↗ Explorer` / `↗ Open`). Set it to any custom shell command (e.g. `"code ."`, `"cursor ."`, or `"open -a \"Visual Studio Code\" {path}"`) to open the repository root in another app; it runs with the repository root as the working directory and optionally expands `{path}`. It is also used when pressing `o` (`File: Open Selected in App`) in `Files` / `Diff` to open the selected file (expanding `{path}` to the file path, appending the file path if `{path}` is omitted, or using the OS default app when `null`).
@@ -97,7 +97,7 @@ You can edit your configuration directly inside `micro-ide` via the Command Pale
 
 ### Adding, Hiding, Removing, and Reordering Agents (`agent_launchers`)
 
-The `"agent_launchers"` key is a JSON array of objects, where each entry requires a non-empty `"name"` (label shown in the UI) and `"command"` (shell command executed in your current working directory), plus two optional booleans (`"active"` and `"auto_resume"`, both `true` by default):
+The `"agent_launchers"` key is a JSON array of objects, where each entry requires a non-empty `"name"` (label shown in the UI) and `"command"` (shell command executed in your current working directory), plus optional `"active"` (`true` by default), `"auto_resume"` (`true` by default), and `"width_percent"` (optional per-agent panel width override, clamped to `20`–`80`; falls back to `agent_panel_width_percent` when omitted or `null`):
 
 ```json
 {
@@ -117,6 +117,7 @@ The `"agent_launchers"` key is a JSON array of objects, where each entry require
   ```
 - **Hide / show an agent**: set `"active": false` to hide an entry from the Agent panel without deleting it, or `"active": true` to show it again. If no entries are active, the Agent panel displays `No active agent_launchers (set "active": true in settings.json)`.
 - **Per-agent auto-resume**: set `"auto_resume": true` (default) or `"auto_resume": false` on each entry. When `true`, built-in launchers automatically append their resume flag (`--continue` for `claude`, `agy`, `opencode`, and `pi`; `resume --last` for `codex`) unless a session/resume flag is already present in `command`. Launchers with `"auto_resume": false` display `[no-resume]` in the list.
+- **Per-agent width override**: set `"width_percent"` (e.g. `"width_percent": 50`, clamped to `20`–`80`) on an entry to override `agent_panel_width_percent` while that agent is running. When the agent exits or is stopped, the panel returns to `agent_panel_width_percent`.
 - **Remove an agent**: delete its object from the `"agent_launchers"` array. If `"agent_launchers"` is empty (`[]`), the Agent panel displays `No agent_launchers configured in settings.json`.
 - **Reorder agents**: the array order of active entries controls the list order in the Agent panel as well as the `1`–`9` quick-launch shortcuts.
 - **Per-repository override**: defining `"agent_launchers"` in `.micro-ide/settings.json` replaces the entire global `agent_launchers` list for that repository (entries are not merged).
@@ -127,8 +128,8 @@ The `"agent_launchers"` key is a JSON array of objects, where each entry require
 | --- | --- | --- |
 | `agent_panel_open` | `true` | Shows or hides the Agent side panel on startup. Also updated automatically when toggling with `F8` or `Agent: Toggle Side Panel`. |
 | `agent_panel_position` | `"right"` | Side where the Agent panel is docked (`"right"` or `"left"`). Also switchable and persisted via `Agent: Toggle Position (Left/Right)` in the Command Palette. |
-| `agent_panel_width_percent` | `32` | Width of the Agent side panel as a percentage of the terminal width (clamped to `20`–`80`). |
-| `agent_launchers` | `Claude`, `Antigravity`, `Codex`, `OpenCode`, `Pi` | Array of `{ "name", "command", "active"?, "auto_resume"? }` entries available in the Agent panel. |
+| `agent_panel_width_percent` | `32` | Default width of the Agent side panel as a percentage of the terminal width (clamped to `20`–`80`). Can be overridden per launcher via `width_percent`. |
+| `agent_launchers` | `Claude`, `Antigravity`, `Codex`, `OpenCode`, `Pi` | Array of `{ "name", "command", "active"?, "auto_resume"?, "width_percent"? }` entries available in the Agent panel. |
 
 ### Launching & Controlling Agents
 
