@@ -4021,10 +4021,17 @@ impl MarkdownPreviewModalState {
             self.selected_heading = 0;
             return;
         }
-        let top = self.scroll_y as usize;
+        let anchor = if self.max_scroll_y == 0 {
+            self.scroll_y as usize
+        } else {
+            let sy = self.scroll_y as usize;
+            let max_sy = self.max_scroll_y as usize;
+            let span = self.viewport_height.saturating_sub(1) as usize;
+            sy + (span * sy) / max_sy
+        };
         let mut active = 0usize;
         for (idx, h) in self.headings.iter().enumerate() {
-            if h.line_index <= top {
+            if h.line_index <= anchor {
                 active = idx;
             } else {
                 break;
@@ -32056,6 +32063,16 @@ fn main() {}
             modal.jump_to_heading(2);
             assert_eq!(modal.selected_heading, 2);
             assert_eq!(modal.scroll_y as usize, modal.headings[2].line_index);
+
+            // Scrolling to the bottom highlights the final heading even when it is below scroll_y
+            modal.viewport_height = 6;
+            modal.max_scroll_y = modal.rendered_lines.len().saturating_sub(6) as u16;
+            modal.scroll_y = modal.max_scroll_y;
+            modal.sync_selected_heading_to_scroll();
+            assert_eq!(modal.selected_heading, modal.headings.len() - 1);
+            modal.scroll_y = 0;
+            modal.sync_selected_heading_to_scroll();
+            assert_eq!(modal.selected_heading, 0);
         }
 
         app.toggle_markdown_preview_summary();
