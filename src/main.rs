@@ -628,6 +628,9 @@ enum PaletteAction {
     BranchDiffTargetConfirm,
     BranchDiffTargetCancel,
     MarkdownPreviewEdit,
+    MarkdownPreviewFind,
+    MarkdownPreviewFindNext,
+    MarkdownPreviewGotoLine,
     MarkdownPreviewToggleWrap,
     MarkdownPreviewClose,
     CommitDiffPreview,
@@ -3878,6 +3881,13 @@ enum MarkdownPreviewSource {
     Commit { hash: String },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MarkdownPreviewPrompt {
+    None,
+    Search,
+    GotoLine,
+}
+
 #[derive(Clone, Debug)]
 struct MarkdownPreviewModalState {
     path: String,
@@ -3891,6 +3901,12 @@ struct MarkdownPreviewModalState {
     scroll_x: u16,
     max_scroll_y: u16,
     max_scroll_x: u16,
+    viewport_height: u16,
+    prompt: MarkdownPreviewPrompt,
+    prompt_input: String,
+    search_query: String,
+    search_matches: Vec<usize>,
+    search_match_idx: Option<usize>,
 }
 
 impl MarkdownPreviewModalState {
@@ -3907,7 +3923,21 @@ impl MarkdownPreviewModalState {
             scroll_x: 0,
             max_scroll_y: 0,
             max_scroll_x: 0,
+            viewport_height: 0,
+            prompt: MarkdownPreviewPrompt::None,
+            prompt_input: String::new(),
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_match_idx: None,
         }
+    }
+
+    fn goto_line(&mut self, line_num_1based: usize) {
+        let total = self.rendered_lines.len().max(1);
+        let target = line_num_1based.clamp(1, total) - 1;
+        self.scroll_y = u16::try_from(target)
+            .unwrap_or(u16::MAX)
+            .min(self.max_scroll_y);
     }
 
     fn ensure_rendered(&mut self, width: u16, theme: &Theme) {
@@ -3922,11 +3952,155 @@ impl MarkdownPreviewModalState {
         self.rendered_wrap = self.wrap;
         self.rendered_lines =
             render_markdown_lines(&self.raw_content, target_width as usize, self.wrap, theme);
+        self.recompute_search_matches();
+    }
+
+    fn recompute_search_matches(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            self.search_match_idx = None;
+            return;
+        }
+        let needle = self.search_query.to_lowercase();
+        for (idx, line) in self.rendered_lines.iter().enumerate() {
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if plain.to_lowercase().contains(&needle) {
+                self.search_matches.push(idx);
+            }
+        }
+        if self.search_matches.is_empty() {
+            self.search_match_idx = None;
+        } else if let Some(cur) = self.search_match_idx {
+            self.search_match_idx = Some(cur.min(self.search_matches.len() - 1));
+        }
+    }
+
+    fn jump_to_match(&mut self, match_idx: usize) {
+        if let Some(&line_idx) = self.search_matches.get(match_idx) {
+            self.search_match_idx = Some(match_idx);
+            let vh = self.viewport_height.max(1) as usize;
+            let target = line_idx.saturating_sub(vh / 3);
+            self.scroll_y = u16::try_from(target)
+                .unwrap_or(u16::MAX)
+                .min(self.max_scroll_y);
+        }
+    }
+
+    fn find_next(&mut self, advance: bool) -> Option<(usize, usize)> {
+        if self.search_query.is_empty() {
+            return None;
+        }
+        if self.search_matches.is_empty() {
+            self.recompute_search_matches();
+        }
+        let total = self.search_matches.len();
+        if total == 0 {
+            self.search_match_idx = None;
+            return None;
+        }
+        let next_idx = if advance {
+            match self.search_match_idx {
+                Some(cur) => (cur + 1) % total,
+                None => self
+                    .search_matches
+                    .iter()
+                    .position(|&l| l >= self.scroll_y as usize)
+                    .unwrap_or(0),
+            }
+        } else {
+            self.search_matches
+                .iter()
+                .position(|&l| l >= self.scroll_y as usize)
+                .unwrap_or(0)
+        };
+        self.jump_to_match(next_idx);
+        Some((next_idx + 1, total))
     }
 
     fn is_editable(&self) -> bool {
         self.source == MarkdownPreviewSource::WorkingTree
     }
+}
+
+fn highlight_markdown_line(
+    line: &Line<'static>,
+    query: &str,
+    is_active_line: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    if query.is_empty() {
+        return line.clone();
+    }
+    let query_chars: Vec<char> = query.to_lowercase().chars().collect();
+    let qlen = query_chars.len();
+    if qlen == 0 {
+        return line.clone();
+    }
+
+    let mut styled_chars: Vec<(char, Style)> = Vec::new();
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            styled_chars.push((ch, span.style));
+        }
+    }
+    let lower_chars: Vec<char> = styled_chars
+        .iter()
+        .flat_map(|(ch, _)| ch.to_lowercase())
+        .collect();
+    if lower_chars.len() != styled_chars.len() {
+        return line.clone();
+    }
+
+    let mut is_match = vec![false; styled_chars.len()];
+    if styled_chars.len() >= qlen {
+        let mut i = 0;
+        while i + qlen <= styled_chars.len() {
+            if lower_chars[i..i + qlen] == query_chars[..] {
+                for m in &mut is_match[i..i + qlen] {
+                    *m = true;
+                }
+                i += qlen;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if !is_match.iter().any(|&b| b) {
+        return line.clone();
+    }
+
+    let match_style = if is_active_line {
+        Style::default()
+            .fg(theme.accent_color)
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(theme.palette_color)
+            .add_modifier(Modifier::REVERSED)
+    };
+
+    let mut out_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_style: Option<Style> = None;
+    for ((ch, orig_style), matched) in styled_chars.into_iter().zip(is_match.into_iter()) {
+        let style = if matched { match_style } else { orig_style };
+        if cur_style == Some(style) {
+            cur_text.push(ch);
+        } else {
+            if !cur_text.is_empty() {
+                out_spans.push(Span::styled(
+                    std::mem::take(&mut cur_text),
+                    cur_style.unwrap_or_default(),
+                ));
+            }
+            cur_text.push(ch);
+            cur_style = Some(style);
+        }
+    }
+    if !cur_text.is_empty() {
+        out_spans.push(Span::styled(cur_text, cur_style.unwrap_or_default()));
+    }
+    Line::from(out_spans)
 }
 
 fn is_markdown_path(path: &str) -> bool {
@@ -4773,7 +4947,53 @@ fn render_markdown_lines(
             let lang = info.split_whitespace().next().unwrap_or("");
             let border_style = Style::default().fg(theme.divider_color);
             let code_style = Style::default().fg(theme.fg_color);
-            let rule_len = width.saturating_sub(if lang.is_empty() { 2 } else { lang.len() + 5 });
+
+            i += 1;
+            let mut raw_code_lines: Vec<String> = Vec::new();
+            while i < raw_lines.len() && !md_is_fence_close(raw_lines[i].trim(), fence_char, fence_len)
+            {
+                raw_code_lines.push(raw_lines[i].replace('\t', "    "));
+                i += 1;
+            }
+            if i < raw_lines.len() {
+                i += 1;
+            }
+
+            let max_code_w = width.saturating_sub(2).max(1);
+            let mut body_lines: Vec<Line<'static>> = Vec::new();
+            for code_line in raw_code_lines {
+                if !wrap || md_span_width(&code_line) <= max_code_w {
+                    body_lines.push(Line::from(vec![
+                        Span::styled("│ ", border_style),
+                        Span::styled(code_line, code_style),
+                    ]));
+                } else {
+                    let mut chunk = String::new();
+                    let mut chunk_w = 0usize;
+                    for ch in code_line.chars() {
+                        let cw = md_span_width(&ch.to_string()).max(1);
+                        if chunk_w + cw > max_code_w && !chunk.is_empty() {
+                            body_lines.push(Line::from(vec![
+                                Span::styled("│ ", border_style),
+                                Span::styled(std::mem::take(&mut chunk), code_style),
+                            ]));
+                            chunk_w = 0;
+                        }
+                        chunk.push(ch);
+                        chunk_w += cw;
+                    }
+                    if !chunk.is_empty() {
+                        body_lines.push(Line::from(vec![
+                            Span::styled("│ ", border_style),
+                            Span::styled(chunk, code_style),
+                        ]));
+                    }
+                }
+            }
+
+            let header_prefix_w = if lang.is_empty() { 2 } else { 2 + md_span_width(lang) + 2 };
+            let content_max_w = body_lines.iter().map(Line::width).max().unwrap_or(0);
+            let box_w = content_max_w.max(header_prefix_w + 2).min(width);
 
             let mut top_spans = vec![Span::styled("╭─", border_style)];
             if !lang.is_empty() {
@@ -4784,36 +5004,14 @@ fn render_markdown_lines(
                         .add_modifier(Modifier::BOLD),
                 ));
             }
-            if rule_len > 0 {
-                top_spans.push(Span::styled("─".repeat(rule_len.min(60)), border_style));
+            let top_fill = box_w.saturating_sub(header_prefix_w);
+            if top_fill > 0 {
+                top_spans.push(Span::styled("─".repeat(top_fill), border_style));
             }
             out.push(Line::from(top_spans));
-
-            i += 1;
-            while i < raw_lines.len() && !md_is_fence_close(raw_lines[i].trim(), fence_char, fence_len)
-            {
-                let code_line = raw_lines[i].replace('\t', "    ");
-                if wrap {
-                    out.extend(md_wrap_styled_spans(
-                        vec![Span::styled("│ ", border_style)],
-                        vec![Span::styled("│ ", border_style)],
-                        vec![Span::styled(code_line, code_style)],
-                        width,
-                    ));
-                } else {
-                    out.push(Line::from(vec![
-                        Span::styled("│ ", border_style),
-                        Span::styled(code_line, code_style),
-                    ]));
-                }
-                i += 1;
-            }
-            if i < raw_lines.len() {
-                i += 1;
-            }
-            let bottom_len = width.saturating_sub(1).min(64);
+            out.extend(body_lines);
             out.push(Line::from(Span::styled(
-                format!("╰{}", "─".repeat(bottom_len)),
+                format!("╰{}", "─".repeat(box_w.saturating_sub(1))),
                 border_style,
             )));
             out.push(Line::from(""));
@@ -4855,15 +5053,22 @@ fn render_markdown_lines(
                 vec![Span::raw("  ")]
             };
             let spans = md_parse_inline(title, heading_style, theme);
-            out.extend(md_format_spans(prefix, cont, spans, width, wrap));
-            if level == 1 {
+            let heading_lines = md_format_spans(prefix, cont, spans, width, wrap);
+            let rule_w = heading_lines
+                .iter()
+                .map(Line::width)
+                .max()
+                .unwrap_or(0)
+                .min(width);
+            out.extend(heading_lines);
+            if level == 1 && rule_w > 0 {
                 out.push(Line::from(Span::styled(
-                    "━".repeat(width.min(80)),
+                    "━".repeat(rule_w),
                     Style::default().fg(theme.accent_color),
                 )));
-            } else if level == 2 {
+            } else if level == 2 && rule_w > 0 {
                 out.push(Line::from(Span::styled(
-                    "─".repeat(width.min(80)),
+                    "─".repeat(rule_w),
                     Style::default().fg(theme.divider_color),
                 )));
             }
@@ -4876,7 +5081,7 @@ fn render_markdown_lines(
         if md_is_horizontal_rule(trimmed) {
             push_blank_if_needed(&mut out);
             out.push(Line::from(Span::styled(
-                "─".repeat(width.min(80)),
+                "─".repeat(width.min(24)),
                 Style::default().fg(theme.divider_color),
             )));
             out.push(Line::from(""));
@@ -5053,15 +5258,24 @@ fn render_markdown_lines(
                     })
                     .add_modifier(Modifier::BOLD);
                 let spans = md_parse_inline(trimmed, style, theme);
-                out.extend(md_format_spans(Vec::new(), Vec::new(), spans, width, wrap));
-                out.push(Line::from(Span::styled(
-                    (if is_h1 { "━" } else { "─" }).repeat(width.min(80)),
-                    Style::default().fg(if is_h1 {
-                        theme.accent_color
-                    } else {
-                        theme.divider_color
-                    }),
-                )));
+                let heading_lines = md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
+                let rule_w = heading_lines
+                    .iter()
+                    .map(Line::width)
+                    .max()
+                    .unwrap_or(0)
+                    .min(width);
+                out.extend(heading_lines);
+                if rule_w > 0 {
+                    out.push(Line::from(Span::styled(
+                        (if is_h1 { "━" } else { "─" }).repeat(rule_w),
+                        Style::default().fg(if is_h1 {
+                            theme.accent_color
+                        } else {
+                            theme.divider_color
+                        }),
+                    )));
+                }
                 out.push(Line::from(""));
                 i += 2;
                 continue;
@@ -7817,6 +8031,21 @@ impl App {
                 ));
             }
             entries.push(make_entry(
+                "Markdown Preview: Find",
+                "Ctrl+F",
+                PaletteAction::MarkdownPreviewFind,
+            ));
+            entries.push(make_entry(
+                "Markdown Preview: Find Next",
+                "F3, Ctrl+N",
+                PaletteAction::MarkdownPreviewFindNext,
+            ));
+            entries.push(make_entry(
+                "Markdown Preview: Go to Line",
+                "Ctrl+G",
+                PaletteAction::MarkdownPreviewGotoLine,
+            ));
+            entries.push(make_entry(
                 &format!(
                     "Markdown Preview: Toggle Wrap ({})",
                     if modal.wrap { "ON" } else { "OFF" }
@@ -8389,6 +8618,21 @@ impl App {
                 self.clear_panel_selection();
             }
             PaletteAction::MarkdownPreviewEdit => self.edit_markdown_preview_file(),
+            PaletteAction::MarkdownPreviewFind => {
+                if let Some(ref mut modal) = self.markdown_preview_modal {
+                    modal.prompt = MarkdownPreviewPrompt::Search;
+                    modal.prompt_input = modal.search_query.clone();
+                }
+            }
+            PaletteAction::MarkdownPreviewFindNext => {
+                self.markdown_preview_find_next(true);
+            }
+            PaletteAction::MarkdownPreviewGotoLine => {
+                if let Some(ref mut modal) = self.markdown_preview_modal {
+                    modal.prompt = MarkdownPreviewPrompt::GotoLine;
+                    modal.prompt_input.clear();
+                }
+            }
             PaletteAction::MarkdownPreviewToggleWrap => {
                 if let Some(ref mut modal) = self.markdown_preview_modal {
                     modal.wrap = !modal.wrap;
@@ -10829,6 +11073,23 @@ impl App {
                 }
                 self.status_msg = format!("Cannot preview {path}: file not readable");
             }
+        }
+    }
+
+    fn markdown_preview_find_next(&mut self, advance: bool) {
+        let Some(ref mut modal) = self.markdown_preview_modal else {
+            return;
+        };
+        if modal.search_query.is_empty() {
+            modal.prompt = MarkdownPreviewPrompt::Search;
+            modal.prompt_input.clear();
+            return;
+        }
+        let query = modal.search_query.clone();
+        if let Some((idx, total)) = modal.find_next(advance) {
+            self.status_msg = format!("Found \"{query}\" ({idx}/{total})");
+        } else {
+            self.status_msg = format!("Not found: {query}");
         }
     }
 
@@ -19727,9 +19988,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.settings.theme.muted_color,
                 )
                 .inner(area);
-                let inner_w = inner_probe.width.max(20);
-                let body_h = inner_probe.height.max(1);
-                modal.ensure_rendered(inner_w, &app.settings.theme);
+                let prompt_open = modal.prompt != MarkdownPreviewPrompt::None;
+                let body_h = if prompt_open && inner_probe.height > 1 {
+                    inner_probe.height.saturating_sub(1).max(1)
+                } else {
+                    inner_probe.height.max(1)
+                };
+                modal.viewport_height = body_h;
+
+                let est_lines = modal
+                    .rendered_lines
+                    .len()
+                    .max(modal.raw_content.lines().count())
+                    .max(1);
+                let mut gutter_w = editor_gutter_width(est_lines).min(inner_probe.width);
+                let mut content_w = inner_probe.width.saturating_sub(gutter_w).max(20);
+                modal.ensure_rendered(content_w, &app.settings.theme);
+                let actual_gutter_w =
+                    editor_gutter_width(modal.rendered_lines.len().max(1)).min(inner_probe.width);
+                if actual_gutter_w != gutter_w {
+                    gutter_w = actual_gutter_w;
+                    content_w = inner_probe.width.saturating_sub(gutter_w).max(20);
+                    modal.ensure_rendered(content_w, &app.settings.theme);
+                }
 
                 let total_lines = u16::try_from(modal.rendered_lines.len()).unwrap_or(u16::MAX);
                 let max_line_width = u16::try_from(
@@ -19746,7 +20027,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     modal.max_scroll_x = 0;
                     modal.scroll_x = 0;
                 } else {
-                    modal.max_scroll_x = max_line_width.saturating_sub(inner_w);
+                    modal.max_scroll_x = max_line_width.saturating_sub(content_w);
                     modal.scroll_x = modal.scroll_x.min(modal.max_scroll_x);
                 }
                 modal.scroll_y = modal.scroll_y.min(modal.max_scroll_y);
@@ -19765,26 +20046,130 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     "w: wrap [off]"
                 };
-                let hint = if modal.is_editable() {
-                    format!("e: edit | {wrap_hint}")
+                let bottom_left = if modal.is_editable() {
+                    format!(" e: edit | Ctrl+F: find | F3: next | Ctrl+G: line | {wrap_hint} ")
                 } else {
-                    wrap_hint.to_string()
+                    format!(" Ctrl+F: find | F3: next | Ctrl+G: line | {wrap_hint} ")
                 };
+                let total_rendered = modal.rendered_lines.len().max(1);
+                let current_line = (modal.scroll_y as usize + body_h as usize).min(total_rendered);
+                let bottom_right = format!(" Ln {current_line}/{total_rendered} ");
                 let block = popup_block(
                     &title,
-                    Some(&hint),
+                    None,
                     app.settings.theme.accent_color,
                     app.settings.theme.muted_color,
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        bottom_left,
+                        Style::default().fg(app.settings.theme.muted_color),
+                    ))
+                    .alignment(Alignment::Left),
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        bottom_right,
+                        Style::default().fg(app.settings.theme.muted_color),
+                    ))
+                    .alignment(Alignment::Right),
                 );
                 let inner = block.inner(area);
                 f.render_widget(block, area);
 
-                markdown_preview_body_area = inner;
+                let (body_rect, prompt_rect) = if prompt_open && inner.height > 1 {
+                    (
+                        Rect::new(inner.x, inner.y, inner.width, inner.height - 1),
+                        Some(Rect::new(
+                            inner.x,
+                            inner.y + inner.height - 1,
+                            inner.width,
+                            1,
+                        )),
+                    )
+                } else {
+                    (inner, None)
+                };
 
-                let preview_widget = Paragraph::new(modal.rendered_lines.clone())
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(gutter_w), Constraint::Min(0)])
+                    .split(body_rect);
+                let gutter_rect = cols[0];
+                let content_rect = cols[1];
+                markdown_preview_body_area = content_rect;
+
+                let active_match_line = modal
+                    .search_match_idx
+                    .and_then(|i| modal.search_matches.get(i).copied());
+                let digits = total_rendered.to_string().len();
+                let gutter_lines: Vec<Line> = (0..total_rendered)
+                    .map(|idx| {
+                        let style = if active_match_line == Some(idx) {
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(app.settings.theme.muted_color)
+                        };
+                        Line::from(Span::styled(
+                            format!(" {:>width$} ", idx + 1, width = digits),
+                            style,
+                        ))
+                    })
+                    .collect();
+                f.render_widget(
+                    Paragraph::new(gutter_lines).scroll((modal.scroll_y, 0)),
+                    gutter_rect,
+                );
+
+                let display_lines: Vec<Line<'static>> = if modal.search_query.is_empty() {
+                    modal.rendered_lines.clone()
+                } else {
+                    modal
+                        .rendered_lines
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, l)| {
+                            highlight_markdown_line(
+                                l,
+                                &modal.search_query,
+                                active_match_line == Some(idx),
+                                &app.settings.theme,
+                            )
+                        })
+                        .collect()
+                };
+
+                let preview_widget = Paragraph::new(display_lines)
                     .style(Style::default().fg(app.settings.theme.fg_color))
                     .scroll((modal.scroll_y, modal.scroll_x));
-                f.render_widget(preview_widget, inner);
+                f.render_widget(preview_widget, content_rect);
+
+                if let Some(p_area) = prompt_rect {
+                    let prefix = match modal.prompt {
+                        MarkdownPreviewPrompt::Search => "Find: ",
+                        MarkdownPreviewPrompt::GotoLine => "Go to line: ",
+                        MarkdownPreviewPrompt::None => "",
+                    };
+                    let prompt_line = Line::from(vec![
+                        Span::styled(
+                            prefix,
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(modal.prompt_input.as_str()),
+                    ]);
+                    f.render_widget(Paragraph::new(prompt_line), p_area);
+                    let cursor_visible =
+                        app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530;
+                    let px = p_area.x
+                        + (prefix.chars().count() + modal.prompt_input.chars().count()) as u16;
+                    if cursor_visible && px < p_area.right() {
+                        f.set_cursor_position(Position::new(px, p_area.y));
+                    }
+                }
             }
 
             // Projects modal popup
@@ -21608,11 +21993,123 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // 0b1. If the Markdown preview modal is open (can sit on top of branch diff modal)
                     if app.markdown_preview_modal.is_some() {
+                        let ctrl_or_super =
+                            key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+                        let active_prompt = app
+                            .markdown_preview_modal
+                            .as_ref()
+                            .map(|m| m.prompt)
+                            .unwrap_or(MarkdownPreviewPrompt::None);
+                        if active_prompt != MarkdownPreviewPrompt::None {
+                            if ctrl_or_super
+                                && !key.modifiers.contains(KeyModifiers::ALT)
+                                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+                            {
+                                if let Ok(text) = read_from_clipboard()
+                                    && let Some(ref mut modal) = app.markdown_preview_modal
+                                {
+                                    let sanitized = sanitize_single_line_paste(&text);
+                                    if active_prompt == MarkdownPreviewPrompt::GotoLine {
+                                        modal.prompt_input.extend(
+                                            sanitized.chars().filter(char::is_ascii_digit),
+                                        );
+                                    } else {
+                                        modal.prompt_input.push_str(&sanitized);
+                                    }
+                                }
+                                continue;
+                            }
+                            match key.code {
+                                KeyCode::Esc => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                        modal.prompt_input.clear();
+                                    }
+                                }
+                                KeyCode::Enter => {
+                                    let mut run_search = false;
+                                    let mut invalid_line: Option<String> = None;
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        let input = modal.prompt_input.trim().to_string();
+                                        match modal.prompt {
+                                            MarkdownPreviewPrompt::GotoLine => {
+                                                if let Ok(line_num) = input.parse::<usize>() {
+                                                    modal.goto_line(line_num);
+                                                } else if !input.is_empty() {
+                                                    invalid_line = Some(input);
+                                                }
+                                            }
+                                            MarkdownPreviewPrompt::Search => {
+                                                modal.search_query = modal.prompt_input.clone();
+                                                modal.search_match_idx = None;
+                                                modal.recompute_search_matches();
+                                                run_search = !modal.search_query.is_empty();
+                                            }
+                                            MarkdownPreviewPrompt::None => {}
+                                        }
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                        modal.prompt_input.clear();
+                                    }
+                                    if let Some(bad) = invalid_line {
+                                        app.status_msg = format!("Invalid line number: {bad}");
+                                    } else if run_search {
+                                        app.markdown_preview_find_next(false);
+                                    }
+                                }
+                                KeyCode::Backspace => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt_input.pop();
+                                    }
+                                }
+                                KeyCode::Char(c)
+                                    if !key.modifiers.intersects(
+                                        KeyModifiers::CONTROL
+                                            | KeyModifiers::ALT
+                                            | KeyModifiers::SUPER,
+                                    ) && (active_prompt != MarkdownPreviewPrompt::GotoLine
+                                        || c.is_ascii_digit()) =>
+                                {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt_input.push(c);
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
                         if app.panel_selection.is_some()
                             && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
                             && matches!(key.modifiers, KeyModifiers::ALT | KeyModifiers::CONTROL)
                         {
                             app.copy_active_panel_selection(&mut last_selected_text);
+                            continue;
+                        }
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                            && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G'))
+                        {
+                            if let Some(ref mut modal) = app.markdown_preview_modal {
+                                modal.prompt = MarkdownPreviewPrompt::GotoLine;
+                                modal.prompt_input.clear();
+                            }
+                            continue;
+                        }
+                        if ctrl_or_super
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                            && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F'))
+                        {
+                            if let Some(ref mut modal) = app.markdown_preview_modal {
+                                modal.prompt = MarkdownPreviewPrompt::Search;
+                                modal.prompt_input.clear();
+                            }
+                            continue;
+                        }
+                        if key.code == KeyCode::F(3)
+                            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT)
+                                && key.code == KeyCode::Char('n'))
+                        {
+                            app.markdown_preview_find_next(true);
                             continue;
                         }
                         if let Some(dir) = page_nav_direction(&key, true) {
@@ -23015,6 +23512,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.palette_query
                             .push_str(&sanitize_single_line_paste(&text));
                         app.palette_selected = 0;
+                    } else if let Some(ref mut modal) = app.markdown_preview_modal
+                        && modal.prompt != MarkdownPreviewPrompt::None
+                    {
+                        let sanitized = sanitize_single_line_paste(&text);
+                        if modal.prompt == MarkdownPreviewPrompt::GotoLine {
+                            modal
+                                .prompt_input
+                                .extend(sanitized.chars().filter(char::is_ascii_digit));
+                        } else {
+                            modal.prompt_input.push_str(&sanitized);
+                        }
                     } else if let Some(ref mut modal) = app.worktree_modal {
                         if matches!(modal.mode, WorktreeModalMode::List) {
                             modal.query.push_str(&sanitize_single_line_paste(&text));
@@ -30929,6 +31437,17 @@ fn main() {}
         assert!(joined.contains("╭─ rust "));
         assert!(joined.contains("│ fn main() {}"));
 
+        // Code block top/bottom borders match in width and preserve indentation
+        let code_md = "```json\n{\n  \"key\": \"val\"\n}\n```";
+        let code_lines = super::render_markdown_lines(code_md, 80, true, &theme);
+        assert_eq!(code_lines[0].width(), code_lines.last().unwrap().width());
+        let code_body: String = code_lines[2]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(code_body, "│   \"key\": \"val\"");
+
         // Narrow width wraps long paragraphs cleanly
         let wrapped = super::render_markdown_lines(
             "One two three four five six seven eight nine ten eleven twelve.",
@@ -31070,5 +31589,57 @@ fn main() {}
         app.execute_palette_action(PaletteAction::MarkdownPreviewClose);
         assert!(app.markdown_preview_modal.is_none());
         assert!(app.branch_diff_modal.is_some());
+    }
+
+    #[test]
+    fn markdown_preview_search_find_next_wraps_and_highlights() {
+        let mut app = test_app();
+        app.open_markdown_preview(
+            "README.md".into(),
+            super::MarkdownPreviewSource::WorkingTree,
+            "# Alpha\n\nFirst beta line\n\nSecond BETA line".into(),
+        );
+        let theme = app.settings.theme.clone();
+        if let Some(ref mut modal) = app.markdown_preview_modal {
+            modal.viewport_height = 2;
+            modal.ensure_rendered(80, &theme);
+            modal.max_scroll_y = (modal.rendered_lines.len() as u16).saturating_sub(2);
+            modal.search_query = "beta".into();
+            modal.recompute_search_matches();
+            assert_eq!(modal.search_matches.len(), 2);
+        }
+
+        // First search jumps to match 1/2
+        app.markdown_preview_find_next(false);
+        assert_eq!(app.status_msg, "Found \"beta\" (1/2)");
+
+        // Find Next advances to 2/2 and wraps back to 1/2
+        app.markdown_preview_find_next(true);
+        assert_eq!(app.status_msg, "Found \"beta\" (2/2)");
+        app.markdown_preview_find_next(true);
+        assert_eq!(app.status_msg, "Found \"beta\" (1/2)");
+
+        // Highlight helper marks matched substring with REVERSED
+        let line = ratatui::text::Line::from("First beta line");
+        let highlighted = super::highlight_markdown_line(&line, "BETA", true, &theme);
+        assert!(highlighted
+            .spans
+            .iter()
+            .any(|s| {
+                s.content == "beta"
+                    && s.style
+                        .add_modifier
+                        .contains(ratatui::style::Modifier::REVERSED)
+            }));
+
+        // Go to line jumps and clamps cleanly
+        if let Some(ref mut modal) = app.markdown_preview_modal {
+            modal.goto_line(3);
+            assert_eq!(modal.scroll_y, 2);
+            modal.goto_line(999);
+            assert_eq!(modal.scroll_y, modal.max_scroll_y);
+            modal.goto_line(0);
+            assert_eq!(modal.scroll_y, 0);
+        }
     }
 }
