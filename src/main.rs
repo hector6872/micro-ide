@@ -656,11 +656,37 @@ struct PaletteItem {
     action: PaletteAction,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum PaletteContext {
+    Global,
+    WorktreeList,
+    WorktreeConfirmDelete,
+    WorktreeConfirmUnsavedSwitch,
+    TerminalCommandsList,
+    TerminalCommandsForm,
+    TerminalCommandsConfirmDelete,
+    MarkdownPreview,
+    BranchDiffView,
+    BranchDiffSelectTarget,
+    ProjectList,
+    ProjectConfirmUnsavedSwitch,
+    ProjectConfirmDelete,
+    EditorConfirmSave,
+    Editor,
+    CommitPopup,
+    ConfirmRevert,
+    ConfirmPush,
+    ConfirmHistoryReset,
+    TagModal,
+    ConfirmAgentQueueDelete,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct PaletteEntry {
     label: String,
     shortcut: String,
     action: PaletteAction,
+    is_last: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -1043,24 +1069,49 @@ fn format_palette_shortcut(shortcut: &str) -> String {
         .join(", ")
 }
 
+fn format_palette_item_line_with_badge(
+    label: &str,
+    shortcut: &str,
+    is_last: bool,
+    width: usize,
+    palette_color: Color,
+    muted_color: Color,
+) -> Line<'static> {
+    let badge = if is_last { "[LAST] " } else { "" };
+    let mut spans = Vec::new();
+    if is_last {
+        spans.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(palette_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if shortcut.is_empty() {
+        spans.push(Span::raw(label.to_string()));
+        return Line::from(spans);
+    }
+    let shortcut_display = format_palette_shortcut(shortcut);
+    let shortcut_text = format!("[{shortcut_display}]");
+    let prefix_len = badge.chars().count() + label.chars().count();
+    let shortcut_len = shortcut_text.chars().count();
+    let gap = width.saturating_sub(prefix_len + shortcut_len).max(1);
+    spans.push(Span::raw(format!("{label}{}", " ".repeat(gap))));
+    spans.push(Span::styled(
+        shortcut_text,
+        Style::default().fg(muted_color),
+    ));
+    Line::from(spans)
+}
+
+#[cfg(test)]
 fn format_palette_item_line(
     label: &str,
     shortcut: &str,
     width: usize,
     muted_color: Color,
 ) -> Line<'static> {
-    if shortcut.is_empty() {
-        return Line::from(Span::raw(label.to_string()));
-    }
-    let shortcut_display = format_palette_shortcut(shortcut);
-    let shortcut_text = format!("[{shortcut_display}]");
-    let label_len = label.chars().count();
-    let shortcut_len = shortcut_text.chars().count();
-    let gap = width.saturating_sub(label_len + shortcut_len).max(1);
-    Line::from(vec![
-        Span::raw(format!("{label}{}", " ".repeat(gap))),
-        Span::styled(shortcut_text, Style::default().fg(muted_color)),
-    ])
+    format_palette_item_line_with_badge(label, shortcut, false, width, Color::Cyan, muted_color)
 }
 
 fn format_status_bar_items(items: &[(&str, &str)], theme: &Theme) -> Line<'static> {
@@ -6689,6 +6740,7 @@ struct App {
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
+    palette_last_by_context: std::collections::HashMap<PaletteContext, PaletteAction>,
     mouse_enabled: bool,
     panel_selection: Option<PanelSelection>,
     panel_copy_flash: Option<(PanelSelection, Instant)>,
@@ -6837,6 +6889,7 @@ impl App {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_last_by_context: std::collections::HashMap::new(),
             mouse_enabled: settings.mouse_capture,
             panel_selection: None,
             panel_copy_flash: None,
@@ -8904,11 +8957,89 @@ impl App {
         }
     }
 
+    fn current_palette_context(&self) -> PaletteContext {
+        if let Some(ref modal) = self.worktree_modal {
+            return match &modal.mode {
+                WorktreeModalMode::List => PaletteContext::WorktreeList,
+                WorktreeModalMode::ConfirmDelete { .. } => PaletteContext::WorktreeConfirmDelete,
+                WorktreeModalMode::ConfirmUnsavedSwitch { .. } => {
+                    PaletteContext::WorktreeConfirmUnsavedSwitch
+                }
+            };
+        }
+        if let Some(ref modal) = self.terminal_commands_modal {
+            return match &modal.mode {
+                TerminalCommandsModalMode::List => PaletteContext::TerminalCommandsList,
+                TerminalCommandsModalMode::Form { .. } => PaletteContext::TerminalCommandsForm,
+                TerminalCommandsModalMode::ConfirmDelete { .. } => {
+                    PaletteContext::TerminalCommandsConfirmDelete
+                }
+            };
+        }
+        if self.markdown_preview_modal.is_some() {
+            return PaletteContext::MarkdownPreview;
+        }
+        if let Some(ref modal) = self.branch_diff_modal {
+            return match &modal.mode {
+                BranchDiffModalMode::View => PaletteContext::BranchDiffView,
+                BranchDiffModalMode::SelectTarget { .. } => PaletteContext::BranchDiffSelectTarget,
+            };
+        }
+        if let Some(ref modal) = self.project_modal {
+            return match &modal.mode {
+                ProjectModalMode::List => PaletteContext::ProjectList,
+                ProjectModalMode::ConfirmUnsavedSwitch { .. } => {
+                    PaletteContext::ProjectConfirmUnsavedSwitch
+                }
+                ProjectModalMode::ConfirmDelete { .. } => PaletteContext::ProjectConfirmDelete,
+            };
+        }
+        if self.editing_file.is_some() {
+            if self.editor_prompt == EditorPrompt::ConfirmSave {
+                return PaletteContext::EditorConfirmSave;
+            }
+            return PaletteContext::Editor;
+        }
+        if self.commit_popup {
+            return PaletteContext::CommitPopup;
+        }
+        if self.confirm_revert.is_some() {
+            return PaletteContext::ConfirmRevert;
+        }
+        if self.confirm_push.is_some() {
+            return PaletteContext::ConfirmPush;
+        }
+        if self.confirm_history_reset.is_some() {
+            return PaletteContext::ConfirmHistoryReset;
+        }
+        if self.tag_modal.is_some() {
+            return PaletteContext::TagModal;
+        }
+        if self.confirm_agent_queue_delete.is_some() {
+            return PaletteContext::ConfirmAgentQueueDelete;
+        }
+        PaletteContext::Global
+    }
+
     fn context_palette_entries(&self) -> Vec<PaletteEntry> {
+        let ctx = self.current_palette_context();
+        let mut entries = self.raw_context_palette_entries();
+        if let Some(&last_action) = self.palette_last_by_context.get(&ctx)
+            && let Some(pos) = entries.iter().position(|e| e.action == last_action)
+        {
+            let mut last_entry = entries.remove(pos);
+            last_entry.is_last = true;
+            entries.insert(0, last_entry);
+        }
+        entries
+    }
+
+    fn raw_context_palette_entries(&self) -> Vec<PaletteEntry> {
         let make_entry = |label: &str, shortcut: &str, action: PaletteAction| PaletteEntry {
             label: label.to_string(),
             shortcut: shortcut.to_string(),
             action,
+            is_last: false,
         };
 
         // 1. If a modal is open, show ONLY that modal's specific actions
@@ -9449,6 +9580,7 @@ impl App {
             label: item.label.to_string(),
             shortcut: self.contextual_palette_shortcut(item.action, item.shortcut),
             action: item.action,
+            is_last: false,
         };
 
         let mut entries =
@@ -9630,6 +9762,8 @@ impl App {
         action: PaletteAction,
         editor_viewport: Rect,
     ) {
+        let ctx = self.current_palette_context();
+        self.palette_last_by_context.insert(ctx, action);
         match action {
             PaletteAction::CommitAll => {
                 self.commit_popup = true;
@@ -22180,10 +22314,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matches
                         .iter()
                         .map(|item| {
-                            ListItem::new(format_palette_item_line(
+                            ListItem::new(format_palette_item_line_with_badge(
                                 &item.label,
                                 &item.shortcut,
+                                item.is_last,
                                 item_width,
+                                app.settings.theme.palette_color,
                                 app.settings.theme.muted_color,
                             ))
                         })
@@ -25515,6 +25651,7 @@ mod tests {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_last_by_context: std::collections::HashMap::new(),
             mouse_enabled: true,
             panel_selection: None,
             panel_copy_flash: None,
@@ -33705,5 +33842,91 @@ fn main() {}
             .any(|e| e.action == PaletteAction::BrowseMarkdownFiles));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_tracks_last_used_action_in_memory_and_pins_it_first() {
+        let mut app = test_app();
+        app.focus = Focus::Files;
+
+        // Initially no entry is marked as last
+        let initial = app.context_palette_entries();
+        assert!(initial.iter().all(|e| !e.is_last));
+
+        // Executing a command in the global palette pins it first with [LAST] across panels
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        let entries = app.context_palette_entries();
+        assert_eq!(entries[0].action, PaletteAction::ToggleDiffWrap);
+        assert!(entries[0].is_last);
+        assert!(entries[1..].iter().all(|e| !e.is_last));
+
+        app.focus = Focus::History;
+        let history_entries = app.context_palette_entries();
+        assert_eq!(history_entries[0].action, PaletteAction::ToggleDiffWrap);
+        assert!(history_entries[0].is_last);
+        assert!(history_entries[1..].iter().all(|e| !e.is_last));
+
+        // Filtering preserves the is_last flag when matching
+        app.palette_query = "wrap".into();
+        let filtered = app.filtered_context_palette_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].action, PaletteAction::ToggleDiffWrap);
+        assert!(filtered[0].is_last);
+        app.palette_query.clear();
+
+        // Modal contextual palettes do NOT show the global last and track their own last independently
+        app.commit_popup = true;
+        let modal_before = app.context_palette_entries();
+        assert!(modal_before.iter().all(|e| !e.is_last));
+        app.execute_palette_action(PaletteAction::CommitTogglePush);
+        let modal_after = app.context_palette_entries();
+        assert_eq!(modal_after[0].action, PaletteAction::CommitTogglePush);
+        assert!(modal_after[0].is_last);
+        assert!(modal_after[1..].iter().all(|e| !e.is_last));
+
+        // Closing the modal preserves the global palette's last (modal action did not overwrite it)
+        app.commit_popup = false;
+        let global_restored = app.context_palette_entries();
+        assert_eq!(global_restored[0].action, PaletteAction::ToggleDiffWrap);
+        assert!(global_restored[0].is_last);
+        assert!(global_restored[1..].iter().all(|e| !e.is_last));
+    }
+
+    #[test]
+    fn palette_item_line_with_last_badge_styles_and_aligns_shortcut() {
+        let line = super::format_palette_item_line_with_badge(
+            "Diff: Toggle Line Wrap",
+            "Ctrl+W",
+            true,
+            40,
+            Color::Cyan,
+            Color::DarkGray,
+        );
+        assert_eq!(line.spans[0].content.as_ref(), "[LAST] ");
+        assert_eq!(line.spans[0].style.fg, Some(Color::Cyan));
+        assert!(line.spans[0]
+            .style
+            .add_modifier
+            .contains(super::Modifier::BOLD));
+
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered.chars().count(), 40);
+        assert!(rendered.starts_with("[LAST] Diff: Toggle Line Wrap"));
+        assert!(rendered.ends_with("[ctrl+w]"));
+
+        let no_shortcut = super::format_palette_item_line_with_badge(
+            "Settings: Reload",
+            "",
+            true,
+            30,
+            Color::Cyan,
+            Color::DarkGray,
+        );
+        let rendered_no_shortcut: String = no_shortcut
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(rendered_no_shortcut, "[LAST] Settings: Reload");
     }
 }
