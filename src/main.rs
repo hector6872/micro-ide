@@ -553,6 +553,7 @@ enum PaletteAction {
     ToggleAgentPanel,
     ToggleAgentPassthrough,
     ToggleAgentPosition,
+    SetAgentAutoLaunch,
     StopAgent,
     AgentQueueAdd,
     AgentQueueEdit,
@@ -941,6 +942,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Agent: Toggle Position (Left/Right)",
         shortcut: "",
         action: PaletteAction::ToggleAgentPosition,
+    },
+    PaletteItem {
+        label: "Agent: Set Active as Auto-Launch",
+        shortcut: "",
+        action: PaletteAction::SetAgentAutoLaunch,
     },
     PaletteItem {
         label: "Agent: Stop Active Command",
@@ -1658,6 +1664,7 @@ struct ShortcutsConfig {
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
     toggle_agent_passthrough: ShortcutBinding,
+    set_agent_auto_launch: ShortcutBinding,
     open_folder: ShortcutBinding,
     worktrees: ShortcutBinding,
     terminal_commands: ShortcutBinding,
@@ -1684,6 +1691,7 @@ impl Default for ShortcutsConfig {
             toggle_mouse: ShortcutBinding::parse("none").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             toggle_agent_passthrough: ShortcutBinding::parse("Alt+A").expect("valid default"),
+            set_agent_auto_launch: ShortcutBinding::parse("Alt+S").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
             terminal_commands: ShortcutBinding::parse("none").expect("valid default"),
@@ -1712,6 +1720,7 @@ impl ShortcutsConfig {
   "toggle_mouse": "none",
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
+  "set_agent_auto_launch": "Alt+S",
   "open_folder": "F9",
   "worktrees": "none",
   "terminal_commands": "none",
@@ -1756,6 +1765,7 @@ impl ShortcutsConfig {
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
             "toggle_agent_passthrough" => self.toggle_agent_passthrough = binding,
+            "set_agent_auto_launch" => self.set_agent_auto_launch = binding,
             "open_folder" => self.open_folder = binding,
             "worktrees" => self.worktrees = binding,
             "terminal_commands" => self.terminal_commands = binding,
@@ -1847,6 +1857,7 @@ impl ShortcutsConfig {
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough.display.clone(),
+            PaletteAction::SetAgentAutoLaunch => self.set_agent_auto_launch.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
             PaletteAction::Worktrees => self.worktrees.display.clone(),
             PaletteAction::TerminalCommands => self.terminal_commands.display.clone(),
@@ -2122,6 +2133,7 @@ impl Settings {
         Ok(settings)
     }
 
+    #[cfg(test)]
     fn validate_json_str(raw: &str) -> Vec<SettingsValidationError> {
         Self::validate_json_str_for_scope(raw, true)
     }
@@ -2145,6 +2157,7 @@ impl Settings {
         Ok(None)
     }
 
+    #[cfg(test)]
     fn parse_settings_json(raw: &str) -> (Self, Vec<SettingsValidationError>) {
         let mut s = Self::default();
         let errors = s.apply_json_into(raw);
@@ -8051,6 +8064,62 @@ impl App {
         self.persist_settings_value("agent_panel_position", val_json);
     }
 
+    fn persist_agent_auto_launch(&mut self, name: &str) {
+        let target_path = if !self.settings_path.as_os_str().is_empty()
+            && !self.is_global_settings_file_path(&self.settings_path)
+        {
+            self.settings_path.clone()
+        } else {
+            self.local_settings_file_path()
+        };
+        if target_path.as_os_str().is_empty() || self.is_global_settings_file_path(&target_path) {
+            return;
+        }
+        let val_json = escape_json_string(name);
+        let raw = match fs::read_to_string(&target_path) {
+            Ok(existing) => existing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{\n}\n".to_string(),
+            Err(_) => return,
+        };
+        if let Some(updated) = upsert_json_value(&raw, "agent_auto_launch", &val_json) {
+            if let Some(parent) = target_path.parent()
+                && !parent.as_os_str().is_empty()
+                && fs::create_dir_all(parent).is_err()
+            {
+                return;
+            }
+            let _ = fs::write(&target_path, updated);
+        }
+        self.settings.agent_auto_launch = Some(name.to_string());
+    }
+
+    fn agent_launch_status_msg(&self, launcher_name: &str, launch_cmd: &str) -> String {
+        let is_different = self
+            .settings
+            .agent_auto_launch
+            .as_deref()
+            .is_none_or(|cur| !cur.eq_ignore_ascii_case(launcher_name));
+        let key = self.settings.shortcuts.set_agent_auto_launch.primary_display();
+        if is_different && !key.is_empty() {
+            format!("Launched {launcher_name} ({launch_cmd}) · {key} to auto-launch next time")
+        } else {
+            format!("Launched {launcher_name} ({launch_cmd})")
+        }
+    }
+
+    fn set_active_agent_as_auto_launch(&mut self) {
+        let Some(name) = self
+            .agent_active_launcher
+            .and_then(|idx| self.settings.agent_launchers.get(idx))
+            .map(|l| l.name.clone())
+        else {
+            self.status_msg = "No active agent running".into();
+            return;
+        };
+        self.persist_agent_auto_launch(&name);
+        self.status_msg = format!("Auto-launch set to \"{name}\" (.micro-ide/settings.json)");
+    }
+
     fn persist_terminal_maximized(&mut self) {
         self.settings.terminal_maximized = self.terminal_maximized;
         let val_json = match self.terminal_maximized {
@@ -9655,6 +9724,7 @@ impl App {
                 PaletteAction::LaunchSelectedAgentNew,
                 PaletteAction::LaunchSelectedAgentResume,
                 PaletteAction::StopAgent,
+                PaletteAction::SetAgentAutoLaunch,
                 PaletteAction::ToggleAgentPassthrough,
                 PaletteAction::AgentQueueAdd,
                 PaletteAction::AgentQueueInsert,
@@ -10098,6 +10168,7 @@ impl App {
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
             PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough(),
             PaletteAction::ToggleAgentPosition => self.toggle_agent_position(),
+            PaletteAction::SetAgentAutoLaunch => self.set_active_agent_as_auto_launch(),
             PaletteAction::StopAgent => self.agent_pending_stop = true,
             PaletteAction::AgentQueueAdd => {
                 if !self.agent_panel_open {
@@ -19219,7 +19290,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.agent_error = None;
                         app.clear_agent_done_notify();
                         app.clear_agent_turn_pending();
-                        app.status_msg = format!("Launched {} ({})", launcher.name, launch_cmd);
+                        app.status_msg = app.agent_launch_status_msg(&launcher.name, &launch_cmd);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
@@ -25372,6 +25443,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         if app.settings.shortcuts.toggle_agent.matches(&key) {
                             app.toggle_agent_panel();
+                            continue;
+                        }
+                        if app.agent_active_launcher.is_some()
+                            && app.settings.shortcuts.set_agent_auto_launch.matches(&key)
+                        {
+                            app.set_active_agent_as_auto_launch();
                             continue;
                         }
                         if app.settings.shortcuts.worktrees.matches(&key) {
@@ -34487,6 +34564,68 @@ fn main() {}
         switch_app.switch_settings_project(&proj_b);
         assert_eq!(switch_app.agent_pending_launch, None);
         assert!(!switch_app.agent_pending_stop);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_auto_launch_status_hint_and_shortcut_persist_locally() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_set_auto_launch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = dir.join("global_settings.json");
+        let local_path = dir.join("repo").join(".micro-ide").join("settings.json");
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        std::fs::write(&global_path, r#"{ "agent_panel_open": true }"#).unwrap();
+
+        let mut app = test_app();
+        app.global_settings_path = global_path.clone();
+        app.settings_path = local_path.clone();
+        app.settings.agent_auto_launch = None;
+
+        let key = app
+            .settings
+            .shortcuts
+            .set_agent_auto_launch
+            .primary_display();
+        assert!(!key.is_empty());
+
+        // No auto-launch configured -> launch message hints shortcut
+        let msg_unset = app.agent_launch_status_msg("Claude", "claude --continue");
+        assert!(msg_unset.contains("Launched Claude (claude --continue)"));
+        assert!(msg_unset.contains(&format!("{key} to auto-launch next time")));
+
+        // Different agent configured -> launch message hints shortcut
+        app.settings.agent_auto_launch = Some("Codex".to_string());
+        let msg_diff = app.agent_launch_status_msg("Claude", "claude --continue");
+        assert!(msg_diff.contains(&format!("{key} to auto-launch next time")));
+
+        // Same agent configured (case-insensitive) -> no hint
+        app.settings.agent_auto_launch = Some("claude".to_string());
+        let msg_same = app.agent_launch_status_msg("Claude", "claude --continue");
+        assert_eq!(msg_same, "Launched Claude (claude --continue)");
+
+        // Saving active agent via shortcut/action writes to local settings only
+        app.agent_active_launcher = Some(2); // Codex
+        app.set_active_agent_as_auto_launch();
+        assert_eq!(app.settings.agent_auto_launch.as_deref(), Some("Codex"));
+        assert!(app.status_msg.contains("Codex"));
+
+        let local_raw = std::fs::read_to_string(&local_path).unwrap();
+        assert!(local_raw.contains("\"agent_auto_launch\": \"Codex\""));
+        let global_raw = std::fs::read_to_string(&global_path).unwrap();
+        assert!(!global_raw.contains("agent_auto_launch"));
+
+        // Unbound shortcut -> no hint even if different
+        app.settings.shortcuts.set_agent_auto_launch =
+            super::ShortcutBinding::parse("none").expect("valid none");
+        let msg_unbound = app.agent_launch_status_msg("Claude", "claude --continue");
+        assert_eq!(msg_unbound, "Launched Claude (claude --continue)");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -52,6 +52,7 @@
 | *(unbound — via Command Palette)* | Toggle mouse capture ON/OFF (`View: Toggle Mouse Capture` — disable to select/copy text natively without holding `Fn`/`Option`/`Shift`, or bind `"toggle_mouse"` in `keybindings.json`) |
 | `F8` | Show or hide the Agent panel (persisted to `.micro-ide/settings.json`) |
 | `Alt+A` (in `Agent`) | Toggle **Agent Passthrough Mode** ON/OFF (disables all other `micro-ide` global shortcuts while the `Agent` panel is focused so keys pass straight to the agent; also clickable via `Passthrough` in the Agent header or `PASSTHROUGH ON` in the status bar) |
+| `Alt+S` (when an agent is running) | Save the currently running agent as `agent_auto_launch` in the local `.micro-ide/settings.json` (`Agent: Set Active as Auto-Launch`) |
 | `o` (in `Files` / `Diff`) | Open the selected file with the configured app (`open_folder_command` from `settings.json`, or the OS default app) |
 | `p` (in `Files` / `Diff` / `Branch Diff` / `Commit Diff` modals) | Open the **Markdown Preview** modal for the selected `.md`/`.markdown`/`.mdx` file (`↑`/`↓`/`j`/`k`/`PageUp`/`PageDown` or mouse wheel: scroll, `Left Click` on any link: prompt to open in browser / preview relative `.md` / copy URL, `Ctrl+F`: find, `F3`/`Ctrl+N`: find next, `Ctrl+G`: go to line, `s`: toggle persisted left **Summary** heading outline [`Tab` / click to jump], `u`: toggle links between text and URL, `w`: toggle wrap `[on]`/`[off]`, `←`/`→`/`h`/`l` or `Shift + Mouse Wheel` when wrap is off: horizontal scroll, `e`: edit working-tree file, `o`: open in app, `Esc`/`q`: close; also via `File: Preview Markdown (.md)` / `File: Preview README.md` / `File: Browse Markdown Files` in Command Palette) |
 | `F9` (in `Files` / `Diff`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
@@ -95,6 +96,7 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "toggle_mouse": "none",
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
+  "set_agent_auto_launch": "Alt+S",
   "open_folder": "F9",
   "worktrees": "none",
   "terminal_commands": "none",
