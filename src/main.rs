@@ -3995,11 +3995,22 @@ enum MarkdownPreviewSource {
     Commit { hash: String },
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum MarkdownPreviewPrompt {
     None,
     Search,
     GotoLine,
+    OpenLink {
+        url: String,
+        local_md_path: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarkdownLinkSpan {
+    start_col: usize,
+    end_col: usize,
+    url: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -4036,6 +4047,8 @@ struct MarkdownPreviewModalState {
     rendered_show_link_urls: bool,
     rendered_lines: Vec<Line<'static>>,
     rendered_source_lines: Vec<Option<usize>>,
+    rendered_links: Vec<Vec<MarkdownLinkSpan>>,
+    pending_link_click: Option<(u16, u16, String)>,
     total_source_lines: usize,
     scroll_y: u16,
     scroll_x: u16,
@@ -4081,6 +4094,8 @@ impl MarkdownPreviewModalState {
             rendered_show_link_urls: show_link_urls,
             rendered_lines: Vec::new(),
             rendered_source_lines: Vec::new(),
+            rendered_links: Vec::new(),
+            pending_link_click: None,
             total_source_lines: 0,
             scroll_y: 0,
             scroll_x: 0,
@@ -4136,6 +4151,8 @@ impl MarkdownPreviewModalState {
         self.rendered_width = 0;
         self.rendered_lines.clear();
         self.rendered_source_lines.clear();
+        self.rendered_links.clear();
+        self.pending_link_click = None;
         self.total_source_lines = 0;
         self.headings.clear();
         self.selected_heading = 0;
@@ -4205,6 +4222,12 @@ impl MarkdownPreviewModalState {
         1
     }
 
+    fn link_at(&self, row: usize, col: usize) -> Option<&str> {
+        self.rendered_links.get(row)?.iter().find_map(|link| {
+            (col >= link.start_col && col < link.end_col).then_some(link.url.as_str())
+        })
+    }
+
     fn ensure_rendered(&mut self, width: u16, theme: &Theme) {
         let target_width = width.max(20);
         if self.rendered_width == target_width
@@ -4218,7 +4241,7 @@ impl MarkdownPreviewModalState {
         self.rendered_wrap = self.wrap;
         self.rendered_show_link_urls = self.show_link_urls;
         self.total_source_lines = self.raw_content.lines().count().max(1);
-        let (lines, source_lines, headings) = render_markdown_with_source_lines(
+        let (lines, source_lines, links, headings) = render_markdown_full(
             &self.raw_content,
             target_width as usize,
             self.wrap,
@@ -4227,6 +4250,7 @@ impl MarkdownPreviewModalState {
         );
         self.rendered_lines = lines;
         self.rendered_source_lines = source_lines;
+        self.rendered_links = links;
         self.headings = headings;
         if self.headings.is_empty() {
             self.selected_heading = 0;
@@ -4710,22 +4734,100 @@ fn md_strip_simple_html_tags(text: &str) -> String {
     out
 }
 
+fn md_push_link_span(
+    line_links: &mut Vec<MarkdownLinkSpan>,
+    start_col: usize,
+    end_col: usize,
+    url: &str,
+) {
+    if end_col <= start_col || url.is_empty() {
+        return;
+    }
+    if let Some(last) = line_links.last_mut()
+        && last.url == url
+        && last.end_col == start_col
+    {
+        last.end_col = end_col;
+        return;
+    }
+    line_links.push(MarkdownLinkSpan {
+        start_col,
+        end_col,
+        url: url.to_string(),
+    });
+}
+
+fn resolve_markdown_link_path(current_md_path: &str, url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+    {
+        return None;
+    }
+    let clean = trimmed
+        .split('#')
+        .next()
+        .unwrap_or(trimmed)
+        .split('?')
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let base_dir = Path::new(current_md_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let joined = base_dir.join(clean);
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normalized
+                    .components()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    normalized.pop();
+                } else {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let norm_str = normalized.to_string_lossy().replace('\\', "/");
+    if is_markdown_path(&norm_str) && Path::new(&norm_str).is_file() {
+        Some(norm_str)
+    } else {
+        None
+    }
+}
+
+fn md_inline_spans_width(spans: &[(Span<'static>, Option<String>)]) -> usize {
+    spans.iter().map(|(s, _)| s.width()).sum()
+}
+
 fn md_parse_inline(
     text: &str,
     base_style: Style,
     show_link_urls: bool,
     theme: &Theme,
-) -> Vec<Span<'static>> {
+) -> Vec<(Span<'static>, Option<String>)> {
     let cleaned = md_strip_simple_html_tags(text);
-    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut spans: Vec<(Span<'static>, Option<String>)> = Vec::new();
     let mut buf = String::new();
     let bytes = cleaned.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
 
-    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
+    let flush = |buf: &mut String, spans: &mut Vec<(Span<'static>, Option<String>)>| {
         if !buf.is_empty() {
-            spans.push(Span::styled(std::mem::take(buf), base_style));
+            spans.push((Span::styled(std::mem::take(buf), base_style), None));
         }
     };
 
@@ -4753,7 +4855,7 @@ fn md_parse_inline(
                 let code_style = Style::default()
                     .fg(theme.palette_color)
                     .add_modifier(Modifier::BOLD);
-                spans.push(Span::styled(code.to_string(), code_style));
+                spans.push((Span::styled(code.to_string(), code_style), None));
                 i += tick_count + rel_end + tick_count;
                 continue;
             }
@@ -4776,11 +4878,15 @@ fn md_parse_inline(
                         } else {
                             format!("[img: {alt}]")
                         };
-                        spans.push(Span::styled(
-                            label,
-                            Style::default()
-                                .fg(theme.muted_color)
-                                .add_modifier(Modifier::ITALIC),
+                        let link_target = (!img_url.is_empty()).then(|| img_url.to_string());
+                        spans.push((
+                            Span::styled(
+                                label,
+                                Style::default()
+                                    .fg(theme.muted_color)
+                                    .add_modifier(Modifier::ITALIC),
+                            ),
+                            link_target,
                         ));
                         i = after_bracket + 1 + close_paren + 1;
                         continue;
@@ -4817,16 +4923,21 @@ fn md_parse_inline(
                         let link_style = Style::default()
                             .fg(theme.palette_color)
                             .add_modifier(Modifier::UNDERLINED);
+                        let link_target = (!url.is_empty()).then(|| url.to_string());
                         if show_link_urls && !url.is_empty() {
-                            spans.push(Span::styled(url.to_string(), link_style));
+                            spans.push((Span::styled(url.to_string(), link_style), link_target));
                         } else if label_raw.starts_with("![") {
                             let inner_spans =
                                 md_parse_inline(label_raw, base_style, show_link_urls, theme);
-                            spans.extend(inner_spans);
+                            for (sp, _) in inner_spans {
+                                spans.push((sp, link_target.clone()));
+                            }
                         } else {
                             let inner_spans =
                                 md_parse_inline(label_raw, link_style, show_link_urls, theme);
-                            spans.extend(inner_spans);
+                            for (sp, _) in inner_spans {
+                                spans.push((sp, link_target.clone()));
+                            }
                         }
                         i = after_bracket + 1 + close_paren + 1;
                         continue;
@@ -4928,16 +5039,16 @@ fn md_parse_inline(
 fn md_wrap_styled_spans(
     first_prefix: Vec<Span<'static>>,
     cont_prefix: Vec<Span<'static>>,
-    spans: Vec<Span<'static>>,
+    spans: Vec<(Span<'static>, Option<String>)>,
     max_width: usize,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
     let max_width = max_width.max(1);
     let first_prefix_w = md_spans_width(&first_prefix);
     let cont_prefix_w = md_spans_width(&cont_prefix);
 
-    // Split spans into whitespace and non-whitespace tokens preserving style.
-    let mut tokens: Vec<(String, Style, bool)> = Vec::new();
-    for span in spans {
+    // Split spans into whitespace and non-whitespace tokens preserving style and link URL.
+    let mut tokens: Vec<(String, Style, bool, Option<String>)> = Vec::new();
+    for (span, url) in spans {
         let style = span.style;
         let text = span.content.into_owned();
         let mut cur = String::new();
@@ -4948,33 +5059,43 @@ fn md_wrap_styled_spans(
                 cur.push(ch);
             } else {
                 if !cur.is_empty() {
-                    tokens.push((std::mem::take(&mut cur), style, cur_ws.unwrap_or(false)));
+                    tokens.push((
+                        std::mem::take(&mut cur),
+                        style,
+                        cur_ws.unwrap_or(false),
+                        url.clone(),
+                    ));
                 }
                 cur.push(ch);
                 cur_ws = Some(is_ws);
             }
         }
         if !cur.is_empty() {
-            tokens.push((cur, style, cur_ws.unwrap_or(false)));
+            tokens.push((cur, style, cur_ws.unwrap_or(false), url));
         }
     }
 
     if tokens.is_empty() {
-        return vec![Line::from(first_prefix)];
+        return (vec![Line::from(first_prefix)], vec![Vec::new()]);
     }
 
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut all_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
     let mut current: Vec<Span<'static>> = first_prefix;
+    let mut cur_links: Vec<MarkdownLinkSpan> = Vec::new();
     let mut cur_w = first_prefix_w;
     let mut line_has_content = false;
 
-    for (tok, style, is_ws) in tokens {
+    for (tok, style, is_ws, url) in tokens {
         let tok_w = md_span_width(&tok);
         if is_ws {
             if !line_has_content {
                 continue;
             }
             if cur_w + tok_w <= max_width {
+                if let Some(ref u) = url {
+                    md_push_link_span(&mut cur_links, cur_w, cur_w + tok_w, u);
+                }
                 current.push(Span::styled(tok, style));
                 cur_w += tok_w;
             }
@@ -4983,12 +5104,12 @@ fn md_wrap_styled_spans(
 
         if line_has_content && cur_w + tok_w > max_width {
             lines.push(Line::from(current));
+            all_links.push(std::mem::take(&mut cur_links));
             current = cont_prefix.clone();
             cur_w = cont_prefix_w;
             line_has_content = false;
         }
 
-        // If a single token is wider than the available width, hard-wrap it by char.
         let avail = max_width.saturating_sub(cur_w).max(1);
         if tok_w > avail && !line_has_content && cur_w + tok_w > max_width {
             let mut chunk = String::new();
@@ -4997,8 +5118,12 @@ fn md_wrap_styled_spans(
                 let cw = md_span_width(&ch.to_string()).max(1);
                 let line_avail = max_width.saturating_sub(cur_w).max(1);
                 if chunk_w + cw > line_avail && !chunk.is_empty() {
+                    if let Some(ref u) = url {
+                        md_push_link_span(&mut cur_links, cur_w, cur_w + chunk_w, u);
+                    }
                     current.push(Span::styled(std::mem::take(&mut chunk), style));
                     lines.push(Line::from(current));
+                    all_links.push(std::mem::take(&mut cur_links));
                     current = cont_prefix.clone();
                     cur_w = cont_prefix_w;
                     chunk_w = 0;
@@ -5007,11 +5132,17 @@ fn md_wrap_styled_spans(
                 chunk_w += cw;
             }
             if !chunk.is_empty() {
+                if let Some(ref u) = url {
+                    md_push_link_span(&mut cur_links, cur_w, cur_w + chunk_w, u);
+                }
                 cur_w += chunk_w;
                 current.push(Span::styled(chunk, style));
                 line_has_content = true;
             }
         } else {
+            if let Some(ref u) = url {
+                md_push_link_span(&mut cur_links, cur_w, cur_w + tok_w, u);
+            }
             current.push(Span::styled(tok, style));
             cur_w += tok_w;
             line_has_content = true;
@@ -5020,8 +5151,9 @@ fn md_wrap_styled_spans(
 
     if line_has_content || lines.is_empty() {
         lines.push(Line::from(current));
+        all_links.push(cur_links);
     }
-    lines
+    (lines, all_links)
 }
 
 fn md_compute_table_col_widths(natural: &[usize], avail: usize) -> Vec<usize> {
@@ -5083,13 +5215,17 @@ fn md_render_table_with_source(
     wrap: bool,
     show_link_urls: bool,
     theme: &Theme,
-) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
+) -> (
+    Vec<Line<'static>>,
+    Vec<Option<usize>>,
+    Vec<Vec<MarkdownLinkSpan>>,
+) {
     let col_count = header
         .len()
         .max(aligns.len())
         .max(rows.iter().map(|(_, r)| r.len()).max().unwrap_or(0));
     if col_count == 0 {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     }
 
     let header_style = Style::default()
@@ -5098,7 +5234,7 @@ fn md_render_table_with_source(
     let cell_style = Style::default().fg(theme.fg_color);
     let border_style = Style::default().fg(theme.divider_color);
 
-    let parse_row = |cells: &[String], style: Style| -> Vec<Vec<Span<'static>>> {
+    let parse_row = |cells: &[String], style: Style| -> Vec<Vec<(Span<'static>, Option<String>)>> {
         (0..col_count)
             .map(|c| {
                 let raw = cells.get(c).map(String::as_str).unwrap_or("");
@@ -5108,18 +5244,18 @@ fn md_render_table_with_source(
     };
 
     let header_spans = parse_row(header, header_style);
-    let body_spans: Vec<(usize, Vec<Vec<Span<'static>>>)> = rows
+    let body_spans: Vec<(usize, Vec<Vec<(Span<'static>, Option<String>)>>)> = rows
         .iter()
         .map(|(src_line, r)| (*src_line, parse_row(r, cell_style)))
         .collect();
 
     let mut natural_widths = vec![3usize; col_count];
     for (c, spans) in header_spans.iter().enumerate() {
-        natural_widths[c] = natural_widths[c].max(md_spans_width(spans));
+        natural_widths[c] = natural_widths[c].max(md_inline_spans_width(spans));
     }
     for (_, row) in &body_spans {
         for (c, spans) in row.iter().enumerate() {
-            natural_widths[c] = natural_widths[c].max(md_spans_width(spans));
+            natural_widths[c] = natural_widths[c].max(md_inline_spans_width(spans));
         }
     }
 
@@ -5144,20 +5280,28 @@ fn md_render_table_with_source(
         Line::from(Span::styled(s, border_style))
     };
 
-    let wrap_row = |cells: Vec<Vec<Span<'static>>>| -> Vec<Line<'static>> {
-        let wrapped_cols: Vec<Vec<Line<'static>>> = cells
+    let wrap_row = |cells: Vec<Vec<(Span<'static>, Option<String>)>>| -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
+        let wrapped_cols: Vec<(Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>)> = cells
             .into_iter()
             .enumerate()
             .map(|(c, cell_spans)| {
                 md_wrap_styled_spans(Vec::new(), Vec::new(), cell_spans, col_widths[c])
             })
             .collect();
-        let row_h = wrapped_cols.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let row_h = wrapped_cols
+            .iter()
+            .map(|(ls, _)| ls.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
         let mut lines = Vec::with_capacity(row_h);
+        let mut row_links = Vec::with_capacity(row_h);
         for line_idx in 0..row_h {
             let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut line_links: Vec<MarkdownLinkSpan> = Vec::new();
             spans.push(Span::styled("│", border_style));
-            for (c, col_lines) in wrapped_cols.iter().enumerate() {
+            let mut col_x = 1usize;
+            for (c, (col_lines, col_link_rows)) in wrapped_cols.iter().enumerate() {
                 let (cell_spans, w) = if let Some(l) = col_lines.get(line_idx) {
                     (l.spans.clone(), l.width())
                 } else {
@@ -5173,49 +5317,88 @@ fn md_render_table_with_source(
                         (l + 1, pad - l + 1)
                     }
                 };
+                let cell_content_x = col_x + left_pad;
+                if let Some(cell_links) = col_link_rows.get(line_idx) {
+                    for lk in cell_links {
+                        md_push_link_span(
+                            &mut line_links,
+                            cell_content_x + lk.start_col,
+                            cell_content_x + lk.end_col,
+                            &lk.url,
+                        );
+                    }
+                }
                 spans.push(Span::raw(" ".repeat(left_pad)));
                 spans.extend(cell_spans);
                 spans.push(Span::raw(" ".repeat(right_pad)));
                 spans.push(Span::styled("│", border_style));
+                col_x += left_pad + w + right_pad + 1;
             }
             lines.push(Line::from(spans));
+            row_links.push(line_links);
         }
-        lines
+        (lines, row_links)
     };
 
     let mut out = Vec::new();
     let mut src_lines = Vec::new();
+    let mut links = Vec::new();
     let push_row = |out: &mut Vec<Line<'static>>,
                     src_lines: &mut Vec<Option<usize>>,
+                    links: &mut Vec<Vec<MarkdownLinkSpan>>,
                     row_lines: Vec<Line<'static>>,
+                    row_links: Vec<Vec<MarkdownLinkSpan>>,
                     src_line: usize| {
-        for (idx, l) in row_lines.into_iter().enumerate() {
+        for (idx, (l, lks)) in row_lines.into_iter().zip(row_links.into_iter()).enumerate() {
             out.push(l);
             src_lines.push(if idx == 0 { Some(src_line) } else { None });
+            links.push(lks);
         }
     };
 
     out.push(make_border("┌", "┬", "┐"));
     src_lines.push(None);
-    push_row(&mut out, &mut src_lines, wrap_row(header_spans), header_src_line);
+    links.push(Vec::new());
+    let (h_lines, h_links) = wrap_row(header_spans);
+    push_row(
+        &mut out,
+        &mut src_lines,
+        &mut links,
+        h_lines,
+        h_links,
+        header_src_line,
+    );
     out.push(make_border("├", "┼", "┤"));
     src_lines.push(None);
-    let rendered_rows: Vec<(usize, Vec<Line<'static>>)> = body_spans
+    links.push(Vec::new());
+    let rendered_rows: Vec<(usize, Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>)> = body_spans
         .into_iter()
-        .map(|(src_line, cells)| (src_line, wrap_row(cells)))
+        .map(|(src_line, cells)| {
+            let (rl, rlk) = wrap_row(cells);
+            (src_line, rl, rlk)
+        })
         .collect();
-    let has_multiline = rendered_rows.iter().any(|(_, r)| r.len() > 1);
+    let has_multiline = rendered_rows.iter().any(|(_, r, _)| r.len() > 1);
     let row_count = rendered_rows.len();
-    for (idx, (src_line, row_lines)) in rendered_rows.into_iter().enumerate() {
-        push_row(&mut out, &mut src_lines, row_lines, src_line);
+    for (idx, (src_line, row_lines, row_links)) in rendered_rows.into_iter().enumerate() {
+        push_row(
+            &mut out,
+            &mut src_lines,
+            &mut links,
+            row_lines,
+            row_links,
+            src_line,
+        );
         if has_multiline && idx + 1 < row_count {
             out.push(make_border("├", "┼", "┤"));
             src_lines.push(None);
+            links.push(Vec::new());
         }
     }
     out.push(make_border("└", "┴", "┘"));
     src_lines.push(None);
-    (out, src_lines)
+    links.push(Vec::new());
+    (out, src_lines, links)
 }
 
 fn md_parse_list_item(line: &str) -> Option<(usize, String, &str)> {
@@ -5272,16 +5455,25 @@ fn md_parse_list_item(line: &str) -> Option<(usize, String, &str)> {
 fn md_format_spans(
     first_prefix: Vec<Span<'static>>,
     cont_prefix: Vec<Span<'static>>,
-    spans: Vec<Span<'static>>,
+    spans: Vec<(Span<'static>, Option<String>)>,
     max_width: usize,
     wrap: bool,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
     if wrap {
         md_wrap_styled_spans(first_prefix, cont_prefix, spans, max_width)
     } else {
+        let mut cur_w = md_spans_width(&first_prefix);
         let mut combined = first_prefix;
-        combined.extend(spans);
-        vec![Line::from(combined)]
+        let mut line_links = Vec::new();
+        for (sp, url) in spans {
+            let w = sp.width();
+            if let Some(ref u) = url {
+                md_push_link_span(&mut line_links, cur_w, cur_w + w, u);
+            }
+            combined.push(sp);
+            cur_w += w;
+        }
+        (vec![Line::from(combined)], vec![line_links])
     }
 }
 
@@ -5499,40 +5691,51 @@ fn render_markdown_with_headings_opts(
     show_link_urls: bool,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<MarkdownHeading>) {
-    let (lines, _, headings) =
-        render_markdown_with_source_lines(content, width, wrap, show_link_urls, theme);
+    let (lines, _, _, headings) =
+        render_markdown_full(content, width, wrap, show_link_urls, theme);
     (lines, headings)
 }
 
-fn render_markdown_with_source_lines(
+fn render_markdown_full(
     content: &str,
     width: usize,
     wrap: bool,
     show_link_urls: bool,
     theme: &Theme,
-) -> (Vec<Line<'static>>, Vec<Option<usize>>, Vec<MarkdownHeading>) {
+) -> (
+    Vec<Line<'static>>,
+    Vec<Option<usize>>,
+    Vec<Vec<MarkdownLinkSpan>>,
+    Vec<MarkdownHeading>,
+) {
     let width = width.max(20);
     let raw_lines: Vec<&str> = content.lines().collect();
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut src_lines: Vec<Option<usize>> = Vec::new();
+    let mut all_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
     let mut headings: Vec<MarkdownHeading> = Vec::new();
     let mut i = 0usize;
 
     let push_line = |out: &mut Vec<Line<'static>>,
                      src_lines: &mut Vec<Option<usize>>,
+                     all_links: &mut Vec<Vec<MarkdownLinkSpan>>,
                      line: Line<'static>,
                      src: Option<usize>| {
         out.push(line);
         src_lines.push(src);
+        all_links.push(Vec::new());
     };
 
-    let push_wrapped = |out: &mut Vec<Line<'static>>,
-                        src_lines: &mut Vec<Option<usize>>,
-                        lines: Vec<Line<'static>>,
-                        src_1based: usize| {
-        for (idx, l) in lines.into_iter().enumerate() {
+    let push_wrapped_with_links = |out: &mut Vec<Line<'static>>,
+                                   src_lines: &mut Vec<Option<usize>>,
+                                   all_links: &mut Vec<Vec<MarkdownLinkSpan>>,
+                                   lines: Vec<Line<'static>>,
+                                   line_links: Vec<Vec<MarkdownLinkSpan>>,
+                                   src_1based: usize| {
+        for (idx, (l, lks)) in lines.into_iter().zip(line_links.into_iter()).enumerate() {
             out.push(l);
             src_lines.push(if idx == 0 { Some(src_1based) } else { None });
+            all_links.push(lks);
         }
     };
 
@@ -5545,6 +5748,7 @@ fn render_markdown_with_source_lines(
             push_line(
                 &mut out,
                 &mut src_lines,
+                &mut all_links,
                 Line::from(Span::styled("╭─ frontmatter", bar_style)),
                 Some(1),
             );
@@ -5552,6 +5756,7 @@ fn render_markdown_with_source_lines(
                 push_line(
                     &mut out,
                     &mut src_lines,
+                    &mut all_links,
                     Line::from(vec![
                         Span::styled("│ ", bar_style),
                         Span::styled((*fm_line).to_string(), meta_style),
@@ -5562,23 +5767,26 @@ fn render_markdown_with_source_lines(
             push_line(
                 &mut out,
                 &mut src_lines,
+                &mut all_links,
                 Line::from(Span::styled("╰─", bar_style)),
                 None,
             );
-            push_line(&mut out, &mut src_lines, Line::from(""), None);
+            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
             i = end_idx + 1;
         }
     }
 
-    let push_blank_if_needed =
-        |out: &mut Vec<Line<'static>>, src_lines: &mut Vec<Option<usize>>| {
-            if let Some(last) = out.last() {
-                if last.width() > 0 {
-                    out.push(Line::from(""));
-                    src_lines.push(None);
-                }
+    let push_blank_if_needed = |out: &mut Vec<Line<'static>>,
+                                src_lines: &mut Vec<Option<usize>>,
+                                all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
+        if let Some(last) = out.last() {
+            if last.width() > 0 {
+                out.push(Line::from(""));
+                src_lines.push(None);
+                all_links.push(Vec::new());
             }
-        };
+        }
+    };
 
     while i < raw_lines.len() {
         let line = raw_lines[i];
@@ -5586,7 +5794,7 @@ fn render_markdown_with_source_lines(
 
         // Blank line
         if trimmed.is_empty() {
-            push_blank_if_needed(&mut out, &mut src_lines);
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
             i += 1;
             continue;
         }
@@ -5609,7 +5817,7 @@ fn render_markdown_with_source_lines(
 
         // Fenced code block (``` or ~~~)
         if let Some((fence_char, fence_len, info)) = md_parse_fence(trimmed) {
-            push_blank_if_needed(&mut out, &mut src_lines);
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
             let fence_src_line = i + 1;
             let lang = info.split_whitespace().next().unwrap_or("");
             let border_style = Style::default().fg(theme.divider_color);
@@ -5628,10 +5836,19 @@ fn render_markdown_with_source_lines(
             let max_code_w = width.saturating_sub(2).max(1);
             let mut body_lines: Vec<Line<'static>> = Vec::new();
             let mut body_src_lines: Vec<Option<usize>> = Vec::new();
+            let mut body_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
             for (code_src_line, code_line) in raw_code_lines {
                 let highlighted = md_highlight_code_line(&code_line, lang, theme);
                 let wrapped = md_wrap_code_spans(highlighted, max_code_w, border_style, wrap);
-                push_wrapped(&mut body_lines, &mut body_src_lines, wrapped, code_src_line);
+                let empty_links = vec![Vec::new(); wrapped.len()];
+                push_wrapped_with_links(
+                    &mut body_lines,
+                    &mut body_src_lines,
+                    &mut body_links,
+                    wrapped,
+                    empty_links,
+                    code_src_line,
+                );
             }
 
             let header_prefix_w = if lang.is_empty() { 2 } else { 2 + md_span_width(lang) + 2 };
@@ -5651,25 +5868,33 @@ fn render_markdown_with_source_lines(
             if top_fill > 0 {
                 top_spans.push(Span::styled("─".repeat(top_fill), border_style));
             }
-            push_line(&mut out, &mut src_lines, Line::from(top_spans), Some(fence_src_line));
-            out.extend(body_lines);
-            src_lines.extend(body_src_lines);
             push_line(
                 &mut out,
                 &mut src_lines,
+                &mut all_links,
+                Line::from(top_spans),
+                Some(fence_src_line),
+            );
+            out.extend(body_lines);
+            src_lines.extend(body_src_lines);
+            all_links.extend(body_links);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
                 Line::from(Span::styled(
                     format!("╰{}", "─".repeat(box_w.saturating_sub(1))),
                     border_style,
                 )),
                 None,
             );
-            push_line(&mut out, &mut src_lines, Line::from(""), None);
+            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
             continue;
         }
 
         // ATX Heading (# .. ######)
         if let Some((level, title)) = md_parse_atx_heading(trimmed) {
-            push_blank_if_needed(&mut out, &mut src_lines);
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
             let heading_src_line = i + 1;
             let heading_style = match level {
                 1 => Style::default()
@@ -5703,7 +5928,7 @@ fn render_markdown_with_source_lines(
                 vec![Span::raw("  ")]
             };
             let spans = md_parse_inline(title, heading_style, show_link_urls, theme);
-            let plain_title: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            let plain_title: String = spans.iter().map(|(s, _)| s.content.as_ref()).collect();
             let heading_line_index = out.len();
             if !plain_title.trim().is_empty() {
                 headings.push(MarkdownHeading {
@@ -5712,18 +5937,26 @@ fn render_markdown_with_source_lines(
                     line_index: heading_line_index,
                 });
             }
-            let heading_lines = md_format_spans(prefix, cont, spans, width, wrap);
+            let (heading_lines, heading_links) = md_format_spans(prefix, cont, spans, width, wrap);
             let rule_w = heading_lines
                 .iter()
                 .map(Line::width)
                 .max()
                 .unwrap_or(0)
                 .min(width);
-            push_wrapped(&mut out, &mut src_lines, heading_lines, heading_src_line);
+            push_wrapped_with_links(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                heading_lines,
+                heading_links,
+                heading_src_line,
+            );
             if level == 1 && rule_w > 0 {
                 push_line(
                     &mut out,
                     &mut src_lines,
+                    &mut all_links,
                     Line::from(Span::styled(
                         "━".repeat(rule_w),
                         Style::default().fg(theme.accent_color),
@@ -5734,6 +5967,7 @@ fn render_markdown_with_source_lines(
                 push_line(
                     &mut out,
                     &mut src_lines,
+                    &mut all_links,
                     Line::from(Span::styled(
                         "─".repeat(rule_w),
                         Style::default().fg(theme.divider_color),
@@ -5741,24 +5975,25 @@ fn render_markdown_with_source_lines(
                     None,
                 );
             }
-            push_line(&mut out, &mut src_lines, Line::from(""), None);
+            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
             i += 1;
             continue;
         }
 
         // Horizontal rule
         if md_is_horizontal_rule(trimmed) {
-            push_blank_if_needed(&mut out, &mut src_lines);
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
             push_line(
                 &mut out,
                 &mut src_lines,
+                &mut all_links,
                 Line::from(Span::styled(
                     "─".repeat(width.min(24)),
                     Style::default().fg(theme.divider_color),
                 )),
                 Some(i + 1),
             );
-            push_line(&mut out, &mut src_lines, Line::from(""), None);
+            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
             i += 1;
             continue;
         }
@@ -5769,7 +6004,7 @@ fn render_markdown_with_source_lines(
                 md_split_table_row(line),
                 md_parse_table_separator(raw_lines[i + 1]),
             ) {
-                push_blank_if_needed(&mut out, &mut src_lines);
+                push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
                 let header_src_line = i + 1;
                 let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
                 i += 2;
@@ -5785,7 +6020,7 @@ fn render_markdown_with_source_lines(
                         break;
                     }
                 }
-                let (table_lines, table_src) = md_render_table_with_source(
+                let (table_lines, table_src, table_links) = md_render_table_with_source(
                     &header,
                     header_src_line,
                     &aligns,
@@ -5797,14 +6032,15 @@ fn render_markdown_with_source_lines(
                 );
                 out.extend(table_lines);
                 src_lines.extend(table_src);
-                push_line(&mut out, &mut src_lines, Line::from(""), None);
+                all_links.extend(table_links);
+                push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
                 continue;
             }
         }
 
         // Blockquote (including GitHub alerts: > [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING], > [!CAUTION])
         if trimmed.starts_with('>') {
-            push_blank_if_needed(&mut out, &mut src_lines);
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
             let quote_start_line = i + 1;
             let mut quote_lines: Vec<(usize, String)> = Vec::new();
             while i < raw_lines.len() && raw_lines[i].trim_start().starts_with('>') {
@@ -5836,6 +6072,7 @@ fn render_markdown_with_source_lines(
                 push_line(
                     &mut out,
                     &mut src_lines,
+                    &mut all_links,
                     Line::from(vec![
                         bar_span.clone(),
                         Span::styled(
@@ -5860,18 +6097,26 @@ fn render_markdown_with_source_lines(
             let flush_quote_para = |para_buf: &mut String,
                                     para_src: &mut Option<usize>,
                                     out: &mut Vec<Line<'static>>,
-                                    src_lines: &mut Vec<Option<usize>>| {
+                                    src_lines: &mut Vec<Option<usize>>,
+                                    all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
                 let text = para_buf.trim();
                 if !text.is_empty() {
                     let spans = md_parse_inline(text, text_style, show_link_urls, theme);
-                    let wrapped = md_format_spans(
+                    let (wrapped, w_links) = md_format_spans(
                         vec![bar_span.clone()],
                         vec![bar_span.clone()],
                         spans,
                         width,
                         wrap,
                     );
-                    push_wrapped(out, src_lines, wrapped, para_src.unwrap_or(quote_start_line));
+                    push_wrapped_with_links(
+                        out,
+                        src_lines,
+                        all_links,
+                        wrapped,
+                        w_links,
+                        para_src.unwrap_or(quote_start_line),
+                    );
                 }
                 para_buf.clear();
                 *para_src = None;
@@ -5880,10 +6125,17 @@ fn render_markdown_with_source_lines(
             for (ql_src, ql) in &quote_lines {
                 let qt = ql.trim();
                 if qt.is_empty() {
-                    flush_quote_para(&mut para_buf, &mut para_src, &mut out, &mut src_lines);
+                    flush_quote_para(
+                        &mut para_buf,
+                        &mut para_src,
+                        &mut out,
+                        &mut src_lines,
+                        &mut all_links,
+                    );
                     push_line(
                         &mut out,
                         &mut src_lines,
+                        &mut all_links,
                         Line::from(vec![bar_span.clone()]),
                         None,
                     );
@@ -5897,8 +6149,14 @@ fn render_markdown_with_source_lines(
                     para_buf.push_str(qt);
                 }
             }
-            flush_quote_para(&mut para_buf, &mut para_src, &mut out, &mut src_lines);
-            push_line(&mut out, &mut src_lines, Line::from(""), None);
+            flush_quote_para(
+                &mut para_buf,
+                &mut para_src,
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+            );
+            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
             continue;
         }
 
@@ -5925,7 +6183,6 @@ fn render_markdown_with_source_lines(
             let cont_pad = " ".repeat(pad.len() + md_span_width(&marker));
             let cont_prefix = vec![Span::raw(cont_pad)];
 
-            // Collect continuation lines that belong to the same list item.
             let mut item_text = body.to_string();
             i += 1;
             while i < raw_lines.len() {
@@ -5951,8 +6208,15 @@ fn render_markdown_with_source_lines(
                 show_link_urls,
                 theme,
             );
-            let wrapped = md_format_spans(first_prefix, cont_prefix, spans, width, wrap);
-            push_wrapped(&mut out, &mut src_lines, wrapped, item_src_line);
+            let (wrapped, w_links) = md_format_spans(first_prefix, cont_prefix, spans, width, wrap);
+            push_wrapped_with_links(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                wrapped,
+                w_links,
+                item_src_line,
+            );
             continue;
         }
 
@@ -5962,7 +6226,7 @@ fn render_markdown_with_source_lines(
             let is_h1 = next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '=');
             let is_h2 = next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '-');
             if is_h1 || is_h2 {
-                push_blank_if_needed(&mut out, &mut src_lines);
+                push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
                 let heading_src_line = i + 1;
                 let style = Style::default()
                     .fg(if is_h1 {
@@ -5972,7 +6236,7 @@ fn render_markdown_with_source_lines(
                     })
                     .add_modifier(Modifier::BOLD);
                 let spans = md_parse_inline(trimmed, style, show_link_urls, theme);
-                let plain_title: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                let plain_title: String = spans.iter().map(|(s, _)| s.content.as_ref()).collect();
                 let heading_line_index = out.len();
                 if !plain_title.trim().is_empty() {
                     headings.push(MarkdownHeading {
@@ -5981,18 +6245,27 @@ fn render_markdown_with_source_lines(
                         line_index: heading_line_index,
                     });
                 }
-                let heading_lines = md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
+                let (heading_lines, heading_links) =
+                    md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
                 let rule_w = heading_lines
                     .iter()
                     .map(Line::width)
                     .max()
                     .unwrap_or(0)
                     .min(width);
-                push_wrapped(&mut out, &mut src_lines, heading_lines, heading_src_line);
+                push_wrapped_with_links(
+                    &mut out,
+                    &mut src_lines,
+                    &mut all_links,
+                    heading_lines,
+                    heading_links,
+                    heading_src_line,
+                );
                 if rule_w > 0 {
                     push_line(
                         &mut out,
                         &mut src_lines,
+                        &mut all_links,
                         Line::from(Span::styled(
                             (if is_h1 { "━" } else { "─" }).repeat(rule_w),
                             Style::default().fg(if is_h1 {
@@ -6004,7 +6277,7 @@ fn render_markdown_with_source_lines(
                         None,
                     );
                 }
-                push_line(&mut out, &mut src_lines, Line::from(""), None);
+                push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
                 i += 2;
                 continue;
             }
@@ -6043,9 +6316,16 @@ fn render_markdown_with_source_lines(
                 show_link_urls,
                 theme,
             );
-            let wrapped = md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
-            push_wrapped(&mut out, &mut src_lines, wrapped, para_src_line);
-            push_line(&mut out, &mut src_lines, Line::from(""), None);
+            let (wrapped, w_links) = md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
+            push_wrapped_with_links(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                wrapped,
+                w_links,
+                para_src_line,
+            );
+            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
         }
     }
 
@@ -6053,6 +6333,7 @@ fn render_markdown_with_source_lines(
     while out.last().is_some_and(|l| l.width() == 0) {
         out.pop();
         src_lines.pop();
+        all_links.pop();
     }
     if out.is_empty() {
         out.push(Line::from(Span::styled(
@@ -6062,8 +6343,9 @@ fn render_markdown_with_source_lines(
                 .add_modifier(Modifier::ITALIC),
         )));
         src_lines.push(Some(1));
+        all_links.push(Vec::new());
     }
-    (out, src_lines, headings)
+    (out, src_lines, all_links, headings)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -11997,6 +12279,95 @@ impl App {
             self.status_msg = format!("Found \"{query}\" ({idx}/{total})");
         } else {
             self.status_msg = format!("Not found: {query}");
+        }
+    }
+
+    fn execute_markdown_preview_open_link(
+        &mut self,
+        url: String,
+        local_md_path: Option<String>,
+        force_external_app: bool,
+    ) {
+        if let Some(local_path) = local_md_path {
+            if !force_external_app {
+                match fs::read_to_string(&local_path) {
+                    Ok(content) => {
+                        if let Some(ref mut modal) = self.markdown_preview_modal {
+                            if let Some(idx) = modal
+                                .browse_files
+                                .iter()
+                                .position(|p| p == &local_path)
+                            {
+                                modal.selected_file = idx;
+                            }
+                            modal.path = local_path.clone();
+                            modal.source = MarkdownPreviewSource::WorkingTree;
+                            modal.raw_content = content;
+                            modal.rendered_width = 0;
+                            modal.rendered_lines.clear();
+                            modal.rendered_source_lines.clear();
+                            modal.rendered_links.clear();
+                            modal.headings.clear();
+                            modal.selected_heading = 0;
+                            modal.summary_list_state = ListState::default();
+                            modal.scroll_y = 0;
+                            modal.scroll_x = 0;
+                            modal.max_scroll_y = 0;
+                            modal.max_scroll_x = 0;
+                            modal.search_matches.clear();
+                            modal.search_match_idx = None;
+                            modal.prompt = MarkdownPreviewPrompt::None;
+                        }
+                        self.status_msg = format!("Opened {local_path}");
+                    }
+                    Err(err) => {
+                        self.status_msg = format!("Cannot open {local_path}: {err}");
+                    }
+                }
+                return;
+            }
+            let root = resolve_repo_root();
+            let custom = self.settings.open_folder_command.as_deref();
+            let spec = build_open_file_spec(custom, &root, Path::new(&local_path));
+            match spawn_open_folder(&spec) {
+                Ok(()) => {
+                    self.status_msg = format!("Opened {local_path}");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Failed to open {local_path}: {err}");
+                }
+            }
+            return;
+        }
+
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            match open_url(&url) {
+                Ok(()) => {
+                    self.status_msg = format!("Opened {url}");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Open failed: {err}");
+                }
+            }
+        } else {
+            let base_dir = self
+                .markdown_preview_modal
+                .as_ref()
+                .and_then(|m| Path::new(&m.path).parent().map(Path::to_path_buf))
+                .unwrap_or_default();
+            let clean = url.split('#').next().unwrap_or(&url);
+            let target = base_dir.join(clean);
+            let root = resolve_repo_root();
+            let custom = self.settings.open_folder_command.as_deref();
+            let spec = build_open_file_spec(custom, &root, &target);
+            match spawn_open_folder(&spec) {
+                Ok(()) => {
+                    self.status_msg = format!("Opened {url}");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Failed to open {url}: {err}");
+                }
+            }
         }
     }
 
@@ -21271,27 +21642,60 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(preview_widget, content_rect);
 
                 if let Some(p_area) = prompt_rect {
-                    let prefix = match modal.prompt {
-                        MarkdownPreviewPrompt::Search => "Find: ",
-                        MarkdownPreviewPrompt::GotoLine => "Go to line: ",
-                        MarkdownPreviewPrompt::None => "",
-                    };
-                    let prompt_line = Line::from(vec![
-                        Span::styled(
-                            prefix,
-                            Style::default()
-                                .fg(app.settings.theme.accent_color)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(modal.prompt_input.as_str()),
-                    ]);
-                    f.render_widget(Paragraph::new(prompt_line), p_area);
-                    let cursor_visible =
-                        app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530;
-                    let px = p_area.x
-                        + (prefix.chars().count() + modal.prompt_input.chars().count()) as u16;
-                    if cursor_visible && px < p_area.right() {
-                        f.set_cursor_position(Position::new(px, p_area.y));
+                    match &modal.prompt {
+                        MarkdownPreviewPrompt::OpenLink { url, local_md_path } => {
+                            let label = local_md_path.as_deref().unwrap_or(url.as_str());
+                            let actions = if local_md_path.is_some() {
+                                " (y/Enter: preview | o: app | c: copy | Esc: cancel)"
+                            } else {
+                                " (y/Enter: open | c: copy | Esc: cancel)"
+                            };
+                            let prompt_line = Line::from(vec![
+                                Span::styled(
+                                    "Open ",
+                                    Style::default()
+                                        .fg(app.settings.theme.accent_color)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    label,
+                                    Style::default()
+                                        .fg(app.settings.theme.palette_color)
+                                        .add_modifier(Modifier::UNDERLINED),
+                                ),
+                                Span::styled(
+                                    format!("?{actions}"),
+                                    Style::default().fg(app.settings.theme.muted_color),
+                                ),
+                            ]);
+                            f.render_widget(Paragraph::new(prompt_line), p_area);
+                        }
+                        MarkdownPreviewPrompt::Search | MarkdownPreviewPrompt::GotoLine => {
+                            let prefix = match modal.prompt {
+                                MarkdownPreviewPrompt::Search => "Find: ",
+                                MarkdownPreviewPrompt::GotoLine => "Go to line: ",
+                                _ => "",
+                            };
+                            let prompt_line = Line::from(vec![
+                                Span::styled(
+                                    prefix,
+                                    Style::default()
+                                        .fg(app.settings.theme.accent_color)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(modal.prompt_input.as_str()),
+                            ]);
+                            f.render_widget(Paragraph::new(prompt_line), p_area);
+                            let cursor_visible =
+                                app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530;
+                            let px = p_area.x
+                                + (prefix.chars().count() + modal.prompt_input.chars().count())
+                                    as u16;
+                            if cursor_visible && px < p_area.right() {
+                                f.set_cursor_position(Position::new(px, p_area.y));
+                            }
+                        }
+                        MarkdownPreviewPrompt::None => {}
                     }
                 }
             }
@@ -21907,6 +22311,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if markdown_preview_body_area.contains(pos) {
                                     if let Some(ref mut modal) = app.markdown_preview_modal {
                                         modal.focus = MarkdownPreviewFocus::Content;
+                                        modal.pending_link_click = None;
+                                        if !is_double_click {
+                                            let row = modal.scroll_y as usize
+                                                + mouse
+                                                    .row
+                                                    .saturating_sub(markdown_preview_body_area.y)
+                                                    as usize;
+                                            let col = modal.scroll_x as usize
+                                                + mouse
+                                                    .column
+                                                    .saturating_sub(markdown_preview_body_area.x)
+                                                    as usize;
+                                            if let Some(url) = modal.link_at(row, col) {
+                                                modal.pending_link_click =
+                                                    Some((mouse.column, mouse.row, url.to_string()));
+                                            }
+                                        }
                                     }
                                     start_panel_selection(
                                         markdown_preview_body_area,
@@ -21925,6 +22346,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
                                 last_left_click = None;
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    modal.pending_link_click = None;
+                                }
                                 update_panel_selection_on_drag(
                                     mouse.column,
                                     mouse.row,
@@ -21935,7 +22359,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
-                                app.finish_panel_selection(&mut last_selected_text);
+                                let clicked_link = app
+                                    .markdown_preview_modal
+                                    .as_mut()
+                                    .and_then(|m| {
+                                        m.pending_link_click.take().and_then(|(cx, cy, url)| {
+                                            (cx == mouse.column && cy == mouse.row).then_some((
+                                                url,
+                                                m.path.clone(),
+                                            ))
+                                        })
+                                    });
+                                if let Some((url, cur_path)) = clicked_link {
+                                    app.clear_panel_selection();
+                                    let local_md_path = resolve_markdown_link_path(&cur_path, &url);
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::OpenLink {
+                                            url,
+                                            local_md_path,
+                                        };
+                                    }
+                                } else {
+                                    app.finish_panel_selection(&mut last_selected_text);
+                                }
                             }
                             MouseEventKind::ScrollUp => {
                                 if markdown_preview_files_list_area.contains(pos) {
@@ -23174,8 +23620,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let active_prompt = app
                             .markdown_preview_modal
                             .as_ref()
-                            .map(|m| m.prompt)
+                            .map(|m| m.prompt.clone())
                             .unwrap_or(MarkdownPreviewPrompt::None);
+                        if let MarkdownPreviewPrompt::OpenLink { url, local_md_path } =
+                            active_prompt
+                        {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                    }
+                                }
+                                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                    }
+                                    app.execute_markdown_preview_open_link(
+                                        url,
+                                        local_md_path,
+                                        false,
+                                    );
+                                }
+                                KeyCode::Char('o') | KeyCode::Char('O')
+                                    if local_md_path.is_some() =>
+                                {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                    }
+                                    app.execute_markdown_preview_open_link(
+                                        url,
+                                        local_md_path,
+                                        true,
+                                    );
+                                }
+                                KeyCode::Char('c') | KeyCode::Char('C') => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                    }
+                                    match copy_to_clipboard(&url) {
+                                        Ok(()) => {
+                                            app.status_msg = format!("Copied {url}");
+                                        }
+                                        Err(err) => {
+                                            app.status_msg = format!("Copy failed: {err}");
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
                         if active_prompt != MarkdownPreviewPrompt::None {
                             if ctrl_or_super
                                 && !key.modifiers.contains(KeyModifiers::ALT)
@@ -23221,7 +23715,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 modal.recompute_search_matches();
                                                 run_search = !modal.search_query.is_empty();
                                             }
-                                            MarkdownPreviewPrompt::None => {}
+                                            MarkdownPreviewPrompt::None
+                                            | MarkdownPreviewPrompt::OpenLink { .. } => {}
                                         }
                                         modal.prompt = MarkdownPreviewPrompt::None;
                                         modal.prompt_input.clear();
@@ -24807,7 +25302,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .push_str(&sanitize_single_line_paste(&text));
                         app.palette_selected = 0;
                     } else if let Some(ref mut modal) = app.markdown_preview_modal
-                        && modal.prompt != MarkdownPreviewPrompt::None
+                        && matches!(
+                            modal.prompt,
+                            MarkdownPreviewPrompt::Search | MarkdownPreviewPrompt::GotoLine
+                        )
                     {
                         let sanitized = sanitize_single_line_paste(&text);
                         if modal.prompt == MarkdownPreviewPrompt::GotoLine {
@@ -32771,7 +33269,7 @@ fn main() {}
         assert!(joined.contains("Docs"));
         assert!(!joined.contains("https://example.com"));
         // With show_link_urls=true, renders the URL instead of the link text (including badge links)
-        let (url_lines, _) = super::render_markdown_with_headings_opts(
+        let (url_lines, _, url_links, _) = super::render_markdown_full(
             "[Docs](https://example.com) [![CI](https://img.example/ci.svg)](https://ci.example.com)",
             120,
             true,
@@ -32784,6 +33282,36 @@ fn main() {}
             .map(|s| s.content.as_ref())
             .collect();
         assert_eq!(url_plain, "https://example.com https://ci.example.com");
+        assert_eq!(url_links[0].len(), 2);
+        assert_eq!(url_links[0][0].url, "https://example.com");
+        assert_eq!(url_links[0][1].url, "https://ci.example.com");
+
+        // Click hitboxes work in Text mode as well
+        let (_, _, text_links, _) = super::render_markdown_full(
+            "See [Docs](https://example.com) now",
+            80,
+            true,
+            false,
+            &theme,
+        );
+        assert_eq!(text_links[0].len(), 1);
+        assert_eq!(text_links[0][0].start_col, 4);
+        assert_eq!(text_links[0][0].end_col, 8);
+        assert_eq!(text_links[0][0].url, "https://example.com");
+
+        // Relative .md link resolution works from nested docs/
+        assert_eq!(
+            super::resolve_markdown_link_path("README.md", "docs/SHORTCUTS.md"),
+            Some("docs/SHORTCUTS.md".to_string())
+        );
+        assert_eq!(
+            super::resolve_markdown_link_path("docs/SHORTCUTS.md", "SETTINGS.md"),
+            Some("docs/SETTINGS.md".to_string())
+        );
+        assert_eq!(
+            super::resolve_markdown_link_path("README.md", "https://example.com"),
+            None
+        );
 
         // Code block syntax highlighting styles keywords and strings distinctly
         let rust_spans = super::md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
