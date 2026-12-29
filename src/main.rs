@@ -1874,6 +1874,7 @@ struct Settings {
     agent_panel_open: bool,
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
+    agent_auto_launch: Option<String>,
     terminal_maximized: TerminalMaximized,
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
@@ -1915,6 +1916,7 @@ impl Default for Settings {
             agent_panel_open: true,
             agent_panel_width_percent: 32,
             agent_panel_position: AgentPanelPosition::Right,
+            agent_auto_launch: None,
             terminal_maximized: TerminalMaximized::None,
             agent_launchers: vec![
                 AgentLauncher {
@@ -2052,6 +2054,7 @@ const KNOWN_SETTING_KEYS: &[&str] = &[
     "agent_panel_open",
     "agent_panel_width_percent",
     "agent_panel_position",
+    "agent_auto_launch",
     "terminal_maximized",
     "agent_launchers",
     "terminal_commands",
@@ -2120,7 +2123,12 @@ impl Settings {
     }
 
     fn validate_json_str(raw: &str) -> Vec<SettingsValidationError> {
-        Self::parse_settings_json(raw).1
+        Self::validate_json_str_for_scope(raw, true)
+    }
+
+    fn validate_json_str_for_scope(raw: &str, is_local: bool) -> Vec<SettingsValidationError> {
+        let mut s = Self::default();
+        s.apply_json_into_for_scope(raw, is_local)
     }
 
     fn apply_json_str(&mut self, raw: &str) -> Result<Option<String>, String> {
@@ -2144,6 +2152,14 @@ impl Settings {
     }
 
     fn apply_json_into(&mut self, raw: &str) -> Vec<SettingsValidationError> {
+        self.apply_json_into_for_scope(raw, true)
+    }
+
+    fn apply_json_into_for_scope(
+        &mut self,
+        raw: &str,
+        is_local: bool,
+    ) -> Vec<SettingsValidationError> {
         let mut errors = Vec::new();
         let leading_ws = raw.len() - raw.trim_start().len();
         let trimmed = raw.trim();
@@ -2286,6 +2302,24 @@ impl Settings {
                                 ));
                             }
                         };
+                    }
+                    "agent_auto_launch" => {
+                        if !is_local {
+                            return Err(
+                                "\"agent_auto_launch\" is only allowed in local .micro-ide/settings.json"
+                                    .to_string(),
+                            );
+                        }
+                        if val == "null" {
+                            self.agent_auto_launch = None;
+                        } else {
+                            let raw_name = parse_json_string(val)?.trim().to_string();
+                            self.agent_auto_launch = if raw_name.is_empty() {
+                                None
+                            } else {
+                                Some(raw_name)
+                            };
+                        }
                     }
                     "terminal_maximized" => {
                         self.terminal_maximized = match unquote_json(val)?
@@ -3335,8 +3369,24 @@ fn load_settings_with_global_projects(
     if !has_distinct_global {
         ensure_settings_file(settings_path);
         return match Settings::load_from_file(settings_path) {
-            Ok((s, Some(warn))) => Ok((s, Some(format!("[global] {warn}")))),
-            Ok((s, None)) => Ok((s, None)),
+            Ok((mut s, warn)) => {
+                let mut warns = Vec::new();
+                if let Some(w) = warn {
+                    warns.push(format!("[global] {w}"));
+                }
+                if s.agent_auto_launch.take().is_some() {
+                    warns.push(
+                        "[global] \"agent_auto_launch\" is only allowed in local .micro-ide/settings.json (ignored)"
+                            .to_string(),
+                    );
+                }
+                let combined = if warns.is_empty() {
+                    None
+                } else {
+                    Some(warns.join("; "))
+                };
+                Ok((s, combined))
+            }
             Err(e) => Err(format!("[global] {e}")),
         };
     }
@@ -3345,9 +3395,15 @@ fn load_settings_with_global_projects(
     let mut warnings = Vec::new();
     let mut global_err: Option<String> = None;
     let mut settings = match Settings::load_from_file(global_settings_path) {
-        Ok((global, g_warn)) => {
+        Ok((mut global, g_warn)) => {
             if let Some(w) = g_warn {
                 warnings.push(format!("[global] {w}"));
+            }
+            if global.agent_auto_launch.take().is_some() {
+                warnings.push(
+                    "[global] \"agent_auto_launch\" is only allowed in local .micro-ide/settings.json (ignored)"
+                        .to_string(),
+                );
             }
             global
         }
@@ -6754,6 +6810,7 @@ struct App {
     agent_launch_cwd: Option<PathBuf>,
     local_term_cwd: Option<PathBuf>,
     agent_pending_launch: Option<(usize, Option<bool>)>,
+    agent_pending_launch_cwd: Option<PathBuf>,
     agent_pending_stop: bool,
     agent_error: Option<String>,
     agent_done_notify: bool,
@@ -6903,6 +6960,7 @@ impl App {
             agent_launch_cwd: None,
             local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
+            agent_pending_launch_cwd: None,
             agent_pending_stop: false,
             agent_error: None,
             agent_done_notify: false,
@@ -7017,8 +7075,13 @@ impl App {
         {
             return;
         }
-        if let Err(e) = self.apply_settings_for_root(new_root, false, false) {
-            self.status_msg = format!("Settings error: {e}");
+        match self.apply_settings_for_root(new_root, false, false) {
+            Ok(_) => {
+                self.maybe_queue_auto_launch_agent(Some(new_root.to_path_buf()), true);
+            }
+            Err(e) => {
+                self.status_msg = format!("Settings error: {e}");
+            }
         }
     }
 
@@ -7026,7 +7089,9 @@ impl App {
         if let Some(ref path) = self.editing_file
             && self.is_settings_file_path(Path::new(path))
         {
-            self.editor_validation_errors = Settings::validate_json_str(&self.editor_buf);
+            let is_local = !self.is_global_settings_file_path(Path::new(path));
+            self.editor_validation_errors =
+                Settings::validate_json_str_for_scope(&self.editor_buf, is_local);
         } else {
             self.editor_validation_errors.clear();
         }
@@ -7739,7 +7804,9 @@ impl App {
 
     fn save_and_close_editor(&mut self, path: &str) {
         if self.is_settings_file_path(Path::new(path)) {
-            self.editor_validation_errors = Settings::validate_json_str(&self.editor_buf);
+            let is_local = !self.is_global_settings_file_path(Path::new(path));
+            self.editor_validation_errors =
+                Settings::validate_json_str_for_scope(&self.editor_buf, is_local);
             if let Some(first) = self.editor_validation_errors.first() {
                 self.editor_prompt = EditorPrompt::None;
                 self.editor_prompt_input.clear();
@@ -7829,6 +7896,13 @@ impl App {
             || (!self.global_settings_path.as_os_str().is_empty()
                 && normalized == self.global_settings_path)
             || normalized == self.local_settings_file_path()
+    }
+
+    fn is_global_settings_file_path(&self, path: &Path) -> bool {
+        let normalized = absolutize_settings_path(path.to_path_buf());
+        !self.global_settings_path.as_os_str().is_empty()
+            && normalized == self.global_settings_path
+            && normalized != self.local_settings_file_path()
     }
 
     fn open_settings_editor_for(&mut self, path: PathBuf) {
@@ -8089,9 +8163,60 @@ impl App {
                 self.agent_selected_launcher = vis_idx;
             }
             self.agent_pending_launch = Some((index, resume_override));
+            self.agent_pending_launch_cwd = None;
             self.agent_error = None;
             self.clear_agent_done_notify();
         }
+    }
+
+    fn maybe_queue_auto_launch_agent(
+        &mut self,
+        target_cwd: Option<PathBuf>,
+        stop_existing_on_auto_launch: bool,
+    ) -> bool {
+        let Some(target_name) = self
+            .settings
+            .agent_auto_launch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return false;
+        };
+        if !self.agent_panel_open {
+            return false;
+        }
+        if let Some((vis_idx, (real_idx, _))) = self
+            .settings
+            .active_agent_launchers()
+            .into_iter()
+            .enumerate()
+            .find(|(_, (_, l))| l.name.eq_ignore_ascii_case(&target_name))
+        {
+            self.agent_selected_launcher = vis_idx;
+            self.agent_pending_launch = Some((real_idx, None));
+            self.agent_pending_launch_cwd = target_cwd;
+            self.agent_error = None;
+            self.clear_agent_done_notify();
+            return true;
+        }
+        let is_inactive = self
+            .settings
+            .agent_launchers
+            .iter()
+            .any(|l| !l.active && l.name.eq_ignore_ascii_case(&target_name));
+        let msg = if is_inactive {
+            format!("Auto-launch agent \"{target_name}\" is inactive in agent_launchers")
+        } else {
+            format!("Auto-launch agent \"{target_name}\" not found in agent_launchers")
+        };
+        if stop_existing_on_auto_launch && self.agent_active_launcher.is_some() {
+            self.agent_pending_stop = true;
+        }
+        self.agent_error = Some(msg.clone());
+        self.status_msg = msg;
+        false
     }
 
     fn agent_folder_diff_label(&self) -> Option<String> {
@@ -18712,7 +18837,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let has_explicit_startup_dir = apply_startup_dir(cli.startup_dir);
     let mut app = App::new();
-    app.maybe_open_startup_recents_modal(has_explicit_startup_dir, cli.recents_override);
+    let recents_opened =
+        app.maybe_open_startup_recents_modal(has_explicit_startup_dir, cli.recents_override);
+    if !recents_opened {
+        app.maybe_queue_auto_launch_agent(std::env::current_dir().ok(), false);
+    }
 
     // Start PTY with the system's default shell
     let shell_cmd = default_shell();
@@ -19042,37 +19171,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.agent_active_launcher = None;
                 app.agent_launch_cwd = None;
                 app.agent_passthrough = false;
-                app.agent_error = None;
                 app.clear_agent_done_notify();
                 app.clear_agent_turn_pending();
-                app.status_msg = "Agent command stopped".into();
+                if app.agent_error.is_none() {
+                    app.status_msg = "Agent command stopped".into();
+                }
             }
         }
         if let Some((idx, resume_override)) = app.agent_pending_launch.take() {
+            let pending_cwd = app.agent_pending_launch_cwd.take();
             needs_redraw = true;
             if let Some(launcher) = app.settings.agent_launchers.get(idx).cloned() {
                 if let Some(mut old) = agent_pty.take() {
                     old.kill();
                 }
-                let launch_cwd = main_pty
-                    .current_cwd()
+                let launch_cwd = pending_cwd
+                    .or_else(|| main_pty.current_cwd())
                     .or_else(|| std::env::current_dir().ok());
                 if let Some(ref cwd) = launch_cwd {
                     app.local_term_cwd = Some(cwd.clone());
                 }
                 let resume_last = resume_override.unwrap_or(launcher.auto_resume);
                 let launch_cmd = resolve_agent_launch_command(&launcher.command, resume_last);
-                let spawn_size = if let Some(override_w) = launcher.width_percent
-                    && let Ok(term_size) = terminal.size()
-                {
-                    (
-                        agent_last_size.0,
-                        compute_agent_panel_body_width(
-                            term_size.width,
-                            override_w,
-                            app.settings.agent_panel_position,
-                        ),
-                    )
+                let spawn_size = if let Ok(term_size) = terminal.size() {
+                    let w_pct = launcher
+                        .width_percent
+                        .unwrap_or(app.settings.agent_panel_width_percent);
+                    let cols = compute_agent_panel_body_width(
+                        term_size.width,
+                        w_pct,
+                        app.settings.agent_panel_position,
+                    );
+                    let rows = term_size.height.saturating_sub(2).max(1);
+                    (rows, cols)
                 } else {
                     agent_last_size
                 };
@@ -25863,6 +25994,7 @@ mod tests {
             agent_launch_cwd: None,
             local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
+            agent_pending_launch_cwd: None,
             agent_pending_stop: false,
             agent_error: None,
             agent_done_notify: false,
@@ -34220,5 +34352,142 @@ fn main() {}
             .map(|s| s.content.as_ref())
             .collect();
         assert_eq!(rendered_no_shortcut, "[LAST] Settings: Reload");
+    }
+
+    #[test]
+    fn agent_auto_launch_is_local_only_in_validation_and_loading() {
+        assert!(!Settings::default_json().contains("agent_auto_launch"));
+
+        let local_errs =
+            Settings::validate_json_str_for_scope(r#"{ "agent_auto_launch": "Claude" }"#, true);
+        assert!(local_errs.is_empty(), "expected valid local setting, got {local_errs:?}");
+
+        let global_errs =
+            Settings::validate_json_str_for_scope(r#"{ "agent_auto_launch": "Claude" }"#, false);
+        assert_eq!(global_errs.len(), 1);
+        assert!(global_errs[0].message.contains("local"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_auto_launch_scope_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = dir.join("global_settings.json");
+        let local_path = dir.join("repo").join(".micro-ide").join("settings.json");
+        std::fs::create_dir_all(local_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global_path,
+            r#"{ "agent_panel_open": true, "agent_auto_launch": "Claude" }"#,
+        )
+        .unwrap();
+        std::fs::write(&local_path, "{}").unwrap();
+
+        let (loaded_global_only, warn) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(loaded_global_only.agent_auto_launch, None);
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("agent_auto_launch") && w.contains("[global]")),
+            "expected global warning, got {warn:?}"
+        );
+
+        std::fs::write(&local_path, r#"{ "agent_auto_launch": "Codex" }"#).unwrap();
+        let (loaded_with_local, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(
+            loaded_with_local.agent_auto_launch.as_deref(),
+            Some("Codex")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_auto_launch_respects_panel_visibility_name_lookup_and_project_switch() {
+        let mut app = test_app();
+        app.focus = Focus::Term;
+        app.agent_panel_open = false;
+        app.settings.agent_auto_launch = Some("codex".to_string());
+
+        // Panel hidden -> must NOT launch or open the panel
+        assert!(!app.maybe_queue_auto_launch_agent(Some(PathBuf::from("/tmp/proj")), false));
+        assert!(!app.agent_panel_open);
+        assert_eq!(app.agent_pending_launch, None);
+        assert_eq!(app.focus, Focus::Term);
+
+        // Panel open -> queues matching active launcher (case-insensitive) and preserves focus
+        app.agent_panel_open = true;
+        assert!(app.maybe_queue_auto_launch_agent(Some(PathBuf::from("/tmp/proj")), false));
+        assert_eq!(app.agent_pending_launch, Some((2, None)));
+        assert_eq!(app.agent_pending_launch_cwd, Some(PathBuf::from("/tmp/proj")));
+        assert_eq!(app.agent_selected_launcher, 2);
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.agent_error, None);
+
+        // Unknown name -> reports error and stops running agent when switching projects
+        app.agent_pending_launch = None;
+        app.agent_active_launcher = Some(0);
+        app.settings.agent_auto_launch = Some("DoesNotExist".to_string());
+        assert!(!app.maybe_queue_auto_launch_agent(Some(PathBuf::from("/tmp/proj2")), true));
+        assert_eq!(app.agent_pending_launch, None);
+        assert!(app.agent_pending_stop);
+        assert!(app
+            .agent_error
+            .as_deref()
+            .is_some_and(|e| e.contains("DoesNotExist") && e.contains("not found")));
+
+        // Inactive launcher -> reports inactive error
+        app.agent_pending_stop = false;
+        app.agent_error = None;
+        app.settings.agent_launchers[0].active = false;
+        app.settings.agent_auto_launch = Some("Claude".to_string());
+        assert!(!app.maybe_queue_auto_launch_agent(None, false));
+        assert!(app
+            .agent_error
+            .as_deref()
+            .is_some_and(|e| e.contains("Claude") && e.contains("inactive")));
+
+        // Project switch integration: project with auto_launch vs project without auto_launch
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_auto_launch_switch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = dir.join("global_settings.json");
+        let proj_a = dir.join("proj_a");
+        let proj_b = dir.join("proj_b");
+        std::fs::create_dir_all(proj_a.join(".micro-ide")).unwrap();
+        std::fs::create_dir_all(proj_b.join(".micro-ide")).unwrap();
+        std::fs::write(&global_path, r#"{ "agent_panel_open": true }"#).unwrap();
+        std::fs::write(
+            proj_a.join(".micro-ide").join("settings.json"),
+            r#"{ "agent_auto_launch": "Antigravity" }"#,
+        )
+        .unwrap();
+        std::fs::write(proj_b.join(".micro-ide").join("settings.json"), "{}").unwrap();
+
+        let mut switch_app = test_app();
+        switch_app.global_settings_path = global_path;
+        switch_app.settings_path = proj_b.join(".micro-ide").join("settings.json");
+
+        switch_app.switch_settings_project(&proj_a);
+        assert_eq!(switch_app.agent_pending_launch, Some((1, None)));
+        assert_eq!(switch_app.agent_pending_launch_cwd, Some(proj_a.clone()));
+
+        // Switching to a project without agent_auto_launch does nothing
+        switch_app.agent_pending_launch = None;
+        switch_app.agent_pending_launch_cwd = None;
+        switch_app.agent_pending_stop = false;
+        switch_app.switch_settings_project(&proj_b);
+        assert_eq!(switch_app.agent_pending_launch, None);
+        assert!(!switch_app.agent_pending_stop);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
