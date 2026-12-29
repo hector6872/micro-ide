@@ -529,6 +529,7 @@ enum PaletteAction {
     EditSelected,
     PreviewMarkdown,
     PreviewReadme,
+    BrowseMarkdownFiles,
     OpenSelectedInApp,
     OpenFolder,
     FocusFiles,
@@ -629,6 +630,7 @@ enum PaletteAction {
     BranchDiffTargetConfirm,
     BranchDiffTargetCancel,
     MarkdownPreviewEdit,
+    MarkdownPreviewOpenInApp,
     MarkdownPreviewFind,
     MarkdownPreviewFindNext,
     MarkdownPreviewGotoLine,
@@ -787,6 +789,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "File: Preview README.md",
         shortcut: "",
         action: PaletteAction::PreviewReadme,
+    },
+    PaletteItem {
+        label: "File: Browse Markdown Files",
+        shortcut: "",
+        action: PaletteAction::BrowseMarkdownFiles,
     },
     PaletteItem {
         label: "File: Open Selected in App",
@@ -1076,6 +1083,59 @@ fn format_status_bar_items(items: &[(&str, &str)], theme: &Theme) -> Line<'stati
         spans.push(Span::styled(suffix, Style::default().fg(theme.muted_color)));
     }
     Line::from(spans)
+}
+
+fn is_text_input_char(key: &KeyEvent, c: char) -> bool {
+    if key.modifiers.contains(KeyModifiers::SUPER) || c.is_ascii_control() {
+        return false;
+    }
+    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        return true;
+    }
+    // Allow composed symbols / non-ASCII chars produced via macOS Option+key (ALT)
+    // or Windows/Linux AltGr (CONTROL | ALT), e.g. Option+3 -> '#', Option+2 -> '@',
+    // Option+ñ -> '~', while still rejecting ASCII letter/digit shortcuts (Alt+C, Ctrl+S, etc.).
+    key.modifiers.contains(KeyModifiers::ALT) && !c.is_ascii_alphanumeric()
+}
+
+fn option_as_meta_panel_hint(key: &KeyEvent) -> Option<String> {
+    if let KeyCode::Char(c) = key.code
+        && !c.is_ascii()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return Some(format!(
+            "Opt shortcut? Terminal sent '{c}' — enable 'Option as Meta' (or rebind in keybindings.json)"
+        ));
+    }
+    None
+}
+
+fn option_meta_symbol_hint(key: &KeyEvent) -> Option<String> {
+    if !key.modifiers.contains(KeyModifiers::ALT)
+        || key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+    {
+        return None;
+    }
+    if let KeyCode::Char(c) = key.code
+        && c.is_ascii_digit()
+    {
+        return Some(format!(
+            "Opt+{c} captured as Meta — disable Option as Meta (or keep Right Option normal) to type symbols"
+        ));
+    }
+    None
+}
+
+fn macos_option_meta_hint(key: &KeyEvent) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        option_meta_symbol_hint(key)
+    } else {
+        None
+    }
 }
 
 fn format_status_bar_right(
@@ -3913,6 +3973,7 @@ enum MarkdownPreviewPrompt {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MarkdownPreviewFocus {
+    Files,
     Summary,
     Content,
 }
@@ -3932,6 +3993,9 @@ struct MarkdownPreviewModalState {
     wrap: bool,
     show_summary: bool,
     focus: MarkdownPreviewFocus,
+    browse_files: Vec<String>,
+    selected_file: usize,
+    files_list_state: ListState,
     headings: Vec<MarkdownHeading>,
     selected_heading: usize,
     summary_list_state: ListState,
@@ -3968,6 +4032,9 @@ impl MarkdownPreviewModalState {
             } else {
                 MarkdownPreviewFocus::Content
             },
+            browse_files: Vec::new(),
+            selected_file: 0,
+            files_list_state: ListState::default(),
             headings: Vec::new(),
             selected_heading: 0,
             summary_list_state: ListState::default(),
@@ -3985,6 +4052,73 @@ impl MarkdownPreviewModalState {
             search_matches: Vec::new(),
             search_match_idx: None,
         }
+    }
+
+    fn new_browser(files: Vec<String>, initial_content: String, show_summary: bool) -> Self {
+        let initial_path = files.first().cloned().unwrap_or_default();
+        let mut state = Self::new(
+            initial_path,
+            MarkdownPreviewSource::WorkingTree,
+            initial_content,
+            show_summary,
+        );
+        state.browse_files = files;
+        state.selected_file = 0;
+        state.focus = MarkdownPreviewFocus::Files;
+        state
+    }
+
+    fn has_files_pane(&self) -> bool {
+        !self.browse_files.is_empty()
+    }
+
+    fn select_browse_file(&mut self, idx: usize) {
+        let Some(path) = self.browse_files.get(idx).cloned() else {
+            return;
+        };
+        self.selected_file = idx;
+        if self.path == path && !self.rendered_lines.is_empty() {
+            return;
+        }
+        self.path = path.clone();
+        self.source = MarkdownPreviewSource::WorkingTree;
+        self.raw_content = fs::read_to_string(&path)
+            .unwrap_or_else(|err| format!("*Cannot read `{path}`: {err}*"));
+        self.rendered_width = 0;
+        self.rendered_lines.clear();
+        self.headings.clear();
+        self.selected_heading = 0;
+        self.summary_list_state = ListState::default();
+        self.scroll_y = 0;
+        self.scroll_x = 0;
+        self.max_scroll_y = 0;
+        self.max_scroll_x = 0;
+        self.search_matches.clear();
+        self.search_match_idx = None;
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let mut panes = Vec::with_capacity(3);
+        if self.has_files_pane() {
+            panes.push(MarkdownPreviewFocus::Files);
+        }
+        if self.show_summary {
+            panes.push(MarkdownPreviewFocus::Summary);
+        }
+        panes.push(MarkdownPreviewFocus::Content);
+        if panes.len() <= 1 {
+            self.focus = panes[0];
+            return;
+        }
+        let pos = panes.iter().position(|&p| p == self.focus).unwrap_or(0);
+        let next = if forward {
+            (pos + 1) % panes.len()
+        } else if pos == 0 {
+            panes.len() - 1
+        } else {
+            pos - 1
+        };
+        self.focus = panes[next];
     }
 
     fn goto_line(&mut self, line_num_1based: usize) {
@@ -4212,6 +4346,75 @@ fn is_markdown_path(path: &str) -> bool {
                 || ext.eq_ignore_ascii_case("markdown")
                 || ext.eq_ignore_ascii_case("mdx")
         })
+}
+
+fn collect_markdown_files_in_dir(root: &Path) -> Vec<String> {
+    const MAX_FILES: usize = 2000;
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        ".micro-ide",
+        "target",
+        "node_modules",
+        ".next",
+        "dist",
+        "build",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".cache",
+    ];
+    let repo = Repository::open(root).ok();
+    let mut results: Vec<String> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        if results.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if results.len() >= MAX_FILES {
+                break;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if SKIP_DIRS.contains(&name_str.as_ref()) {
+                    continue;
+                }
+                if repo
+                    .as_ref()
+                    .is_some_and(|r| r.is_path_ignored(rel).unwrap_or(false))
+                {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() && is_markdown_path(&rel_str) {
+                if repo
+                    .as_ref()
+                    .is_some_and(|r| r.is_path_ignored(rel).unwrap_or(false))
+                {
+                    continue;
+                }
+                results.push(rel_str);
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    results
 }
 
 fn read_git_blob_text(repo: &Repository, rev: &str, path: &str) -> Result<String, String> {
@@ -6346,14 +6549,17 @@ impl App {
                     self.editor_prompt_input.pop();
                 }
                 KeyCode::Char(c)
-                    if !key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                    ) && (self.editor_prompt != EditorPrompt::GotoLine
-                        || c.is_ascii_digit()) =>
+                    if is_text_input_char(key, c)
+                        && (self.editor_prompt != EditorPrompt::GotoLine
+                            || c.is_ascii_digit()) =>
                 {
                     self.editor_prompt_input.push(c);
                 }
-                _ => {}
+                _ => {
+                    if let Some(hint) = macos_option_meta_hint(key) {
+                        self.status_msg = hint;
+                    }
+                }
             }
             return;
         }
@@ -6691,11 +6897,7 @@ impl App {
                             offset_from_line_col(&self.editor_buf, row, usize::MAX, tab_size);
                     }
                 }
-                KeyCode::Char(c)
-                    if !key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                    ) =>
-                {
+                KeyCode::Char(c) if is_text_input_char(key, c) => {
                     self.editor_push_undo();
                     self.editor_delete_selection();
                     self.editor_buf.insert(self.editor_cursor, c);
@@ -6757,6 +6959,9 @@ impl App {
                 }
                 _ => {
                     moved_or_edited = false;
+                    if let Some(hint) = macos_option_meta_hint(key) {
+                        self.status_msg = hint;
+                    }
                 }
             }
         }
@@ -7623,8 +7828,19 @@ impl App {
             KeyCode::Char('k') | KeyCode::Char('K') => {
                 self.move_agent_queue_selected(false);
             }
-            _ => {}
+            _ => {
+                self.maybe_hint_macos_option_as_meta(key);
+            }
         }
+    }
+
+    fn maybe_hint_macos_option_as_meta(&mut self, key: &KeyEvent) {
+        #[cfg(target_os = "macos")]
+        if let Some(hint) = option_as_meta_panel_hint(key) {
+            self.status_msg = hint;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = key;
     }
 
     fn handle_agent_queue_input_key(&mut self, key: &KeyEvent) {
@@ -7932,17 +8148,17 @@ impl App {
                     self.agent_queue_input.drain(self.agent_queue_cursor..next);
                 }
             }
-            KeyCode::Char(c)
-                if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                ) =>
-            {
+            KeyCode::Char(c) if is_text_input_char(key, c) => {
                 self.agent_queue_delete_selection();
                 let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
                 self.agent_queue_input.insert(cursor, c);
                 self.agent_queue_cursor = cursor + c.len_utf8();
             }
-            _ => {}
+            _ => {
+                if let Some(hint) = macos_option_meta_hint(key) {
+                    self.status_msg = hint;
+                }
+            }
         }
         if self.agent_queue_selection_anchor == Some(self.agent_queue_cursor) {
             self.agent_queue_selection_anchor = None;
@@ -8158,6 +8374,11 @@ impl App {
                     "e",
                     PaletteAction::MarkdownPreviewEdit,
                 ));
+                entries.push(make_entry(
+                    "Markdown Preview: Open in App",
+                    "o",
+                    PaletteAction::MarkdownPreviewOpenInApp,
+                ));
             }
             entries.push(make_entry(
                 "Markdown Preview: Find",
@@ -8182,9 +8403,15 @@ impl App {
                 "s",
                 PaletteAction::MarkdownPreviewToggleSummary,
             ));
-            if modal.show_summary {
+            if modal.has_files_pane() || modal.show_summary {
+                let label = match (modal.has_files_pane(), modal.show_summary) {
+                    (true, true) => "Markdown Preview: Switch Pane (Files / Summary / Preview)",
+                    (true, false) => "Markdown Preview: Switch Pane (Files / Preview)",
+                    (false, true) => "Markdown Preview: Switch Pane (Summary / Preview)",
+                    (false, false) => unreachable!(),
+                };
                 entries.push(make_entry(
-                    "Markdown Preview: Switch Pane (Summary / Preview)",
+                    label,
                     "Tab",
                     PaletteAction::MarkdownPreviewToggleFocus,
                 ));
@@ -8446,9 +8673,10 @@ impl App {
                 PaletteAction::OpenFolder,
                 PaletteAction::RevertSelectedFile,
                 PaletteAction::RevertAllChanges,
+                PaletteAction::BranchDiffPreview,
                 PaletteAction::PreviewMarkdown,
                 PaletteAction::PreviewReadme,
-                PaletteAction::BranchDiffPreview,
+                PaletteAction::BrowseMarkdownFiles,
             ],
             Focus::History => &[
                 PaletteAction::CopyCommitHash,
@@ -8763,6 +8991,7 @@ impl App {
                 self.clear_panel_selection();
             }
             PaletteAction::MarkdownPreviewEdit => self.edit_markdown_preview_file(),
+            PaletteAction::MarkdownPreviewOpenInApp => self.open_markdown_preview_file_in_app(),
             PaletteAction::MarkdownPreviewFind => {
                 if let Some(ref mut modal) = self.markdown_preview_modal {
                     modal.prompt = MarkdownPreviewPrompt::Search;
@@ -8782,13 +9011,8 @@ impl App {
                 self.toggle_markdown_preview_summary();
             }
             PaletteAction::MarkdownPreviewToggleFocus => {
-                if let Some(ref mut modal) = self.markdown_preview_modal
-                    && modal.show_summary
-                {
-                    modal.focus = match modal.focus {
-                        MarkdownPreviewFocus::Summary => MarkdownPreviewFocus::Content,
-                        MarkdownPreviewFocus::Content => MarkdownPreviewFocus::Summary,
-                    };
+                if let Some(ref mut modal) = self.markdown_preview_modal {
+                    modal.cycle_focus(true);
                 }
             }
             PaletteAction::MarkdownPreviewToggleWrap => {
@@ -8834,6 +9058,7 @@ impl App {
             PaletteAction::EditSelected => self.open_selected_file(),
             PaletteAction::PreviewMarkdown => self.open_selected_markdown_preview(),
             PaletteAction::PreviewReadme => self.open_readme_markdown_preview(),
+            PaletteAction::BrowseMarkdownFiles => self.open_browse_markdown_files_modal(),
             PaletteAction::OpenSelectedInApp => self.open_selected_file_in_app(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::TerminalCommands => self.open_terminal_commands_modal(),
@@ -11130,6 +11355,23 @@ impl App {
         self.clear_panel_selection();
     }
 
+    fn open_browse_markdown_files_modal(&mut self) {
+        let files = collect_markdown_files_in_dir(Path::new("."));
+        if files.is_empty() {
+            self.status_msg = "No Markdown (.md) files found".into();
+            return;
+        }
+        let first_path = files[0].clone();
+        let content = fs::read_to_string(&first_path)
+            .unwrap_or_else(|err| format!("*Cannot read `{first_path}`: {err}*"));
+        self.markdown_preview_modal = Some(MarkdownPreviewModalState::new_browser(
+            files,
+            content,
+            self.settings.markdown_preview_summary,
+        ));
+        self.clear_panel_selection();
+    }
+
     fn open_readme_markdown_preview(&mut self) {
         let candidates = ["README.md", "readme.md", "Readme.md", "README.MD", "README.markdown"];
         let found_path = candidates
@@ -11281,8 +11523,12 @@ impl App {
     fn toggle_markdown_preview_summary(&mut self) {
         let next = if let Some(ref mut modal) = self.markdown_preview_modal {
             modal.show_summary = !modal.show_summary;
-            if !modal.show_summary {
-                modal.focus = MarkdownPreviewFocus::Content;
+            if !modal.show_summary && modal.focus == MarkdownPreviewFocus::Summary {
+                modal.focus = if modal.has_files_pane() {
+                    MarkdownPreviewFocus::Files
+                } else {
+                    MarkdownPreviewFocus::Content
+                };
             }
             modal.show_summary
         } else {
@@ -11308,6 +11554,34 @@ impl App {
             self.status_msg = format!("Found \"{query}\" ({idx}/{total})");
         } else {
             self.status_msg = format!("Not found: {query}");
+        }
+    }
+
+    fn open_markdown_preview_file_in_app(&mut self) {
+        let Some((path, source)) = self
+            .markdown_preview_modal
+            .as_ref()
+            .map(|m| (m.path.clone(), m.source.clone()))
+        else {
+            return;
+        };
+        if source != MarkdownPreviewSource::WorkingTree {
+            self.status_msg = "Cannot open a historical commit snapshot in app".into();
+            return;
+        }
+        let root = resolve_repo_root();
+        let custom = self.settings.open_folder_command.as_deref();
+        let spec = build_open_file_spec(custom, &root, Path::new(&path));
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg = match custom {
+                    Some(cmd) => format!("Opened {path} ({cmd})"),
+                    None => format!("Opened {path} in default app"),
+                };
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to open {path}: {err}");
+            }
         }
     }
 
@@ -11793,17 +12067,17 @@ impl App {
                     self.commit_msg.drain(self.commit_cursor..next);
                 }
             }
-            KeyCode::Char(c)
-                if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                ) =>
-            {
+            KeyCode::Char(c) if is_text_input_char(key, c) => {
                 self.commit_delete_selection();
                 let cursor = clamp_char_boundary(&self.commit_msg, self.commit_cursor);
                 self.commit_msg.insert(cursor, c);
                 self.commit_cursor = cursor + c.len_utf8();
             }
-            _ => {}
+            _ => {
+                if let Some(hint) = macos_option_meta_hint(key) {
+                    self.status_msg = hint;
+                }
+            }
         }
         if self.commit_selection_anchor == Some(self.commit_cursor) {
             self.commit_selection_anchor = None;
@@ -17365,6 +17639,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut commit_detail_meta_area = Rect::default();
     let mut commit_detail_body_area = Rect::default();
     let mut markdown_preview_body_area = Rect::default();
+    let mut markdown_preview_files_list_area = Rect::default();
     let mut markdown_preview_summary_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
@@ -20192,9 +20467,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             // Markdown preview modal popup (renders on top of branch/commit diff modals too)
             markdown_preview_body_area = Rect::default();
+            markdown_preview_files_list_area = Rect::default();
             markdown_preview_summary_list_area = Rect::default();
             if let Some(ref mut modal) = app.markdown_preview_modal {
-                let area = centered_rect(82, 82, f.area());
+                let area = if modal.has_files_pane() {
+                    centered_rect(92, 84, f.area())
+                } else {
+                    centered_rect(82, 82, f.area())
+                };
                 f.render_widget(Clear, area);
                 if app.settings.theme.bg_color != Color::Reset
                     || app.settings.theme.fg_color != Color::Reset
@@ -20216,15 +20496,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 modal.viewport_height = body_h;
 
-                let summary_visible = modal.show_summary && inner_probe.width >= 48;
-                let right_probe_w = if summary_visible {
-                    let panes = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
-                        .split(inner_probe);
-                    panes[1].width
-                } else {
-                    inner_probe.width
+                let files_visible = modal.has_files_pane() && inner_probe.width >= 56;
+                let summary_visible = modal.show_summary
+                    && inner_probe.width >= if files_visible { 72 } else { 48 };
+                let right_probe_w = match (files_visible, summary_visible) {
+                    (true, true) => {
+                        let panes = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([
+                                Constraint::Percentage(22),
+                                Constraint::Percentage(22),
+                                Constraint::Percentage(56),
+                            ])
+                            .split(inner_probe);
+                        panes[2].width
+                    }
+                    (true, false) | (false, true) => {
+                        let panes = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
+                            .split(inner_probe);
+                        panes[1].width
+                    }
+                    (false, false) => inner_probe.width,
                 };
 
                 let est_lines = modal
@@ -20282,15 +20576,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     "s: summary [off]"
                 };
-                let bottom_left = if modal.is_editable() {
-                    format!(
-                        " e: edit | Ctrl+F: find | F3: next | Ctrl+G: line | {summary_hint} | {wrap_hint} "
-                    )
-                } else {
-                    format!(
-                        " Ctrl+F: find | F3: next | Ctrl+G: line | {summary_hint} | {wrap_hint} "
-                    )
-                };
+                let bottom_left = format!(
+                    " Ctrl+F: find | F3: next | Ctrl+G: line | {summary_hint} | {wrap_hint} "
+                );
                 let total_rendered = modal.rendered_lines.len().max(1);
                 let current_line = (modal.scroll_y as usize + body_h as usize).min(total_rendered);
                 let bottom_right = format!(" Ln {current_line}/{total_rendered} ");
@@ -20331,12 +20619,102 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (inner, None)
                 };
 
-                let right_pane_rect = if summary_visible {
-                    let panes = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
-                        .split(body_rect);
-                    let summary_pane = panes[0];
+                let (files_pane_opt, summary_pane_opt, right_pane_rect) =
+                    match (files_visible, summary_visible) {
+                        (true, true) => {
+                            let panes = Layout::default()
+                                .direction(Direction::Horizontal)
+                                .constraints([
+                                    Constraint::Percentage(22),
+                                    Constraint::Percentage(22),
+                                    Constraint::Percentage(56),
+                                ])
+                                .split(body_rect);
+                            (Some(panes[0]), Some(panes[1]), panes[2])
+                        }
+                        (true, false) => {
+                            let panes = Layout::default()
+                                .direction(Direction::Horizontal)
+                                .constraints([
+                                    Constraint::Percentage(26),
+                                    Constraint::Percentage(74),
+                                ])
+                                .split(body_rect);
+                            (Some(panes[0]), None, panes[1])
+                        }
+                        (false, true) => {
+                            let panes = Layout::default()
+                                .direction(Direction::Horizontal)
+                                .constraints([
+                                    Constraint::Percentage(26),
+                                    Constraint::Percentage(74),
+                                ])
+                                .split(body_rect);
+                            (None, Some(panes[0]), panes[1])
+                        }
+                        (false, false) => (None, None, body_rect),
+                    };
+
+                if let Some(files_pane) = files_pane_opt {
+                    let files_active = modal.focus == MarkdownPreviewFocus::Files;
+                    let files_block = Block::default()
+                        .borders(Borders::RIGHT)
+                        .border_style(Style::default().fg(app.settings.theme.divider_color))
+                        .padding(Padding::new(0, 1, 0, 0));
+                    let files_inner = files_block.inner(files_pane);
+                    f.render_widget(files_block, files_pane);
+
+                    markdown_preview_files_list_area = files_inner;
+                    let list_w = files_inner.width.saturating_sub(2) as usize;
+                    let items: Vec<ListItem> = modal
+                        .browse_files
+                        .iter()
+                        .map(|p| {
+                            let truncated = if list_w > 1 && md_span_width(p) > list_w {
+                                let mut s = String::new();
+                                let mut w = 0usize;
+                                for ch in p.chars() {
+                                    let cw = md_span_width(&ch.to_string()).max(1);
+                                    if w + cw + 1 > list_w {
+                                        break;
+                                    }
+                                    s.push(ch);
+                                    w += cw;
+                                }
+                                s.push('…');
+                                s
+                            } else {
+                                p.clone()
+                            };
+                            ListItem::new(Line::from(Span::styled(
+                                truncated,
+                                Style::default().fg(app.settings.theme.fg_color),
+                            )))
+                        })
+                        .collect();
+                    let highlight_style = if files_active {
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    if modal.browse_files.is_empty() {
+                        modal.files_list_state.select(None);
+                    } else {
+                        modal
+                            .files_list_state
+                            .select(Some(modal.selected_file.min(modal.browse_files.len() - 1)));
+                    }
+                    let files_list = List::new(items)
+                        .highlight_style(highlight_style)
+                        .highlight_symbol("› ");
+                    f.render_stateful_widget(
+                        files_list,
+                        files_inner,
+                        &mut modal.files_list_state,
+                    );
+                }
+
+                if let Some(summary_pane) = summary_pane_opt {
                     let summary_active = modal.focus == MarkdownPreviewFocus::Summary;
                     let summary_block = Block::default()
                         .borders(Borders::RIGHT)
@@ -20402,10 +20780,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         summary_inner,
                         &mut modal.summary_list_state,
                     );
-                    panes[1]
-                } else {
-                    body_rect
-                };
+                }
 
                 let cols = Layout::default()
                     .direction(Direction::Horizontal)
@@ -21073,7 +21448,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     mouse.row,
                                     Instant::now(),
                                 );
-                                if markdown_preview_summary_list_area.contains(pos) {
+                                if markdown_preview_files_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.focus = MarkdownPreviewFocus::Files;
+                                        let rel_y = mouse
+                                            .row
+                                            .saturating_sub(markdown_preview_files_list_area.y)
+                                            as usize;
+                                        let idx = modal.files_list_state.offset() + rel_y;
+                                        if idx < modal.browse_files.len() {
+                                            modal.select_browse_file(idx);
+                                        }
+                                    }
+                                } else if markdown_preview_summary_list_area.contains(pos) {
                                     if let Some(ref mut modal) = app.markdown_preview_modal {
                                         modal.focus = MarkdownPreviewFocus::Summary;
                                         let rel_y =
@@ -21118,7 +21505,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.finish_panel_selection(&mut last_selected_text);
                             }
                             MouseEventKind::ScrollUp => {
-                                if markdown_preview_summary_list_area.contains(pos) {
+                                if markdown_preview_files_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal
+                                        && !modal.browse_files.is_empty()
+                                    {
+                                        let next = modal.selected_file.saturating_sub(1);
+                                        modal.select_browse_file(next);
+                                    }
+                                } else if markdown_preview_summary_list_area.contains(pos) {
                                     if let Some(ref mut modal) = app.markdown_preview_modal
                                         && !modal.headings.is_empty()
                                     {
@@ -21145,7 +21539,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                             MouseEventKind::ScrollDown => {
-                                if markdown_preview_summary_list_area.contains(pos) {
+                                if markdown_preview_files_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal
+                                        && !modal.browse_files.is_empty()
+                                    {
+                                        let next = (modal.selected_file + 1)
+                                            .min(modal.browse_files.len() - 1);
+                                        modal.select_browse_file(next);
+                                    }
+                                } else if markdown_preview_summary_list_area.contains(pos) {
                                     if let Some(ref mut modal) = app.markdown_preview_modal
                                         && !modal.headings.is_empty()
                                     {
@@ -22143,13 +22545,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         editor_inner_area,
                                     );
                                 }
-                                KeyCode::Char(c)
-                                    if !key.modifiers.intersects(
-                                        KeyModifiers::CONTROL
-                                            | KeyModifiers::SUPER
-                                            | KeyModifiers::ALT,
-                                    ) =>
-                                {
+                                KeyCode::Char(c) if is_text_input_char(&key, c) => {
                                     app.palette_query.push(c);
                                     app.palette_selected = 0;
                                 }
@@ -22409,18 +22805,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 KeyCode::Char(c)
-                                    if !key.modifiers.intersects(
-                                        KeyModifiers::CONTROL
-                                            | KeyModifiers::ALT
-                                            | KeyModifiers::SUPER,
-                                    ) && (active_prompt != MarkdownPreviewPrompt::GotoLine
-                                        || c.is_ascii_digit()) =>
+                                    if is_text_input_char(&key, c)
+                                        && (active_prompt != MarkdownPreviewPrompt::GotoLine
+                                            || c.is_ascii_digit()) =>
                                 {
                                     if let Some(ref mut modal) = app.markdown_preview_modal {
                                         modal.prompt_input.push(c);
                                     }
                                 }
-                                _ => {}
+                                _ => {
+                                    if let Some(hint) = macos_option_meta_hint(&key) {
+                                        app.status_msg = hint;
+                                    }
+                                }
                             }
                             continue;
                         }
@@ -22462,7 +22859,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(dir) = page_nav_direction(&key, true) {
                             let step = markdown_preview_body_area.height.saturating_sub(2).max(10);
                             if let Some(ref mut modal) = app.markdown_preview_modal {
-                                if modal.show_summary
+                                if modal.has_files_pane()
+                                    && modal.focus == MarkdownPreviewFocus::Files
+                                {
+                                    let list_step = if markdown_preview_files_list_area.height > 0 {
+                                        markdown_preview_files_list_area.height as usize
+                                    } else {
+                                        10
+                                    };
+                                    let next = page_index(
+                                        modal.selected_file,
+                                        modal.browse_files.len(),
+                                        list_step,
+                                        dir == PageDir::Down,
+                                    );
+                                    modal.select_browse_file(next);
+                                } else if modal.show_summary
                                     && modal.focus == MarkdownPreviewFocus::Summary
                                     && !modal.headings.is_empty()
                                 {
@@ -22501,33 +22913,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.markdown_preview_modal = None;
                                 app.clear_panel_selection();
                             }
-                            KeyCode::Tab | KeyCode::BackTab => {
-                                if let Some(ref mut modal) = app.markdown_preview_modal
-                                    && modal.show_summary
-                                {
-                                    modal.focus = match modal.focus {
-                                        MarkdownPreviewFocus::Summary => {
-                                            MarkdownPreviewFocus::Content
-                                        }
-                                        MarkdownPreviewFocus::Content => {
-                                            MarkdownPreviewFocus::Summary
-                                        }
-                                    };
+                            KeyCode::Tab => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    modal.cycle_focus(true);
+                                }
+                            }
+                            KeyCode::BackTab => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    modal.cycle_focus(false);
                                 }
                             }
                             KeyCode::Enter => {
-                                if let Some(ref mut modal) = app.markdown_preview_modal
-                                    && modal.show_summary
-                                    && modal.focus == MarkdownPreviewFocus::Summary
-                                {
-                                    let idx = modal.selected_heading;
-                                    modal.jump_to_heading(idx);
-                                    modal.focus = MarkdownPreviewFocus::Content;
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    match modal.focus {
+                                        MarkdownPreviewFocus::Files => {
+                                            modal.focus = if modal.show_summary
+                                                && !modal.headings.is_empty()
+                                            {
+                                                MarkdownPreviewFocus::Summary
+                                            } else {
+                                                MarkdownPreviewFocus::Content
+                                            };
+                                        }
+                                        MarkdownPreviewFocus::Summary if modal.show_summary => {
+                                            let idx = modal.selected_heading;
+                                            modal.jump_to_heading(idx);
+                                            modal.focus = MarkdownPreviewFocus::Content;
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                             KeyCode::Up | KeyCode::Char('k') => {
                                 if let Some(ref mut modal) = app.markdown_preview_modal {
-                                    if modal.show_summary
+                                    if modal.has_files_pane()
+                                        && modal.focus == MarkdownPreviewFocus::Files
+                                    {
+                                        let next = cycle_index(
+                                            modal.selected_file,
+                                            modal.browse_files.len(),
+                                            false,
+                                        );
+                                        modal.select_browse_file(next);
+                                    } else if modal.show_summary
                                         && modal.focus == MarkdownPreviewFocus::Summary
                                         && !modal.headings.is_empty()
                                     {
@@ -22545,7 +22973,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             KeyCode::Down | KeyCode::Char('j') => {
                                 if let Some(ref mut modal) = app.markdown_preview_modal {
-                                    if modal.show_summary
+                                    if modal.has_files_pane()
+                                        && modal.focus == MarkdownPreviewFocus::Files
+                                    {
+                                        let next = cycle_index(
+                                            modal.selected_file,
+                                            modal.browse_files.len(),
+                                            true,
+                                        );
+                                        modal.select_browse_file(next);
+                                    } else if modal.show_summary
                                         && modal.focus == MarkdownPreviewFocus::Summary
                                         && !modal.headings.is_empty()
                                     {
@@ -22595,6 +23032,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             KeyCode::Char('e') | KeyCode::Char('E') => {
                                 app.edit_markdown_preview_file();
+                            }
+                            KeyCode::Char('o') | KeyCode::Char('O') => {
+                                app.open_markdown_preview_file_in_app();
                             }
                             _ => {}
                         }
@@ -23625,7 +24065,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     {
                                         app.request_revert_selected();
                                     }
-                                    _ => {}
+                                    _ => app.maybe_hint_macos_option_as_meta(&key),
                                 }
                             }
                         }
@@ -23671,7 +24111,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.open_selected_file_in_app();
                                     }
                                     KeyCode::Char('w') => app.toggle_diff_wrap(),
-                                    _ => {}
+                                    _ => app.maybe_hint_macos_option_as_meta(&key),
                                 }
                             }
                         }
@@ -23882,7 +24322,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     app.request_launch_agent(real_idx);
                                                 }
                                             }
-                                            _ => {}
+                                            _ => app.maybe_hint_macos_option_as_meta(&key),
                                         }
                                     }
                                 }
@@ -23924,7 +24364,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     KeyCode::Down | KeyCode::Char('k') => {
                                         app.select_history(app.selected_history + 1);
                                     }
-                                    _ => {}
+                                    _ => app.maybe_hint_macos_option_as_meta(&key),
                                 }
                             }
                         }
@@ -31676,6 +32116,58 @@ Host *.internal !excluded
             vp,
         );
         assert_eq!(app.editor_selection_range(), None);
+
+        // macOS Option+key (ALT) and AltGr (CONTROL | ALT) composed symbols (e.g. '#' via Option+3)
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('#'), KeyModifiers::ALT),
+            "test.txt",
+            vp,
+        );
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            "test.txt",
+            vp,
+        );
+        // ASCII letter with ALT (shortcut) is NOT inserted as text
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+            "test.txt",
+            vp,
+        );
+        assert!(app.editor_buf.contains("#@"));
+        assert!(!app.editor_buf.contains("#@c"));
+
+        // Option-as-Meta diagnostic hint when Option as Meta is disabled in non-text panels
+        let panel_hint = super::option_as_meta_panel_hint(&KeyEvent::new(
+            KeyCode::Char('π'),
+            KeyModifiers::NONE,
+        ));
+        assert!(panel_hint
+            .as_deref()
+            .is_some_and(|m| m.contains("Option as Meta")));
+        assert_eq!(
+            super::option_as_meta_panel_hint(&KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            )),
+            None
+        );
+
+        // Alt+digit produces an Option-as-Meta hint without inserting text
+        let alt3 = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT);
+        assert!(super::option_meta_symbol_hint(&alt3)
+            .is_some_and(|m| m.contains("Opt+3 captured as Meta")));
+        assert!(super::option_meta_symbol_hint(&KeyEvent::new(
+            KeyCode::Char('3'),
+            KeyModifiers::NONE
+        ))
+        .is_none());
+        let before = app.editor_buf.clone();
+        app.handle_editor_key(&alt3, "test.txt", vp);
+        assert_eq!(app.editor_buf, before);
+        if cfg!(target_os = "macos") {
+            assert!(app.status_msg.contains("Opt+3 captured as Meta"));
+        }
         assert!(app.editing_file.is_some());
         assert_eq!(app.editor_prompt, EditorPrompt::None);
 
@@ -32020,6 +32512,9 @@ fn main() {}
             .any(|e| e.action == PaletteAction::MarkdownPreviewEdit));
         assert!(preview_entries
             .iter()
+            .any(|e| e.action == PaletteAction::MarkdownPreviewOpenInApp));
+        assert!(preview_entries
+            .iter()
             .any(|e| e.action == PaletteAction::MarkdownPreviewClose));
 
         // Closing preview returns to branch_diff_modal
@@ -32142,6 +32637,62 @@ fn main() {}
             .is_some_and(|m| !m.show_summary));
         let saved = std::fs::read_to_string(&settings_path).unwrap();
         assert!(saved.contains("\"markdown_preview_summary\": false"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browse_markdown_files_collects_recursively_and_cycles_three_panes() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro-ide-md-browse-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("README.md"), "# Root").unwrap();
+        std::fs::write(dir.join("docs/GUIDE.md"), "# Guide").unwrap();
+        std::fs::write(dir.join("docs/sub/notes.mdx"), "# Notes").unwrap();
+        std::fs::write(dir.join("src_code.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("target/ignored.md"), "# Ignored").unwrap();
+        std::fs::write(dir.join("node_modules/ignored.md"), "# Ignored").unwrap();
+
+        let files = super::collect_markdown_files_in_dir(&dir);
+        assert_eq!(files, vec!["docs/GUIDE.md", "docs/sub/notes.mdx", "README.md"]);
+
+        let mut modal = super::MarkdownPreviewModalState::new_browser(
+            files,
+            "# Root".into(),
+            true,
+        );
+        assert!(modal.has_files_pane());
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Files);
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Summary);
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Content);
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Files);
+        modal.cycle_focus(false);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Content);
+
+        // With summary hidden, cycles only between Files and Content
+        modal.show_summary = false;
+        modal.focus = super::MarkdownPreviewFocus::Files;
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Content);
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Files);
+
+        // Files context palette prioritizes BrowseMarkdownFiles
+        let mut app = test_app();
+        app.focus = Focus::Files;
+        let entries = app.context_palette_entries();
+        assert!(entries
+            .iter()
+            .take(10)
+            .any(|e| e.action == PaletteAction::BrowseMarkdownFiles));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
