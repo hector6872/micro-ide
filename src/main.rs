@@ -1159,6 +1159,7 @@ fn is_text_input_char(key: &KeyEvent, c: char) -> bool {
     key.modifiers.contains(KeyModifiers::ALT) && !c.is_ascii_alphanumeric()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn option_as_meta_panel_hint(key: &KeyEvent) -> Option<String> {
     if let KeyCode::Char(c) = key.code
         && !c.is_ascii()
