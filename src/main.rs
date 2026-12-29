@@ -29696,7 +29696,11 @@ prunable gitdir file points to non-existent location
             PaletteAction::LaunchSelectedAgentResume
         );
         // When no agent is running and queue is empty, active-agent and queue-item actions are hidden (Add stays)
-        assert!(agent_entries.iter().any(|e| e.action == PaletteAction::AgentQueueAdd));
+        assert!(
+            agent_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueAdd)
+        );
         assert!(!agent_entries.iter().any(|e| matches!(
             e.action,
             PaletteAction::StopAgent
@@ -29716,8 +29720,16 @@ prunable gitdir file points to non-existent location
         app.agent_active_launcher = Some(0);
         let running_empty_q = app.context_palette_entries();
         assert_eq!(running_empty_q[0].action, PaletteAction::StopAgent);
-        assert!(running_empty_q.iter().any(|e| e.action == PaletteAction::SetAgentAutoLaunch));
-        assert!(running_empty_q.iter().any(|e| e.action == PaletteAction::ToggleAgentPassthrough));
+        assert!(
+            running_empty_q
+                .iter()
+                .any(|e| e.action == PaletteAction::SetAgentAutoLaunch)
+        );
+        assert!(
+            running_empty_q
+                .iter()
+                .any(|e| e.action == PaletteAction::ToggleAgentPassthrough)
+        );
         assert!(!running_empty_q.iter().any(|e| matches!(
             e.action,
             PaletteAction::AgentQueueInsert | PaletteAction::AgentQueueSend
@@ -29726,12 +29738,36 @@ prunable gitdir file points to non-existent location
         // With 1 queued message: Edit/Insert/Send/Copy/Remove/Clear appear, MoveUp/Down stay hidden
         app.agent_queue = vec!["first".into()];
         let running_one_q = app.context_palette_entries();
-        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueInsert));
-        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueSend));
-        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueEdit));
-        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueCopy));
-        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueRemove));
-        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueClear));
+        assert!(
+            running_one_q
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueInsert)
+        );
+        assert!(
+            running_one_q
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueSend)
+        );
+        assert!(
+            running_one_q
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueEdit)
+        );
+        assert!(
+            running_one_q
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueCopy)
+        );
+        assert!(
+            running_one_q
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueRemove)
+        );
+        assert!(
+            running_one_q
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueClear)
+        );
         assert!(!running_one_q.iter().any(|e| matches!(
             e.action,
             PaletteAction::AgentQueueMoveUp | PaletteAction::AgentQueueMoveDown
@@ -29740,8 +29776,16 @@ prunable gitdir file points to non-existent location
         // With 2 queued messages: MoveUp/MoveDown also appear
         app.agent_queue.push("second".into());
         let running_two_q = app.context_palette_entries();
-        assert!(running_two_q.iter().any(|e| e.action == PaletteAction::AgentQueueMoveUp));
-        assert!(running_two_q.iter().any(|e| e.action == PaletteAction::AgentQueueMoveDown));
+        assert!(
+            running_two_q
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueMoveUp)
+        );
+        assert!(
+            running_two_q
+                .iter()
+                .any(|e| e.action == PaletteAction::AgentQueueMoveDown)
+        );
         assert!(!running_two_q.iter().any(|e| matches!(
             e.action,
             PaletteAction::LaunchSelectedAgent
@@ -29758,7 +29802,11 @@ prunable gitdir file points to non-existent location
         )));
 
         // PreviewMarkdown only appears when selected file is markdown
-        assert!(!running_files_entries.iter().any(|e| e.action == PaletteAction::PreviewMarkdown));
+        assert!(
+            !running_files_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::PreviewMarkdown)
+        );
         app.files = vec![super::FileEntry {
             path: "README.md".into(),
             status: super::FileStatus::Modified,
@@ -29766,7 +29814,11 @@ prunable gitdir file points to non-existent location
         }];
         app.selected_file = 0;
         let md_files_entries = app.context_palette_entries();
-        assert!(md_files_entries.iter().any(|e| e.action == PaletteAction::PreviewMarkdown));
+        assert!(
+            md_files_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::PreviewMarkdown)
+        );
 
         // Remote terminal actions match remote_term_state
         app.remote_term_state = super::RemoteTermState::Selecting;
@@ -29779,32 +29831,72 @@ prunable gitdir file points to non-existent location
             host: "prod".into(),
         };
         let connected_entries = app.context_palette_entries();
-        assert!(connected_entries.iter().any(|e| e.action == PaletteAction::DisconnectRemoteTerm));
-        assert!(!connected_entries.iter().any(|e| e.action == PaletteAction::BackToRemoteList));
+        assert!(
+            connected_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::DisconnectRemoteTerm)
+        );
+        assert!(
+            !connected_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::BackToRemoteList)
+        );
         app.remote_term_state = super::RemoteTermState::Local;
         let local_entries = app.context_palette_entries();
-        assert!(!local_entries.iter().any(|e| e.action == PaletteAction::DisconnectRemoteTerm));
-        assert!(local_entries.iter().any(|e| e.action == PaletteAction::BackToRemoteList));
+        assert!(
+            !local_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::DisconnectRemoteTerm)
+        );
+        assert!(
+            local_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::BackToRemoteList)
+        );
 
         // ProjectAddCurrent is hidden when current path is already in projects (global + modal)
         let cur_root = app.current_project_root();
         app.settings.projects.clear();
-        assert!(app.context_palette_entries().iter().any(|e| e.action == PaletteAction::ProjectAddCurrent));
-        app.settings.projects.push(cur_root.to_string_lossy().to_string());
-        assert!(!app.context_palette_entries().iter().any(|e| e.action == PaletteAction::ProjectAddCurrent));
+        assert!(
+            app.context_palette_entries()
+                .iter()
+                .any(|e| e.action == PaletteAction::ProjectAddCurrent)
+        );
+        app.settings
+            .projects
+            .push(cur_root.to_string_lossy().to_string());
+        assert!(
+            !app.context_palette_entries()
+                .iter()
+                .any(|e| e.action == PaletteAction::ProjectAddCurrent)
+        );
         app.open_project_modal();
-        assert!(!app.context_palette_entries().iter().any(|e| e.action == PaletteAction::ProjectAddCurrent));
+        assert!(
+            !app.context_palette_entries()
+                .iter()
+                .any(|e| e.action == PaletteAction::ProjectAddCurrent)
+        );
         app.project_modal = None;
 
         // Outside a Git repository: no Git:* or Diff:* actions appear at all
         app.in_git_repo = false;
         app.focus = Focus::Files;
         let no_git_entries = app.context_palette_entries();
-        assert!(!no_git_entries.iter().any(|e| {
-            e.label.starts_with("Git:") || e.label.starts_with("Diff:")
-        }));
-        assert!(no_git_entries.iter().any(|e| e.action == PaletteAction::Projects));
-        assert!(no_git_entries.iter().any(|e| e.action == PaletteAction::Quit));
+        assert!(
+            !no_git_entries
+                .iter()
+                .any(|e| { e.label.starts_with("Git:") || e.label.starts_with("Diff:") })
+        );
+        assert!(
+            no_git_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::Projects)
+        );
+        assert!(
+            no_git_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::Quit)
+        );
     }
 
     #[test]
