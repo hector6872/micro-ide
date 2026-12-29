@@ -944,7 +944,7 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::ToggleAgentPosition,
     },
     PaletteItem {
-        label: "Agent: Set Active as Auto-Launch",
+        label: "Agent: Toggle Active as Auto-Launch",
         shortcut: "",
         action: PaletteAction::SetAgentAutoLaunch,
     },
@@ -8064,7 +8064,7 @@ impl App {
         self.persist_settings_value("agent_panel_position", val_json);
     }
 
-    fn persist_agent_auto_launch(&mut self, name: &str) {
+    fn persist_agent_auto_launch(&mut self, name: Option<&str>) {
         let target_path = if !self.settings_path.as_os_str().is_empty()
             && !self.is_global_settings_file_path(&self.settings_path)
         {
@@ -8075,7 +8075,10 @@ impl App {
         if target_path.as_os_str().is_empty() || self.is_global_settings_file_path(&target_path) {
             return;
         }
-        let val_json = escape_json_string(name);
+        let val_json = match name {
+            Some(n) => escape_json_string(n),
+            None => "null".to_string(),
+        };
         let raw = match fs::read_to_string(&target_path) {
             Ok(existing) => existing,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{\n}\n".to_string(),
@@ -8090,20 +8093,23 @@ impl App {
             }
             let _ = fs::write(&target_path, updated);
         }
-        self.settings.agent_auto_launch = Some(name.to_string());
+        self.settings.agent_auto_launch = name.map(str::to_string);
     }
 
     fn agent_launch_status_msg(&self, launcher_name: &str, launch_cmd: &str) -> String {
-        let is_different = self
+        let key = self.settings.shortcuts.set_agent_auto_launch.primary_display();
+        if key.is_empty() {
+            return format!("Launched {launcher_name} ({launch_cmd})");
+        }
+        let is_current_auto_launch = self
             .settings
             .agent_auto_launch
             .as_deref()
-            .is_none_or(|cur| !cur.eq_ignore_ascii_case(launcher_name));
-        let key = self.settings.shortcuts.set_agent_auto_launch.primary_display();
-        if is_different && !key.is_empty() {
-            format!("Launched {launcher_name} ({launch_cmd}) · {key} to auto-launch next time")
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(launcher_name));
+        if is_current_auto_launch {
+            format!("Launched {launcher_name} ({launch_cmd}) · {key} to disable auto-launch")
         } else {
-            format!("Launched {launcher_name} ({launch_cmd})")
+            format!("Launched {launcher_name} ({launch_cmd}) · {key} to auto-launch next time")
         }
     }
 
@@ -8116,8 +8122,19 @@ impl App {
             self.status_msg = "No active agent running".into();
             return;
         };
-        self.persist_agent_auto_launch(&name);
-        self.status_msg = format!("Auto-launch set to \"{name}\" (.micro-ide/settings.json)");
+        let is_current_auto_launch = self
+            .settings
+            .agent_auto_launch
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(&name));
+        if is_current_auto_launch {
+            self.persist_agent_auto_launch(None);
+            self.status_msg =
+                format!("Auto-launch disabled for \"{name}\" (.micro-ide/settings.json)");
+        } else {
+            self.persist_agent_auto_launch(Some(&name));
+            self.status_msg = format!("Auto-launch set to \"{name}\" (.micro-ide/settings.json)");
+        }
     }
 
     fn persist_terminal_maximized(&mut self) {
@@ -34605,10 +34622,11 @@ fn main() {}
         let msg_diff = app.agent_launch_status_msg("Claude", "claude --continue");
         assert!(msg_diff.contains(&format!("{key} to auto-launch next time")));
 
-        // Same agent configured (case-insensitive) -> no hint
+        // Same agent configured (case-insensitive) -> hints disabling auto-launch
         app.settings.agent_auto_launch = Some("claude".to_string());
         let msg_same = app.agent_launch_status_msg("Claude", "claude --continue");
-        assert_eq!(msg_same, "Launched Claude (claude --continue)");
+        assert!(msg_same.contains("Launched Claude (claude --continue)"));
+        assert!(msg_same.contains(&format!("{key} to disable auto-launch")));
 
         // Saving active agent via shortcut/action writes to local settings only
         app.agent_active_launcher = Some(2); // Codex
@@ -34620,6 +34638,13 @@ fn main() {}
         assert!(local_raw.contains("\"agent_auto_launch\": \"Codex\""));
         let global_raw = std::fs::read_to_string(&global_path).unwrap();
         assert!(!global_raw.contains("agent_auto_launch"));
+
+        // Pressing again on the already auto-launched agent disables auto-launch locally
+        app.set_active_agent_as_auto_launch();
+        assert_eq!(app.settings.agent_auto_launch, None);
+        assert!(app.status_msg.contains("disabled"));
+        let local_raw_cleared = std::fs::read_to_string(&local_path).unwrap();
+        assert!(local_raw_cleared.contains("\"agent_auto_launch\": null"));
 
         // Unbound shortcut -> no hint even if different
         app.settings.shortcuts.set_agent_auto_launch =
