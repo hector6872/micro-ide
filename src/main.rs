@@ -527,6 +527,9 @@ enum PaletteAction {
     OpenRepoInBrowser,
     ToggleHistoryBranchOnly,
     EditSelected,
+    PreviewMarkdown,
+    PreviewReadme,
+    BrowseMarkdownFiles,
     OpenSelectedInApp,
     OpenFolder,
     FocusFiles,
@@ -550,6 +553,7 @@ enum PaletteAction {
     ToggleAgentPanel,
     ToggleAgentPassthrough,
     ToggleAgentPosition,
+    SetAgentAutoLaunch,
     StopAgent,
     AgentQueueAdd,
     AgentQueueEdit,
@@ -622,9 +626,20 @@ enum PaletteAction {
     BranchDiffRefresh,
     BranchDiffToggleFocus,
     BranchDiffToggleWrap,
+    BranchDiffPreviewMarkdown,
     BranchDiffClose,
     BranchDiffTargetConfirm,
     BranchDiffTargetCancel,
+    MarkdownPreviewEdit,
+    MarkdownPreviewOpenInApp,
+    MarkdownPreviewFind,
+    MarkdownPreviewFindNext,
+    MarkdownPreviewGotoLine,
+    MarkdownPreviewToggleSummary,
+    MarkdownPreviewToggleFocus,
+    MarkdownPreviewToggleLinkUrls,
+    MarkdownPreviewToggleWrap,
+    MarkdownPreviewClose,
     CommitDiffPreview,
     CommitCompareWorkingTree,
     ViewCommitMessage,
@@ -642,11 +657,37 @@ struct PaletteItem {
     action: PaletteAction,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum PaletteContext {
+    Global,
+    WorktreeList,
+    WorktreeConfirmDelete,
+    WorktreeConfirmUnsavedSwitch,
+    TerminalCommandsList,
+    TerminalCommandsForm,
+    TerminalCommandsConfirmDelete,
+    MarkdownPreview,
+    BranchDiffView,
+    BranchDiffSelectTarget,
+    ProjectList,
+    ProjectConfirmUnsavedSwitch,
+    ProjectConfirmDelete,
+    EditorConfirmSave,
+    Editor,
+    CommitPopup,
+    ConfirmRevert,
+    ConfirmPush,
+    ConfirmHistoryReset,
+    TagModal,
+    ConfirmAgentQueueDelete,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct PaletteEntry {
     label: String,
     shortcut: String,
     action: PaletteAction,
+    is_last: bool,
 }
 
 #[cfg(target_os = "macos")]
@@ -768,6 +809,21 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::EditSelected,
     },
     PaletteItem {
+        label: "File: Preview Markdown (.md)",
+        shortcut: "p",
+        action: PaletteAction::PreviewMarkdown,
+    },
+    PaletteItem {
+        label: "File: Preview README.md",
+        shortcut: "",
+        action: PaletteAction::PreviewReadme,
+    },
+    PaletteItem {
+        label: "File: Browse Markdown Files",
+        shortcut: "",
+        action: PaletteAction::BrowseMarkdownFiles,
+    },
+    PaletteItem {
         label: "File: Open Selected in App",
         shortcut: "o",
         action: PaletteAction::OpenSelectedInApp,
@@ -886,6 +942,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Agent: Toggle Position (Left/Right)",
         shortcut: "",
         action: PaletteAction::ToggleAgentPosition,
+    },
+    PaletteItem {
+        label: "Agent: Toggle Active as Auto-Launch",
+        shortcut: "",
+        action: PaletteAction::SetAgentAutoLaunch,
     },
     PaletteItem {
         label: "Agent: Stop Active Command",
@@ -1014,24 +1075,49 @@ fn format_palette_shortcut(shortcut: &str) -> String {
         .join(", ")
 }
 
+fn format_palette_item_line_with_badge(
+    label: &str,
+    shortcut: &str,
+    is_last: bool,
+    width: usize,
+    palette_color: Color,
+    muted_color: Color,
+) -> Line<'static> {
+    let badge = if is_last { "[LAST] " } else { "" };
+    let mut spans = Vec::new();
+    if is_last {
+        spans.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(palette_color)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if shortcut.is_empty() {
+        spans.push(Span::raw(label.to_string()));
+        return Line::from(spans);
+    }
+    let shortcut_display = format_palette_shortcut(shortcut);
+    let shortcut_text = format!("[{shortcut_display}]");
+    let prefix_len = badge.chars().count() + label.chars().count();
+    let shortcut_len = shortcut_text.chars().count();
+    let gap = width.saturating_sub(prefix_len + shortcut_len).max(1);
+    spans.push(Span::raw(format!("{label}{}", " ".repeat(gap))));
+    spans.push(Span::styled(
+        shortcut_text,
+        Style::default().fg(muted_color),
+    ));
+    Line::from(spans)
+}
+
+#[cfg(test)]
 fn format_palette_item_line(
     label: &str,
     shortcut: &str,
     width: usize,
     muted_color: Color,
 ) -> Line<'static> {
-    if shortcut.is_empty() {
-        return Line::from(Span::raw(label.to_string()));
-    }
-    let shortcut_display = format_palette_shortcut(shortcut);
-    let shortcut_text = format!("[{shortcut_display}]");
-    let label_len = label.chars().count();
-    let shortcut_len = shortcut_text.chars().count();
-    let gap = width.saturating_sub(label_len + shortcut_len).max(1);
-    Line::from(vec![
-        Span::raw(format!("{label}{}", " ".repeat(gap))),
-        Span::styled(shortcut_text, Style::default().fg(muted_color)),
-    ])
+    format_palette_item_line_with_badge(label, shortcut, false, width, Color::Cyan, muted_color)
 }
 
 fn format_status_bar_items(items: &[(&str, &str)], theme: &Theme) -> Line<'static> {
@@ -1057,6 +1143,63 @@ fn format_status_bar_items(items: &[(&str, &str)], theme: &Theme) -> Line<'stati
     Line::from(spans)
 }
 
+fn is_text_input_char(key: &KeyEvent, c: char) -> bool {
+    if key.modifiers.contains(KeyModifiers::SUPER) || c.is_ascii_control() {
+        return false;
+    }
+    if !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return true;
+    }
+    // Allow composed symbols / non-ASCII chars produced via macOS Option+key (ALT)
+    // or Windows/Linux AltGr (CONTROL | ALT), e.g. Option+3 -> '#', Option+2 -> '@',
+    // Option+ñ -> '~', while still rejecting ASCII letter/digit shortcuts (Alt+C, Ctrl+S, etc.).
+    key.modifiers.contains(KeyModifiers::ALT) && !c.is_ascii_alphanumeric()
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn option_as_meta_panel_hint(key: &KeyEvent) -> Option<String> {
+    if let KeyCode::Char(c) = key.code
+        && !c.is_ascii()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return Some(format!(
+            "Opt shortcut? Terminal sent '{c}' — enable 'Option as Meta' (or rebind in keybindings.json)"
+        ));
+    }
+    None
+}
+
+fn option_meta_symbol_hint(key: &KeyEvent) -> Option<String> {
+    if !key.modifiers.contains(KeyModifiers::ALT)
+        || key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+    {
+        return None;
+    }
+    if let KeyCode::Char(c) = key.code
+        && c.is_ascii_digit()
+    {
+        return Some(format!(
+            "Opt+{c} captured as Meta — disable Option as Meta (or keep Right Option normal) to type symbols"
+        ));
+    }
+    None
+}
+
+fn macos_option_meta_hint(key: &KeyEvent) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        option_meta_symbol_hint(key)
+    } else {
+        None
+    }
+}
+
 fn format_status_bar_right(
     shortcuts: &ShortcutsConfig,
     theme: &Theme,
@@ -1064,12 +1207,16 @@ fn format_status_bar_right(
     agent_passthrough: bool,
     agent_running: bool,
     agent_queue_editing: bool,
+    selected_is_markdown: bool,
 ) -> Line<'static> {
     if !(agent_passthrough && focus == Focus::Agent) {
         let mut items: Vec<(&str, &str)> = Vec::new();
         match focus {
             Focus::Files => {
                 items.push(("Enter", "Edit"));
+                if selected_is_markdown {
+                    items.push(("p", "Preview"));
+                }
                 items.push(("r", "Revert"));
                 items.push((REVERT_ALL_SHORTCUT, "Revert All"));
             }
@@ -1080,6 +1227,9 @@ fn format_status_bar_right(
                 items.push(("b", "Branch"));
             }
             Focus::Diff => {
+                if selected_is_markdown {
+                    items.push(("p", "Preview"));
+                }
                 items.push(("w", "Wrap"));
             }
             Focus::Term | Focus::RemoteTerm => {
@@ -1163,6 +1313,7 @@ struct AgentLauncher {
     command: String,
     active: bool,
     auto_resume: bool,
+    width_percent: Option<u16>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -1517,6 +1668,7 @@ struct ShortcutsConfig {
     toggle_mouse: ShortcutBinding,
     toggle_agent: ShortcutBinding,
     toggle_agent_passthrough: ShortcutBinding,
+    set_agent_auto_launch: ShortcutBinding,
     open_folder: ShortcutBinding,
     worktrees: ShortcutBinding,
     terminal_commands: ShortcutBinding,
@@ -1543,6 +1695,7 @@ impl Default for ShortcutsConfig {
             toggle_mouse: ShortcutBinding::parse("none").expect("valid default"),
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             toggle_agent_passthrough: ShortcutBinding::parse("Alt+A").expect("valid default"),
+            set_agent_auto_launch: ShortcutBinding::parse("Alt+S").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
             terminal_commands: ShortcutBinding::parse("none").expect("valid default"),
@@ -1571,6 +1724,7 @@ impl ShortcutsConfig {
   "toggle_mouse": "none",
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
+  "set_agent_auto_launch": "Alt+S",
   "open_folder": "F9",
   "worktrees": "none",
   "terminal_commands": "none",
@@ -1615,6 +1769,7 @@ impl ShortcutsConfig {
             "toggle_mouse" => self.toggle_mouse = binding,
             "toggle_agent" => self.toggle_agent = binding,
             "toggle_agent_passthrough" => self.toggle_agent_passthrough = binding,
+            "set_agent_auto_launch" => self.set_agent_auto_launch = binding,
             "open_folder" => self.open_folder = binding,
             "worktrees" => self.worktrees = binding,
             "terminal_commands" => self.terminal_commands = binding,
@@ -1706,6 +1861,7 @@ impl ShortcutsConfig {
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough.display.clone(),
+            PaletteAction::SetAgentAutoLaunch => self.set_agent_auto_launch.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
             PaletteAction::Worktrees => self.worktrees.display.clone(),
             PaletteAction::TerminalCommands => self.terminal_commands.display.clone(),
@@ -1733,6 +1889,7 @@ struct Settings {
     agent_panel_open: bool,
     agent_panel_width_percent: u16,
     agent_panel_position: AgentPanelPosition,
+    agent_auto_launch: Option<String>,
     terminal_maximized: TerminalMaximized,
     agent_launchers: Vec<AgentLauncher>,
     terminal_commands: Vec<TerminalCommand>,
@@ -1747,6 +1904,9 @@ struct Settings {
     diff_ignore_whitespace: bool,
     diff_context_lines: u32,
     diff_wrap: bool,
+    markdown_preview_summary: bool,
+    markdown_preview_wrap: bool,
+    markdown_preview_link_urls: bool,
     auto_copy_selection: bool,
     mouse_capture: bool,
     shortcuts: ShortcutsConfig,
@@ -1771,6 +1931,7 @@ impl Default for Settings {
             agent_panel_open: true,
             agent_panel_width_percent: 32,
             agent_panel_position: AgentPanelPosition::Right,
+            agent_auto_launch: None,
             terminal_maximized: TerminalMaximized::None,
             agent_launchers: vec![
                 AgentLauncher {
@@ -1778,30 +1939,35 @@ impl Default for Settings {
                     command: "claude".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Antigravity".to_string(),
                     command: "agy".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Codex".to_string(),
                     command: "codex".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "OpenCode".to_string(),
                     command: "opencode".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Pi".to_string(),
                     command: "pi".to_string(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
             ],
             terminal_commands: Vec::new(),
@@ -1816,6 +1982,9 @@ impl Default for Settings {
             diff_ignore_whitespace: true,
             diff_context_lines: 3,
             diff_wrap: false,
+            markdown_preview_summary: true,
+            markdown_preview_wrap: true,
+            markdown_preview_link_urls: false,
             auto_copy_selection: true,
             mouse_capture: true,
             shortcuts: ShortcutsConfig::default(),
@@ -1867,6 +2036,9 @@ impl Settings {
   "diff_ignore_whitespace": true,
   "diff_context_lines": 3,
   "diff_wrap": false,
+  "markdown_preview_summary": true,
+  "markdown_preview_wrap": true,
+  "markdown_preview_link_urls": false,
   "auto_copy_selection": true,
   "mouse_capture": true
 }
@@ -1897,6 +2069,7 @@ const KNOWN_SETTING_KEYS: &[&str] = &[
     "agent_panel_open",
     "agent_panel_width_percent",
     "agent_panel_position",
+    "agent_auto_launch",
     "terminal_maximized",
     "agent_launchers",
     "terminal_commands",
@@ -1911,6 +2084,9 @@ const KNOWN_SETTING_KEYS: &[&str] = &[
     "diff_ignore_whitespace",
     "diff_context_lines",
     "diff_wrap",
+    "markdown_preview_summary",
+    "markdown_preview_wrap",
+    "markdown_preview_link_urls",
     "auto_copy_selection",
     "mouse_capture",
 ];
@@ -1961,8 +2137,14 @@ impl Settings {
         Ok(settings)
     }
 
+    #[cfg(test)]
     fn validate_json_str(raw: &str) -> Vec<SettingsValidationError> {
-        Self::parse_settings_json(raw).1
+        Self::validate_json_str_for_scope(raw, true)
+    }
+
+    fn validate_json_str_for_scope(raw: &str, is_local: bool) -> Vec<SettingsValidationError> {
+        let mut s = Self::default();
+        s.apply_json_into_for_scope(raw, is_local)
     }
 
     fn apply_json_str(&mut self, raw: &str) -> Result<Option<String>, String> {
@@ -1979,6 +2161,7 @@ impl Settings {
         Ok(None)
     }
 
+    #[cfg(test)]
     fn parse_settings_json(raw: &str) -> (Self, Vec<SettingsValidationError>) {
         let mut s = Self::default();
         let errors = s.apply_json_into(raw);
@@ -1986,6 +2169,14 @@ impl Settings {
     }
 
     fn apply_json_into(&mut self, raw: &str) -> Vec<SettingsValidationError> {
+        self.apply_json_into_for_scope(raw, true)
+    }
+
+    fn apply_json_into_for_scope(
+        &mut self,
+        raw: &str,
+        is_local: bool,
+    ) -> Vec<SettingsValidationError> {
         let mut errors = Vec::new();
         let leading_ws = raw.len() - raw.trim_start().len();
         let trimmed = raw.trim();
@@ -2129,6 +2320,24 @@ impl Settings {
                             }
                         };
                     }
+                    "agent_auto_launch" => {
+                        if !is_local {
+                            return Err(
+                                "\"agent_auto_launch\" is only allowed in local .micro-ide/settings.json"
+                                    .to_string(),
+                            );
+                        }
+                        if val == "null" {
+                            self.agent_auto_launch = None;
+                        } else {
+                            let raw_name = parse_json_string(val)?.trim().to_string();
+                            self.agent_auto_launch = if raw_name.is_empty() {
+                                None
+                            } else {
+                                Some(raw_name)
+                            };
+                        }
+                    }
                     "terminal_maximized" => {
                         self.terminal_maximized = match unquote_json(val)?
                             .trim()
@@ -2230,6 +2439,39 @@ impl Settings {
                             "true" => true,
                             "false" => false,
                             _ => return Err(format!("Invalid boolean for diff_wrap: {val}")),
+                        };
+                    }
+                    "markdown_preview_summary" => {
+                        self.markdown_preview_summary = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for markdown_preview_summary: {val}"
+                                ));
+                            }
+                        };
+                    }
+                    "markdown_preview_wrap" => {
+                        self.markdown_preview_wrap = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for markdown_preview_wrap: {val}"
+                                ));
+                            }
+                        };
+                    }
+                    "markdown_preview_link_urls" => {
+                        self.markdown_preview_link_urls = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for markdown_preview_link_urls: {val}"
+                                ));
+                            }
                         };
                     }
                     "auto_copy_selection" => {
@@ -2490,6 +2732,7 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
         let mut command: Option<String> = None;
         let mut active = true;
         let mut auto_resume = true;
+        let mut width_percent: Option<u16> = None;
         for field in split_json_top_level(obj_inner, ',')? {
             let field = field.trim();
             if field.is_empty() {
@@ -2523,6 +2766,13 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
                         }
                     };
                 }
+                "width_percent" => {
+                    if v_trimmed == "null" {
+                        width_percent = None;
+                    } else {
+                        width_percent = Some(parse_percent(v_trimmed, "width_percent")?);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2537,6 +2787,7 @@ fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
             command,
             active,
             auto_resume,
+            width_percent,
         });
     }
     Ok(launchers)
@@ -3108,12 +3359,12 @@ fn global_settings_file_path() -> Option<PathBuf> {
     None
 }
 
+fn project_settings_path(project_root: &Path) -> PathBuf {
+    absolutize_settings_path(project_root.join(".micro-ide/settings.json"))
+}
+
 fn settings_file_path() -> PathBuf {
-    let local = PathBuf::from(".micro-ide/settings.json");
-    if local.exists() {
-        return local;
-    }
-    global_settings_file_path().unwrap_or(local)
+    project_settings_path(&resolve_repo_root())
 }
 
 fn absolutize_settings_path(path: PathBuf) -> PathBuf {
@@ -3135,8 +3386,24 @@ fn load_settings_with_global_projects(
     if !has_distinct_global {
         ensure_settings_file(settings_path);
         return match Settings::load_from_file(settings_path) {
-            Ok((s, Some(warn))) => Ok((s, Some(format!("[global] {warn}")))),
-            Ok((s, None)) => Ok((s, None)),
+            Ok((mut s, warn)) => {
+                let mut warns = Vec::new();
+                if let Some(w) = warn {
+                    warns.push(format!("[global] {w}"));
+                }
+                if s.agent_auto_launch.take().is_some() {
+                    warns.push(
+                        "[global] \"agent_auto_launch\" is only allowed in local .micro-ide/settings.json (ignored)"
+                            .to_string(),
+                    );
+                }
+                let combined = if warns.is_empty() {
+                    None
+                } else {
+                    Some(warns.join("; "))
+                };
+                Ok((s, combined))
+            }
             Err(e) => Err(format!("[global] {e}")),
         };
     }
@@ -3145,9 +3412,15 @@ fn load_settings_with_global_projects(
     let mut warnings = Vec::new();
     let mut global_err: Option<String> = None;
     let mut settings = match Settings::load_from_file(global_settings_path) {
-        Ok((global, g_warn)) => {
+        Ok((mut global, g_warn)) => {
             if let Some(w) = g_warn {
                 warnings.push(format!("[global] {w}"));
+            }
+            if global.agent_auto_launch.take().is_some() {
+                warnings.push(
+                    "[global] \"agent_auto_launch\" is only allowed in local .micro-ide/settings.json (ignored)"
+                        .to_string(),
+                );
             }
             global
         }
@@ -3841,6 +4114,2509 @@ struct CommitDetailModalState {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
+enum MarkdownPreviewSource {
+    WorkingTree,
+    Commit { hash: String },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum MarkdownPreviewPrompt {
+    None,
+    Search,
+    GotoLine,
+    OpenLink {
+        url: String,
+        local_md_path: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarkdownLinkSpan {
+    start_col: usize,
+    end_col: usize,
+    url: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MarkdownPreviewFocus {
+    Files,
+    Summary,
+    Content,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MarkdownHeading {
+    level: usize,
+    title: String,
+    line_index: usize,
+}
+
+#[derive(Clone, Debug)]
+struct MarkdownPreviewModalState {
+    path: String,
+    source: MarkdownPreviewSource,
+    raw_content: String,
+    wrap: bool,
+    show_link_urls: bool,
+    show_summary: bool,
+    focus: MarkdownPreviewFocus,
+    browse_files: Vec<String>,
+    selected_file: usize,
+    files_list_state: ListState,
+    headings: Vec<MarkdownHeading>,
+    selected_heading: usize,
+    summary_list_state: ListState,
+    rendered_width: u16,
+    rendered_wrap: bool,
+    rendered_show_link_urls: bool,
+    rendered_lines: Vec<Line<'static>>,
+    rendered_source_lines: Vec<Option<usize>>,
+    rendered_links: Vec<Vec<MarkdownLinkSpan>>,
+    pending_link_click: Option<(u16, u16, String)>,
+    total_source_lines: usize,
+    scroll_y: u16,
+    scroll_x: u16,
+    max_scroll_y: u16,
+    max_scroll_x: u16,
+    viewport_height: u16,
+    prompt: MarkdownPreviewPrompt,
+    prompt_input: String,
+    search_query: String,
+    search_matches: Vec<usize>,
+    search_match_idx: Option<usize>,
+}
+
+impl MarkdownPreviewModalState {
+    fn new(
+        path: String,
+        source: MarkdownPreviewSource,
+        raw_content: String,
+        show_summary: bool,
+        wrap: bool,
+        show_link_urls: bool,
+    ) -> Self {
+        Self {
+            path,
+            source,
+            raw_content,
+            wrap,
+            show_link_urls,
+            show_summary,
+            focus: if show_summary {
+                MarkdownPreviewFocus::Summary
+            } else {
+                MarkdownPreviewFocus::Content
+            },
+            browse_files: Vec::new(),
+            selected_file: 0,
+            files_list_state: ListState::default(),
+            headings: Vec::new(),
+            selected_heading: 0,
+            summary_list_state: ListState::default(),
+            rendered_width: 0,
+            rendered_wrap: wrap,
+            rendered_show_link_urls: show_link_urls,
+            rendered_lines: Vec::new(),
+            rendered_source_lines: Vec::new(),
+            rendered_links: Vec::new(),
+            pending_link_click: None,
+            total_source_lines: 0,
+            scroll_y: 0,
+            scroll_x: 0,
+            max_scroll_y: 0,
+            max_scroll_x: 0,
+            viewport_height: 0,
+            prompt: MarkdownPreviewPrompt::None,
+            prompt_input: String::new(),
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_match_idx: None,
+        }
+    }
+
+    fn new_browser(
+        files: Vec<String>,
+        initial_content: String,
+        show_summary: bool,
+        wrap: bool,
+        show_link_urls: bool,
+    ) -> Self {
+        let initial_path = files.first().cloned().unwrap_or_default();
+        let mut state = Self::new(
+            initial_path,
+            MarkdownPreviewSource::WorkingTree,
+            initial_content,
+            show_summary,
+            wrap,
+            show_link_urls,
+        );
+        state.browse_files = files;
+        state.selected_file = 0;
+        state.focus = MarkdownPreviewFocus::Files;
+        state
+    }
+
+    fn has_files_pane(&self) -> bool {
+        !self.browse_files.is_empty()
+    }
+
+    fn select_browse_file(&mut self, idx: usize) {
+        let Some(path) = self.browse_files.get(idx).cloned() else {
+            return;
+        };
+        self.selected_file = idx;
+        if self.path == path && !self.rendered_lines.is_empty() {
+            return;
+        }
+        self.path = path.clone();
+        self.source = MarkdownPreviewSource::WorkingTree;
+        self.raw_content = fs::read_to_string(&path)
+            .unwrap_or_else(|err| format!("*Cannot read `{path}`: {err}*"));
+        self.rendered_width = 0;
+        self.rendered_lines.clear();
+        self.rendered_source_lines.clear();
+        self.rendered_links.clear();
+        self.pending_link_click = None;
+        self.total_source_lines = 0;
+        self.headings.clear();
+        self.selected_heading = 0;
+        self.summary_list_state = ListState::default();
+        self.scroll_y = 0;
+        self.scroll_x = 0;
+        self.max_scroll_y = 0;
+        self.max_scroll_x = 0;
+        self.search_matches.clear();
+        self.search_match_idx = None;
+    }
+
+    fn cycle_focus(&mut self, forward: bool) {
+        let mut panes = Vec::with_capacity(3);
+        if self.has_files_pane() {
+            panes.push(MarkdownPreviewFocus::Files);
+        }
+        if self.show_summary {
+            panes.push(MarkdownPreviewFocus::Summary);
+        }
+        panes.push(MarkdownPreviewFocus::Content);
+        if panes.len() <= 1 {
+            self.focus = panes[0];
+            return;
+        }
+        let pos = panes.iter().position(|&p| p == self.focus).unwrap_or(0);
+        let next = if forward {
+            (pos + 1) % panes.len()
+        } else if pos == 0 {
+            panes.len() - 1
+        } else {
+            pos - 1
+        };
+        self.focus = panes[next];
+    }
+
+    fn goto_line(&mut self, line_num_1based: usize) {
+        let total_src = self.total_source_lines.max(1);
+        let target_src = line_num_1based.clamp(1, total_src);
+        let target_rendered = self
+            .rendered_source_lines
+            .iter()
+            .enumerate()
+            .find_map(|(r_idx, src)| src.filter(|&s| s >= target_src).map(|_| r_idx))
+            .unwrap_or_else(|| self.rendered_lines.len().saturating_sub(1));
+        self.scroll_y = u16::try_from(target_rendered)
+            .unwrap_or(u16::MAX)
+            .min(self.max_scroll_y);
+        self.sync_selected_heading_to_scroll();
+    }
+
+    fn current_source_line(&self, body_h: u16) -> usize {
+        let total_src = self.total_source_lines.max(1);
+        if self.rendered_source_lines.is_empty() {
+            return 1;
+        }
+        if self.scroll_y >= self.max_scroll_y {
+            return total_src;
+        }
+        let end_idx =
+            (self.scroll_y as usize + body_h as usize).min(self.rendered_source_lines.len());
+        for idx in (0..end_idx).rev() {
+            if let Some(src) = self.rendered_source_lines[idx] {
+                return src.min(total_src);
+            }
+        }
+        1
+    }
+
+    fn link_at(&self, row: usize, col: usize) -> Option<&str> {
+        self.rendered_links.get(row)?.iter().find_map(|link| {
+            (col >= link.start_col && col < link.end_col).then_some(link.url.as_str())
+        })
+    }
+
+    fn ensure_rendered(&mut self, width: u16, theme: &Theme) {
+        let target_width = width.max(20);
+        if self.rendered_width == target_width
+            && self.rendered_wrap == self.wrap
+            && self.rendered_show_link_urls == self.show_link_urls
+            && !self.rendered_lines.is_empty()
+        {
+            return;
+        }
+        self.rendered_width = target_width;
+        self.rendered_wrap = self.wrap;
+        self.rendered_show_link_urls = self.show_link_urls;
+        self.total_source_lines = self.raw_content.lines().count().max(1);
+        let (lines, source_lines, links, headings) = render_markdown_full(
+            &self.raw_content,
+            target_width as usize,
+            self.wrap,
+            self.show_link_urls,
+            theme,
+        );
+        self.rendered_lines = lines;
+        self.rendered_source_lines = source_lines;
+        self.rendered_links = links;
+        self.headings = headings;
+        if self.headings.is_empty() {
+            self.selected_heading = 0;
+        } else {
+            self.selected_heading = self.selected_heading.min(self.headings.len() - 1);
+        }
+        self.recompute_search_matches();
+    }
+
+    fn sync_selected_heading_to_scroll(&mut self) {
+        if self.headings.is_empty() {
+            self.selected_heading = 0;
+            return;
+        }
+        let anchor = if self.max_scroll_y == 0 {
+            self.scroll_y as usize
+        } else {
+            let sy = self.scroll_y as usize;
+            let max_sy = self.max_scroll_y as usize;
+            let span = self.viewport_height.saturating_sub(1) as usize;
+            sy + (span * sy) / max_sy
+        };
+        let mut active = 0usize;
+        for (idx, h) in self.headings.iter().enumerate() {
+            if h.line_index <= anchor {
+                active = idx;
+            } else {
+                break;
+            }
+        }
+        self.selected_heading = active;
+    }
+
+    fn jump_to_heading(&mut self, heading_idx: usize) {
+        if let Some(h) = self.headings.get(heading_idx) {
+            self.selected_heading = heading_idx;
+            self.scroll_y = u16::try_from(h.line_index)
+                .unwrap_or(u16::MAX)
+                .min(self.max_scroll_y);
+        }
+    }
+
+    fn recompute_search_matches(&mut self) {
+        self.search_matches.clear();
+        if self.search_query.is_empty() {
+            self.search_match_idx = None;
+            return;
+        }
+        let needle = self.search_query.to_lowercase();
+        for (idx, line) in self.rendered_lines.iter().enumerate() {
+            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            if plain.to_lowercase().contains(&needle) {
+                self.search_matches.push(idx);
+            }
+        }
+        if self.search_matches.is_empty() {
+            self.search_match_idx = None;
+        } else if let Some(cur) = self.search_match_idx {
+            self.search_match_idx = Some(cur.min(self.search_matches.len() - 1));
+        }
+    }
+
+    fn jump_to_match(&mut self, match_idx: usize) {
+        if let Some(&line_idx) = self.search_matches.get(match_idx) {
+            self.search_match_idx = Some(match_idx);
+            let vh = self.viewport_height.max(1) as usize;
+            let target = line_idx.saturating_sub(vh / 3);
+            self.scroll_y = u16::try_from(target)
+                .unwrap_or(u16::MAX)
+                .min(self.max_scroll_y);
+        }
+    }
+
+    fn find_next(&mut self, advance: bool) -> Option<(usize, usize)> {
+        if self.search_query.is_empty() {
+            return None;
+        }
+        if self.search_matches.is_empty() {
+            self.recompute_search_matches();
+        }
+        let total = self.search_matches.len();
+        if total == 0 {
+            self.search_match_idx = None;
+            return None;
+        }
+        let next_idx = if advance {
+            match self.search_match_idx {
+                Some(cur) => (cur + 1) % total,
+                None => self
+                    .search_matches
+                    .iter()
+                    .position(|&l| l >= self.scroll_y as usize)
+                    .unwrap_or(0),
+            }
+        } else {
+            self.search_matches
+                .iter()
+                .position(|&l| l >= self.scroll_y as usize)
+                .unwrap_or(0)
+        };
+        self.jump_to_match(next_idx);
+        Some((next_idx + 1, total))
+    }
+
+    fn is_editable(&self) -> bool {
+        self.source == MarkdownPreviewSource::WorkingTree
+    }
+}
+
+fn highlight_markdown_line(
+    line: &Line<'static>,
+    query: &str,
+    is_active_line: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    if query.is_empty() {
+        return line.clone();
+    }
+    let query_chars: Vec<char> = query.to_lowercase().chars().collect();
+    let qlen = query_chars.len();
+    if qlen == 0 {
+        return line.clone();
+    }
+
+    let mut styled_chars: Vec<(char, Style)> = Vec::new();
+    for span in &line.spans {
+        for ch in span.content.chars() {
+            styled_chars.push((ch, span.style));
+        }
+    }
+    let lower_chars: Vec<char> = styled_chars
+        .iter()
+        .flat_map(|(ch, _)| ch.to_lowercase())
+        .collect();
+    if lower_chars.len() != styled_chars.len() {
+        return line.clone();
+    }
+
+    let mut is_match = vec![false; styled_chars.len()];
+    if styled_chars.len() >= qlen {
+        let mut i = 0;
+        while i + qlen <= styled_chars.len() {
+            if lower_chars[i..i + qlen] == query_chars[..] {
+                for m in &mut is_match[i..i + qlen] {
+                    *m = true;
+                }
+                i += qlen;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    if !is_match.iter().any(|&b| b) {
+        return line.clone();
+    }
+
+    let match_style = if is_active_line {
+        Style::default()
+            .fg(theme.accent_color)
+            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(theme.palette_color)
+            .add_modifier(Modifier::REVERSED)
+    };
+
+    let mut out_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_text = String::new();
+    let mut cur_style: Option<Style> = None;
+    for ((ch, orig_style), matched) in styled_chars.into_iter().zip(is_match) {
+        let style = if matched { match_style } else { orig_style };
+        if cur_style == Some(style) {
+            cur_text.push(ch);
+        } else {
+            if !cur_text.is_empty() {
+                out_spans.push(Span::styled(
+                    std::mem::take(&mut cur_text),
+                    cur_style.unwrap_or_default(),
+                ));
+            }
+            cur_text.push(ch);
+            cur_style = Some(style);
+        }
+    }
+    if !cur_text.is_empty() {
+        out_spans.push(Span::styled(cur_text, cur_style.unwrap_or_default()));
+    }
+    Line::from(out_spans)
+}
+
+fn is_markdown_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("md")
+                || ext.eq_ignore_ascii_case("markdown")
+                || ext.eq_ignore_ascii_case("mdx")
+        })
+}
+
+fn collect_markdown_files_in_dir(root: &Path) -> Vec<String> {
+    const MAX_FILES: usize = 2000;
+    const SKIP_DIRS: &[&str] = &[
+        ".git",
+        ".micro-ide",
+        "target",
+        "node_modules",
+        ".next",
+        "dist",
+        "build",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".cache",
+    ];
+    let repo = Repository::open(root).ok();
+    let mut results: Vec<String> = Vec::new();
+    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        if results.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if results.len() >= MAX_FILES {
+                break;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if ft.is_dir() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if SKIP_DIRS.contains(&name_str.as_ref()) {
+                    continue;
+                }
+                if repo
+                    .as_ref()
+                    .is_some_and(|r| r.is_path_ignored(rel).unwrap_or(false))
+                {
+                    continue;
+                }
+                stack.push(path);
+            } else if ft.is_file() && is_markdown_path(&rel_str) {
+                if repo
+                    .as_ref()
+                    .is_some_and(|r| r.is_path_ignored(rel).unwrap_or(false))
+                {
+                    continue;
+                }
+                results.push(rel_str);
+            }
+        }
+    }
+
+    results.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    results
+}
+
+fn read_git_blob_text(repo: &Repository, rev: &str, path: &str) -> Result<String, String> {
+    let obj = repo
+        .revparse_single(rev)
+        .map_err(|e| format!("Could not resolve {rev}: {e}"))?;
+    let commit = obj
+        .peel_to_commit()
+        .map_err(|e| format!("Not a commit ({rev}): {e}"))?;
+    let tree = commit
+        .tree()
+        .map_err(|e| format!("Could not read tree for {rev}: {e}"))?;
+    let entry = tree
+        .get_path(Path::new(path))
+        .map_err(|e| format!("{path} not found in {rev}: {e}"))?;
+    let blob_obj = entry
+        .to_object(repo)
+        .map_err(|e| format!("Could not read object for {path}: {e}"))?;
+    let blob = blob_obj
+        .peel_to_blob()
+        .map_err(|e| format!("{path} is not a file blob: {e}"))?;
+    Ok(String::from_utf8_lossy(blob.content()).into_owned())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MdTableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+fn md_span_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+fn md_spans_width(spans: &[Span<'static>]) -> usize {
+    spans.iter().map(Span::width).sum()
+}
+
+fn md_is_horizontal_rule(trimmed: &str) -> bool {
+    if trimmed.len() < 3 {
+        return false;
+    }
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        if matches!(ch, '-' | '*' | '_') {
+            if let Some(m) = marker {
+                if m != ch {
+                    return false;
+                }
+            } else {
+                marker = Some(ch);
+            }
+            count += 1;
+        } else {
+            return false;
+        }
+    }
+    count >= 3
+}
+
+fn md_parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
+    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+    if hashes == 0 || hashes > 6 {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let title = rest.trim().trim_end_matches('#').trim();
+    Some((hashes, title))
+}
+
+fn md_parse_fence(trimmed: &str) -> Option<(char, usize, &str)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let info = trimmed[count..].trim();
+    if first == '`' && info.contains('`') {
+        return None;
+    }
+    Some((first, count, info))
+}
+
+fn md_is_fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
+    count >= fence_len && trimmed[count..].trim().is_empty()
+}
+
+fn md_split_table_row(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim();
+    if !trimmed.contains('|') {
+        return None;
+    }
+    let stripped = trimmed
+        .strip_prefix('|')
+        .unwrap_or(trimmed)
+        .strip_suffix('|')
+        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
+    let mut cells = Vec::new();
+    let mut current = String::new();
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' && chars.peek() == Some(&'|') {
+            current.push('|');
+            chars.next();
+        } else if ch == '|' {
+            cells.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    cells.push(current.trim().to_string());
+    if cells.is_empty() { None } else { Some(cells) }
+}
+
+fn md_parse_table_separator(line: &str) -> Option<Vec<MdTableAlign>> {
+    let cells = md_split_table_row(line)?;
+    if cells.is_empty() {
+        return None;
+    }
+    let mut aligns = Vec::with_capacity(cells.len());
+    for cell in &cells {
+        let c = cell.trim();
+        if c.is_empty() {
+            return None;
+        }
+        let left = c.starts_with(':');
+        let right = c.ends_with(':');
+        let dashes = c.trim_matches(':');
+        if dashes.is_empty() || !dashes.chars().all(|ch| ch == '-') {
+            return None;
+        }
+        aligns.push(match (left, right) {
+            (true, true) => MdTableAlign::Center,
+            (false, true) => MdTableAlign::Right,
+            _ => MdTableAlign::Left,
+        });
+    }
+    Some(aligns)
+}
+
+fn md_strip_simple_html_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && let Some(rel_end) = text[i..].find('>')
+        {
+            let tag = &text[i + 1..i + rel_end];
+            let tag_trim = tag.trim();
+            let lower = tag_trim.to_ascii_lowercase();
+            let is_known_html = lower.starts_with('/')
+                || lower.starts_with("br")
+                || lower.starts_with("p ")
+                || lower == "p"
+                || lower.starts_with("sub")
+                || lower.starts_with("sup")
+                || lower.starts_with("img ")
+                || lower.starts_with("a ")
+                || lower.starts_with("div")
+                || lower.starts_with("span")
+                || lower.starts_with("details")
+                || lower.starts_with("summary")
+                || lower.starts_with("kbd")
+                || lower.starts_with("code")
+                || lower.starts_with("strong")
+                || lower.starts_with("em")
+                || lower.starts_with("b")
+                || lower.starts_with("i")
+                || lower.starts_with("h1")
+                || lower.starts_with("h2")
+                || lower.starts_with("h3")
+                || lower.starts_with("!--");
+            if is_known_html {
+                if lower.starts_with("img ") {
+                    if let Some(alt_pos) = lower.find("alt=\"") {
+                        let start = alt_pos + 5;
+                        if let Some(end_rel) = tag_trim[start..].find('"') {
+                            let alt = &tag_trim[start..start + end_rel];
+                            if !alt.is_empty() {
+                                out.push_str(&format!("[img: {alt}] "));
+                            }
+                        }
+                    }
+                } else if lower.starts_with("br") {
+                    out.push(' ');
+                }
+                i += rel_end + 1;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn md_push_link_span(
+    line_links: &mut Vec<MarkdownLinkSpan>,
+    start_col: usize,
+    end_col: usize,
+    url: &str,
+) {
+    if end_col <= start_col || url.is_empty() {
+        return;
+    }
+    if let Some(last) = line_links.last_mut()
+        && last.url == url
+        && last.end_col == start_col
+    {
+        last.end_col = end_col;
+        return;
+    }
+    line_links.push(MarkdownLinkSpan {
+        start_col,
+        end_col,
+        url: url.to_string(),
+    });
+}
+
+fn resolve_markdown_link_path(current_md_path: &str, url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("mailto:")
+    {
+        return None;
+    }
+    let clean = trimmed
+        .split('#')
+        .next()
+        .unwrap_or(trimmed)
+        .split('?')
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let base_dir = Path::new(current_md_path)
+        .parent()
+        .unwrap_or_else(|| Path::new(""));
+    let joined = base_dir.join(clean);
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normalized
+                    .components()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    normalized.pop();
+                } else {
+                    normalized.push("..");
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let norm_str = normalized.to_string_lossy().replace('\\', "/");
+    if is_markdown_path(&norm_str) && Path::new(&norm_str).is_file() {
+        Some(norm_str)
+    } else {
+        None
+    }
+}
+
+fn md_inline_spans_width(spans: &[(Span<'static>, Option<String>)]) -> usize {
+    spans.iter().map(|(s, _)| s.width()).sum()
+}
+
+fn md_parse_inline(
+    text: &str,
+    base_style: Style,
+    show_link_urls: bool,
+    theme: &Theme,
+) -> Vec<(Span<'static>, Option<String>)> {
+    let cleaned = md_strip_simple_html_tags(text);
+    let mut spans: Vec<(Span<'static>, Option<String>)> = Vec::new();
+    let mut buf = String::new();
+    let bytes = cleaned.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let flush = |buf: &mut String, spans: &mut Vec<(Span<'static>, Option<String>)>| {
+        if !buf.is_empty() {
+            spans.push((Span::styled(std::mem::take(buf), base_style), None));
+        }
+    };
+
+    while i < len {
+        // Backslash escape
+        if bytes[i] == b'\\' && i + 1 < len {
+            let next = cleaned[i + 1..].chars().next().unwrap();
+            if matches!(
+                next,
+                '\\' | '`'
+                    | '*'
+                    | '_'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '#'
+                    | '+'
+                    | '-'
+                    | '.'
+                    | '!'
+                    | '|'
+                    | '~'
+            ) {
+                buf.push(next);
+                i += 1 + next.len_utf8();
+                continue;
+            }
+        }
+
+        // Inline code (`...` or ``...``)
+        if bytes[i] == b'`' {
+            let tick_count = cleaned[i..].bytes().take_while(|&b| b == b'`').count();
+            let delim = &cleaned[i..i + tick_count];
+            if let Some(rel_end) = cleaned[i + tick_count..].find(delim) {
+                flush(&mut buf, &mut spans);
+                let code = cleaned[i + tick_count..i + tick_count + rel_end].trim();
+                let code_style = Style::default()
+                    .fg(theme.palette_color)
+                    .add_modifier(Modifier::BOLD);
+                spans.push((Span::styled(code.to_string(), code_style), None));
+                i += tick_count + rel_end + tick_count;
+                continue;
+            }
+        }
+
+        // Image ![alt](url)
+        if bytes[i] == b'!'
+            && i + 1 < len
+            && bytes[i + 1] == b'['
+            && let Some(close_bracket) = cleaned[i + 2..].find(']')
+        {
+            let after_bracket = i + 2 + close_bracket + 1;
+            if after_bracket < len
+                && bytes[after_bracket] == b'('
+                && let Some(close_paren) = cleaned[after_bracket + 1..].find(')')
+            {
+                flush(&mut buf, &mut spans);
+                let alt = cleaned[i + 2..i + 2 + close_bracket].trim();
+                let img_url = cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
+                let label = if show_link_urls && !img_url.is_empty() {
+                    format!("[img: {img_url}]")
+                } else if alt.is_empty() {
+                    "[img]".to_string()
+                } else {
+                    format!("[img: {alt}]")
+                };
+                let link_target = (!img_url.is_empty()).then(|| img_url.to_string());
+                spans.push((
+                    Span::styled(
+                        label,
+                        Style::default()
+                            .fg(theme.muted_color)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                    link_target,
+                ));
+                i = after_bracket + 1 + close_paren + 1;
+                continue;
+            }
+        }
+
+        // Link [label](url) — also handles badge links [![alt](img)](url)
+        if bytes[i] == b'[' {
+            // Find matching ']' allowing nested [...] (for badge images)
+            let mut depth = 0usize;
+            let mut close_bracket = None;
+            for (offset, ch) in cleaned[i..].char_indices() {
+                match ch {
+                    '[' => depth += 1,
+                    ']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            close_bracket = Some(i + offset);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(cb) = close_bracket {
+                let after_bracket = cb + 1;
+                if after_bracket < len
+                    && bytes[after_bracket] == b'('
+                    && let Some(close_paren) = cleaned[after_bracket + 1..].find(')')
+                {
+                    flush(&mut buf, &mut spans);
+                    let label_raw = &cleaned[i + 1..cb];
+                    let url = cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
+                    let link_style = Style::default()
+                        .fg(theme.palette_color)
+                        .add_modifier(Modifier::UNDERLINED);
+                    let link_target = (!url.is_empty()).then(|| url.to_string());
+                    if show_link_urls && !url.is_empty() {
+                        spans.push((Span::styled(url.to_string(), link_style), link_target));
+                    } else if label_raw.starts_with("![") {
+                        let inner_spans =
+                            md_parse_inline(label_raw, base_style, show_link_urls, theme);
+                        for (sp, _) in inner_spans {
+                            spans.push((sp, link_target.clone()));
+                        }
+                    } else {
+                        let inner_spans =
+                            md_parse_inline(label_raw, link_style, show_link_urls, theme);
+                        for (sp, _) in inner_spans {
+                            spans.push((sp, link_target.clone()));
+                        }
+                    }
+                    i = after_bracket + 1 + close_paren + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Bold + Italic (***text*** or ___text___)
+        if (cleaned[i..].starts_with("***") || cleaned[i..].starts_with("___")) && i + 3 < len {
+            let delim = &cleaned[i..i + 3];
+            if let Some(rel_end) = cleaned[i + 3..].find(delim)
+                && rel_end > 0
+            {
+                flush(&mut buf, &mut spans);
+                let inner = &cleaned[i + 3..i + 3 + rel_end];
+                let style = base_style.add_modifier(Modifier::BOLD | Modifier::ITALIC);
+                spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
+                i += 3 + rel_end + 3;
+                continue;
+            }
+        }
+
+        // Bold (**text** or __text__)
+        if (cleaned[i..].starts_with("**") || cleaned[i..].starts_with("__")) && i + 2 < len {
+            let delim = &cleaned[i..i + 2];
+            if let Some(rel_end) = cleaned[i + 2..].find(delim)
+                && rel_end > 0
+            {
+                flush(&mut buf, &mut spans);
+                let inner = &cleaned[i + 2..i + 2 + rel_end];
+                let style = base_style.add_modifier(Modifier::BOLD);
+                spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
+                i += 2 + rel_end + 2;
+                continue;
+            }
+        }
+
+        // Strikethrough (~~text~~)
+        if cleaned[i..].starts_with("~~")
+            && i + 2 < len
+            && let Some(rel_end) = cleaned[i + 2..].find("~~")
+            && rel_end > 0
+        {
+            flush(&mut buf, &mut spans);
+            let inner = &cleaned[i + 2..i + 2 + rel_end];
+            let style = Style::default()
+                .fg(theme.muted_color)
+                .add_modifier(Modifier::CROSSED_OUT);
+            spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
+            i += 2 + rel_end + 2;
+            continue;
+        }
+
+        // Italic (*text* or _text_)
+        if (bytes[i] == b'*' || bytes[i] == b'_') && i + 1 < len {
+            let delim_byte = bytes[i];
+            let prev_is_word = i > 0
+                && cleaned[..i]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_alphanumeric());
+            let next_is_space = cleaned[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace);
+            if !(delim_byte == b'_' && prev_is_word) && !next_is_space {
+                let delim_char = delim_byte as char;
+                if let Some(rel_end) = cleaned[i + 1..].find(delim_char)
+                    && rel_end > 0
+                {
+                    let before_end = &cleaned[i + 1..i + 1 + rel_end];
+                    let after_pos = i + 1 + rel_end + 1;
+                    let after_is_word = delim_byte == b'_'
+                        && cleaned[after_pos..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphanumeric());
+                    if !before_end.ends_with(char::is_whitespace) && !after_is_word {
+                        flush(&mut buf, &mut spans);
+                        let style = base_style.add_modifier(Modifier::ITALIC);
+                        spans.extend(md_parse_inline(before_end, style, show_link_urls, theme));
+                        i = after_pos;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let ch = cleaned[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+
+    flush(&mut buf, &mut spans);
+    spans
+}
+
+fn md_wrap_styled_spans(
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+    spans: Vec<(Span<'static>, Option<String>)>,
+    max_width: usize,
+) -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
+    let max_width = max_width.max(1);
+    let first_prefix_w = md_spans_width(&first_prefix);
+    let cont_prefix_w = md_spans_width(&cont_prefix);
+
+    // Split spans into whitespace and non-whitespace tokens preserving style and link URL.
+    let mut tokens: Vec<(String, Style, bool, Option<String>)> = Vec::new();
+    for (span, url) in spans {
+        let style = span.style;
+        let text = span.content.into_owned();
+        let mut cur = String::new();
+        let mut cur_ws: Option<bool> = None;
+        for ch in text.chars() {
+            let is_ws = ch.is_whitespace();
+            if cur_ws == Some(is_ws) {
+                cur.push(ch);
+            } else {
+                if !cur.is_empty() {
+                    tokens.push((
+                        std::mem::take(&mut cur),
+                        style,
+                        cur_ws.unwrap_or(false),
+                        url.clone(),
+                    ));
+                }
+                cur.push(ch);
+                cur_ws = Some(is_ws);
+            }
+        }
+        if !cur.is_empty() {
+            tokens.push((cur, style, cur_ws.unwrap_or(false), url));
+        }
+    }
+
+    if tokens.is_empty() {
+        return (vec![Line::from(first_prefix)], vec![Vec::new()]);
+    }
+
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut all_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
+    let mut current: Vec<Span<'static>> = first_prefix;
+    let mut cur_links: Vec<MarkdownLinkSpan> = Vec::new();
+    let mut cur_w = first_prefix_w;
+    let mut line_has_content = false;
+
+    for (tok, style, is_ws, url) in tokens {
+        let tok_w = md_span_width(&tok);
+        if is_ws {
+            if !line_has_content {
+                continue;
+            }
+            if cur_w + tok_w <= max_width {
+                if let Some(ref u) = url {
+                    md_push_link_span(&mut cur_links, cur_w, cur_w + tok_w, u);
+                }
+                current.push(Span::styled(tok, style));
+                cur_w += tok_w;
+            }
+            continue;
+        }
+
+        if line_has_content && cur_w + tok_w > max_width {
+            lines.push(Line::from(current));
+            all_links.push(std::mem::take(&mut cur_links));
+            current = cont_prefix.clone();
+            cur_w = cont_prefix_w;
+            line_has_content = false;
+        }
+
+        let avail = max_width.saturating_sub(cur_w).max(1);
+        if tok_w > avail && !line_has_content && cur_w + tok_w > max_width {
+            let mut chunk = String::new();
+            let mut chunk_w = 0usize;
+            for ch in tok.chars() {
+                let cw = md_span_width(&ch.to_string()).max(1);
+                let line_avail = max_width.saturating_sub(cur_w).max(1);
+                if chunk_w + cw > line_avail && !chunk.is_empty() {
+                    if let Some(ref u) = url {
+                        md_push_link_span(&mut cur_links, cur_w, cur_w + chunk_w, u);
+                    }
+                    current.push(Span::styled(std::mem::take(&mut chunk), style));
+                    lines.push(Line::from(current));
+                    all_links.push(std::mem::take(&mut cur_links));
+                    current = cont_prefix.clone();
+                    cur_w = cont_prefix_w;
+                    chunk_w = 0;
+                }
+                chunk.push(ch);
+                chunk_w += cw;
+            }
+            if !chunk.is_empty() {
+                if let Some(ref u) = url {
+                    md_push_link_span(&mut cur_links, cur_w, cur_w + chunk_w, u);
+                }
+                cur_w += chunk_w;
+                current.push(Span::styled(chunk, style));
+                line_has_content = true;
+            }
+        } else {
+            if let Some(ref u) = url {
+                md_push_link_span(&mut cur_links, cur_w, cur_w + tok_w, u);
+            }
+            current.push(Span::styled(tok, style));
+            cur_w += tok_w;
+            line_has_content = true;
+        }
+    }
+
+    if line_has_content || lines.is_empty() {
+        lines.push(Line::from(current));
+        all_links.push(cur_links);
+    }
+    (lines, all_links)
+}
+
+fn md_compute_table_col_widths(natural: &[usize], avail: usize) -> Vec<usize> {
+    let col_count = natural.len();
+    if col_count == 0 {
+        return Vec::new();
+    }
+    let total_natural: usize = natural.iter().sum();
+    if total_natural <= avail {
+        return natural.to_vec();
+    }
+    let min_col = (avail / col_count).clamp(3, 10);
+    let mut widths: Vec<usize> = natural.iter().map(|&w| w.min(min_col)).collect();
+    let mut remaining = avail.saturating_sub(widths.iter().sum::<usize>());
+
+    // Distribute remaining width proportionally to columns that still need space.
+    while remaining > 0 {
+        let deficit: Vec<(usize, usize)> = (0..col_count)
+            .filter_map(|c| {
+                let need = natural[c].saturating_sub(widths[c]);
+                (need > 0).then_some((c, need))
+            })
+            .collect();
+        if deficit.is_empty() {
+            break;
+        }
+        let total_need: usize = deficit.iter().map(|&(_, n)| n).sum();
+        let mut distributed = 0usize;
+        for &(c, need) in &deficit {
+            let share = ((remaining as u128 * need as u128) / total_need as u128) as usize;
+            let add = share.min(need).min(remaining - distributed);
+            widths[c] += add;
+            distributed += add;
+        }
+        if distributed == 0 {
+            // Give 1 char at a time to columns with the largest remaining need.
+            let mut by_need = deficit;
+            by_need.sort_by_key(|a| std::cmp::Reverse(a.1));
+            for (c, _) in by_need {
+                if remaining == 0 {
+                    break;
+                }
+                widths[c] += 1;
+                remaining -= 1;
+            }
+            break;
+        }
+        remaining -= distributed;
+    }
+    widths
+}
+
+type MdRenderedCell = Vec<(Span<'static>, Option<String>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn md_render_table_with_source(
+    header: &[String],
+    header_src_line: usize,
+    aligns: &[MdTableAlign],
+    rows: &[(usize, Vec<String>)],
+    max_width: usize,
+    wrap: bool,
+    show_link_urls: bool,
+    theme: &Theme,
+) -> (
+    Vec<Line<'static>>,
+    Vec<Option<usize>>,
+    Vec<Vec<MarkdownLinkSpan>>,
+) {
+    let col_count = header
+        .len()
+        .max(aligns.len())
+        .max(rows.iter().map(|(_, r)| r.len()).max().unwrap_or(0));
+    if col_count == 0 {
+        return (Vec::new(), Vec::new(), Vec::new());
+    }
+
+    let header_style = Style::default()
+        .fg(theme.accent_color)
+        .add_modifier(Modifier::BOLD);
+    let cell_style = Style::default().fg(theme.fg_color);
+    let border_style = Style::default().fg(theme.divider_color);
+
+    let parse_row = |cells: &[String], style: Style| -> Vec<MdRenderedCell> {
+        (0..col_count)
+            .map(|c| {
+                let raw = cells.get(c).map(String::as_str).unwrap_or("");
+                md_parse_inline(raw, style, show_link_urls, theme)
+            })
+            .collect()
+    };
+
+    let header_spans = parse_row(header, header_style);
+    let body_spans: Vec<(usize, Vec<MdRenderedCell>)> = rows
+        .iter()
+        .map(|(src_line, r)| (*src_line, parse_row(r, cell_style)))
+        .collect();
+
+    let mut natural_widths = vec![3usize; col_count];
+    for (c, spans) in header_spans.iter().enumerate() {
+        natural_widths[c] = natural_widths[c].max(md_inline_spans_width(spans));
+    }
+    for (_, row) in &body_spans {
+        for (c, spans) in row.iter().enumerate() {
+            natural_widths[c] = natural_widths[c].max(md_inline_spans_width(spans));
+        }
+    }
+
+    let overhead = 1 + col_count * 3;
+    let col_widths = if wrap {
+        let avail = max_width.saturating_sub(overhead).max(col_count * 3);
+        md_compute_table_col_widths(&natural_widths, avail)
+    } else {
+        natural_widths
+    };
+
+    let make_border = |left: &str, mid: &str, right: &str| -> Line<'static> {
+        let mut s = String::new();
+        s.push_str(left);
+        for (c, &w) in col_widths.iter().enumerate() {
+            s.push_str(&"─".repeat(w + 2));
+            if c + 1 < col_count {
+                s.push_str(mid);
+            }
+        }
+        s.push_str(right);
+        Line::from(Span::styled(s, border_style))
+    };
+
+    let wrap_row = |cells: Vec<Vec<(Span<'static>, Option<String>)>>| -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
+        let wrapped_cols: Vec<(Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>)> = cells
+            .into_iter()
+            .enumerate()
+            .map(|(c, cell_spans)| {
+                md_wrap_styled_spans(Vec::new(), Vec::new(), cell_spans, col_widths[c])
+            })
+            .collect();
+        let row_h = wrapped_cols
+            .iter()
+            .map(|(ls, _)| ls.len())
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let mut lines = Vec::with_capacity(row_h);
+        let mut row_links = Vec::with_capacity(row_h);
+        for line_idx in 0..row_h {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            let mut line_links: Vec<MarkdownLinkSpan> = Vec::new();
+            spans.push(Span::styled("│", border_style));
+            let mut col_x = 1usize;
+            for (c, (col_lines, col_link_rows)) in wrapped_cols.iter().enumerate() {
+                let (cell_spans, w) = if let Some(l) = col_lines.get(line_idx) {
+                    (l.spans.clone(), l.width())
+                } else {
+                    (Vec::new(), 0)
+                };
+                let pad = col_widths[c].saturating_sub(w);
+                let align = aligns.get(c).copied().unwrap_or(MdTableAlign::Left);
+                let (left_pad, right_pad) = match align {
+                    MdTableAlign::Left => (1, pad + 1),
+                    MdTableAlign::Right => (pad + 1, 1),
+                    MdTableAlign::Center => {
+                        let l = pad / 2;
+                        (l + 1, pad - l + 1)
+                    }
+                };
+                let cell_content_x = col_x + left_pad;
+                if let Some(cell_links) = col_link_rows.get(line_idx) {
+                    for lk in cell_links {
+                        md_push_link_span(
+                            &mut line_links,
+                            cell_content_x + lk.start_col,
+                            cell_content_x + lk.end_col,
+                            &lk.url,
+                        );
+                    }
+                }
+                spans.push(Span::raw(" ".repeat(left_pad)));
+                spans.extend(cell_spans);
+                spans.push(Span::raw(" ".repeat(right_pad)));
+                spans.push(Span::styled("│", border_style));
+                col_x += left_pad + w + right_pad + 1;
+            }
+            lines.push(Line::from(spans));
+            row_links.push(line_links);
+        }
+        (lines, row_links)
+    };
+
+    let mut out = Vec::new();
+    let mut src_lines = Vec::new();
+    let mut links = Vec::new();
+    let push_row = |out: &mut Vec<Line<'static>>,
+                    src_lines: &mut Vec<Option<usize>>,
+                    links: &mut Vec<Vec<MarkdownLinkSpan>>,
+                    row_lines: Vec<Line<'static>>,
+                    row_links: Vec<Vec<MarkdownLinkSpan>>,
+                    src_line: usize| {
+        for (idx, (l, lks)) in row_lines.into_iter().zip(row_links).enumerate() {
+            out.push(l);
+            src_lines.push(if idx == 0 { Some(src_line) } else { None });
+            links.push(lks);
+        }
+    };
+
+    out.push(make_border("┌", "┬", "┐"));
+    src_lines.push(None);
+    links.push(Vec::new());
+    let (h_lines, h_links) = wrap_row(header_spans);
+    push_row(
+        &mut out,
+        &mut src_lines,
+        &mut links,
+        h_lines,
+        h_links,
+        header_src_line,
+    );
+    out.push(make_border("├", "┼", "┤"));
+    src_lines.push(None);
+    links.push(Vec::new());
+    let rendered_rows: Vec<(usize, Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>)> = body_spans
+        .into_iter()
+        .map(|(src_line, cells)| {
+            let (rl, rlk) = wrap_row(cells);
+            (src_line, rl, rlk)
+        })
+        .collect();
+    let has_multiline = rendered_rows.iter().any(|(_, r, _)| r.len() > 1);
+    let row_count = rendered_rows.len();
+    for (idx, (src_line, row_lines, row_links)) in rendered_rows.into_iter().enumerate() {
+        push_row(
+            &mut out,
+            &mut src_lines,
+            &mut links,
+            row_lines,
+            row_links,
+            src_line,
+        );
+        if has_multiline && idx + 1 < row_count {
+            out.push(make_border("├", "┼", "┤"));
+            src_lines.push(None);
+            links.push(Vec::new());
+        }
+    }
+    out.push(make_border("└", "┴", "┘"));
+    src_lines.push(None);
+    links.push(Vec::new());
+    (out, src_lines, links)
+}
+
+fn md_parse_list_item(line: &str) -> Option<(usize, String, &str)> {
+    let leading_spaces = line
+        .chars()
+        .take_while(|&c| c == ' ' || c == '\t')
+        .map(|c| if c == '\t' { 2 } else { 1 })
+        .sum::<usize>();
+    let trimmed = line.trim_start();
+
+    // Unordered list: -, *, + followed by whitespace
+    if let Some(first) = trimmed.chars().next()
+        && matches!(first, '-' | '*' | '+')
+    {
+        let after = &trimmed[1..];
+        if after.starts_with(' ') || after.starts_with('\t') {
+            let body = after.trim_start();
+            // Task list checkbox: [x], [X], [ ]
+            if let Some(rest) = body
+                .strip_prefix("[x] ")
+                .or_else(|| body.strip_prefix("[X] "))
+            {
+                return Some((leading_spaces, "☑ ".to_string(), rest));
+            }
+            if let Some(rest) = body.strip_prefix("[ ] ") {
+                return Some((leading_spaces, "☐ ".to_string(), rest));
+            }
+            let level = leading_spaces / 2;
+            let bullet = match level {
+                0 => "• ",
+                1 => "◦ ",
+                _ => "▪ ",
+            };
+            return Some((leading_spaces, bullet.to_string(), body));
+        }
+    }
+
+    // Ordered list: digits followed by '.' or ')' and whitespace
+    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len > 0 && digit_len <= 4 && trimmed.len() > digit_len + 1 {
+        let punct = trimmed.as_bytes()[digit_len];
+        if (punct == b'.' || punct == b')')
+            && matches!(trimmed.as_bytes()[digit_len + 1], b' ' | b'\t')
+        {
+            let marker = format!("{}. ", &trimmed[..digit_len]);
+            let body = trimmed[digit_len + 2..].trim_start();
+            return Some((leading_spaces, marker, body));
+        }
+    }
+
+    None
+}
+
+fn md_format_spans(
+    first_prefix: Vec<Span<'static>>,
+    cont_prefix: Vec<Span<'static>>,
+    spans: Vec<(Span<'static>, Option<String>)>,
+    max_width: usize,
+    wrap: bool,
+) -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
+    if wrap {
+        md_wrap_styled_spans(first_prefix, cont_prefix, spans, max_width)
+    } else {
+        let mut cur_w = md_spans_width(&first_prefix);
+        let mut combined = first_prefix;
+        let mut line_links = Vec::new();
+        for (sp, url) in spans {
+            let w = sp.width();
+            if let Some(ref u) = url {
+                md_push_link_span(&mut line_links, cur_w, cur_w + w, u);
+            }
+            combined.push(sp);
+            cur_w += w;
+        }
+        (vec![Line::from(combined)], vec![line_links])
+    }
+}
+
+fn md_highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let lang_lower = lang.to_ascii_lowercase();
+    let is_json_like = matches!(
+        lang_lower.as_str(),
+        "json" | "jsonc" | "yaml" | "yml" | "toml"
+    );
+    let hash_comments = matches!(
+        lang_lower.as_str(),
+        "" | "sh"
+            | "bash"
+            | "zsh"
+            | "shell"
+            | "py"
+            | "python"
+            | "rb"
+            | "ruby"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "dockerfile"
+            | "makefile"
+            | "ini"
+            | "conf"
+    );
+    let slash_comments = !matches!(
+        lang_lower.as_str(),
+        "sh" | "bash" | "zsh" | "shell" | "py" | "python" | "yaml" | "yml" | "toml"
+    );
+    let dash_comments = matches!(lang_lower.as_str(), "sql" | "lua" | "haskell" | "hs");
+
+    let base_style = Style::default().fg(theme.fg_color);
+    let comment_style = Style::default()
+        .fg(theme.muted_color)
+        .add_modifier(Modifier::ITALIC);
+    let string_style = Style::default().fg(theme.diff_add_color);
+    let key_style = Style::default()
+        .fg(theme.palette_color)
+        .add_modifier(Modifier::BOLD);
+    let keyword_style = Style::default()
+        .fg(theme.palette_color)
+        .add_modifier(Modifier::BOLD);
+    let literal_style = Style::default().fg(theme.accent_color);
+    let bool_style = Style::default()
+        .fg(theme.accent_color)
+        .add_modifier(Modifier::BOLD);
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut buf = String::new();
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
+        if !buf.is_empty() {
+            spans.push(Span::styled(std::mem::take(buf), base_style));
+        }
+    };
+
+    while i < len {
+        // Line comments
+        if (slash_comments && line[i..].starts_with("//"))
+            || (dash_comments && line[i..].starts_with("--"))
+            || (hash_comments && bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+        {
+            flush(&mut buf, &mut spans);
+            spans.push(Span::styled(line[i..].to_string(), comment_style));
+            return spans;
+        }
+
+        // Quoted strings ("..." or '...')
+        if bytes[i] == b'"' || (bytes[i] == b'\'' && !matches!(lang_lower.as_str(), "rs" | "rust"))
+        {
+            let quote = bytes[i];
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                let ch = line[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+            }
+            flush(&mut buf, &mut spans);
+            let after_ws = line[i..].trim_start();
+            let style = if is_json_like && quote == b'"' && after_ws.starts_with(':') {
+                key_style
+            } else {
+                string_style
+            };
+            spans.push(Span::styled(line[start..i].to_string(), style));
+            continue;
+        }
+
+        // Standalone numbers
+        if bytes[i].is_ascii_digit()
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let start = i;
+            while i < len
+                && (bytes[i].is_ascii_hexdigit() || matches!(bytes[i], b'.' | b'_' | b'x' | b'X'))
+            {
+                i += 1;
+            }
+            flush(&mut buf, &mut spans);
+            spans.push(Span::styled(line[start..i].to_string(), literal_style));
+            continue;
+        }
+
+        // Identifiers / keywords / booleans
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            let style = if matches!(
+                word,
+                "true"
+                    | "false"
+                    | "null"
+                    | "None"
+                    | "Some"
+                    | "Ok"
+                    | "Err"
+                    | "nil"
+                    | "undefined"
+                    | "True"
+                    | "False"
+            ) {
+                Some(bool_style)
+            } else if matches!(
+                word,
+                "fn" | "let"
+                    | "mut"
+                    | "pub"
+                    | "struct"
+                    | "enum"
+                    | "impl"
+                    | "trait"
+                    | "for"
+                    | "while"
+                    | "loop"
+                    | "if"
+                    | "else"
+                    | "match"
+                    | "return"
+                    | "use"
+                    | "mod"
+                    | "const"
+                    | "static"
+                    | "async"
+                    | "await"
+                    | "def"
+                    | "class"
+                    | "import"
+                    | "from"
+                    | "export"
+                    | "default"
+                    | "function"
+                    | "var"
+                    | "type"
+                    | "interface"
+                    | "package"
+                    | "func"
+                    | "go"
+                    | "defer"
+                    | "try"
+                    | "catch"
+                    | "throw"
+                    | "new"
+                    | "in"
+                    | "as"
+                    | "where"
+                    | "self"
+                    | "Self"
+                    | "sudo"
+                    | "echo"
+                    | "cd"
+                    | "curl"
+                    | "git"
+                    | "cargo"
+                    | "npm"
+                    | "npx"
+                    | "brew"
+            ) {
+                Some(keyword_style)
+            } else {
+                None
+            };
+            if let Some(st) = style {
+                flush(&mut buf, &mut spans);
+                spans.push(Span::styled(word.to_string(), st));
+            } else {
+                buf.push_str(word);
+            }
+            continue;
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+
+    flush(&mut buf, &mut spans);
+    spans
+}
+
+fn md_wrap_code_spans(
+    spans: Vec<Span<'static>>,
+    max_code_w: usize,
+    border_style: Style,
+    wrap: bool,
+) -> Vec<Line<'static>> {
+    if !wrap || md_spans_width(&spans) <= max_code_w {
+        let mut line_spans = vec![Span::styled("│ ", border_style)];
+        line_spans.extend(spans);
+        return vec![Line::from(line_spans)];
+    }
+
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur_line: Vec<Span<'static>> = vec![Span::styled("│ ", border_style)];
+    let mut cur_w = 0usize;
+
+    for span in spans {
+        let style = span.style;
+        let mut chunk = String::new();
+        for ch in span.content.chars() {
+            let cw = md_span_width(&ch.to_string()).max(1);
+            if cur_w + cw > max_code_w && cur_w > 0 {
+                if !chunk.is_empty() {
+                    cur_line.push(Span::styled(std::mem::take(&mut chunk), style));
+                }
+                out.push(Line::from(cur_line));
+                cur_line = vec![Span::styled("│ ", border_style)];
+                cur_w = 0;
+            }
+            chunk.push(ch);
+            cur_w += cw;
+        }
+        if !chunk.is_empty() {
+            cur_line.push(Span::styled(chunk, style));
+        }
+    }
+    if cur_line.len() > 1 || out.is_empty() {
+        out.push(Line::from(cur_line));
+    }
+    out
+}
+
+#[cfg(test)]
+fn render_markdown_lines(
+    content: &str,
+    width: usize,
+    wrap: bool,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    render_markdown_with_headings_opts(content, width, wrap, false, theme).0
+}
+
+#[cfg(test)]
+fn render_markdown_with_headings(
+    content: &str,
+    width: usize,
+    wrap: bool,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<MarkdownHeading>) {
+    render_markdown_with_headings_opts(content, width, wrap, false, theme)
+}
+
+#[cfg(test)]
+fn render_markdown_with_headings_opts(
+    content: &str,
+    width: usize,
+    wrap: bool,
+    show_link_urls: bool,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<MarkdownHeading>) {
+    let (lines, _, _, headings) = render_markdown_full(content, width, wrap, show_link_urls, theme);
+    (lines, headings)
+}
+
+type RenderedMarkdownFull = (
+    Vec<Line<'static>>,
+    Vec<Option<usize>>,
+    Vec<Vec<MarkdownLinkSpan>>,
+    Vec<MarkdownHeading>,
+);
+
+fn render_markdown_full(
+    content: &str,
+    width: usize,
+    wrap: bool,
+    show_link_urls: bool,
+    theme: &Theme,
+) -> RenderedMarkdownFull {
+    let width = width.max(20);
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut src_lines: Vec<Option<usize>> = Vec::new();
+    let mut all_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
+    let mut headings: Vec<MarkdownHeading> = Vec::new();
+    let mut i = 0usize;
+
+    let push_line = |out: &mut Vec<Line<'static>>,
+                     src_lines: &mut Vec<Option<usize>>,
+                     all_links: &mut Vec<Vec<MarkdownLinkSpan>>,
+                     line: Line<'static>,
+                     src: Option<usize>| {
+        out.push(line);
+        src_lines.push(src);
+        all_links.push(Vec::new());
+    };
+
+    let push_wrapped_with_links = |out: &mut Vec<Line<'static>>,
+                                   src_lines: &mut Vec<Option<usize>>,
+                                   all_links: &mut Vec<Vec<MarkdownLinkSpan>>,
+                                   lines: Vec<Line<'static>>,
+                                   line_links: Vec<Vec<MarkdownLinkSpan>>,
+                                   src_1based: usize| {
+        for (idx, (l, lks)) in lines.into_iter().zip(line_links).enumerate() {
+            out.push(l);
+            src_lines.push(if idx == 0 { Some(src_1based) } else { None });
+            all_links.push(lks);
+        }
+    };
+
+    // Optional YAML frontmatter at top of file (--- ... ---)
+    if raw_lines.first().is_some_and(|l| l.trim() == "---")
+        && let Some(end_rel) = raw_lines[1..].iter().position(|l| l.trim() == "---")
+    {
+        let end_idx = 1 + end_rel;
+        let bar_style = Style::default().fg(theme.divider_color);
+        let meta_style = Style::default().fg(theme.muted_color);
+        push_line(
+            &mut out,
+            &mut src_lines,
+            &mut all_links,
+            Line::from(Span::styled("╭─ frontmatter", bar_style)),
+            Some(1),
+        );
+        for (offset, fm_line) in raw_lines[1..end_idx].iter().enumerate() {
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(vec![
+                    Span::styled("│ ", bar_style),
+                    Span::styled((*fm_line).to_string(), meta_style),
+                ]),
+                Some(offset + 2),
+            );
+        }
+        push_line(
+            &mut out,
+            &mut src_lines,
+            &mut all_links,
+            Line::from(Span::styled("╰─", bar_style)),
+            None,
+        );
+        push_line(
+            &mut out,
+            &mut src_lines,
+            &mut all_links,
+            Line::from(""),
+            None,
+        );
+        i = end_idx + 1;
+    }
+
+    let push_blank_if_needed =
+        |out: &mut Vec<Line<'static>>,
+         src_lines: &mut Vec<Option<usize>>,
+         all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
+            if let Some(last) = out.last()
+                && last.width() > 0
+            {
+                out.push(Line::from(""));
+                src_lines.push(None);
+                all_links.push(Vec::new());
+            }
+        };
+
+    while i < raw_lines.len() {
+        let line = raw_lines[i];
+        let trimmed = line.trim();
+
+        // Blank line
+        if trimmed.is_empty() {
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
+            i += 1;
+            continue;
+        }
+
+        // Skip standalone HTML comments <!-- ... -->
+        if trimmed.starts_with("<!--") {
+            if trimmed.contains("-->") {
+                i += 1;
+                continue;
+            }
+            i += 1;
+            while i < raw_lines.len() && !raw_lines[i].contains("-->") {
+                i += 1;
+            }
+            if i < raw_lines.len() {
+                i += 1;
+            }
+            continue;
+        }
+
+        // Fenced code block (``` or ~~~)
+        if let Some((fence_char, fence_len, info)) = md_parse_fence(trimmed) {
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
+            let fence_src_line = i + 1;
+            let lang = info.split_whitespace().next().unwrap_or("");
+            let border_style = Style::default().fg(theme.divider_color);
+
+            i += 1;
+            let mut raw_code_lines: Vec<(usize, String)> = Vec::new();
+            while i < raw_lines.len()
+                && !md_is_fence_close(raw_lines[i].trim(), fence_char, fence_len)
+            {
+                raw_code_lines.push((i + 1, raw_lines[i].replace('\t', "    ")));
+                i += 1;
+            }
+            if i < raw_lines.len() {
+                i += 1;
+            }
+
+            let max_code_w = width.saturating_sub(2).max(1);
+            let mut body_lines: Vec<Line<'static>> = Vec::new();
+            let mut body_src_lines: Vec<Option<usize>> = Vec::new();
+            let mut body_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
+            for (code_src_line, code_line) in raw_code_lines {
+                let highlighted = md_highlight_code_line(&code_line, lang, theme);
+                let wrapped = md_wrap_code_spans(highlighted, max_code_w, border_style, wrap);
+                let empty_links = vec![Vec::new(); wrapped.len()];
+                push_wrapped_with_links(
+                    &mut body_lines,
+                    &mut body_src_lines,
+                    &mut body_links,
+                    wrapped,
+                    empty_links,
+                    code_src_line,
+                );
+            }
+
+            let header_prefix_w = if lang.is_empty() {
+                2
+            } else {
+                2 + md_span_width(lang) + 2
+            };
+            let content_max_w = body_lines.iter().map(Line::width).max().unwrap_or(0);
+            let box_w = content_max_w.max(header_prefix_w + 2).min(width);
+
+            let mut top_spans = vec![Span::styled("╭─", border_style)];
+            if !lang.is_empty() {
+                top_spans.push(Span::styled(
+                    format!(" {lang} "),
+                    Style::default()
+                        .fg(theme.palette_color)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+            let top_fill = box_w.saturating_sub(header_prefix_w);
+            if top_fill > 0 {
+                top_spans.push(Span::styled("─".repeat(top_fill), border_style));
+            }
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(top_spans),
+                Some(fence_src_line),
+            );
+            out.extend(body_lines);
+            src_lines.extend(body_src_lines);
+            all_links.extend(body_links);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(Span::styled(
+                    format!("╰{}", "─".repeat(box_w.saturating_sub(1))),
+                    border_style,
+                )),
+                None,
+            );
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
+            continue;
+        }
+
+        // ATX Heading (# .. ######)
+        if let Some((level, title)) = md_parse_atx_heading(trimmed) {
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
+            let heading_src_line = i + 1;
+            let heading_style = match level {
+                1 => Style::default()
+                    .fg(theme.accent_color)
+                    .add_modifier(Modifier::BOLD),
+                2 => Style::default()
+                    .fg(theme.palette_color)
+                    .add_modifier(Modifier::BOLD),
+                3 => Style::default()
+                    .fg(theme.accent_color)
+                    .add_modifier(Modifier::BOLD),
+                4 => Style::default()
+                    .fg(theme.fg_color)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                _ => Style::default()
+                    .fg(theme.muted_color)
+                    .add_modifier(Modifier::BOLD),
+            };
+            let prefix = match level {
+                3 => vec![Span::styled(
+                    "▸ ",
+                    Style::default()
+                        .fg(theme.accent_color)
+                        .add_modifier(Modifier::BOLD),
+                )],
+                _ => Vec::new(),
+            };
+            let cont = if prefix.is_empty() {
+                Vec::new()
+            } else {
+                vec![Span::raw("  ")]
+            };
+            let spans = md_parse_inline(title, heading_style, show_link_urls, theme);
+            let plain_title: String = spans.iter().map(|(s, _)| s.content.as_ref()).collect();
+            let heading_line_index = out.len();
+            if !plain_title.trim().is_empty() {
+                headings.push(MarkdownHeading {
+                    level,
+                    title: plain_title.trim().to_string(),
+                    line_index: heading_line_index,
+                });
+            }
+            let (heading_lines, heading_links) = md_format_spans(prefix, cont, spans, width, wrap);
+            let rule_w = heading_lines
+                .iter()
+                .map(Line::width)
+                .max()
+                .unwrap_or(0)
+                .min(width);
+            push_wrapped_with_links(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                heading_lines,
+                heading_links,
+                heading_src_line,
+            );
+            if level == 1 && rule_w > 0 {
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    &mut all_links,
+                    Line::from(Span::styled(
+                        "━".repeat(rule_w),
+                        Style::default().fg(theme.accent_color),
+                    )),
+                    None,
+                );
+            } else if level == 2 && rule_w > 0 {
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    &mut all_links,
+                    Line::from(Span::styled(
+                        "─".repeat(rule_w),
+                        Style::default().fg(theme.divider_color),
+                    )),
+                    None,
+                );
+            }
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
+            i += 1;
+            continue;
+        }
+
+        // Horizontal rule
+        if md_is_horizontal_rule(trimmed) {
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(Span::styled(
+                    "─".repeat(width.min(24)),
+                    Style::default().fg(theme.divider_color),
+                )),
+                Some(i + 1),
+            );
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
+            i += 1;
+            continue;
+        }
+
+        // GFM Table (header row + separator row)
+        if i + 1 < raw_lines.len()
+            && let (Some(header), Some(aligns)) = (
+                md_split_table_row(line),
+                md_parse_table_separator(raw_lines[i + 1]),
+            )
+        {
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
+            let header_src_line = i + 1;
+            let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
+            i += 2;
+            while i < raw_lines.len() {
+                let row_trimmed = raw_lines[i].trim();
+                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
+                    break;
+                }
+                if let Some(cells) = md_split_table_row(raw_lines[i]) {
+                    rows.push((i + 1, cells));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            let (table_lines, table_src, table_links) = md_render_table_with_source(
+                &header,
+                header_src_line,
+                &aligns,
+                &rows,
+                width,
+                wrap,
+                show_link_urls,
+                theme,
+            );
+            out.extend(table_lines);
+            src_lines.extend(table_src);
+            all_links.extend(table_links);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
+            continue;
+        }
+
+        // Blockquote (including GitHub alerts: > [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING], > [!CAUTION])
+        if trimmed.starts_with('>') {
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
+            let quote_start_line = i + 1;
+            let mut quote_lines: Vec<(usize, String)> = Vec::new();
+            while i < raw_lines.len() && raw_lines[i].trim_start().starts_with('>') {
+                let q = raw_lines[i].trim_start();
+                let stripped = q
+                    .strip_prefix("> ")
+                    .or_else(|| q.strip_prefix('>'))
+                    .unwrap_or(q);
+                quote_lines.push((i + 1, stripped.to_string()));
+                i += 1;
+            }
+
+            let mut alert_header: Option<(&'static str, Color)> = None;
+            if let Some((_, first)) = quote_lines.first() {
+                let upper = first.trim().to_ascii_uppercase();
+                alert_header = match upper.as_str() {
+                    "[!NOTE]" => Some(("ℹ NOTE", theme.palette_color)),
+                    "[!TIP]" => Some(("✦ TIP", theme.diff_add_color)),
+                    "[!IMPORTANT]" => Some(("★ IMPORTANT", theme.accent_color)),
+                    "[!WARNING]" => Some(("▲ WARNING", theme.accent_color)),
+                    "[!CAUTION]" => Some(("✖ CAUTION", theme.stop_color)),
+                    _ => None,
+                };
+                if alert_header.is_some() {
+                    quote_lines.remove(0);
+                }
+            }
+
+            let bar_color = alert_header.map(|(_, c)| c).unwrap_or(theme.divider_color);
+            let bar_span = Span::styled("┃ ", Style::default().fg(bar_color));
+            if let Some((label, color)) = alert_header {
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    &mut all_links,
+                    Line::from(vec![
+                        bar_span.clone(),
+                        Span::styled(
+                            label,
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Some(quote_start_line),
+                );
+            }
+
+            let text_style = if alert_header.is_some() {
+                Style::default().fg(theme.fg_color)
+            } else {
+                Style::default()
+                    .fg(theme.fg_color)
+                    .add_modifier(Modifier::ITALIC)
+            };
+
+            let mut para_buf = String::new();
+            let mut para_src: Option<usize> = None;
+            let flush_quote_para =
+                |para_buf: &mut String,
+                 para_src: &mut Option<usize>,
+                 out: &mut Vec<Line<'static>>,
+                 src_lines: &mut Vec<Option<usize>>,
+                 all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
+                    let text = para_buf.trim();
+                    if !text.is_empty() {
+                        let spans = md_parse_inline(text, text_style, show_link_urls, theme);
+                        let (wrapped, w_links) = md_format_spans(
+                            vec![bar_span.clone()],
+                            vec![bar_span.clone()],
+                            spans,
+                            width,
+                            wrap,
+                        );
+                        push_wrapped_with_links(
+                            out,
+                            src_lines,
+                            all_links,
+                            wrapped,
+                            w_links,
+                            para_src.unwrap_or(quote_start_line),
+                        );
+                    }
+                    para_buf.clear();
+                    *para_src = None;
+                };
+
+            for (ql_src, ql) in &quote_lines {
+                let qt = ql.trim();
+                if qt.is_empty() {
+                    flush_quote_para(
+                        &mut para_buf,
+                        &mut para_src,
+                        &mut out,
+                        &mut src_lines,
+                        &mut all_links,
+                    );
+                    push_line(
+                        &mut out,
+                        &mut src_lines,
+                        &mut all_links,
+                        Line::from(vec![bar_span.clone()]),
+                        None,
+                    );
+                } else {
+                    if para_src.is_none() {
+                        para_src = Some(*ql_src);
+                    }
+                    if !para_buf.is_empty() {
+                        para_buf.push(' ');
+                    }
+                    para_buf.push_str(qt);
+                }
+            }
+            flush_quote_para(
+                &mut para_buf,
+                &mut para_src,
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+            );
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
+            continue;
+        }
+
+        // List item (unordered, ordered, task list)
+        if let Some((indent, marker, body)) = md_parse_list_item(line) {
+            let item_src_line = i + 1;
+            let level = (indent / 2).min(4);
+            let pad = "  ".repeat(level);
+            let marker_style = if marker == "☑ " {
+                Style::default()
+                    .fg(theme.diff_add_color)
+                    .add_modifier(Modifier::BOLD)
+            } else if marker == "☐ " {
+                Style::default().fg(theme.muted_color)
+            } else {
+                Style::default()
+                    .fg(theme.accent_color)
+                    .add_modifier(Modifier::BOLD)
+            };
+            let first_prefix = vec![
+                Span::raw(pad.clone()),
+                Span::styled(marker.clone(), marker_style),
+            ];
+            let cont_pad = " ".repeat(pad.len() + md_span_width(&marker));
+            let cont_prefix = vec![Span::raw(cont_pad)];
+
+            let mut item_text = body.to_string();
+            i += 1;
+            while i < raw_lines.len() {
+                let next = raw_lines[i];
+                let next_trimmed = next.trim();
+                if next_trimmed.is_empty()
+                    || md_parse_list_item(next).is_some()
+                    || md_parse_atx_heading(next_trimmed).is_some()
+                    || md_parse_fence(next_trimmed).is_some()
+                    || next_trimmed.starts_with('>')
+                    || md_is_horizontal_rule(next_trimmed)
+                {
+                    break;
+                }
+                item_text.push(' ');
+                item_text.push_str(next_trimmed);
+                i += 1;
+            }
+
+            let spans = md_parse_inline(
+                &item_text,
+                Style::default().fg(theme.fg_color),
+                show_link_urls,
+                theme,
+            );
+            let (wrapped, w_links) = md_format_spans(first_prefix, cont_prefix, spans, width, wrap);
+            push_wrapped_with_links(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                wrapped,
+                w_links,
+                item_src_line,
+            );
+            continue;
+        }
+
+        // Setext heading (text followed by === or ---)
+        if i + 1 < raw_lines.len() {
+            let next_trimmed = raw_lines[i + 1].trim();
+            let is_h1 = next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '=');
+            let is_h2 = next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '-');
+            if is_h1 || is_h2 {
+                push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
+                let heading_src_line = i + 1;
+                let style = Style::default()
+                    .fg(if is_h1 {
+                        theme.accent_color
+                    } else {
+                        theme.palette_color
+                    })
+                    .add_modifier(Modifier::BOLD);
+                let spans = md_parse_inline(trimmed, style, show_link_urls, theme);
+                let plain_title: String = spans.iter().map(|(s, _)| s.content.as_ref()).collect();
+                let heading_line_index = out.len();
+                if !plain_title.trim().is_empty() {
+                    headings.push(MarkdownHeading {
+                        level: if is_h1 { 1 } else { 2 },
+                        title: plain_title.trim().to_string(),
+                        line_index: heading_line_index,
+                    });
+                }
+                let (heading_lines, heading_links) =
+                    md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
+                let rule_w = heading_lines
+                    .iter()
+                    .map(Line::width)
+                    .max()
+                    .unwrap_or(0)
+                    .min(width);
+                push_wrapped_with_links(
+                    &mut out,
+                    &mut src_lines,
+                    &mut all_links,
+                    heading_lines,
+                    heading_links,
+                    heading_src_line,
+                );
+                if rule_w > 0 {
+                    push_line(
+                        &mut out,
+                        &mut src_lines,
+                        &mut all_links,
+                        Line::from(Span::styled(
+                            (if is_h1 { "━" } else { "─" }).repeat(rule_w),
+                            Style::default().fg(if is_h1 {
+                                theme.accent_color
+                            } else {
+                                theme.divider_color
+                            }),
+                        )),
+                        None,
+                    );
+                }
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    &mut all_links,
+                    Line::from(""),
+                    None,
+                );
+                i += 2;
+                continue;
+            }
+        }
+
+        // Regular paragraph (join consecutive prose lines)
+        let para_src_line = i + 1;
+        let mut para = String::new();
+        while i < raw_lines.len() {
+            let cur = raw_lines[i];
+            let ct = cur.trim();
+            if ct.is_empty()
+                || md_parse_atx_heading(ct).is_some()
+                || md_parse_fence(ct).is_some()
+                || md_is_horizontal_rule(ct)
+                || ct.starts_with('>')
+                || ct.starts_with("<!--")
+                || md_parse_list_item(cur).is_some()
+            {
+                break;
+            }
+            if i + 1 < raw_lines.len() && md_parse_table_separator(raw_lines[i + 1]).is_some() {
+                break;
+            }
+            if !para.is_empty() {
+                para.push(' ');
+            }
+            para.push_str(ct);
+            i += 1;
+        }
+        let cleaned_para = md_strip_simple_html_tags(&para);
+        if !cleaned_para.trim().is_empty() {
+            let spans = md_parse_inline(
+                &para,
+                Style::default().fg(theme.fg_color),
+                show_link_urls,
+                theme,
+            );
+            let (wrapped, w_links) = md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
+            push_wrapped_with_links(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                wrapped,
+                w_links,
+                para_src_line,
+            );
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
+        }
+    }
+
+    // Trim trailing blank lines
+    while out.last().is_some_and(|l| l.width() == 0) {
+        out.pop();
+        src_lines.pop();
+        all_links.pop();
+    }
+    if out.is_empty() {
+        out.push(Line::from(Span::styled(
+            "(empty markdown file)",
+            Style::default()
+                .fg(theme.muted_color)
+                .add_modifier(Modifier::ITALIC),
+        )));
+        src_lines.push(Some(1));
+        all_links.push(Vec::new());
+    }
+    (out, src_lines, all_links, headings)
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 enum DiffPreviewSource {
     BranchVsTarget,
     CommitVsParent { hash: String },
@@ -4155,6 +6931,7 @@ struct App {
     terminal_commands_modal: Option<TerminalCommandsModalState>,
     branch_diff_modal: Option<BranchDiffModalState>,
     commit_detail_modal: Option<CommitDetailModalState>,
+    markdown_preview_modal: Option<MarkdownPreviewModalState>,
     pending_worktree_cd: Option<PathBuf>,
     pending_worktree_refresh: Option<String>,
     editing_file: Option<String>,
@@ -4180,6 +6957,7 @@ struct App {
     palette_open: bool,
     palette_query: String,
     palette_selected: usize,
+    palette_last_by_context: std::collections::HashMap<PaletteContext, PaletteAction>,
     mouse_enabled: bool,
     panel_selection: Option<PanelSelection>,
     panel_copy_flash: Option<(PanelSelection, Instant)>,
@@ -4193,6 +6971,7 @@ struct App {
     agent_launch_cwd: Option<PathBuf>,
     local_term_cwd: Option<PathBuf>,
     agent_pending_launch: Option<(usize, Option<bool>)>,
+    agent_pending_launch_cwd: Option<PathBuf>,
     agent_pending_stop: bool,
     agent_error: Option<String>,
     agent_done_notify: bool,
@@ -4302,6 +7081,7 @@ impl App {
             terminal_commands_modal: None,
             branch_diff_modal: None,
             commit_detail_modal: None,
+            markdown_preview_modal: None,
             pending_worktree_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
@@ -4327,6 +7107,7 @@ impl App {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_last_by_context: std::collections::HashMap::new(),
             mouse_enabled: settings.mouse_capture,
             panel_selection: None,
             panel_copy_flash: None,
@@ -4340,6 +7121,7 @@ impl App {
             agent_launch_cwd: None,
             local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
+            agent_pending_launch_cwd: None,
             agent_pending_stop: false,
             agent_error: None,
             agent_done_notify: false,
@@ -4376,49 +7158,87 @@ impl App {
         app
     }
 
+    fn apply_settings_for_root(
+        &mut self,
+        root: &Path,
+        refresh_diff: bool,
+        force_check_agents: bool,
+    ) -> Result<Option<String>, String> {
+        self.settings_path = project_settings_path(root);
+        if self.global_settings_path.as_os_str().is_empty() {
+            self.global_settings_path = global_settings_file_path()
+                .map(absolutize_settings_path)
+                .unwrap_or_else(|| self.settings_path.clone());
+        }
+        let (s, theme_warn) =
+            load_settings_with_global_projects(&self.settings_path, &self.global_settings_path)?;
+        self.agent_panel_open = s.agent_panel_open;
+        if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
+            self.focus = Focus::Files;
+        }
+        self.terminal_maximized = s.terminal_maximized;
+        if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
+            || (self.focus == Focus::RemoteTerm
+                && self.terminal_maximized == TerminalMaximized::Local)
+        {
+            self.focus = Focus::Files;
+        }
+        if self.mouse_enabled != s.mouse_capture {
+            self.mouse_enabled = s.mouse_capture;
+            if self.mouse_enabled {
+                let _ = execute!(std::io::stdout(), EnableMouseCapture);
+            } else {
+                let _ = execute!(std::io::stdout(), DisableMouseCapture);
+            }
+        }
+        if self.diff_wrap != s.diff_wrap {
+            self.diff_wrap = s.diff_wrap;
+            if self.diff_wrap {
+                self.diff_h_scroll = 0;
+            }
+            self.clamp_diff_scroll();
+        }
+        let launchers_changed = self.settings.agent_launchers != s.agent_launchers;
+        self.settings = s;
+        if force_check_agents || launchers_changed {
+            self.agent_launcher_available =
+                check_agent_launchers_available(&self.settings.agent_launchers);
+        }
+        if refresh_diff {
+            self.start_diff_load_async(false, false);
+        }
+        Ok(theme_warn)
+    }
+
     fn reload_settings(&mut self) {
-        self.settings_path = absolutize_settings_path(settings_file_path());
-        self.global_settings_path = global_settings_file_path()
-            .map(absolutize_settings_path)
-            .unwrap_or_else(|| self.settings_path.clone());
-        match load_settings_with_global_projects(&self.settings_path, &self.global_settings_path) {
-            Ok((s, theme_warn)) => {
-                self.agent_panel_open = s.agent_panel_open;
-                if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue)
-                {
-                    self.focus = Focus::Files;
-                }
-                self.terminal_maximized = s.terminal_maximized;
-                if (self.focus == Focus::Term
-                    && self.terminal_maximized == TerminalMaximized::Remote)
-                    || (self.focus == Focus::RemoteTerm
-                        && self.terminal_maximized == TerminalMaximized::Local)
-                {
-                    self.focus = Focus::Files;
-                }
-                if self.mouse_enabled != s.mouse_capture {
-                    self.mouse_enabled = s.mouse_capture;
-                    if self.mouse_enabled {
-                        let _ = execute!(std::io::stdout(), EnableMouseCapture);
-                    } else {
-                        let _ = execute!(std::io::stdout(), DisableMouseCapture);
-                    }
-                }
-                if self.diff_wrap != s.diff_wrap {
-                    self.diff_wrap = s.diff_wrap;
-                    if self.diff_wrap {
-                        self.diff_h_scroll = 0;
-                    }
-                    self.clamp_diff_scroll();
-                }
-                self.settings = s;
-                self.agent_launcher_available =
-                    check_agent_launchers_available(&self.settings.agent_launchers);
-                self.start_diff_load_async(false, false);
+        let root = resolve_repo_root();
+        match self.apply_settings_for_root(&root, true, true) {
+            Ok(theme_warn) => {
+                let shown_path = if self.settings_path.exists() {
+                    &self.settings_path
+                } else {
+                    &self.global_settings_path
+                };
                 self.status_msg = match theme_warn {
                     Some(warn) => warn,
-                    None => format!("Settings reloaded ({})", self.settings_path.display()),
+                    None => format!("Settings reloaded ({})", shown_path.display()),
                 };
+            }
+            Err(e) => {
+                self.status_msg = format!("Settings error: {e}");
+            }
+        }
+    }
+
+    fn switch_settings_project(&mut self, new_root: &Path) {
+        if self.settings_path.as_os_str().is_empty()
+            && self.global_settings_path.as_os_str().is_empty()
+        {
+            return;
+        }
+        match self.apply_settings_for_root(new_root, false, false) {
+            Ok(_) => {
+                self.maybe_queue_auto_launch_agent(Some(new_root.to_path_buf()), true);
             }
             Err(e) => {
                 self.status_msg = format!("Settings error: {e}");
@@ -4430,7 +7250,9 @@ impl App {
         if let Some(ref path) = self.editing_file
             && self.is_settings_file_path(Path::new(path))
         {
-            self.editor_validation_errors = Settings::validate_json_str(&self.editor_buf);
+            let is_local = !self.is_global_settings_file_path(Path::new(path));
+            self.editor_validation_errors =
+                Settings::validate_json_str_for_scope(&self.editor_buf, is_local);
         } else {
             self.editor_validation_errors.clear();
         }
@@ -4693,14 +7515,16 @@ impl App {
                     self.editor_prompt_input.pop();
                 }
                 KeyCode::Char(c)
-                    if !key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                    ) && (self.editor_prompt != EditorPrompt::GotoLine
-                        || c.is_ascii_digit()) =>
+                    if is_text_input_char(key, c)
+                        && (self.editor_prompt != EditorPrompt::GotoLine || c.is_ascii_digit()) =>
                 {
                     self.editor_prompt_input.push(c);
                 }
-                _ => {}
+                _ => {
+                    if let Some(hint) = macos_option_meta_hint(key) {
+                        self.status_msg = hint;
+                    }
+                }
             }
             return;
         }
@@ -5038,11 +7862,7 @@ impl App {
                             offset_from_line_col(&self.editor_buf, row, usize::MAX, tab_size);
                     }
                 }
-                KeyCode::Char(c)
-                    if !key.modifiers.intersects(
-                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                    ) =>
-                {
+                KeyCode::Char(c) if is_text_input_char(key, c) => {
                     self.editor_push_undo();
                     self.editor_delete_selection();
                     self.editor_buf.insert(self.editor_cursor, c);
@@ -5104,6 +7924,9 @@ impl App {
                 }
                 _ => {
                     moved_or_edited = false;
+                    if let Some(hint) = macos_option_meta_hint(key) {
+                        self.status_msg = hint;
+                    }
                 }
             }
         }
@@ -5141,7 +7964,9 @@ impl App {
 
     fn save_and_close_editor(&mut self, path: &str) {
         if self.is_settings_file_path(Path::new(path)) {
-            self.editor_validation_errors = Settings::validate_json_str(&self.editor_buf);
+            let is_local = !self.is_global_settings_file_path(Path::new(path));
+            self.editor_validation_errors =
+                Settings::validate_json_str_for_scope(&self.editor_buf, is_local);
             if let Some(first) = self.editor_validation_errors.first() {
                 self.editor_prompt = EditorPrompt::None;
                 self.editor_prompt_input.clear();
@@ -5222,7 +8047,7 @@ impl App {
     }
 
     fn local_settings_file_path(&self) -> PathBuf {
-        absolutize_settings_path(resolve_repo_root().join(".micro-ide/settings.json"))
+        project_settings_path(&resolve_repo_root())
     }
 
     fn is_settings_file_path(&self, path: &Path) -> bool {
@@ -5231,6 +8056,13 @@ impl App {
             || (!self.global_settings_path.as_os_str().is_empty()
                 && normalized == self.global_settings_path)
             || normalized == self.local_settings_file_path()
+    }
+
+    fn is_global_settings_file_path(&self, path: &Path) -> bool {
+        let normalized = absolutize_settings_path(path.to_path_buf());
+        !self.global_settings_path.as_os_str().is_empty()
+            && normalized == self.global_settings_path
+            && normalized != self.local_settings_file_path()
     }
 
     fn open_settings_editor_for(&mut self, path: PathBuf) {
@@ -5345,9 +8177,18 @@ impl App {
         if self.settings_path.as_os_str().is_empty() {
             return;
         }
-        if let Ok(raw) = fs::read_to_string(&self.settings_path)
-            && let Some(updated) = upsert_json_value(&raw, key, value_json)
-        {
+        let raw = match fs::read_to_string(&self.settings_path) {
+            Ok(existing) => existing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{\n}\n".to_string(),
+            Err(_) => return,
+        };
+        if let Some(updated) = upsert_json_value(&raw, key, value_json) {
+            if let Some(parent) = self.settings_path.parent()
+                && !parent.as_os_str().is_empty()
+                && fs::create_dir_all(parent).is_err()
+            {
+                return;
+            }
             let _ = fs::write(&self.settings_path, updated);
         }
     }
@@ -5368,6 +8209,83 @@ impl App {
             AgentPanelPosition::Right => "\"right\"",
         };
         self.persist_settings_value("agent_panel_position", val_json);
+    }
+
+    fn persist_agent_auto_launch(&mut self, name: Option<&str>) {
+        let target_path = if !self.settings_path.as_os_str().is_empty()
+            && !self.is_global_settings_file_path(&self.settings_path)
+        {
+            self.settings_path.clone()
+        } else {
+            self.local_settings_file_path()
+        };
+        if target_path.as_os_str().is_empty() || self.is_global_settings_file_path(&target_path) {
+            return;
+        }
+        let val_json = match name {
+            Some(n) => escape_json_string(n),
+            None => "null".to_string(),
+        };
+        let raw = match fs::read_to_string(&target_path) {
+            Ok(existing) => existing,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => "{\n}\n".to_string(),
+            Err(_) => return,
+        };
+        if let Some(updated) = upsert_json_value(&raw, "agent_auto_launch", &val_json) {
+            if let Some(parent) = target_path.parent()
+                && !parent.as_os_str().is_empty()
+                && fs::create_dir_all(parent).is_err()
+            {
+                return;
+            }
+            let _ = fs::write(&target_path, updated);
+        }
+        self.settings.agent_auto_launch = name.map(str::to_string);
+    }
+
+    fn agent_launch_status_msg(&self, launcher_name: &str, launch_cmd: &str) -> String {
+        let key = self
+            .settings
+            .shortcuts
+            .set_agent_auto_launch
+            .primary_display();
+        if key.is_empty() {
+            return format!("Launched {launcher_name} ({launch_cmd})");
+        }
+        let is_current_auto_launch = self
+            .settings
+            .agent_auto_launch
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(launcher_name));
+        if is_current_auto_launch {
+            format!("Launched {launcher_name} ({launch_cmd}) · {key} to disable auto-launch")
+        } else {
+            format!("Launched {launcher_name} ({launch_cmd}) · {key} to auto-launch next time")
+        }
+    }
+
+    fn set_active_agent_as_auto_launch(&mut self) {
+        let Some(name) = self
+            .agent_active_launcher
+            .and_then(|idx| self.settings.agent_launchers.get(idx))
+            .map(|l| l.name.clone())
+        else {
+            self.status_msg = "No active agent running".into();
+            return;
+        };
+        let is_current_auto_launch = self
+            .settings
+            .agent_auto_launch
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(&name));
+        if is_current_auto_launch {
+            self.persist_agent_auto_launch(None);
+            self.status_msg =
+                format!("Auto-launch disabled for \"{name}\" (.micro-ide/settings.json)");
+        } else {
+            self.persist_agent_auto_launch(Some(&name));
+            self.status_msg = format!("Auto-launch set to \"{name}\" (.micro-ide/settings.json)");
+        }
     }
 
     fn persist_terminal_maximized(&mut self) {
@@ -5453,6 +8371,13 @@ impl App {
         self.status_msg = format!("Agent panel positioned on {side}");
     }
 
+    fn effective_agent_panel_width_percent(&self) -> u16 {
+        self.agent_active_launcher
+            .and_then(|i| self.settings.agent_launchers.get(i))
+            .and_then(|l| l.width_percent)
+            .unwrap_or(self.settings.agent_panel_width_percent)
+    }
+
     fn request_launch_agent(&mut self, index: usize) {
         self.request_launch_agent_with_resume(index, None);
     }
@@ -5475,9 +8400,60 @@ impl App {
                 self.agent_selected_launcher = vis_idx;
             }
             self.agent_pending_launch = Some((index, resume_override));
+            self.agent_pending_launch_cwd = None;
             self.agent_error = None;
             self.clear_agent_done_notify();
         }
+    }
+
+    fn maybe_queue_auto_launch_agent(
+        &mut self,
+        target_cwd: Option<PathBuf>,
+        stop_existing_on_auto_launch: bool,
+    ) -> bool {
+        let Some(target_name) = self
+            .settings
+            .agent_auto_launch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return false;
+        };
+        if !self.agent_panel_open {
+            return false;
+        }
+        if let Some((vis_idx, (real_idx, _))) = self
+            .settings
+            .active_agent_launchers()
+            .into_iter()
+            .enumerate()
+            .find(|(_, (_, l))| l.name.eq_ignore_ascii_case(&target_name))
+        {
+            self.agent_selected_launcher = vis_idx;
+            self.agent_pending_launch = Some((real_idx, None));
+            self.agent_pending_launch_cwd = target_cwd;
+            self.agent_error = None;
+            self.clear_agent_done_notify();
+            return true;
+        }
+        let is_inactive = self
+            .settings
+            .agent_launchers
+            .iter()
+            .any(|l| !l.active && l.name.eq_ignore_ascii_case(&target_name));
+        let msg = if is_inactive {
+            format!("Auto-launch agent \"{target_name}\" is inactive in agent_launchers")
+        } else {
+            format!("Auto-launch agent \"{target_name}\" not found in agent_launchers")
+        };
+        if stop_existing_on_auto_launch && self.agent_active_launcher.is_some() {
+            self.agent_pending_stop = true;
+        }
+        self.agent_error = Some(msg.clone());
+        self.status_msg = msg;
+        false
     }
 
     fn agent_folder_diff_label(&self) -> Option<String> {
@@ -5954,8 +8930,19 @@ impl App {
             KeyCode::Char('k') | KeyCode::Char('K') => {
                 self.move_agent_queue_selected(false);
             }
-            _ => {}
+            _ => {
+                self.maybe_hint_macos_option_as_meta(key);
+            }
         }
+    }
+
+    fn maybe_hint_macos_option_as_meta(&mut self, key: &KeyEvent) {
+        #[cfg(target_os = "macos")]
+        if let Some(hint) = option_as_meta_panel_hint(key) {
+            self.status_msg = hint;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = key;
     }
 
     fn handle_agent_queue_input_key(&mut self, key: &KeyEvent) {
@@ -6263,17 +9250,17 @@ impl App {
                     self.agent_queue_input.drain(self.agent_queue_cursor..next);
                 }
             }
-            KeyCode::Char(c)
-                if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                ) =>
-            {
+            KeyCode::Char(c) if is_text_input_char(key, c) => {
                 self.agent_queue_delete_selection();
                 let cursor = self.agent_queue_cursor.min(self.agent_queue_input.len());
                 self.agent_queue_input.insert(cursor, c);
                 self.agent_queue_cursor = cursor + c.len_utf8();
             }
-            _ => {}
+            _ => {
+                if let Some(hint) = macos_option_meta_hint(key) {
+                    self.status_msg = hint;
+                }
+            }
         }
         if self.agent_queue_selection_anchor == Some(self.agent_queue_cursor) {
             self.agent_queue_selection_anchor = None;
@@ -6286,6 +9273,7 @@ impl App {
                 self.focus == Focus::Files
             }
             PaletteAction::EditSelected
+            | PaletteAction::PreviewMarkdown
             | PaletteAction::OpenSelectedInApp
             | PaletteAction::OpenFolder => {
                 matches!(self.focus, Focus::Files | Focus::Diff)
@@ -6331,11 +9319,89 @@ impl App {
         }
     }
 
+    fn current_palette_context(&self) -> PaletteContext {
+        if let Some(ref modal) = self.worktree_modal {
+            return match &modal.mode {
+                WorktreeModalMode::List => PaletteContext::WorktreeList,
+                WorktreeModalMode::ConfirmDelete { .. } => PaletteContext::WorktreeConfirmDelete,
+                WorktreeModalMode::ConfirmUnsavedSwitch { .. } => {
+                    PaletteContext::WorktreeConfirmUnsavedSwitch
+                }
+            };
+        }
+        if let Some(ref modal) = self.terminal_commands_modal {
+            return match &modal.mode {
+                TerminalCommandsModalMode::List => PaletteContext::TerminalCommandsList,
+                TerminalCommandsModalMode::Form { .. } => PaletteContext::TerminalCommandsForm,
+                TerminalCommandsModalMode::ConfirmDelete { .. } => {
+                    PaletteContext::TerminalCommandsConfirmDelete
+                }
+            };
+        }
+        if self.markdown_preview_modal.is_some() {
+            return PaletteContext::MarkdownPreview;
+        }
+        if let Some(ref modal) = self.branch_diff_modal {
+            return match &modal.mode {
+                BranchDiffModalMode::View => PaletteContext::BranchDiffView,
+                BranchDiffModalMode::SelectTarget { .. } => PaletteContext::BranchDiffSelectTarget,
+            };
+        }
+        if let Some(ref modal) = self.project_modal {
+            return match &modal.mode {
+                ProjectModalMode::List => PaletteContext::ProjectList,
+                ProjectModalMode::ConfirmUnsavedSwitch { .. } => {
+                    PaletteContext::ProjectConfirmUnsavedSwitch
+                }
+                ProjectModalMode::ConfirmDelete { .. } => PaletteContext::ProjectConfirmDelete,
+            };
+        }
+        if self.editing_file.is_some() {
+            if self.editor_prompt == EditorPrompt::ConfirmSave {
+                return PaletteContext::EditorConfirmSave;
+            }
+            return PaletteContext::Editor;
+        }
+        if self.commit_popup {
+            return PaletteContext::CommitPopup;
+        }
+        if self.confirm_revert.is_some() {
+            return PaletteContext::ConfirmRevert;
+        }
+        if self.confirm_push.is_some() {
+            return PaletteContext::ConfirmPush;
+        }
+        if self.confirm_history_reset.is_some() {
+            return PaletteContext::ConfirmHistoryReset;
+        }
+        if self.tag_modal.is_some() {
+            return PaletteContext::TagModal;
+        }
+        if self.confirm_agent_queue_delete.is_some() {
+            return PaletteContext::ConfirmAgentQueueDelete;
+        }
+        PaletteContext::Global
+    }
+
     fn context_palette_entries(&self) -> Vec<PaletteEntry> {
+        let ctx = self.current_palette_context();
+        let mut entries = self.raw_context_palette_entries();
+        if let Some(&last_action) = self.palette_last_by_context.get(&ctx)
+            && let Some(pos) = entries.iter().position(|e| e.action == last_action)
+        {
+            let mut last_entry = entries.remove(pos);
+            last_entry.is_last = true;
+            entries.insert(0, last_entry);
+        }
+        entries
+    }
+
+    fn raw_context_palette_entries(&self) -> Vec<PaletteEntry> {
         let make_entry = |label: &str, shortcut: &str, action: PaletteAction| PaletteEntry {
             label: label.to_string(),
             shortcut: shortcut.to_string(),
             action,
+            is_last: false,
         };
 
         // 1. If a modal is open, show ONLY that modal's specific actions
@@ -6480,10 +9546,99 @@ impl App {
             };
         }
 
+        if let Some(ref modal) = self.markdown_preview_modal {
+            let mut entries = Vec::new();
+            if modal.is_editable() {
+                entries.push(make_entry(
+                    "Markdown Preview: Edit File",
+                    "e",
+                    PaletteAction::MarkdownPreviewEdit,
+                ));
+                entries.push(make_entry(
+                    "Markdown Preview: Open in App",
+                    "o",
+                    PaletteAction::MarkdownPreviewOpenInApp,
+                ));
+            }
+            entries.push(make_entry(
+                "Markdown Preview: Find",
+                "Ctrl+F",
+                PaletteAction::MarkdownPreviewFind,
+            ));
+            entries.push(make_entry(
+                "Markdown Preview: Find Next",
+                "F3, Ctrl+N",
+                PaletteAction::MarkdownPreviewFindNext,
+            ));
+            entries.push(make_entry(
+                "Markdown Preview: Go to Line",
+                "Ctrl+G",
+                PaletteAction::MarkdownPreviewGotoLine,
+            ));
+            entries.push(make_entry(
+                &format!(
+                    "Markdown Preview: Toggle Summary ({})",
+                    if modal.show_summary { "ON" } else { "OFF" }
+                ),
+                "s",
+                PaletteAction::MarkdownPreviewToggleSummary,
+            ));
+            if modal.has_files_pane() || modal.show_summary {
+                let label = match (modal.has_files_pane(), modal.show_summary) {
+                    (true, true) => "Markdown Preview: Switch Pane (Files / Summary / Preview)",
+                    (true, false) => "Markdown Preview: Switch Pane (Files / Preview)",
+                    (false, true) => "Markdown Preview: Switch Pane (Summary / Preview)",
+                    (false, false) => unreachable!(),
+                };
+                entries.push(make_entry(
+                    label,
+                    "Tab",
+                    PaletteAction::MarkdownPreviewToggleFocus,
+                ));
+            }
+            entries.push(make_entry(
+                &format!(
+                    "Markdown Preview: Links ({})",
+                    if modal.show_link_urls { "URL" } else { "Text" }
+                ),
+                "u",
+                PaletteAction::MarkdownPreviewToggleLinkUrls,
+            ));
+            entries.push(make_entry(
+                &format!(
+                    "Markdown Preview: Toggle Wrap ({})",
+                    if modal.wrap { "ON" } else { "OFF" }
+                ),
+                "w",
+                PaletteAction::MarkdownPreviewToggleWrap,
+            ));
+            entries.push(make_entry(
+                "Markdown Preview: Close",
+                "Esc, q",
+                PaletteAction::MarkdownPreviewClose,
+            ));
+            return entries;
+        }
+
         if let Some(ref modal) = self.branch_diff_modal {
             return match &modal.mode {
                 BranchDiffModalMode::View => {
                     let mut entries = Vec::new();
+                    if modal
+                        .selected_entry()
+                        .is_some_and(|e| is_markdown_path(&e.path))
+                    {
+                        let prefix = match modal.source {
+                            DiffPreviewSource::BranchVsTarget => "Branch Diff",
+                            DiffPreviewSource::CommitVsParent { .. }
+                            | DiffPreviewSource::CommitVsWorkingTree { .. } => "Commit Diff",
+                        };
+                        entries.push(make_entry(
+                            &format!("{prefix}: Preview Markdown (.md)"),
+                            "p",
+                            PaletteAction::BranchDiffPreviewMarkdown,
+                        ));
+                    }
                     if modal.source == DiffPreviewSource::BranchVsTarget {
                         entries.push(make_entry(
                             "Branch Diff: Change Target Branch",
@@ -6707,6 +9862,9 @@ impl App {
                 PaletteAction::RevertSelectedFile,
                 PaletteAction::RevertAllChanges,
                 PaletteAction::BranchDiffPreview,
+                PaletteAction::PreviewMarkdown,
+                PaletteAction::PreviewReadme,
+                PaletteAction::BrowseMarkdownFiles,
             ],
             Focus::History => &[
                 PaletteAction::CopyCommitHash,
@@ -6725,6 +9883,7 @@ impl App {
                 PaletteAction::EditSelected,
                 PaletteAction::OpenSelectedInApp,
                 PaletteAction::ToggleDiffWrap,
+                PaletteAction::PreviewMarkdown,
                 PaletteAction::OpenFolder,
                 PaletteAction::BranchDiffPreview,
             ],
@@ -6733,6 +9892,7 @@ impl App {
                 PaletteAction::LaunchSelectedAgentNew,
                 PaletteAction::LaunchSelectedAgentResume,
                 PaletteAction::StopAgent,
+                PaletteAction::SetAgentAutoLaunch,
                 PaletteAction::ToggleAgentPassthrough,
                 PaletteAction::AgentQueueAdd,
                 PaletteAction::AgentQueueInsert,
@@ -6783,6 +9943,7 @@ impl App {
             label: item.label.to_string(),
             shortcut: self.contextual_palette_shortcut(item.action, item.shortcut),
             action: item.action,
+            is_last: false,
         };
 
         let mut entries =
@@ -6906,6 +10067,37 @@ impl App {
         false
     }
 
+    fn clear_panel_selection(&mut self) {
+        self.panel_selection = None;
+        self.panel_copy_flash = None;
+    }
+
+    fn supports_panel_selection(&self) -> bool {
+        if !self.has_modal_open() {
+            return true;
+        }
+        let no_blocking_modal = !self.palette_open
+            && !self.commit_popup
+            && self.editing_file.is_none()
+            && self.tag_modal.is_none()
+            && self.worktree_modal.is_none()
+            && self.project_modal.is_none()
+            && self.terminal_commands_modal.is_none()
+            && self.confirm_revert.is_none()
+            && self.confirm_push.is_none()
+            && self.confirm_history_reset.is_none()
+            && self.confirm_agent_queue_delete.is_none();
+        if !no_blocking_modal {
+            return false;
+        }
+        if self.markdown_preview_modal.is_some() || self.commit_detail_modal.is_some() {
+            return true;
+        }
+        self.branch_diff_modal
+            .as_ref()
+            .is_some_and(|m| matches!(m.mode, BranchDiffModalMode::View))
+    }
+
     fn has_modal_open(&self) -> bool {
         self.palette_open
             || self.worktree_modal.is_some()
@@ -6913,6 +10105,7 @@ impl App {
             || self.terminal_commands_modal.is_some()
             || self.branch_diff_modal.is_some()
             || self.commit_detail_modal.is_some()
+            || self.markdown_preview_modal.is_some()
             || self.editing_file.is_some()
             || self.commit_popup
             || self.confirm_revert.is_some()
@@ -6932,6 +10125,8 @@ impl App {
         action: PaletteAction,
         editor_viewport: Rect,
     ) {
+        let ctx = self.current_palette_context();
+        self.palette_last_by_context.insert(ctx, action);
         match action {
             PaletteAction::CommitAll => {
                 self.commit_popup = true;
@@ -6980,7 +10175,48 @@ impl App {
                     modal.diff_scroll_x = 0;
                 }
             }
-            PaletteAction::BranchDiffClose => self.branch_diff_modal = None,
+            PaletteAction::BranchDiffPreviewMarkdown => {
+                self.open_branch_diff_selected_markdown_preview();
+            }
+            PaletteAction::BranchDiffClose => {
+                self.branch_diff_modal = None;
+                self.clear_panel_selection();
+            }
+            PaletteAction::MarkdownPreviewEdit => self.edit_markdown_preview_file(),
+            PaletteAction::MarkdownPreviewOpenInApp => self.open_markdown_preview_file_in_app(),
+            PaletteAction::MarkdownPreviewFind => {
+                if let Some(ref mut modal) = self.markdown_preview_modal {
+                    modal.prompt = MarkdownPreviewPrompt::Search;
+                    modal.prompt_input = modal.search_query.clone();
+                }
+            }
+            PaletteAction::MarkdownPreviewFindNext => {
+                self.markdown_preview_find_next(true);
+            }
+            PaletteAction::MarkdownPreviewGotoLine => {
+                if let Some(ref mut modal) = self.markdown_preview_modal {
+                    modal.prompt = MarkdownPreviewPrompt::GotoLine;
+                    modal.prompt_input.clear();
+                }
+            }
+            PaletteAction::MarkdownPreviewToggleSummary => {
+                self.toggle_markdown_preview_summary();
+            }
+            PaletteAction::MarkdownPreviewToggleFocus => {
+                if let Some(ref mut modal) = self.markdown_preview_modal {
+                    modal.cycle_focus(true);
+                }
+            }
+            PaletteAction::MarkdownPreviewToggleLinkUrls => {
+                self.toggle_markdown_preview_link_urls();
+            }
+            PaletteAction::MarkdownPreviewToggleWrap => {
+                self.toggle_markdown_preview_wrap();
+            }
+            PaletteAction::MarkdownPreviewClose => {
+                self.markdown_preview_modal = None;
+                self.clear_panel_selection();
+            }
             PaletteAction::BranchDiffTargetConfirm => {
                 let chosen = self.branch_diff_modal.as_ref().and_then(|m| {
                     if let BranchDiffModalMode::SelectTarget {
@@ -7009,6 +10245,9 @@ impl App {
                 }
             }
             PaletteAction::EditSelected => self.open_selected_file(),
+            PaletteAction::PreviewMarkdown => self.open_selected_markdown_preview(),
+            PaletteAction::PreviewReadme => self.open_readme_markdown_preview(),
+            PaletteAction::BrowseMarkdownFiles => self.open_browse_markdown_files_modal(),
             PaletteAction::OpenSelectedInApp => self.open_selected_file_in_app(),
             PaletteAction::OpenFolder => self.open_repo_folder(),
             PaletteAction::TerminalCommands => self.open_terminal_commands_modal(),
@@ -7097,6 +10336,7 @@ impl App {
             PaletteAction::ToggleAgentPanel => self.toggle_agent_panel(),
             PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough(),
             PaletteAction::ToggleAgentPosition => self.toggle_agent_position(),
+            PaletteAction::SetAgentAutoLaunch => self.set_active_agent_as_auto_launch(),
             PaletteAction::StopAgent => self.agent_pending_stop = true,
             PaletteAction::AgentQueueAdd => {
                 if !self.agent_panel_open {
@@ -8045,7 +11285,7 @@ impl App {
                 return;
             }
             self.editor_orig_buf = self.editor_buf.clone();
-            if Path::new(&path) == self.settings_path {
+            if self.is_settings_file_path(Path::new(&path)) {
                 self.reload_settings();
             }
         }
@@ -8083,8 +11323,10 @@ impl App {
         self.pending_worktree_cd = Some(target_path.to_path_buf());
         self.pending_worktree_refresh =
             Some(format!("Switched project to {}", target_path.display()));
-        self.switch_agent_queue_project(&resolve_repo_root());
+        let new_root = resolve_repo_root();
+        self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching project to {}...", target_path.display());
+        self.switch_settings_project(&new_root);
     }
 
     fn sync_terminal_cwd(&mut self, new_cwd: PathBuf) -> bool {
@@ -8112,13 +11354,17 @@ impl App {
         }
 
         let has_unsaved = self.has_unsaved_editor_changes();
+        let is_editing_settings = self
+            .editing_file
+            .as_deref()
+            .is_some_and(|p| self.is_settings_file_path(Path::new(p)));
         if let Some(ref mut path) = self.editing_file {
             if has_unsaved {
                 let p = Path::new(path.as_str());
                 if p.is_relative() {
                     *path = old_root.join(p).to_string_lossy().to_string();
                 }
-            } else if Path::new(path.as_str()) != self.settings_path {
+            } else if !is_editing_settings {
                 self.editing_file = None;
                 self.editor_buf.clear();
                 self.editor_orig_buf.clear();
@@ -8134,6 +11380,7 @@ impl App {
         self.history_limit = 25;
         self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching to {}...", new_root.display());
+        self.switch_settings_project(&new_root);
         self.start_git_refresh_async(true, Some(format!("Switched to {}", new_root.display())));
         if self.project_modal.is_some() {
             let new_entries = self.build_project_entries();
@@ -8169,6 +11416,7 @@ impl App {
             return;
         }
         modal.diff_wrap = self.diff_wrap;
+        self.clear_panel_selection();
         self.branch_diff_modal = Some(modal);
     }
 
@@ -8192,6 +11440,7 @@ impl App {
             return;
         }
         modal.diff_wrap = self.diff_wrap;
+        self.clear_panel_selection();
         self.branch_diff_modal = Some(modal);
     }
 
@@ -8215,6 +11464,7 @@ impl App {
             return;
         }
         modal.diff_wrap = self.diff_wrap;
+        self.clear_panel_selection();
         self.branch_diff_modal = Some(modal);
     }
 
@@ -8267,10 +11517,12 @@ impl App {
         {
             next.selected_file = idx;
         }
+        self.clear_panel_selection();
         self.branch_diff_modal = Some(next);
     }
 
     fn open_branch_diff_target_picker(&mut self) {
+        self.clear_panel_selection();
         let branches = Repository::open(".")
             .map(|repo| list_git_branches_for_diff(&repo))
             .unwrap_or_default();
@@ -8453,7 +11705,7 @@ impl App {
                 return;
             }
             self.editor_orig_buf = self.editor_buf.clone();
-            if Path::new(&path) == self.settings_path {
+            if self.is_settings_file_path(Path::new(&path)) {
                 self.reload_settings();
             }
         }
@@ -8491,8 +11743,10 @@ impl App {
         self.pending_worktree_cd = Some(target_path.to_path_buf());
         self.pending_worktree_refresh =
             Some(format!("Switched worktree to {}", target_path.display()));
-        self.switch_agent_queue_project(&resolve_repo_root());
+        let new_root = resolve_repo_root();
+        self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching worktree to {}...", target_path.display());
+        self.switch_settings_project(&new_root);
     }
 
     fn request_delete_worktree(&mut self, entry: WorktreeEntry) {
@@ -9267,6 +12521,404 @@ impl App {
             max_scroll_y: 0,
             max_scroll_x: 0,
         });
+        self.clear_panel_selection();
+    }
+
+    fn selected_file_is_markdown(&self) -> bool {
+        self.files
+            .get(self.selected_file)
+            .is_some_and(|f| !f.path.ends_with('/') && is_markdown_path(&f.path))
+    }
+
+    fn open_markdown_preview(
+        &mut self,
+        path: String,
+        source: MarkdownPreviewSource,
+        content: String,
+    ) {
+        self.markdown_preview_modal = Some(MarkdownPreviewModalState::new(
+            path,
+            source,
+            content,
+            self.settings.markdown_preview_summary,
+            self.settings.markdown_preview_wrap,
+            self.settings.markdown_preview_link_urls,
+        ));
+        self.clear_panel_selection();
+    }
+
+    fn open_browse_markdown_files_modal(&mut self) {
+        let files = collect_markdown_files_in_dir(Path::new("."));
+        if files.is_empty() {
+            self.status_msg = "No Markdown (.md) files found".into();
+            return;
+        }
+        let first_path = files[0].clone();
+        let content = fs::read_to_string(&first_path)
+            .unwrap_or_else(|err| format!("*Cannot read `{first_path}`: {err}*"));
+        self.markdown_preview_modal = Some(MarkdownPreviewModalState::new_browser(
+            files,
+            content,
+            self.settings.markdown_preview_summary,
+            self.settings.markdown_preview_wrap,
+            self.settings.markdown_preview_link_urls,
+        ));
+        self.clear_panel_selection();
+    }
+
+    fn open_readme_markdown_preview(&mut self) {
+        let candidates = [
+            "README.md",
+            "readme.md",
+            "Readme.md",
+            "README.MD",
+            "README.markdown",
+        ];
+        let found_path = candidates
+            .iter()
+            .find(|p| Path::new(p).is_file())
+            .map(|p| (*p).to_string())
+            .or_else(|| {
+                fs::read_dir(".").ok().and_then(|entries| {
+                    entries.flatten().find_map(|entry| {
+                        let path = entry.path();
+                        if !path.is_file() {
+                            return None;
+                        }
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.eq_ignore_ascii_case("readme.md")
+                            || name.eq_ignore_ascii_case("readme.markdown")
+                        {
+                            Some(name)
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
+        let Some(path) = found_path else {
+            self.status_msg = "README.md not found in current folder".into();
+            return;
+        };
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                self.open_markdown_preview(path, MarkdownPreviewSource::WorkingTree, content);
+            }
+            Err(err) => {
+                self.status_msg = format!("Cannot preview {path}: {err}");
+            }
+        }
+    }
+
+    fn open_selected_markdown_preview(&mut self) {
+        let Some(path) = self.files.get(self.selected_file).map(|f| f.path.clone()) else {
+            self.status_msg = "No modified file selected".into();
+            return;
+        };
+        if path.ends_with('/') || Path::new(&path).is_dir() {
+            self.status_msg = format!("Cannot preview directory: {path}");
+            return;
+        }
+        if !is_markdown_path(&path) {
+            self.status_msg = format!("Preview only supports Markdown (.md) files: {path}");
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                self.open_markdown_preview(path, MarkdownPreviewSource::WorkingTree, content);
+            }
+            Err(err) => {
+                // If the file was deleted in the working tree, try previewing it from HEAD.
+                if let Ok(repo) = Repository::open(".")
+                    && let Ok(content) = read_git_blob_text(&repo, "HEAD", &path)
+                {
+                    self.open_markdown_preview(
+                        path,
+                        MarkdownPreviewSource::Commit {
+                            hash: "HEAD".to_string(),
+                        },
+                        content,
+                    );
+                    return;
+                }
+                self.status_msg = format!("Cannot preview {path}: {err}");
+            }
+        }
+    }
+
+    fn open_branch_diff_selected_markdown_preview(&mut self) {
+        let Some((source, path, badge)) = self.branch_diff_modal.as_ref().and_then(|m| {
+            m.selected_entry()
+                .map(|e| (m.source.clone(), e.path.clone(), e.badge))
+        }) else {
+            self.status_msg = "No file selected".into();
+            return;
+        };
+        if !is_markdown_path(&path) {
+            self.status_msg = format!("Preview only supports Markdown (.md) files: {path}");
+            return;
+        }
+        match source {
+            DiffPreviewSource::CommitVsParent { hash } => {
+                let Ok(repo) = Repository::open(".") else {
+                    self.status_msg = "Not a git repository".into();
+                    return;
+                };
+                let result = if badge == 'D' {
+                    read_git_blob_text(&repo, &format!("{hash}^"), &path)
+                        .or_else(|_| read_git_blob_text(&repo, &hash, &path))
+                } else {
+                    read_git_blob_text(&repo, &hash, &path)
+                };
+                match result {
+                    Ok(content) => {
+                        let rev_label = if badge == 'D' {
+                            format!("{}^ (deleted)", &hash[..hash.len().min(7)])
+                        } else {
+                            hash
+                        };
+                        self.open_markdown_preview(
+                            path,
+                            MarkdownPreviewSource::Commit { hash: rev_label },
+                            content,
+                        );
+                    }
+                    Err(err) => {
+                        self.status_msg = format!("Cannot preview {path}: {err}");
+                    }
+                }
+            }
+            DiffPreviewSource::BranchVsTarget | DiffPreviewSource::CommitVsWorkingTree { .. } => {
+                if badge != 'D'
+                    && let Ok(content) = fs::read_to_string(&path)
+                {
+                    self.open_markdown_preview(path, MarkdownPreviewSource::WorkingTree, content);
+                    return;
+                }
+                if let Ok(repo) = Repository::open(".") {
+                    let fallback_rev = match &source {
+                        DiffPreviewSource::CommitVsWorkingTree { hash } => hash.as_str(),
+                        _ => "HEAD",
+                    };
+                    if let Ok(content) = read_git_blob_text(&repo, fallback_rev, &path) {
+                        self.open_markdown_preview(
+                            path,
+                            MarkdownPreviewSource::Commit {
+                                hash: fallback_rev.to_string(),
+                            },
+                            content,
+                        );
+                        return;
+                    }
+                }
+                self.status_msg = format!("Cannot preview {path}: file not readable");
+            }
+        }
+    }
+
+    fn toggle_markdown_preview_summary(&mut self) {
+        let next = if let Some(ref mut modal) = self.markdown_preview_modal {
+            modal.show_summary = !modal.show_summary;
+            if !modal.show_summary && modal.focus == MarkdownPreviewFocus::Summary {
+                modal.focus = if modal.has_files_pane() {
+                    MarkdownPreviewFocus::Files
+                } else {
+                    MarkdownPreviewFocus::Content
+                };
+            }
+            modal.show_summary
+        } else {
+            !self.settings.markdown_preview_summary
+        };
+        self.settings.markdown_preview_summary = next;
+        let val_json = if next { "true" } else { "false" };
+        self.persist_settings_value("markdown_preview_summary", val_json);
+        self.clear_panel_selection();
+    }
+
+    fn toggle_markdown_preview_wrap(&mut self) {
+        let next = if let Some(ref mut modal) = self.markdown_preview_modal {
+            modal.wrap = !modal.wrap;
+            if modal.wrap {
+                modal.scroll_x = 0;
+            }
+            modal.wrap
+        } else {
+            !self.settings.markdown_preview_wrap
+        };
+        self.settings.markdown_preview_wrap = next;
+        let val_json = if next { "true" } else { "false" };
+        self.persist_settings_value("markdown_preview_wrap", val_json);
+        self.clear_panel_selection();
+    }
+
+    fn toggle_markdown_preview_link_urls(&mut self) {
+        let next = if let Some(ref mut modal) = self.markdown_preview_modal {
+            modal.show_link_urls = !modal.show_link_urls;
+            modal.show_link_urls
+        } else {
+            !self.settings.markdown_preview_link_urls
+        };
+        self.settings.markdown_preview_link_urls = next;
+        let val_json = if next { "true" } else { "false" };
+        self.persist_settings_value("markdown_preview_link_urls", val_json);
+        self.clear_panel_selection();
+    }
+
+    fn markdown_preview_find_next(&mut self, advance: bool) {
+        let Some(ref mut modal) = self.markdown_preview_modal else {
+            return;
+        };
+        if modal.search_query.is_empty() {
+            modal.prompt = MarkdownPreviewPrompt::Search;
+            modal.prompt_input.clear();
+            return;
+        }
+        let query = modal.search_query.clone();
+        if let Some((idx, total)) = modal.find_next(advance) {
+            self.status_msg = format!("Found \"{query}\" ({idx}/{total})");
+        } else {
+            self.status_msg = format!("Not found: {query}");
+        }
+    }
+
+    fn execute_markdown_preview_open_link(
+        &mut self,
+        url: String,
+        local_md_path: Option<String>,
+        force_external_app: bool,
+    ) {
+        if let Some(local_path) = local_md_path {
+            if !force_external_app {
+                match fs::read_to_string(&local_path) {
+                    Ok(content) => {
+                        if let Some(ref mut modal) = self.markdown_preview_modal {
+                            if let Some(idx) =
+                                modal.browse_files.iter().position(|p| p == &local_path)
+                            {
+                                modal.selected_file = idx;
+                            }
+                            modal.path = local_path.clone();
+                            modal.source = MarkdownPreviewSource::WorkingTree;
+                            modal.raw_content = content;
+                            modal.rendered_width = 0;
+                            modal.rendered_lines.clear();
+                            modal.rendered_source_lines.clear();
+                            modal.rendered_links.clear();
+                            modal.headings.clear();
+                            modal.selected_heading = 0;
+                            modal.summary_list_state = ListState::default();
+                            modal.scroll_y = 0;
+                            modal.scroll_x = 0;
+                            modal.max_scroll_y = 0;
+                            modal.max_scroll_x = 0;
+                            modal.search_matches.clear();
+                            modal.search_match_idx = None;
+                            modal.prompt = MarkdownPreviewPrompt::None;
+                        }
+                        self.status_msg = format!("Opened {local_path}");
+                    }
+                    Err(err) => {
+                        self.status_msg = format!("Cannot open {local_path}: {err}");
+                    }
+                }
+                return;
+            }
+            let root = resolve_repo_root();
+            let custom = self.settings.open_folder_command.as_deref();
+            let spec = build_open_file_spec(custom, &root, Path::new(&local_path));
+            match spawn_open_folder(&spec) {
+                Ok(()) => {
+                    self.status_msg = format!("Opened {local_path}");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Failed to open {local_path}: {err}");
+                }
+            }
+            return;
+        }
+
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            match open_url(&url) {
+                Ok(()) => {
+                    self.status_msg = format!("Opened {url}");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Open failed: {err}");
+                }
+            }
+        } else {
+            let base_dir = self
+                .markdown_preview_modal
+                .as_ref()
+                .and_then(|m| Path::new(&m.path).parent().map(Path::to_path_buf))
+                .unwrap_or_default();
+            let clean = url.split('#').next().unwrap_or(&url);
+            let target = base_dir.join(clean);
+            let root = resolve_repo_root();
+            let custom = self.settings.open_folder_command.as_deref();
+            let spec = build_open_file_spec(custom, &root, &target);
+            match spawn_open_folder(&spec) {
+                Ok(()) => {
+                    self.status_msg = format!("Opened {url}");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Failed to open {url}: {err}");
+                }
+            }
+        }
+    }
+
+    fn open_markdown_preview_file_in_app(&mut self) {
+        let Some((path, source)) = self
+            .markdown_preview_modal
+            .as_ref()
+            .map(|m| (m.path.clone(), m.source.clone()))
+        else {
+            return;
+        };
+        if source != MarkdownPreviewSource::WorkingTree {
+            self.status_msg = "Cannot open a historical commit snapshot in app".into();
+            return;
+        }
+        let root = resolve_repo_root();
+        let custom = self.settings.open_folder_command.as_deref();
+        let spec = build_open_file_spec(custom, &root, Path::new(&path));
+        match spawn_open_folder(&spec) {
+            Ok(()) => {
+                self.status_msg = match custom {
+                    Some(cmd) => format!("Opened {path} ({cmd})"),
+                    None => format!("Opened {path} in default app"),
+                };
+            }
+            Err(err) => {
+                self.status_msg = format!("Failed to open {path}: {err}");
+            }
+        }
+    }
+
+    fn edit_markdown_preview_file(&mut self) {
+        let Some((path, source)) = self
+            .markdown_preview_modal
+            .as_ref()
+            .map(|m| (m.path.clone(), m.source.clone()))
+        else {
+            return;
+        };
+        if source != MarkdownPreviewSource::WorkingTree {
+            self.status_msg = "Cannot edit a historical commit snapshot".into();
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                self.markdown_preview_modal = None;
+                self.branch_diff_modal = None;
+                self.open_editor(path, content);
+            }
+            Err(err) => {
+                self.status_msg = format!("Cannot open {path}: {err}");
+            }
+        }
     }
 
     fn open_repo_in_browser(&mut self) {
@@ -9727,17 +13379,17 @@ impl App {
                     self.commit_msg.drain(self.commit_cursor..next);
                 }
             }
-            KeyCode::Char(c)
-                if !key.modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                ) =>
-            {
+            KeyCode::Char(c) if is_text_input_char(key, c) => {
                 self.commit_delete_selection();
                 let cursor = clamp_char_boundary(&self.commit_msg, self.commit_cursor);
                 self.commit_msg.insert(cursor, c);
                 self.commit_cursor = cursor + c.len_utf8();
             }
-            _ => {}
+            _ => {
+                if let Some(hint) = macos_option_meta_hint(key) {
+                    self.status_msg = hint;
+                }
+            }
         }
         if self.commit_selection_anchor == Some(self.commit_cursor) {
             self.commit_selection_anchor = None;
@@ -10523,11 +14175,167 @@ fn max_horizontal_scroll(lines: &[Line<'_>], viewport_width: u16) -> u16 {
     u16::try_from(max_width.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
 
-fn wrapped_lines_row_count(lines: &[Line<'_>], viewport_width: u16) -> usize {
-    let w = usize::from(viewport_width.max(1));
+fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() && !ch.is_ascii_control() {
+        return 1;
+    }
+    let mut buf = [0u8; 4];
+    let s: &str = ch.encode_utf8(&mut buf);
+    Span::raw(s).width()
+}
+
+fn split_str_by_display_width(text: &str, first_w: usize, cont_w: usize) -> Vec<&str> {
+    let first_w = first_w.max(1);
+    let cont_w = cont_w.max(1);
+    if text.is_empty() {
+        return vec![""];
+    }
+    let mut chunks = Vec::new();
+    let mut chunk_start = 0;
+    let mut chunk_w = 0;
+    let mut limit = first_w;
+    for (byte_idx, ch) in text.char_indices() {
+        let ch_w = char_display_width(ch);
+        if chunk_w > 0 && chunk_w + ch_w > limit {
+            chunks.push(&text[chunk_start..byte_idx]);
+            chunk_start = byte_idx;
+            chunk_w = ch_w;
+            limit = cont_w;
+        } else {
+            chunk_w += ch_w;
+        }
+    }
+    chunks.push(&text[chunk_start..]);
+    chunks
+}
+
+fn wrap_plain_line(line: &Line<'static>, max_w: usize) -> Vec<Line<'static>> {
+    let max_w = max_w.max(1);
+    if line.spans.is_empty() || line.width() <= max_w {
+        return vec![line.clone()];
+    }
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    for span in &line.spans {
+        let style = span.style;
+        let text = span.content.as_ref();
+        let mut seg_start = 0usize;
+        for (byte_idx, ch) in text.char_indices() {
+            let ch_w = char_display_width(ch);
+            if cur_w > 0 && cur_w + ch_w > max_w {
+                if byte_idx > seg_start {
+                    cur_spans.push(Span::styled(text[seg_start..byte_idx].to_string(), style));
+                }
+                out.push(Line::from(std::mem::take(&mut cur_spans)));
+                seg_start = byte_idx;
+                cur_w = ch_w;
+            } else {
+                cur_w += ch_w;
+            }
+        }
+        if seg_start < text.len() {
+            cur_spans.push(Span::styled(text[seg_start..].to_string(), style));
+        }
+    }
+    if !cur_spans.is_empty() || out.is_empty() {
+        out.push(Line::from(cur_spans));
+    }
+    out
+}
+
+fn wrap_diff_line(line: &Line<'static>, viewport_width: u16) -> Vec<Line<'static>> {
+    let max_w = usize::from(viewport_width.max(1));
+    if line.width() <= max_w {
+        return vec![line.clone()];
+    }
+
+    // Standard diff line: [gutter ("{old} {new} │ "), content ("{origin}{code}")]
+    if line.spans.len() == 2 && line.spans[0].content.ends_with(" │ ") {
+        let gutter = &line.spans[0];
+        let content = &line.spans[1];
+        let gutter_w = gutter.width();
+        if max_w > gutter_w {
+            let first_content_w = max_w - gutter_w;
+            let use_sign_indent = max_w > gutter_w + 1;
+            let cont_content_w = if use_sign_indent {
+                max_w - gutter_w - 1
+            } else {
+                first_content_w
+            };
+            let pad = " ".repeat(gutter_w.saturating_sub(3));
+            let cont_gutter = if use_sign_indent {
+                format!("{pad} │  ")
+            } else {
+                format!("{pad} │ ")
+            };
+            let chunks = split_str_by_display_width(
+                content.content.as_ref(),
+                first_content_w,
+                cont_content_w,
+            );
+            return chunks
+                .into_iter()
+                .enumerate()
+                .map(|(idx, chunk)| {
+                    let prefix = if idx == 0 {
+                        gutter.clone()
+                    } else {
+                        Span::styled(cont_gutter.clone(), gutter.style)
+                    };
+                    Line::from(vec![prefix, Span::styled(chunk.to_string(), content.style)])
+                })
+                .collect();
+        }
+    }
+
+    // Hunk header: "───────── │ context..."
+    if line.spans.len() == 1 {
+        let span = &line.spans[0];
+        let text = span.content.as_ref();
+        if text.starts_with('─')
+            && let Some(sep_idx) = text.find(" │ ")
+        {
+            let prefix_end = sep_idx + " │ ".len();
+            let prefix_str = &text[..prefix_end];
+            let rest_str = &text[prefix_end..];
+            let prefix_w = Span::raw(prefix_str).width();
+            if max_w > prefix_w {
+                let content_w = max_w - prefix_w;
+                let cont_prefix = format!("{} │ ", " ".repeat(prefix_w.saturating_sub(3)));
+                let chunks = split_str_by_display_width(rest_str, content_w, content_w);
+                return chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, chunk)| {
+                        let prefix = if idx == 0 {
+                            prefix_str
+                        } else {
+                            cont_prefix.as_str()
+                        };
+                        Line::from(Span::styled(format!("{prefix}{chunk}"), span.style))
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    wrap_plain_line(line, max_w)
+}
+
+fn wrap_diff_lines(lines: &[Line<'static>], viewport_width: u16) -> Vec<Line<'static>> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        out.extend(wrap_diff_line(line, viewport_width));
+    }
+    out
+}
+
+fn wrapped_lines_row_count(lines: &[Line<'static>], viewport_width: u16) -> usize {
     lines
         .iter()
-        .map(|line| line.width().max(1).div_ceil(w))
+        .map(|line| wrap_diff_line(line, viewport_width).len())
         .sum()
 }
 
@@ -11562,6 +15370,9 @@ enum SelectionTarget {
     #[cfg_attr(not(test), allow(dead_code))]
     Editor,
     Diff,
+    BranchDiff,
+    CommitDetail,
+    MarkdownPreview,
     LocalPty,
     RemotePty,
     AgentPty,
@@ -11979,6 +15790,40 @@ fn extract_diff_selection_text(
             end,
         );
     }
+    let wrapped = wrap_diff_lines(diff_lines, sel.panel_rect.width);
+    extract_line_range_selection_text(
+        wrapped.iter().map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        }),
+        start,
+        end,
+    )
+}
+
+fn extract_paragraph_selection_text(
+    lines: &[Line<'static>],
+    wrap: bool,
+    sel: &PanelSelection,
+) -> String {
+    if sel.is_empty() || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_content_bounds(sel);
+    if !wrap {
+        return extract_line_range_selection_text(
+            lines.iter().map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            }),
+            start,
+            end,
+        );
+    }
     let start_row = start.1.max(0) as usize;
     let end_row = end.1.max(0) as usize;
     if end.1 < 0 || start_row > end_row {
@@ -11987,7 +15832,7 @@ fn extract_diff_selection_text(
     let total_rows = (end_row - start_row + 1).min(4096) as u16;
     let tmp_area = Rect::new(0, 0, sel.panel_rect.width, total_rows);
     let mut tmp_buf = ratatui::buffer::Buffer::empty(tmp_area);
-    let widget = Paragraph::new(diff_lines.to_vec())
+    let widget = Paragraph::new(lines.to_vec())
         .wrap(Wrap { trim: false })
         .scroll((start_row.min(u16::MAX as usize) as u16, 0));
     ratatui::widgets::Widget::render(widget, tmp_area, &mut tmp_buf);
@@ -12091,6 +15936,35 @@ fn selection_scroll_offset(
             },
             app.diff_scroll as isize,
         ),
+        SelectionTarget::BranchDiff => app
+            .branch_diff_modal
+            .as_ref()
+            .map(|m| {
+                (
+                    if m.diff_wrap {
+                        0
+                    } else {
+                        m.diff_scroll_x as isize
+                    },
+                    m.diff_scroll_y as isize,
+                )
+            })
+            .unwrap_or((0, 0)),
+        SelectionTarget::CommitDetail => app
+            .commit_detail_modal
+            .as_ref()
+            .map(|m| {
+                (
+                    if m.wrap { 0 } else { m.scroll_x as isize },
+                    m.scroll_y as isize,
+                )
+            })
+            .unwrap_or((0, 0)),
+        SelectionTarget::MarkdownPreview => app
+            .markdown_preview_modal
+            .as_ref()
+            .map(|m| (m.scroll_x as isize, m.scroll_y as isize))
+            .unwrap_or((0, 0)),
         SelectionTarget::LocalPty => (
             0,
             -(main_pty.parser.lock().unwrap().screen().scrollback() as isize),
@@ -12150,6 +16024,34 @@ fn scroll_selection_target_vertically(
                 app.diff_scroll = app.diff_scroll.saturating_sub(lines);
             } else {
                 app.scroll_diff_down(lines);
+            }
+        }
+        SelectionTarget::BranchDiff => {
+            if let Some(ref mut modal) = app.branch_diff_modal {
+                if up {
+                    modal.diff_scroll_y = modal.diff_scroll_y.saturating_sub(lines);
+                } else {
+                    let max_y = modal.max_diff_vertical_scroll();
+                    modal.diff_scroll_y = modal.diff_scroll_y.saturating_add(lines).min(max_y);
+                }
+            }
+        }
+        SelectionTarget::CommitDetail => {
+            if let Some(ref mut modal) = app.commit_detail_modal {
+                if up {
+                    modal.scroll_y = modal.scroll_y.saturating_sub(lines);
+                } else {
+                    modal.scroll_y = modal.scroll_y.saturating_add(lines).min(modal.max_scroll_y);
+                }
+            }
+        }
+        SelectionTarget::MarkdownPreview => {
+            if let Some(ref mut modal) = app.markdown_preview_modal {
+                if up {
+                    modal.scroll_y = modal.scroll_y.saturating_sub(lines);
+                } else {
+                    modal.scroll_y = modal.scroll_y.saturating_add(lines).min(modal.max_scroll_y);
+                }
             }
         }
         SelectionTarget::LocalPty => scroll_pty_if_normal(main_pty),
@@ -12238,6 +16140,60 @@ fn update_dragging_selection_cursor(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn start_panel_selection(
+    rect: Rect,
+    target: SelectionTarget,
+    col: u16,
+    row: u16,
+    is_double_click: bool,
+    last_frame_buffer: Option<&ratatui::buffer::Buffer>,
+    last_selected_text: &mut Option<String>,
+    app: &mut App,
+    main_pty: &PtySession,
+    remote_pty: Option<&PtySession>,
+    agent_pty: Option<&PtySession>,
+) {
+    let scroll = selection_scroll_offset(target, app, main_pty, remote_pty, agent_pty);
+    if is_double_click {
+        if let Some(frame_buf) = last_frame_buffer
+            && let Some((start_col, end_col)) = word_col_bounds_in_buffer(frame_buf, rect, col, row)
+        {
+            let sel = PanelSelection::word(rect, target, start_col, end_col, row, scroll);
+            *last_selected_text = Some(extract_panel_selection_text_with_sources(
+                frame_buf, &sel, scroll, app, main_pty, remote_pty, agent_pty,
+            ));
+            app.panel_selection = Some(sel);
+        } else {
+            *last_selected_text = None;
+        }
+    } else {
+        app.panel_selection = Some(PanelSelection::start(rect, target, col, row, scroll));
+    }
+}
+
+fn wrapped_single_line_byte_offset(
+    text: &str,
+    area: Rect,
+    scroll_y: usize,
+    col: u16,
+    row: u16,
+) -> usize {
+    if area.width == 0 || area.height == 0 {
+        return text.len();
+    }
+    let clamped = clamp_pos_to_rect(col, row, area);
+    let rel_row = (clamped.1 - area.y) as usize + scroll_y;
+    let rel_col = (clamped.0 - area.x) as usize;
+    let target_char = rel_row
+        .saturating_mul(area.width as usize)
+        .saturating_add(rel_col);
+    text.char_indices()
+        .nth(target_char)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len())
+}
+
 fn extract_panel_selection_text_with_sources(
     buf: &ratatui::buffer::Buffer,
     sel: &PanelSelection,
@@ -12257,6 +16213,32 @@ fn extract_panel_selection_text_with_sources(
         SelectionTarget::Diff if !fits_viewport => {
             extract_diff_selection_text(&app.diff_lines, app.diff_wrap, sel)
         }
+        SelectionTarget::BranchDiff if !fits_viewport => app
+            .branch_diff_modal
+            .as_ref()
+            .and_then(|m| m.selected_entry().map(|e| (&e.diff_lines, m.diff_wrap)))
+            .map(|(lines, wrap)| extract_diff_selection_text(lines, wrap, sel))
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
+        SelectionTarget::CommitDetail if !fits_viewport => app
+            .commit_detail_modal
+            .as_ref()
+            .map(|m| {
+                let lines: Vec<Line<'static>> = if m.message.is_empty() {
+                    vec![Line::from("")]
+                } else {
+                    m.message
+                        .lines()
+                        .map(|l| Line::from(l.to_string()))
+                        .collect()
+                };
+                extract_paragraph_selection_text(&lines, m.wrap, sel)
+            })
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
+        SelectionTarget::MarkdownPreview if !fits_viewport => app
+            .markdown_preview_modal
+            .as_ref()
+            .map(|m| extract_diff_selection_text(&m.rendered_lines, false, sel))
+            .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
         SelectionTarget::LocalPty if !fits_viewport => {
             extract_pty_selection_text(&main_pty.parser, sel)
         }
@@ -12754,6 +16736,28 @@ fn render_pty_screen(
         }
         cell.set_style(cell.style().add_modifier(Modifier::UNDERLINED));
     }
+}
+
+fn compute_agent_panel_body_width(
+    term_width: u16,
+    width_percent: u16,
+    position: AgentPanelPosition,
+) -> u16 {
+    let area = Rect::new(0, 0, term_width, 1);
+    let constraints = match position {
+        AgentPanelPosition::Left => [Constraint::Percentage(width_percent), Constraint::Fill(1)],
+        AgentPanelPosition::Right => [Constraint::Fill(1), Constraint::Percentage(width_percent)],
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
+    let panel_w = match position {
+        AgentPanelPosition::Left => chunks[0].width,
+        AgentPanelPosition::Right => chunks[1].width,
+    };
+    // 1 side border + 2 horizontal padding columns
+    panel_w.saturating_sub(3).max(1)
 }
 
 fn render_pty_widget(
@@ -15075,7 +19079,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let has_explicit_startup_dir = apply_startup_dir(cli.startup_dir);
     let mut app = App::new();
-    app.maybe_open_startup_recents_modal(has_explicit_startup_dir, cli.recents_override);
+    let recents_opened =
+        app.maybe_open_startup_recents_modal(has_explicit_startup_dir, cli.recents_override);
+    if !recents_opened {
+        app.maybe_queue_auto_launch_agent(std::env::current_dir().ok(), false);
+    }
 
     // Start PTY with the system's default shell
     let shell_cmd = default_shell();
@@ -15133,6 +19141,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut branch_diff_files_area = Rect::default();
     let mut branch_diff_list_area = Rect::default();
     let mut branch_diff_pane_area = Rect::default();
+    let mut branch_diff_body_area = Rect::default();
+    let mut commit_detail_meta_area = Rect::default();
+    let mut commit_detail_body_area = Rect::default();
+    let mut markdown_preview_body_area = Rect::default();
+    let mut markdown_preview_files_list_area = Rect::default();
+    let mut markdown_preview_summary_list_area = Rect::default();
     let mut files_open_hit = Rect::default();
     let mut history_area = Rect::default();
     let mut history_list_area = Rect::default();
@@ -15153,6 +19167,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut agent_passthrough_hit = Rect::default();
     let mut status_passthrough_hit = Rect::default();
     let mut commit_push_checkbox_hit = Rect::default();
+    let mut commit_input_area = Rect::default();
+    let mut commit_input_scroll_y: usize = 0;
     let mut push_force_checkbox_hit = Rect::default();
     let mut tag_push_checkbox_hit = Rect::default();
     let mut tag_name_field_hit = Rect::default();
@@ -15166,6 +19182,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_frame_buffer: Option<ratatui::buffer::Buffer> = None;
     let mut last_left_click: Option<ClickTracker> = None;
     let mut editor_double_click_active = false;
+    let mut commit_double_click_active = false;
     let mut last_main_seq = main_pty.output_seq();
     let mut last_cwd_check = Instant::now();
     let mut pending_cwd_check: Option<std::sync::mpsc::Receiver<Option<PathBuf>>> = None;
@@ -15396,31 +19413,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.agent_active_launcher = None;
                 app.agent_launch_cwd = None;
                 app.agent_passthrough = false;
-                app.agent_error = None;
                 app.clear_agent_done_notify();
                 app.clear_agent_turn_pending();
-                app.status_msg = "Agent command stopped".into();
+                if app.agent_error.is_none() {
+                    app.status_msg = "Agent command stopped".into();
+                }
             }
         }
         if let Some((idx, resume_override)) = app.agent_pending_launch.take() {
+            let pending_cwd = app.agent_pending_launch_cwd.take();
             needs_redraw = true;
             if let Some(launcher) = app.settings.agent_launchers.get(idx).cloned() {
                 if let Some(mut old) = agent_pty.take() {
                     old.kill();
                 }
-                let launch_cwd = main_pty
-                    .current_cwd()
+                let launch_cwd = pending_cwd
+                    .or_else(|| main_pty.current_cwd())
                     .or_else(|| std::env::current_dir().ok());
                 if let Some(ref cwd) = launch_cwd {
                     app.local_term_cwd = Some(cwd.clone());
                 }
                 let resume_last = resume_override.unwrap_or(launcher.auto_resume);
                 let launch_cmd = resolve_agent_launch_command(&launcher.command, resume_last);
-                match PtySession::spawn_in_dir(
-                    Some(&launch_cmd),
-                    agent_last_size,
-                    launch_cwd.as_deref(),
-                ) {
+                let spawn_size = if let Ok(term_size) = terminal.size() {
+                    let w_pct = launcher
+                        .width_percent
+                        .unwrap_or(app.settings.agent_panel_width_percent);
+                    let cols = compute_agent_panel_body_width(
+                        term_size.width,
+                        w_pct,
+                        app.settings.agent_panel_position,
+                    );
+                    let rows = term_size.height.saturating_sub(2).max(1);
+                    (rows, cols)
+                } else {
+                    agent_last_size
+                };
+                match PtySession::spawn_in_dir(Some(&launch_cmd), spawn_size, launch_cwd.as_deref())
+                {
                     Ok(pty) => {
                         agent_pty = Some(pty);
                         app.agent_active_launcher = Some(idx);
@@ -15428,7 +19458,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.agent_error = None;
                         app.clear_agent_done_notify();
                         app.clear_agent_turn_pending();
-                        app.status_msg = format!("Launched {} ({})", launcher.name, launch_cmd);
+                        app.status_msg = app.agent_launch_status_msg(&launcher.name, &launch_cmd);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
@@ -15569,7 +19599,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .split(f.area());
 
             let (ide_area, opt_agent_area) = if app.agent_panel_open {
-                let w = app.settings.agent_panel_width_percent;
+                let w = app.effective_agent_panel_width_percent();
                 match app.settings.agent_panel_position {
                     AgentPanelPosition::Left => {
                         let h = Layout::default()
@@ -15878,13 +19908,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.diff_viewport_height = diff_body.height;
             app.diff_viewport_width = diff_body.width;
             app.clamp_diff_scroll();
-            let mut diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((
+            let rendered_diff_lines = if app.diff_wrap {
+                wrap_diff_lines(&app.diff_lines, diff_body.width)
+            } else {
+                app.diff_lines.clone()
+            };
+            let diff_widget = Paragraph::new(rendered_diff_lines).scroll((
                 app.diff_scroll,
                 if app.diff_wrap { 0 } else { app.diff_h_scroll },
             ));
-            if app.diff_wrap {
-                diff_widget = diff_widget.wrap(Wrap { trim: false });
-            }
             f.render_widget(diff_widget, diff_body);
 
             // 2. Integrated terminals (Local + Remote split 50/50, or maximized with bottom tab)
@@ -16188,6 +20220,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             agent_passthrough_hit = Rect::default();
             status_passthrough_hit = Rect::default();
             commit_push_checkbox_hit = Rect::default();
+            commit_input_area = Rect::default();
+            commit_input_scroll_y = 0;
             push_force_checkbox_hit = Rect::default();
             tag_push_checkbox_hit = Rect::default();
             tag_name_field_hit = Rect::default();
@@ -16600,6 +20634,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.agent_passthrough,
                 app.agent_active_launcher.is_some(),
                 app.agent_queue_editing.is_some(),
+                app.selected_file_is_markdown(),
             ))
             .alignment(Alignment::Right);
             f.render_widget(shortcuts, status_cols[1]);
@@ -16619,6 +20654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 || app.terminal_commands_modal.is_some()
                 || app.branch_diff_modal.is_some()
                 || app.commit_detail_modal.is_some()
+                || app.markdown_preview_modal.is_some()
                 || app.palette_open
             {
                 dim_background(f);
@@ -16892,6 +20928,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let cur_row = char_count / w;
                     let cur_col = char_count % w;
                     let scroll_y = cur_row.saturating_sub(h.saturating_sub(1));
+                    commit_input_area = input_area;
+                    commit_input_scroll_y = scroll_y;
 
                     let commit_line = if let Some((s, e)) = app.commit_selection_range() {
                         Line::from(vec![
@@ -17533,6 +21571,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             branch_diff_files_area = Rect::default();
             branch_diff_list_area = Rect::default();
             branch_diff_pane_area = Rect::default();
+            branch_diff_body_area = Rect::default();
             if let Some(ref mut modal) = app.branch_diff_modal {
                 match &modal.mode {
                     BranchDiffModalMode::View => {
@@ -17554,17 +21593,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             "w: wrap [off]"
                         };
+                        let md_hint = if modal
+                            .selected_entry()
+                            .is_some_and(|e| is_markdown_path(&e.path))
+                        {
+                            " | p: preview .md"
+                        } else {
+                            ""
+                        };
                         let (hints, empty_msg) = match modal.source {
                             DiffPreviewSource::BranchVsTarget => (
-                                format!("Tab: pane | t: target branch | r: refresh | {wrap_hint}"),
+                                format!(
+                                    "Tab: pane | t: target branch | r: refresh | {wrap_hint}{md_hint}"
+                                ),
                                 "  No changes vs target branch",
                             ),
                             DiffPreviewSource::CommitVsParent { .. } => (
-                                format!("Tab: pane | r: refresh | {wrap_hint}"),
+                                format!("Tab: pane | r: refresh | {wrap_hint}{md_hint}"),
                                 "  No changes in commit",
                             ),
                             DiffPreviewSource::CommitVsWorkingTree { .. } => (
-                                format!("Tab: pane | r: refresh | {wrap_hint}"),
+                                format!("Tab: pane | r: refresh | {wrap_hint}{md_hint}"),
                                 "  No changes vs working tree",
                             ),
                         };
@@ -17700,6 +21749,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Right pane: selected file diff (minimalist, no box border or duplicate header)
                         let right_container = Block::default().padding(Padding::new(1, 0, 0, 0));
                         let right_inner = right_container.inner(panes[1]);
+                        branch_diff_body_area = right_inner;
                         f.render_widget(right_container, panes[1]);
                         modal.diff_viewport_height = right_inner.height;
                         modal.diff_viewport_width = right_inner.width;
@@ -17707,18 +21757,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         let diff_lines = modal
                             .selected_entry()
-                            .map(|e| e.diff_lines.clone())
+                            .map(|e| {
+                                if modal.diff_wrap {
+                                    wrap_diff_lines(&e.diff_lines, right_inner.width)
+                                } else {
+                                    e.diff_lines.clone()
+                                }
+                            })
                             .unwrap_or_else(|| {
                                 vec![Line::from(Span::styled(
                                     "Select a file to inspect its diff",
                                     Style::default().fg(app.settings.theme.muted_color),
                                 ))]
                             });
-                        let mut diff_para = Paragraph::new(diff_lines)
-                            .scroll((modal.diff_scroll_y, modal.diff_scroll_x));
-                        if modal.diff_wrap {
-                            diff_para = diff_para.wrap(Wrap { trim: false });
-                        }
+                        let diff_para = Paragraph::new(diff_lines).scroll((
+                            modal.diff_scroll_y,
+                            if modal.diff_wrap {
+                                0
+                            } else {
+                                modal.diff_scroll_x
+                            },
+                        ));
                         f.render_widget(diff_para, right_inner);
                     }
                     BranchDiffModalMode::SelectTarget {
@@ -17807,6 +21866,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             // Commit detail modal popup
+            commit_detail_meta_area = Rect::default();
+            commit_detail_body_area = Rect::default();
             if let Some(ref mut modal) = app.commit_detail_modal {
                 let area = centered_rect(72, 65, f.area());
                 f.render_widget(Clear, area);
@@ -17835,6 +21896,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .direction(Direction::Vertical)
                     .constraints([Constraint::Length(3), Constraint::Fill(1)])
                     .split(inner);
+                commit_detail_meta_area = Rect::new(
+                    chunks[0].x,
+                    chunks[0].y,
+                    chunks[0].width,
+                    chunks[0].height.saturating_sub(1),
+                );
+                commit_detail_body_area = chunks[1];
 
                 let meta_lines = vec![
                     Line::from(vec![
@@ -17911,6 +21979,427 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     msg_widget = msg_widget.wrap(Wrap { trim: false });
                 }
                 f.render_widget(msg_widget, chunks[1]);
+            }
+
+            // Markdown preview modal popup (renders on top of branch/commit diff modals too)
+            markdown_preview_body_area = Rect::default();
+            markdown_preview_files_list_area = Rect::default();
+            markdown_preview_summary_list_area = Rect::default();
+            if let Some(ref mut modal) = app.markdown_preview_modal {
+                let area = if modal.has_files_pane() {
+                    centered_rect(92, 84, f.area())
+                } else {
+                    centered_rect(82, 82, f.area())
+                };
+                f.render_widget(Clear, area);
+                if app.settings.theme.bg_color != Color::Reset
+                    || app.settings.theme.fg_color != Color::Reset
+                {
+                    f.render_widget(Block::default().style(base_style), area);
+                }
+                let inner_probe = popup_block(
+                    "",
+                    None,
+                    app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
+                )
+                .inner(area);
+                let prompt_open = modal.prompt != MarkdownPreviewPrompt::None;
+                let body_h = if prompt_open && inner_probe.height > 1 {
+                    inner_probe.height.saturating_sub(1).max(1)
+                } else {
+                    inner_probe.height.max(1)
+                };
+                modal.viewport_height = body_h;
+
+                let files_visible = modal.has_files_pane() && inner_probe.width >= 56;
+                let summary_visible = modal.show_summary
+                    && inner_probe.width >= if files_visible { 72 } else { 48 };
+                let right_probe_w = match (files_visible, summary_visible) {
+                    (true, true) => {
+                        let panes = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([
+                                Constraint::Percentage(22),
+                                Constraint::Percentage(22),
+                                Constraint::Percentage(56),
+                            ])
+                            .split(inner_probe);
+                        panes[2].width
+                    }
+                    (true, false) | (false, true) => {
+                        let panes = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Percentage(26), Constraint::Percentage(74)])
+                            .split(inner_probe);
+                        panes[1].width
+                    }
+                    (false, false) => inner_probe.width,
+                };
+
+                let src_line_count = modal.raw_content.lines().count().max(1);
+                let gutter_w = editor_gutter_width(src_line_count).min(right_probe_w);
+                let content_w = right_probe_w.saturating_sub(gutter_w).max(20);
+                modal.ensure_rendered(content_w, &app.settings.theme);
+
+                let total_lines = u16::try_from(modal.rendered_lines.len()).unwrap_or(u16::MAX);
+                let max_line_width = u16::try_from(
+                    modal
+                        .rendered_lines
+                        .iter()
+                        .map(Line::width)
+                        .max()
+                        .unwrap_or(0),
+                )
+                .unwrap_or(u16::MAX);
+                modal.max_scroll_y = total_lines.saturating_sub(body_h);
+                if modal.wrap {
+                    modal.max_scroll_x = 0;
+                    modal.scroll_x = 0;
+                } else {
+                    modal.max_scroll_x = max_line_width.saturating_sub(content_w);
+                    modal.scroll_x = modal.scroll_x.min(modal.max_scroll_x);
+                }
+                modal.scroll_y = modal.scroll_y.min(modal.max_scroll_y);
+
+                let title = match &modal.source {
+                    MarkdownPreviewSource::WorkingTree => {
+                        format!("PREVIEW {}", modal.path)
+                    }
+                    MarkdownPreviewSource::Commit { hash } => {
+                        let short = &hash[..hash.len().min(7)];
+                        format!("PREVIEW {} @ {short}", modal.path)
+                    }
+                };
+                let wrap_hint = if modal.wrap {
+                    "w: wrap [on]"
+                } else {
+                    "w: wrap [off]"
+                };
+                let summary_hint = if modal.show_summary {
+                    "s: summary [on]"
+                } else {
+                    "s: summary [off]"
+                };
+                let bottom_left = format!(
+                    " Ctrl+F: find | F3: next | Ctrl+G: line | {summary_hint} | {wrap_hint} "
+                );
+                let total_source = modal.total_source_lines.max(1);
+                let current_line = modal.current_source_line(body_h);
+                let bottom_right = format!(" Ln {current_line}/{total_source} ");
+                let block = popup_block(
+                    &title,
+                    None,
+                    app.settings.theme.accent_color,
+                    app.settings.theme.muted_color,
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        bottom_left,
+                        Style::default().fg(app.settings.theme.muted_color),
+                    ))
+                    .alignment(Alignment::Left),
+                )
+                .title_bottom(
+                    Line::from(Span::styled(
+                        bottom_right,
+                        Style::default().fg(app.settings.theme.muted_color),
+                    ))
+                    .alignment(Alignment::Right),
+                );
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+
+                let (body_rect, prompt_rect) = if prompt_open && inner.height > 1 {
+                    (
+                        Rect::new(inner.x, inner.y, inner.width, inner.height - 1),
+                        Some(Rect::new(
+                            inner.x,
+                            inner.y + inner.height - 1,
+                            inner.width,
+                            1,
+                        )),
+                    )
+                } else {
+                    (inner, None)
+                };
+
+                let (files_pane_opt, summary_pane_opt, right_pane_rect) =
+                    match (files_visible, summary_visible) {
+                        (true, true) => {
+                            let panes = Layout::default()
+                                .direction(Direction::Horizontal)
+                                .constraints([
+                                    Constraint::Percentage(22),
+                                    Constraint::Percentage(22),
+                                    Constraint::Percentage(56),
+                                ])
+                                .split(body_rect);
+                            (Some(panes[0]), Some(panes[1]), panes[2])
+                        }
+                        (true, false) => {
+                            let panes = Layout::default()
+                                .direction(Direction::Horizontal)
+                                .constraints([
+                                    Constraint::Percentage(26),
+                                    Constraint::Percentage(74),
+                                ])
+                                .split(body_rect);
+                            (Some(panes[0]), None, panes[1])
+                        }
+                        (false, true) => {
+                            let panes = Layout::default()
+                                .direction(Direction::Horizontal)
+                                .constraints([
+                                    Constraint::Percentage(26),
+                                    Constraint::Percentage(74),
+                                ])
+                                .split(body_rect);
+                            (None, Some(panes[0]), panes[1])
+                        }
+                        (false, false) => (None, None, body_rect),
+                    };
+
+                if let Some(files_pane) = files_pane_opt {
+                    let files_active = modal.focus == MarkdownPreviewFocus::Files;
+                    let files_block = Block::default()
+                        .borders(Borders::RIGHT)
+                        .border_style(Style::default().fg(app.settings.theme.divider_color))
+                        .padding(Padding::new(0, 1, 0, 0));
+                    let files_inner = files_block.inner(files_pane);
+                    f.render_widget(files_block, files_pane);
+
+                    markdown_preview_files_list_area = files_inner;
+                    let list_w = files_inner.width.saturating_sub(2) as usize;
+                    let items: Vec<ListItem> = modal
+                        .browse_files
+                        .iter()
+                        .map(|p| {
+                            let truncated = if list_w > 1 && md_span_width(p) > list_w {
+                                let mut s = String::new();
+                                let mut w = 0usize;
+                                for ch in p.chars() {
+                                    let cw = md_span_width(&ch.to_string()).max(1);
+                                    if w + cw + 1 > list_w {
+                                        break;
+                                    }
+                                    s.push(ch);
+                                    w += cw;
+                                }
+                                s.push('…');
+                                s
+                            } else {
+                                p.clone()
+                            };
+                            ListItem::new(Line::from(Span::styled(
+                                truncated,
+                                Style::default().fg(app.settings.theme.fg_color),
+                            )))
+                        })
+                        .collect();
+                    let highlight_style = if files_active {
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    if modal.browse_files.is_empty() {
+                        modal.files_list_state.select(None);
+                    } else {
+                        modal
+                            .files_list_state
+                            .select(Some(modal.selected_file.min(modal.browse_files.len() - 1)));
+                    }
+                    let files_list = List::new(items)
+                        .highlight_style(highlight_style)
+                        .highlight_symbol("› ");
+                    f.render_stateful_widget(
+                        files_list,
+                        files_inner,
+                        &mut modal.files_list_state,
+                    );
+                }
+
+                if let Some(summary_pane) = summary_pane_opt {
+                    let summary_active = modal.focus == MarkdownPreviewFocus::Summary;
+                    let summary_block = Block::default()
+                        .borders(Borders::RIGHT)
+                        .border_style(Style::default().fg(app.settings.theme.divider_color))
+                        .padding(Padding::new(0, 1, 0, 0));
+                    let summary_inner = summary_block.inner(summary_pane);
+                    f.render_widget(summary_block, summary_pane);
+
+                    markdown_preview_summary_list_area = summary_inner;
+                    let list_w = summary_inner.width.saturating_sub(2) as usize;
+                    let items: Vec<ListItem> = if modal.headings.is_empty() {
+                        vec![ListItem::new(Span::styled(
+                            "No headings",
+                            Style::default()
+                                .fg(app.settings.theme.muted_color)
+                                .add_modifier(Modifier::ITALIC),
+                        ))]
+                    } else {
+                        modal
+                            .headings
+                            .iter()
+                            .map(|h| {
+                                let indent = "  ".repeat(h.level.saturating_sub(1).min(4));
+                                let full = format!("{indent}{}", h.title);
+                                let truncated = if list_w > 1 && md_span_width(&full) > list_w {
+                                    let mut s = String::new();
+                                    let mut w = 0usize;
+                                    for ch in full.chars() {
+                                        let cw = md_span_width(&ch.to_string()).max(1);
+                                        if w + cw + 1 > list_w {
+                                            break;
+                                        }
+                                        s.push(ch);
+                                        w += cw;
+                                    }
+                                    s.push('…');
+                                    s
+                                } else {
+                                    full
+                                };
+                                let style = Style::default().fg(app.settings.theme.fg_color);
+                                ListItem::new(Line::from(Span::styled(truncated, style)))
+                            })
+                            .collect()
+                    };
+                    let highlight_style = if summary_active {
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    } else {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    };
+                    if modal.headings.is_empty() {
+                        modal.summary_list_state.select(None);
+                    } else {
+                        modal
+                            .summary_list_state
+                            .select(Some(modal.selected_heading.min(modal.headings.len() - 1)));
+                    }
+                    let summary_list = List::new(items)
+                        .highlight_style(highlight_style)
+                        .highlight_symbol("› ");
+                    f.render_stateful_widget(
+                        summary_list,
+                        summary_inner,
+                        &mut modal.summary_list_state,
+                    );
+                }
+
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Length(gutter_w), Constraint::Min(0)])
+                    .split(right_pane_rect);
+                let gutter_rect = cols[0];
+                let content_rect = cols[1];
+                markdown_preview_body_area = content_rect;
+
+                let active_match_line = modal
+                    .search_match_idx
+                    .and_then(|i| modal.search_matches.get(i).copied());
+                let digits = total_source.to_string().len();
+                let gutter_lines: Vec<Line> = (0..modal.rendered_lines.len().max(1))
+                    .map(|idx| {
+                        let style = if active_match_line == Some(idx) {
+                            Style::default()
+                                .fg(app.settings.theme.accent_color)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(app.settings.theme.muted_color)
+                        };
+                        let label = match modal.rendered_source_lines.get(idx).copied().flatten() {
+                            Some(src_ln) => format!(" {:>width$} ", src_ln, width = digits),
+                            None => " ".repeat(digits + 2),
+                        };
+                        Line::from(Span::styled(label, style))
+                    })
+                    .collect();
+                f.render_widget(
+                    Paragraph::new(gutter_lines).scroll((modal.scroll_y, 0)),
+                    gutter_rect,
+                );
+
+                let display_lines: Vec<Line<'static>> = if modal.search_query.is_empty() {
+                    modal.rendered_lines.clone()
+                } else {
+                    modal
+                        .rendered_lines
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, l)| {
+                            highlight_markdown_line(
+                                l,
+                                &modal.search_query,
+                                active_match_line == Some(idx),
+                                &app.settings.theme,
+                            )
+                        })
+                        .collect()
+                };
+
+                let preview_widget = Paragraph::new(display_lines)
+                    .style(Style::default().fg(app.settings.theme.fg_color))
+                    .scroll((modal.scroll_y, modal.scroll_x));
+                f.render_widget(preview_widget, content_rect);
+
+                if let Some(p_area) = prompt_rect {
+                    match &modal.prompt {
+                        MarkdownPreviewPrompt::OpenLink { url, local_md_path } => {
+                            let label = local_md_path.as_deref().unwrap_or(url.as_str());
+                            let actions = if local_md_path.is_some() {
+                                " (y/Enter: preview | o: app | c: copy | Esc: cancel)"
+                            } else {
+                                " (y/Enter: open | c: copy | Esc: cancel)"
+                            };
+                            let prompt_line = Line::from(vec![
+                                Span::styled(
+                                    "Open ",
+                                    Style::default()
+                                        .fg(app.settings.theme.accent_color)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::styled(
+                                    label,
+                                    Style::default()
+                                        .fg(app.settings.theme.palette_color)
+                                        .add_modifier(Modifier::UNDERLINED),
+                                ),
+                                Span::styled(
+                                    format!("?{actions}"),
+                                    Style::default().fg(app.settings.theme.muted_color),
+                                ),
+                            ]);
+                            f.render_widget(Paragraph::new(prompt_line), p_area);
+                        }
+                        MarkdownPreviewPrompt::Search | MarkdownPreviewPrompt::GotoLine => {
+                            let prefix = match modal.prompt {
+                                MarkdownPreviewPrompt::Search => "Find: ",
+                                MarkdownPreviewPrompt::GotoLine => "Go to line: ",
+                                _ => "",
+                            };
+                            let prompt_line = Line::from(vec![
+                                Span::styled(
+                                    prefix,
+                                    Style::default()
+                                        .fg(app.settings.theme.accent_color)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(modal.prompt_input.as_str()),
+                            ]);
+                            f.render_widget(Paragraph::new(prompt_line), p_area);
+                            let cursor_visible =
+                                app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530;
+                            let px = p_area.x
+                                + (prefix.chars().count() + modal.prompt_input.chars().count())
+                                    as u16;
+                            if cursor_visible && px < p_area.right() {
+                                f.set_cursor_position(Position::new(px, p_area.y));
+                            }
+                        }
+                        MarkdownPreviewPrompt::None => {}
+                    }
+                }
             }
 
             // Projects modal popup
@@ -18393,10 +22882,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     matches
                         .iter()
                         .map(|item| {
-                            ListItem::new(format_palette_item_line(
+                            ListItem::new(format_palette_item_line_with_badge(
                                 &item.label,
                                 &item.shortcut,
+                                item.is_last,
                                 item_width,
+                                app.settings.theme.palette_color,
                                 app.settings.theme.muted_color,
                             ))
                         })
@@ -18417,7 +22908,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_stateful_widget(list, chunks[1], &mut state);
             }
             last_frame_buffer = Some(f.buffer_mut().clone());
-            if !app.has_modal_open() {
+            if app.supports_panel_selection() {
                 if let Some(ref sel) = app.panel_selection {
                     let scroll = selection_scroll_offset(
                         sel.target,
@@ -18480,7 +22971,230 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !matches!(mouse.kind, MouseEventKind::Moved) {
                         needs_redraw = true;
                     }
-                    if app.commit_detail_modal.is_some()
+                    if app.markdown_preview_modal.is_some()
+                        && !app.commit_popup
+                        && app.tag_modal.is_none()
+                        && !app.palette_open
+                        && app.worktree_modal.is_none()
+                        && app.project_modal.is_none()
+                        && app.terminal_commands_modal.is_none()
+                    {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                app.clear_panel_selection();
+                                let is_double_click = register_left_click(
+                                    &mut last_left_click,
+                                    mouse.column,
+                                    mouse.row,
+                                    Instant::now(),
+                                );
+                                if markdown_preview_files_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.focus = MarkdownPreviewFocus::Files;
+                                        let rel_y = mouse
+                                            .row
+                                            .saturating_sub(markdown_preview_files_list_area.y)
+                                            as usize;
+                                        let idx = modal.files_list_state.offset() + rel_y;
+                                        if idx < modal.browse_files.len() {
+                                            modal.select_browse_file(idx);
+                                        }
+                                    }
+                                } else if markdown_preview_summary_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.focus = MarkdownPreviewFocus::Summary;
+                                        let rel_y = mouse
+                                            .row
+                                            .saturating_sub(markdown_preview_summary_list_area.y)
+                                            as usize;
+                                        let idx = modal.summary_list_state.offset() + rel_y;
+                                        if idx < modal.headings.len() {
+                                            modal.jump_to_heading(idx);
+                                        }
+                                    }
+                                } else if markdown_preview_body_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.focus = MarkdownPreviewFocus::Content;
+                                        modal.pending_link_click = None;
+                                        if !is_double_click {
+                                            let row = modal.scroll_y as usize
+                                                + mouse
+                                                    .row
+                                                    .saturating_sub(markdown_preview_body_area.y)
+                                                    as usize;
+                                            let col = modal.scroll_x as usize
+                                                + mouse
+                                                    .column
+                                                    .saturating_sub(markdown_preview_body_area.x)
+                                                    as usize;
+                                            if let Some(url) = modal.link_at(row, col) {
+                                                modal.pending_link_click = Some((
+                                                    mouse.column,
+                                                    mouse.row,
+                                                    url.to_string(),
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    start_panel_selection(
+                                        markdown_preview_body_area,
+                                        SelectionTarget::MarkdownPreview,
+                                        mouse.column,
+                                        mouse.row,
+                                        is_double_click,
+                                        last_frame_buffer.as_ref(),
+                                        &mut last_selected_text,
+                                        &mut app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                last_left_click = None;
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    modal.pending_link_click = None;
+                                }
+                                update_panel_selection_on_drag(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &mut main_pty,
+                                    remote_pty.as_mut(),
+                                    agent_pty.as_mut(),
+                                );
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                let clicked_link =
+                                    app.markdown_preview_modal.as_mut().and_then(|m| {
+                                        m.pending_link_click.take().and_then(|(cx, cy, url)| {
+                                            (cx == mouse.column && cy == mouse.row)
+                                                .then_some((url, m.path.clone()))
+                                        })
+                                    });
+                                if let Some((url, cur_path)) = clicked_link {
+                                    app.clear_panel_selection();
+                                    let local_md_path = resolve_markdown_link_path(&cur_path, &url);
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt =
+                                            MarkdownPreviewPrompt::OpenLink { url, local_md_path };
+                                    }
+                                } else {
+                                    app.finish_panel_selection(&mut last_selected_text);
+                                }
+                            }
+                            MouseEventKind::ScrollUp => {
+                                if markdown_preview_files_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal
+                                        && !modal.browse_files.is_empty()
+                                    {
+                                        let next = modal.selected_file.saturating_sub(1);
+                                        modal.select_browse_file(next);
+                                    }
+                                } else if markdown_preview_summary_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal
+                                        && !modal.headings.is_empty()
+                                    {
+                                        let next = modal.selected_heading.saturating_sub(1);
+                                        modal.jump_to_heading(next);
+                                    }
+                                } else if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if !modal.wrap {
+                                            modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                        }
+                                    } else {
+                                        modal.scroll_y = modal.scroll_y.saturating_sub(3);
+                                        modal.sync_selected_heading_to_scroll();
+                                    }
+                                }
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if markdown_preview_files_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal
+                                        && !modal.browse_files.is_empty()
+                                    {
+                                        let next = (modal.selected_file + 1)
+                                            .min(modal.browse_files.len() - 1);
+                                        modal.select_browse_file(next);
+                                    }
+                                } else if markdown_preview_summary_list_area.contains(pos) {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal
+                                        && !modal.headings.is_empty()
+                                    {
+                                        let next = (modal.selected_heading + 1)
+                                            .min(modal.headings.len() - 1);
+                                        modal.jump_to_heading(next);
+                                    }
+                                } else if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                        if !modal.wrap {
+                                            modal.scroll_x = modal
+                                                .scroll_x
+                                                .saturating_add(4)
+                                                .min(modal.max_scroll_x);
+                                        }
+                                    } else {
+                                        modal.scroll_y = modal
+                                            .scroll_y
+                                            .saturating_add(3)
+                                            .min(modal.max_scroll_y);
+                                        modal.sync_selected_heading_to_scroll();
+                                    }
+                                }
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollLeft => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                }
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollRight => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x =
+                                        modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
+                                }
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            _ => {}
+                        }
+                    } else if app.commit_detail_modal.is_some()
                         && !app.commit_popup
                         && app.tag_modal.is_none()
                         && !app.palette_open
@@ -18489,9 +23203,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.terminal_commands_modal.is_none()
                         && app.branch_diff_modal.is_none()
                     {
-                        if let Some(ref mut modal) = app.commit_detail_modal {
-                            match mouse.kind {
-                                MouseEventKind::ScrollUp => {
+                        let pos = Position::new(mouse.column, mouse.row);
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                app.clear_panel_selection();
+                                let is_double_click = register_left_click(
+                                    &mut last_left_click,
+                                    mouse.column,
+                                    mouse.row,
+                                    Instant::now(),
+                                );
+                                let selection_rect = if commit_detail_body_area.contains(pos) {
+                                    Some((commit_detail_body_area, SelectionTarget::CommitDetail))
+                                } else if commit_detail_meta_area.contains(pos) {
+                                    Some((commit_detail_meta_area, SelectionTarget::ScreenOnly))
+                                } else {
+                                    None
+                                };
+                                if let Some((rect, target)) = selection_rect {
+                                    start_panel_selection(
+                                        rect,
+                                        target,
+                                        mouse.column,
+                                        mouse.row,
+                                        is_double_click,
+                                        last_frame_buffer.as_ref(),
+                                        &mut last_selected_text,
+                                        &mut app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                last_left_click = None;
+                                update_panel_selection_on_drag(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &mut main_pty,
+                                    remote_pty.as_mut(),
+                                    agent_pty.as_mut(),
+                                );
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                app.finish_panel_selection(&mut last_selected_text);
+                            }
+                            MouseEventKind::ScrollUp => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
                                     if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                         if !modal.wrap {
                                             modal.scroll_x = modal.scroll_x.saturating_sub(4);
@@ -18500,7 +23260,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         modal.scroll_y = modal.scroll_y.saturating_sub(3);
                                     }
                                 }
-                                MouseEventKind::ScrollDown => {
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollDown => {
+                                if let Some(ref mut modal) = app.commit_detail_modal {
                                     if mouse.modifiers.contains(KeyModifiers::SHIFT) {
                                         if !modal.wrap {
                                             modal.scroll_x = modal
@@ -18515,17 +23285,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             .min(modal.max_scroll_y);
                                     }
                                 }
-                                MouseEventKind::ScrollLeft => {
-                                    if !modal.wrap {
-                                        modal.scroll_x = modal.scroll_x.saturating_sub(4);
-                                    }
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollLeft => {
+                                if let Some(ref mut modal) = app.commit_detail_modal
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x = modal.scroll_x.saturating_sub(4);
                                 }
-                                MouseEventKind::ScrollRight if !modal.wrap => {
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
+                            }
+                            MouseEventKind::ScrollRight => {
+                                if let Some(ref mut modal) = app.commit_detail_modal
+                                    && !modal.wrap
+                                {
                                     modal.scroll_x =
                                         modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
                                 }
-                                _ => {}
+                                update_dragging_selection_cursor(
+                                    mouse.column,
+                                    mouse.row,
+                                    &mut app,
+                                    &main_pty,
+                                    remote_pty.as_ref(),
+                                    agent_pty.as_ref(),
+                                );
                             }
+                            _ => {}
                         }
                     } else if app.branch_diff_modal.is_some()
                         && !app.commit_popup
@@ -18536,82 +23336,198 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.terminal_commands_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
-                        if let Some(ref mut modal) = app.branch_diff_modal
-                            && matches!(modal.mode, BranchDiffModalMode::View)
-                        {
+                        let is_view_mode = app
+                            .branch_diff_modal
+                            .as_ref()
+                            .is_some_and(|m| matches!(m.mode, BranchDiffModalMode::View));
+                        if is_view_mode {
                             match mouse.kind {
                                 MouseEventKind::Down(MouseButton::Left) => {
-                                    if branch_diff_files_area.contains(pos) {
-                                        modal.focus = BranchDiffFocus::Files;
-                                        if branch_diff_list_area.contains(pos) {
-                                            let clicked = modal.files_list_state.offset()
-                                                + (mouse.row - branch_diff_list_area.y) as usize;
-                                            if clicked < modal.files.len()
-                                                && clicked != modal.selected_file
-                                            {
-                                                modal.selected_file = clicked;
-                                                modal.diff_scroll_y = 0;
-                                                modal.diff_scroll_x = 0;
+                                    app.clear_panel_selection();
+                                    let is_double_click = register_left_click(
+                                        &mut last_left_click,
+                                        mouse.column,
+                                        mouse.row,
+                                        Instant::now(),
+                                    );
+                                    let mut selection_rect: Option<(Rect, SelectionTarget)> = None;
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if branch_diff_files_area.contains(pos) {
+                                            modal.focus = BranchDiffFocus::Files;
+                                            if branch_diff_list_area.contains(pos) {
+                                                selection_rect = Some((
+                                                    branch_diff_list_area,
+                                                    SelectionTarget::ScreenOnly,
+                                                ));
+                                                let clicked = modal.files_list_state.offset()
+                                                    + (mouse.row - branch_diff_list_area.y)
+                                                        as usize;
+                                                if clicked < modal.files.len()
+                                                    && clicked != modal.selected_file
+                                                {
+                                                    modal.selected_file = clicked;
+                                                    modal.diff_scroll_y = 0;
+                                                    modal.diff_scroll_x = 0;
+                                                }
+                                            }
+                                        } else if branch_diff_pane_area.contains(pos) {
+                                            modal.focus = BranchDiffFocus::Diff;
+                                            if branch_diff_body_area.contains(pos) {
+                                                selection_rect = Some((
+                                                    branch_diff_body_area,
+                                                    SelectionTarget::BranchDiff,
+                                                ));
                                             }
                                         }
-                                    } else if branch_diff_pane_area.contains(pos) {
-                                        modal.focus = BranchDiffFocus::Diff;
+                                    }
+                                    if let Some((rect, target)) = selection_rect {
+                                        start_panel_selection(
+                                            rect,
+                                            target,
+                                            mouse.column,
+                                            mouse.row,
+                                            is_double_click,
+                                            last_frame_buffer.as_ref(),
+                                            &mut last_selected_text,
+                                            &mut app,
+                                            &main_pty,
+                                            remote_pty.as_ref(),
+                                            agent_pty.as_ref(),
+                                        );
                                     }
                                 }
+                                MouseEventKind::Drag(MouseButton::Left) => {
+                                    last_left_click = None;
+                                    update_panel_selection_on_drag(
+                                        mouse.column,
+                                        mouse.row,
+                                        &mut app,
+                                        &mut main_pty,
+                                        remote_pty.as_mut(),
+                                        agent_pty.as_mut(),
+                                    );
+                                }
+                                MouseEventKind::Up(MouseButton::Left) => {
+                                    app.finish_panel_selection(&mut last_selected_text);
+                                }
                                 MouseEventKind::ScrollUp => {
-                                    if branch_diff_pane_area.contains(pos) {
-                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                                            if !modal.diff_wrap {
-                                                modal.diff_scroll_x =
-                                                    modal.diff_scroll_x.saturating_sub(4);
+                                    let mut file_changed = false;
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if branch_diff_pane_area.contains(pos) {
+                                            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                                if !modal.diff_wrap {
+                                                    modal.diff_scroll_x =
+                                                        modal.diff_scroll_x.saturating_sub(4);
+                                                }
+                                            } else {
+                                                modal.diff_scroll_y =
+                                                    modal.diff_scroll_y.saturating_sub(3);
                                             }
-                                        } else {
-                                            modal.diff_scroll_y =
-                                                modal.diff_scroll_y.saturating_sub(3);
+                                        } else if branch_diff_files_area.contains(pos)
+                                            && !modal.files.is_empty()
+                                        {
+                                            let next = modal.selected_file.saturating_sub(1);
+                                            if next != modal.selected_file {
+                                                modal.selected_file = next;
+                                                modal.diff_scroll_y = 0;
+                                                modal.diff_scroll_x = 0;
+                                                file_changed = true;
+                                            }
                                         }
-                                    } else if branch_diff_files_area.contains(pos)
-                                        && !modal.files.is_empty()
-                                    {
-                                        modal.selected_file = modal.selected_file.saturating_sub(1);
-                                        modal.diff_scroll_y = 0;
-                                        modal.diff_scroll_x = 0;
+                                    }
+                                    if file_changed {
+                                        app.clear_panel_selection();
+                                    } else {
+                                        update_dragging_selection_cursor(
+                                            mouse.column,
+                                            mouse.row,
+                                            &mut app,
+                                            &main_pty,
+                                            remote_pty.as_ref(),
+                                            agent_pty.as_ref(),
+                                        );
                                     }
                                 }
                                 MouseEventKind::ScrollDown => {
-                                    if branch_diff_pane_area.contains(pos) {
-                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
-                                            if !modal.diff_wrap {
-                                                let max_x = modal.max_diff_horizontal_scroll();
-                                                modal.diff_scroll_x = modal
-                                                    .diff_scroll_x
-                                                    .saturating_add(4)
-                                                    .min(max_x);
+                                    let mut file_changed = false;
+                                    if let Some(ref mut modal) = app.branch_diff_modal {
+                                        if branch_diff_pane_area.contains(pos) {
+                                            if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                                if !modal.diff_wrap {
+                                                    let max_x = modal.max_diff_horizontal_scroll();
+                                                    modal.diff_scroll_x = modal
+                                                        .diff_scroll_x
+                                                        .saturating_add(4)
+                                                        .min(max_x);
+                                                }
+                                            } else {
+                                                let max_y = modal.max_diff_vertical_scroll();
+                                                modal.diff_scroll_y = modal
+                                                    .diff_scroll_y
+                                                    .saturating_add(3)
+                                                    .min(max_y);
                                             }
-                                        } else {
-                                            let max_y = modal.max_diff_vertical_scroll();
-                                            modal.diff_scroll_y =
-                                                modal.diff_scroll_y.saturating_add(3).min(max_y);
+                                        } else if branch_diff_files_area.contains(pos)
+                                            && !modal.files.is_empty()
+                                        {
+                                            let next = (modal.selected_file + 1)
+                                                .min(modal.files.len().saturating_sub(1));
+                                            if next != modal.selected_file {
+                                                modal.selected_file = next;
+                                                modal.diff_scroll_y = 0;
+                                                modal.diff_scroll_x = 0;
+                                                file_changed = true;
+                                            }
                                         }
-                                    } else if branch_diff_files_area.contains(pos)
-                                        && !modal.files.is_empty()
-                                    {
-                                        modal.selected_file = (modal.selected_file + 1)
-                                            .min(modal.files.len().saturating_sub(1));
-                                        modal.diff_scroll_y = 0;
-                                        modal.diff_scroll_x = 0;
+                                    }
+                                    if file_changed {
+                                        app.clear_panel_selection();
+                                    } else {
+                                        update_dragging_selection_cursor(
+                                            mouse.column,
+                                            mouse.row,
+                                            &mut app,
+                                            &main_pty,
+                                            remote_pty.as_ref(),
+                                            agent_pty.as_ref(),
+                                        );
                                     }
                                 }
                                 MouseEventKind::ScrollLeft
-                                    if branch_diff_pane_area.contains(pos) && !modal.diff_wrap =>
+                                    if branch_diff_pane_area.contains(pos) =>
                                 {
-                                    modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
+                                    if let Some(ref mut modal) = app.branch_diff_modal
+                                        && !modal.diff_wrap
+                                    {
+                                        modal.diff_scroll_x = modal.diff_scroll_x.saturating_sub(4);
+                                    }
+                                    update_dragging_selection_cursor(
+                                        mouse.column,
+                                        mouse.row,
+                                        &mut app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
                                 }
                                 MouseEventKind::ScrollRight
-                                    if branch_diff_pane_area.contains(pos) && !modal.diff_wrap =>
+                                    if branch_diff_pane_area.contains(pos) =>
                                 {
-                                    let max_x = modal.max_diff_horizontal_scroll();
-                                    modal.diff_scroll_x =
-                                        modal.diff_scroll_x.saturating_add(4).min(max_x);
+                                    if let Some(ref mut modal) = app.branch_diff_modal
+                                        && !modal.diff_wrap
+                                    {
+                                        let max_x = modal.max_diff_horizontal_scroll();
+                                        modal.diff_scroll_x =
+                                            modal.diff_scroll_x.saturating_add(4).min(max_x);
+                                    }
+                                    update_dragging_selection_cursor(
+                                        mouse.column,
+                                        mouse.row,
+                                        &mut app,
+                                        &main_pty,
+                                        remote_pty.as_ref(),
+                                        agent_pty.as_ref(),
+                                    );
                                 }
                                 _ => {}
                             }
@@ -18625,6 +23541,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.terminal_commands_modal.is_none()
                         && app.branch_diff_modal.is_none()
                         && app.commit_detail_modal.is_none()
+                        && app.markdown_preview_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -18750,10 +23667,83 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else if app.commit_popup && !app.palette_open {
                         let pos = Position::new(mouse.column, mouse.row);
-                        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind
-                            && commit_push_checkbox_hit.contains(pos)
-                        {
-                            app.commit_and_push = !app.commit_and_push;
+                        match mouse.kind {
+                            MouseEventKind::Down(MouseButton::Left) => {
+                                commit_double_click_active = false;
+                                if commit_push_checkbox_hit.contains(pos) {
+                                    app.commit_and_push = !app.commit_and_push;
+                                } else if commit_input_area.contains(pos) {
+                                    let is_double_click =
+                                        !mouse.modifiers.contains(KeyModifiers::SHIFT)
+                                            && register_left_click(
+                                                &mut last_left_click,
+                                                mouse.column,
+                                                mouse.row,
+                                                Instant::now(),
+                                            );
+                                    let prev_cursor =
+                                        clamp_char_boundary(&app.commit_msg, app.commit_cursor);
+                                    let clicked_offset = wrapped_single_line_byte_offset(
+                                        &app.commit_msg,
+                                        commit_input_area,
+                                        commit_input_scroll_y,
+                                        mouse.column,
+                                        mouse.row,
+                                    );
+                                    if is_double_click {
+                                        if let Some((start, end)) = word_byte_bounds_at_offset(
+                                            &app.commit_msg,
+                                            clicked_offset,
+                                        ) {
+                                            app.commit_selection_anchor = Some(start);
+                                            app.commit_cursor = end;
+                                            commit_double_click_active = true;
+                                        } else {
+                                            app.commit_cursor = clicked_offset;
+                                            app.commit_selection_anchor = None;
+                                        }
+                                    } else {
+                                        app.commit_cursor = clicked_offset;
+                                        if mouse.modifiers.contains(KeyModifiers::SHIFT) {
+                                            if app.commit_selection_anchor.is_none() {
+                                                app.commit_selection_anchor = Some(prev_cursor);
+                                            }
+                                        } else {
+                                            app.commit_selection_anchor = Some(app.commit_cursor);
+                                        }
+                                    }
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
+                            MouseEventKind::Drag(MouseButton::Left) => {
+                                last_left_click = None;
+                                if !commit_double_click_active
+                                    && app.commit_selection_anchor.is_some()
+                                    && commit_input_area.width > 0
+                                    && commit_input_area.height > 0
+                                {
+                                    app.commit_cursor = wrapped_single_line_byte_offset(
+                                        &app.commit_msg,
+                                        commit_input_area,
+                                        commit_input_scroll_y,
+                                        mouse.column,
+                                        mouse.row,
+                                    );
+                                    app.editor_cursor_blink = std::time::Instant::now();
+                                }
+                            }
+                            MouseEventKind::Up(MouseButton::Left) => {
+                                commit_double_click_active = false;
+                                if app.commit_selection_anchor == Some(app.commit_cursor) {
+                                    app.commit_selection_anchor = None;
+                                } else if let Some((s, e)) = app.commit_selection_range()
+                                    && app.settings.auto_copy_selection
+                                {
+                                    let text = app.commit_msg[s..e].to_string();
+                                    app.status_msg = copy_panel_selection_status(&text);
+                                }
+                            }
+                            _ => {}
                         }
                     } else if app.confirm_push.is_some() && !app.palette_open {
                         let pos = Position::new(mouse.column, mouse.row);
@@ -18787,6 +23777,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && app.terminal_commands_modal.is_none()
                         && app.branch_diff_modal.is_none()
                         && app.commit_detail_modal.is_none()
+                        && app.markdown_preview_modal.is_none()
                     {
                         let pos = Position::new(mouse.column, mouse.row);
                         match mouse.kind {
@@ -18934,49 +23925,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                                 if let Some((rect, target)) = selection_rect {
-                                    let scroll = selection_scroll_offset(
+                                    start_panel_selection(
+                                        rect,
                                         target,
-                                        &app,
+                                        mouse.column,
+                                        mouse.row,
+                                        is_double_click,
+                                        last_frame_buffer.as_ref(),
+                                        &mut last_selected_text,
+                                        &mut app,
                                         &main_pty,
                                         remote_pty.as_ref(),
                                         agent_pty.as_ref(),
                                     );
-                                    if is_double_click {
-                                        if let Some(ref frame_buf) = last_frame_buffer
-                                            && let Some((start_col, end_col)) =
-                                                word_col_bounds_in_buffer(
-                                                    frame_buf,
-                                                    rect,
-                                                    mouse.column,
-                                                    mouse.row,
-                                                )
-                                        {
-                                            let sel = PanelSelection::word(
-                                                rect, target, start_col, end_col, mouse.row, scroll,
-                                            );
-                                            last_selected_text =
-                                                Some(extract_panel_selection_text_with_sources(
-                                                    frame_buf,
-                                                    &sel,
-                                                    scroll,
-                                                    &app,
-                                                    &main_pty,
-                                                    remote_pty.as_ref(),
-                                                    agent_pty.as_ref(),
-                                                ));
-                                            app.panel_selection = Some(sel);
-                                        } else {
-                                            last_selected_text = None;
-                                        }
-                                    } else {
-                                        app.panel_selection = Some(PanelSelection::start(
-                                            rect,
-                                            target,
-                                            mouse.column,
-                                            mouse.row,
-                                            scroll,
-                                        ));
-                                    }
                                 }
                             }
                             MouseEventKind::Drag(MouseButton::Left) => {
@@ -19137,6 +24098,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         && app.terminal_commands_modal.is_none()
                                         && app.branch_diff_modal.is_none()
                                         && app.commit_detail_modal.is_none()
+                                        && app.markdown_preview_modal.is_none()
                                         && app.editing_file.is_none()
                                         && !app.commit_popup
                                         && app.confirm_revert.is_none()
@@ -19162,13 +24124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         editor_inner_area,
                                     );
                                 }
-                                KeyCode::Char(c)
-                                    if !key.modifiers.intersects(
-                                        KeyModifiers::CONTROL
-                                            | KeyModifiers::SUPER
-                                            | KeyModifiers::ALT,
-                                    ) =>
-                                {
+                                KeyCode::Char(c) if is_text_input_char(&key, c) => {
                                     app.palette_query.push(c);
                                     app.palette_selected = 0;
                                 }
@@ -19357,8 +24313,368 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         continue;
                     }
+                    // 0b1. If the Markdown preview modal is open (can sit on top of branch diff modal)
+                    if app.markdown_preview_modal.is_some() {
+                        let ctrl_or_super = key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+                        let active_prompt = app
+                            .markdown_preview_modal
+                            .as_ref()
+                            .map(|m| m.prompt.clone())
+                            .unwrap_or(MarkdownPreviewPrompt::None);
+                        if let MarkdownPreviewPrompt::OpenLink { url, local_md_path } =
+                            active_prompt
+                        {
+                            match key.code {
+                                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                    }
+                                }
+                                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                    }
+                                    app.execute_markdown_preview_open_link(
+                                        url,
+                                        local_md_path,
+                                        false,
+                                    );
+                                }
+                                KeyCode::Char('o') | KeyCode::Char('O')
+                                    if local_md_path.is_some() =>
+                                {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                    }
+                                    app.execute_markdown_preview_open_link(
+                                        url,
+                                        local_md_path,
+                                        true,
+                                    );
+                                }
+                                KeyCode::Char('c') | KeyCode::Char('C') => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                    }
+                                    match copy_to_clipboard(&url) {
+                                        Ok(()) => {
+                                            app.status_msg = format!("Copied {url}");
+                                        }
+                                        Err(err) => {
+                                            app.status_msg = format!("Copy failed: {err}");
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                        if active_prompt != MarkdownPreviewPrompt::None {
+                            if ctrl_or_super
+                                && !key.modifiers.contains(KeyModifiers::ALT)
+                                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+                            {
+                                if let Ok(text) = read_from_clipboard()
+                                    && let Some(ref mut modal) = app.markdown_preview_modal
+                                {
+                                    let sanitized = sanitize_single_line_paste(&text);
+                                    if active_prompt == MarkdownPreviewPrompt::GotoLine {
+                                        modal
+                                            .prompt_input
+                                            .extend(sanitized.chars().filter(char::is_ascii_digit));
+                                    } else {
+                                        modal.prompt_input.push_str(&sanitized);
+                                    }
+                                }
+                                continue;
+                            }
+                            match key.code {
+                                KeyCode::Esc => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                        modal.prompt_input.clear();
+                                    }
+                                }
+                                KeyCode::Enter => {
+                                    let mut run_search = false;
+                                    let mut invalid_line: Option<String> = None;
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        let input = modal.prompt_input.trim().to_string();
+                                        match modal.prompt {
+                                            MarkdownPreviewPrompt::GotoLine => {
+                                                if let Ok(line_num) = input.parse::<usize>() {
+                                                    modal.goto_line(line_num);
+                                                } else if !input.is_empty() {
+                                                    invalid_line = Some(input);
+                                                }
+                                            }
+                                            MarkdownPreviewPrompt::Search => {
+                                                modal.search_query = modal.prompt_input.clone();
+                                                modal.search_match_idx = None;
+                                                modal.recompute_search_matches();
+                                                run_search = !modal.search_query.is_empty();
+                                            }
+                                            MarkdownPreviewPrompt::None
+                                            | MarkdownPreviewPrompt::OpenLink { .. } => {}
+                                        }
+                                        modal.prompt = MarkdownPreviewPrompt::None;
+                                        modal.prompt_input.clear();
+                                    }
+                                    if let Some(bad) = invalid_line {
+                                        app.status_msg = format!("Invalid line number: {bad}");
+                                    } else if run_search {
+                                        app.markdown_preview_find_next(false);
+                                    }
+                                }
+                                KeyCode::Backspace => {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt_input.pop();
+                                    }
+                                }
+                                KeyCode::Char(c)
+                                    if is_text_input_char(&key, c)
+                                        && (active_prompt != MarkdownPreviewPrompt::GotoLine
+                                            || c.is_ascii_digit()) =>
+                                {
+                                    if let Some(ref mut modal) = app.markdown_preview_modal {
+                                        modal.prompt_input.push(c);
+                                    }
+                                }
+                                _ => {
+                                    if let Some(hint) = macos_option_meta_hint(&key) {
+                                        app.status_msg = hint;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        if app.panel_selection.is_some()
+                            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                            && matches!(key.modifiers, KeyModifiers::ALT | KeyModifiers::CONTROL)
+                        {
+                            app.copy_active_panel_selection(&mut last_selected_text);
+                            continue;
+                        }
+                        if key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                            && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G'))
+                        {
+                            if let Some(ref mut modal) = app.markdown_preview_modal {
+                                modal.prompt = MarkdownPreviewPrompt::GotoLine;
+                                modal.prompt_input.clear();
+                            }
+                            continue;
+                        }
+                        if ctrl_or_super
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                            && matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F'))
+                        {
+                            if let Some(ref mut modal) = app.markdown_preview_modal {
+                                modal.prompt = MarkdownPreviewPrompt::Search;
+                                modal.prompt_input.clear();
+                            }
+                            continue;
+                        }
+                        if key.code == KeyCode::F(3)
+                            || (key.modifiers.contains(KeyModifiers::CONTROL)
+                                && !key.modifiers.contains(KeyModifiers::ALT)
+                                && key.code == KeyCode::Char('n'))
+                        {
+                            app.markdown_preview_find_next(true);
+                            continue;
+                        }
+                        if let Some(dir) = page_nav_direction(&key, true) {
+                            let step = markdown_preview_body_area.height.saturating_sub(2).max(10);
+                            if let Some(ref mut modal) = app.markdown_preview_modal {
+                                if modal.has_files_pane()
+                                    && modal.focus == MarkdownPreviewFocus::Files
+                                {
+                                    let list_step = if markdown_preview_files_list_area.height > 0 {
+                                        markdown_preview_files_list_area.height as usize
+                                    } else {
+                                        10
+                                    };
+                                    let next = page_index(
+                                        modal.selected_file,
+                                        modal.browse_files.len(),
+                                        list_step,
+                                        dir == PageDir::Down,
+                                    );
+                                    modal.select_browse_file(next);
+                                } else if modal.show_summary
+                                    && modal.focus == MarkdownPreviewFocus::Summary
+                                    && !modal.headings.is_empty()
+                                {
+                                    let list_step = if markdown_preview_summary_list_area.height > 0
+                                    {
+                                        markdown_preview_summary_list_area.height as usize
+                                    } else {
+                                        10
+                                    };
+                                    let next = page_index(
+                                        modal.selected_heading,
+                                        modal.headings.len(),
+                                        list_step,
+                                        dir == PageDir::Down,
+                                    );
+                                    modal.jump_to_heading(next);
+                                } else {
+                                    match dir {
+                                        PageDir::Up => {
+                                            modal.scroll_y = modal.scroll_y.saturating_sub(step);
+                                        }
+                                        PageDir::Down => {
+                                            modal.scroll_y = modal
+                                                .scroll_y
+                                                .saturating_add(step)
+                                                .min(modal.max_scroll_y);
+                                        }
+                                    }
+                                    modal.sync_selected_heading_to_scroll();
+                                }
+                            }
+                            continue;
+                        }
+                        match key.code {
+                            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                                app.markdown_preview_modal = None;
+                                app.clear_panel_selection();
+                            }
+                            KeyCode::Tab => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    modal.cycle_focus(true);
+                                }
+                            }
+                            KeyCode::BackTab => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    modal.cycle_focus(false);
+                                }
+                            }
+                            KeyCode::Enter => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    match modal.focus {
+                                        MarkdownPreviewFocus::Files => {
+                                            modal.focus = if modal.show_summary
+                                                && !modal.headings.is_empty()
+                                            {
+                                                MarkdownPreviewFocus::Summary
+                                            } else {
+                                                MarkdownPreviewFocus::Content
+                                            };
+                                        }
+                                        MarkdownPreviewFocus::Summary if modal.show_summary => {
+                                            let idx = modal.selected_heading;
+                                            modal.jump_to_heading(idx);
+                                            modal.focus = MarkdownPreviewFocus::Content;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            KeyCode::Up | KeyCode::Char('k') => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    if modal.has_files_pane()
+                                        && modal.focus == MarkdownPreviewFocus::Files
+                                    {
+                                        let next = cycle_index(
+                                            modal.selected_file,
+                                            modal.browse_files.len(),
+                                            false,
+                                        );
+                                        modal.select_browse_file(next);
+                                    } else if modal.show_summary
+                                        && modal.focus == MarkdownPreviewFocus::Summary
+                                        && !modal.headings.is_empty()
+                                    {
+                                        let next = cycle_index(
+                                            modal.selected_heading,
+                                            modal.headings.len(),
+                                            false,
+                                        );
+                                        modal.jump_to_heading(next);
+                                    } else {
+                                        modal.scroll_y = modal.scroll_y.saturating_sub(1);
+                                        modal.sync_selected_heading_to_scroll();
+                                    }
+                                }
+                            }
+                            KeyCode::Down | KeyCode::Char('j') => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal {
+                                    if modal.has_files_pane()
+                                        && modal.focus == MarkdownPreviewFocus::Files
+                                    {
+                                        let next = cycle_index(
+                                            modal.selected_file,
+                                            modal.browse_files.len(),
+                                            true,
+                                        );
+                                        modal.select_browse_file(next);
+                                    } else if modal.show_summary
+                                        && modal.focus == MarkdownPreviewFocus::Summary
+                                        && !modal.headings.is_empty()
+                                    {
+                                        let next = cycle_index(
+                                            modal.selected_heading,
+                                            modal.headings.len(),
+                                            true,
+                                        );
+                                        modal.jump_to_heading(next);
+                                    } else {
+                                        modal.scroll_y = modal
+                                            .scroll_y
+                                            .saturating_add(1)
+                                            .min(modal.max_scroll_y);
+                                        modal.sync_selected_heading_to_scroll();
+                                    }
+                                }
+                            }
+                            KeyCode::Left | KeyCode::Char('h') => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal
+                                    && modal.focus == MarkdownPreviewFocus::Content
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x = modal.scroll_x.saturating_sub(4);
+                                }
+                            }
+                            KeyCode::Right | KeyCode::Char('l') => {
+                                if let Some(ref mut modal) = app.markdown_preview_modal
+                                    && modal.focus == MarkdownPreviewFocus::Content
+                                    && !modal.wrap
+                                {
+                                    modal.scroll_x =
+                                        modal.scroll_x.saturating_add(4).min(modal.max_scroll_x);
+                                }
+                            }
+                            KeyCode::Char('s') | KeyCode::Char('S') => {
+                                app.toggle_markdown_preview_summary();
+                            }
+                            KeyCode::Char('u') | KeyCode::Char('U') => {
+                                app.toggle_markdown_preview_link_urls();
+                            }
+                            KeyCode::Char('w') | KeyCode::Char('W') => {
+                                app.toggle_markdown_preview_wrap();
+                            }
+                            KeyCode::Char('e') | KeyCode::Char('E') => {
+                                app.edit_markdown_preview_file();
+                            }
+                            KeyCode::Char('o') | KeyCode::Char('O') => {
+                                app.open_markdown_preview_file_in_app();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     // 0b2. If the commit detail modal is open
                     if app.commit_detail_modal.is_some() {
+                        if app.panel_selection.is_some()
+                            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                            && matches!(key.modifiers, KeyModifiers::ALT | KeyModifiers::CONTROL)
+                        {
+                            app.copy_active_panel_selection(&mut last_selected_text);
+                            continue;
+                        }
                         if let Some(dir) = page_nav_direction(&key, true) {
                             if let Some(ref mut modal) = app.commit_detail_modal {
                                 match dir {
@@ -19378,6 +24694,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match key.code {
                             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
                                 app.commit_detail_modal = None;
+                                app.clear_panel_selection();
                             }
                             KeyCode::Up | KeyCode::Char('k') => {
                                 if let Some(ref mut modal) = app.commit_detail_modal {
@@ -19412,6 +24729,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         modal.scroll_x = 0;
                                     }
                                 }
+                                app.clear_panel_selection();
                             }
                             KeyCode::Char('c') | KeyCode::Char('C') => {
                                 if let Some(ref modal) = app.commit_detail_modal {
@@ -19435,7 +24753,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
                         match mode {
                             BranchDiffModalMode::View => {
+                                if app.panel_selection.is_some()
+                                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                                    && matches!(
+                                        key.modifiers,
+                                        KeyModifiers::ALT | KeyModifiers::CONTROL
+                                    )
+                                {
+                                    app.copy_active_panel_selection(&mut last_selected_text);
+                                    continue;
+                                }
                                 if let Some(dir) = page_nav_direction(&key, true) {
+                                    let mut file_changed = false;
                                     if let Some(ref mut modal) = app.branch_diff_modal {
                                         match modal.focus {
                                             BranchDiffFocus::Files => {
@@ -19446,14 +24775,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     } else {
                                                         10
                                                     };
-                                                    modal.selected_file = page_index(
+                                                    let next = page_index(
                                                         modal.selected_file,
                                                         len,
                                                         step,
                                                         dir == PageDir::Down,
                                                     );
-                                                    modal.diff_scroll_y = 0;
-                                                    modal.diff_scroll_x = 0;
+                                                    if next != modal.selected_file {
+                                                        modal.selected_file = next;
+                                                        modal.diff_scroll_y = 0;
+                                                        modal.diff_scroll_x = 0;
+                                                        file_changed = true;
+                                                    }
                                                 }
                                             }
                                             BranchDiffFocus::Diff => {
@@ -19480,10 +24813,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                     }
+                                    if file_changed {
+                                        app.clear_panel_selection();
+                                    }
                                 } else {
                                     match key.code {
                                         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('Q') => {
                                             app.branch_diff_modal = None;
+                                            app.clear_panel_selection();
                                         }
                                         KeyCode::Tab | KeyCode::BackTab => {
                                             if let Some(ref mut modal) = app.branch_diff_modal {
@@ -19508,6 +24845,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 modal.diff_wrap = !modal.diff_wrap;
                                                 modal.diff_scroll_x = 0;
                                             }
+                                            app.clear_panel_selection();
+                                        }
+                                        KeyCode::Char('p') | KeyCode::Char('P') => {
+                                            app.open_branch_diff_selected_markdown_preview();
                                         }
                                         KeyCode::Left => {
                                             if let Some(ref mut modal) = app.branch_diff_modal
@@ -19534,6 +24875,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             }
                                         }
                                         KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                                            let mut file_changed = false;
                                             if let Some(ref mut modal) = app.branch_diff_modal {
                                                 match modal.focus {
                                                     BranchDiffFocus::Files => {
@@ -19546,6 +24888,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             );
                                                             modal.diff_scroll_y = 0;
                                                             modal.diff_scroll_x = 0;
+                                                            file_changed = true;
                                                         }
                                                     }
                                                     BranchDiffFocus::Diff => {
@@ -19558,8 +24901,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     }
                                                 }
                                             }
+                                            if file_changed {
+                                                app.clear_panel_selection();
+                                            }
                                         }
                                         KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                                            let mut file_changed = false;
                                             if let Some(ref mut modal) = app.branch_diff_modal {
                                                 match modal.focus {
                                                     BranchDiffFocus::Files => {
@@ -19572,6 +24919,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             );
                                                             modal.diff_scroll_y = 0;
                                                             modal.diff_scroll_x = 0;
+                                                            file_changed = true;
                                                         }
                                                     }
                                                     BranchDiffFocus::Diff => {
@@ -19579,6 +24927,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                             modal.diff_scroll_y.saturating_sub(1);
                                                     }
                                                 }
+                                            }
+                                            if file_changed {
+                                                app.clear_panel_selection();
                                             }
                                         }
                                         _ if ctrl => {}
@@ -20259,6 +25610,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             app.toggle_agent_panel();
                             continue;
                         }
+                        if app.agent_active_launcher.is_some()
+                            && app.settings.shortcuts.set_agent_auto_launch.matches(&key)
+                        {
+                            app.set_active_agent_as_auto_launch();
+                            continue;
+                        }
                         if app.settings.shortcuts.worktrees.matches(&key) {
                             app.open_worktree_modal();
                             continue;
@@ -20314,6 +25671,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     {
                                         app.open_selected_file();
                                     }
+                                    KeyCode::Char('p')
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.open_selected_markdown_preview();
+                                    }
                                     KeyCode::Char('o')
                                         if !key.modifiers.intersects(
                                             KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -20333,7 +25697,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     {
                                         app.request_revert_selected();
                                     }
-                                    _ => {}
+                                    _ => app.maybe_hint_macos_option_as_meta(&key),
                                 }
                             }
                         }
@@ -20364,6 +25728,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     {
                                         app.open_selected_file();
                                     }
+                                    KeyCode::Char('p')
+                                        if !key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::ALT,
+                                        ) =>
+                                    {
+                                        app.open_selected_markdown_preview();
+                                    }
                                     KeyCode::Char('o')
                                         if !key.modifiers.intersects(
                                             KeyModifiers::CONTROL | KeyModifiers::ALT,
@@ -20372,7 +25743,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.open_selected_file_in_app();
                                     }
                                     KeyCode::Char('w') => app.toggle_diff_wrap(),
-                                    _ => {}
+                                    _ => app.maybe_hint_macos_option_as_meta(&key),
                                 }
                             }
                         }
@@ -20583,7 +25954,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     app.request_launch_agent(real_idx);
                                                 }
                                             }
-                                            _ => {}
+                                            _ => app.maybe_hint_macos_option_as_meta(&key),
                                         }
                                     }
                                 }
@@ -20625,7 +25996,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     KeyCode::Down | KeyCode::Char('k') => {
                                         app.select_history(app.selected_history + 1);
                                     }
-                                    _ => {}
+                                    _ => app.maybe_hint_macos_option_as_meta(&key),
                                 }
                             }
                         }
@@ -20637,6 +26008,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.palette_query
                             .push_str(&sanitize_single_line_paste(&text));
                         app.palette_selected = 0;
+                    } else if let Some(ref mut modal) = app.markdown_preview_modal
+                        && matches!(
+                            modal.prompt,
+                            MarkdownPreviewPrompt::Search | MarkdownPreviewPrompt::GotoLine
+                        )
+                    {
+                        let sanitized = sanitize_single_line_paste(&text);
+                        if modal.prompt == MarkdownPreviewPrompt::GotoLine {
+                            modal
+                                .prompt_input
+                                .extend(sanitized.chars().filter(char::is_ascii_digit));
+                        } else {
+                            modal.prompt_input.push_str(&sanitized);
+                        }
                     } else if let Some(ref mut modal) = app.worktree_modal {
                         if matches!(modal.mode, WorktreeModalMode::List) {
                             modal.query.push_str(&sanitize_single_line_paste(&text));
@@ -20811,6 +26196,7 @@ mod tests {
             terminal_commands_modal: None,
             branch_diff_modal: None,
             commit_detail_modal: None,
+            markdown_preview_modal: None,
             pending_worktree_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
@@ -20836,6 +26222,7 @@ mod tests {
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
+            palette_last_by_context: std::collections::HashMap::new(),
             mouse_enabled: true,
             panel_selection: None,
             panel_copy_flash: None,
@@ -20849,6 +26236,7 @@ mod tests {
             agent_launch_cwd: None,
             local_term_cwd: std::env::current_dir().ok(),
             agent_pending_launch: None,
+            agent_pending_launch_cwd: None,
             agent_pending_stop: false,
             agent_error: None,
             agent_done_notify: false,
@@ -21239,7 +26627,9 @@ mod tests {
             "agent_panel_position": "left",
             "agent_launchers": [
                 { "name": "Claude", "command": "claude --continue" },
-                { "name": "Antigravity", "command": "agy", "active": false, "auto_resume": false }
+                { "name": "Antigravity", "command": "agy", "active": false, "auto_resume": false, "width_percent": 55 },
+                { "name": "Wide", "command": "wide", "width_percent": 99 },
+                { "name": "NullWidth", "command": "nw", "width_percent": null }
             ]
         }"#;
         let s = Settings::from_json_str(json).unwrap();
@@ -21253,16 +26643,32 @@ mod tests {
                     command: "claude --continue".into(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Antigravity".into(),
                     command: "agy".into(),
                     active: false,
                     auto_resume: false,
+                    width_percent: Some(55),
+                },
+                AgentLauncher {
+                    name: "Wide".into(),
+                    command: "wide".into(),
+                    active: true,
+                    auto_resume: true,
+                    width_percent: Some(80),
+                },
+                AgentLauncher {
+                    name: "NullWidth".into(),
+                    command: "nw".into(),
+                    active: true,
+                    auto_resume: true,
+                    width_percent: None,
                 },
             ]
         );
-        assert_eq!(s.active_agent_launchers().len(), 1);
+        assert_eq!(s.active_agent_launchers().len(), 3);
         assert_eq!(s.active_agent_launchers()[0].0, 0);
 
         assert!(Settings::from_json_str(r#"{ "agent_panel_position": "top" }"#).is_err());
@@ -21279,6 +26685,12 @@ mod tests {
         assert!(
             Settings::from_json_str(
                 r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "auto_resume": "yes" }] }"#
+            )
+            .is_err()
+        );
+        assert!(
+            Settings::from_json_str(
+                r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "width_percent": "wide" }] }"#
             )
             .is_err()
         );
@@ -22878,6 +28290,96 @@ struct App {"
     }
 
     #[test]
+    fn wrap_diff_lines_preserves_gutter_and_aligns_continuation() {
+        let theme = Theme::default();
+        let raw = vec![
+            (
+                'H',
+                None,
+                None,
+                "@@ -10,2 +10,2 @@ fn very_long_function_name(a, b)".to_string(),
+            ),
+            (' ', Some(10), Some(10), "short".to_string()),
+            (
+                '+',
+                None,
+                Some(11),
+                "let value = compute(first_arg, second_arg);".to_string(),
+            ),
+            ('-', Some(11), None, "old_line_text".to_string()),
+        ];
+        let lines = format_diff_lines(&raw, 2, &theme);
+        // Gutter is "  10   10 │ " (width 12). With viewport width 24:
+        // - line 1 content width = 12 (includes '+'/'-'/' ' sign)
+        // - continuation gutter is "          │  " (width 13), content width = 11
+        let wrapped = super::wrap_diff_lines(&lines, 24);
+        let texts: Vec<String> = wrapped
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+
+        assert_eq!(
+            texts,
+            vec![
+                "───────── │ fn very_long",
+                "          │ _function_na",
+                "          │ me(a, b)",
+                "  10   10 │  short",
+                "       11 │ +let value =",
+                "          │   compute(fi",
+                "          │  rst_arg, se",
+                "          │  cond_arg);",
+                "  11      │ -old_line_te",
+                "          │  xt",
+            ]
+        );
+        // Continuation lines preserve gutter muted style and content diff color.
+        assert_eq!(wrapped[5].spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(wrapped[5].spans[1].style.fg, Some(theme.diff_add_color));
+        assert_eq!(wrapped[9].spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(wrapped[9].spans[1].style.fg, Some(theme.diff_del_color));
+        assert_eq!(super::wrapped_lines_row_count(&lines, 24), wrapped.len());
+    }
+
+    #[test]
+    fn wrap_diff_lines_handles_narrow_viewports_and_wide_chars() {
+        let theme = Theme::default();
+        let line = format_diff_line('+', None, Some(1), "你好世界abc", 2, &theme).unwrap();
+        // Gutter width = 12. Viewport width 17 => first_content_w = 5 ("+你好"),
+        // cont_gutter width = 13, cont_content_w = 4 ("世界", "abc").
+        let wrapped = super::wrap_diff_lines(std::slice::from_ref(&line), 17);
+        let texts: Vec<String> = wrapped
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["        1 │ +你好", "          │  世界", "          │  abc",]
+        );
+        for l in &wrapped {
+            assert!(l.width() <= 17);
+        }
+
+        // Narrow viewport smaller than gutter falls back without panicking.
+        let narrow = super::wrap_diff_lines(std::slice::from_ref(&line), 6);
+        assert!(narrow.len() >= 3);
+        assert_eq!(
+            super::wrapped_lines_row_count(std::slice::from_ref(&line), 6),
+            narrow.len()
+        );
+    }
+
+    #[test]
     fn editor_scroll_clamps_to_last_visible_line() {
         let mut app = test_app();
         app.editor_buf = (0..20)
@@ -23128,6 +28630,7 @@ struct App {"
             &settings.shortcuts,
             &settings.theme,
             Focus::Diff,
+            false,
             false,
             false,
             false,
@@ -24347,6 +29850,162 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn persist_settings_value_creates_local_file_without_touching_global() {
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_local_persist_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = base.join("global").join("settings.json");
+        let project_dir = base.join("project");
+        let local_path = project_dir.join(".micro-ide").join("settings.json");
+        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(&global_path, Settings::default_json()).unwrap();
+        let global_before = std::fs::read_to_string(&global_path).unwrap();
+
+        let (loaded, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert!(!local_path.exists());
+        assert_eq!(loaded.terminal_maximized, super::TerminalMaximized::None);
+
+        let mut app = test_app();
+        app.settings = loaded;
+        app.settings_path = local_path.clone();
+        app.global_settings_path = global_path.clone();
+        app.focus = Focus::Term;
+
+        app.toggle_term_maximize();
+        app.toggle_diff_wrap();
+
+        assert!(local_path.exists());
+        let local_raw = std::fs::read_to_string(&local_path).unwrap();
+        assert!(local_raw.contains("\"terminal_maximized\": \"local\""));
+        assert!(local_raw.contains("\"diff_wrap\": true"));
+        assert_eq!(
+            std::fs::read_to_string(&global_path).unwrap(),
+            global_before
+        );
+
+        let (reloaded, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(reloaded.terminal_maximized, super::TerminalMaximized::Local);
+        assert!(reloaded.diff_wrap);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    static CWD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn switching_project_worktree_or_cwd_reloads_and_persists_local_settings() {
+        let _cwd_guard = CWD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct RestoreCwd(PathBuf);
+        impl Drop for RestoreCwd {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+
+        let orig_cwd = std::env::current_dir().unwrap();
+        let _restore = RestoreCwd(orig_cwd);
+
+        let base = std::env::temp_dir().join(format!(
+            "micro_ide_switch_settings_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = base.join("global").join("settings.json");
+        let repo_a = base.join("repo_a");
+        let repo_b = base.join("repo_b");
+        let repo_c = base.join("repo_c");
+        std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(repo_a.join(".micro-ide")).unwrap();
+        std::fs::create_dir_all(repo_b.join(".micro-ide")).unwrap();
+        std::fs::create_dir_all(&repo_c).unwrap();
+        git2::Repository::init(&repo_a).unwrap();
+        git2::Repository::init(&repo_b).unwrap();
+        git2::Repository::init(&repo_c).unwrap();
+
+        std::fs::write(&global_path, Settings::default_json()).unwrap();
+        std::fs::write(
+            repo_a.join(".micro-ide/settings.json"),
+            "{\n  \"terminal_maximized\": \"local\",\n  \"diff_wrap\": true\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo_b.join(".micro-ide/settings.json"),
+            "{\n  \"terminal_maximized\": \"remote\",\n  \"agent_panel_open\": false\n}\n",
+        )
+        .unwrap();
+
+        std::env::set_current_dir(&repo_a).unwrap();
+        let mut app = test_app();
+        app.global_settings_path = global_path.clone();
+        app.reload_settings();
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+        assert!(app.diff_wrap);
+        assert!(app.agent_panel_open);
+
+        // Switching project loads repo_b local settings
+        app.switch_to_project(&repo_b);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Remote);
+        assert!(!app.diff_wrap);
+        assert!(!app.agent_panel_open);
+        assert!(super::paths_refer_to_same_dir(
+            &app.settings_path,
+            &repo_b.join(".micro-ide/settings.json")
+        ));
+
+        // Switching via terminal cwd to repo_c (no local file) falls back to global defaults
+        app.local_term_cwd = Some(repo_b.clone());
+        assert!(app.sync_terminal_cwd(repo_c.clone()));
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::None);
+        assert!(app.agent_panel_open);
+        assert!(app.settings_path.ends_with(".micro-ide/settings.json"));
+        assert!(super::paths_refer_to_same_dir(
+            app.settings_path.parent().unwrap().parent().unwrap(),
+            &repo_c
+        ));
+        assert!(!repo_c.join(".micro-ide/settings.json").exists());
+
+        // Maximizing terminal in repo_c creates repo_c's local settings without modifying global
+        app.focus = Focus::Term;
+        app.toggle_term_maximize();
+        assert!(repo_c.join(".micro-ide/settings.json").exists());
+        let (reloaded_c, _) = super::load_settings_with_global_projects(
+            &repo_c.join(".micro-ide/settings.json"),
+            &global_path,
+        )
+        .unwrap();
+        assert_eq!(
+            reloaded_c.terminal_maximized,
+            super::TerminalMaximized::Local
+        );
+        let (global_after, _) = Settings::load_from_file(&global_path).unwrap();
+        assert_eq!(
+            global_after.terminal_maximized,
+            super::TerminalMaximized::None
+        );
+
+        // Switching worktree reloads target settings
+        app.switch_to_worktree(&repo_a);
+        assert_eq!(app.terminal_maximized, super::TerminalMaximized::Local);
+        assert!(app.diff_wrap);
+        assert!(super::paths_refer_to_same_dir(
+            &app.settings_path,
+            &repo_a.join(".micro-ide/settings.json")
+        ));
+
+        drop(_restore);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn parses_terminal_commands_and_caps_at_ten() {
         let json = r#"{
           "terminal_commands": [
@@ -25402,6 +31061,7 @@ Host *.internal !excluded
 
     #[test]
     fn sync_terminal_cwd_refreshes_panels_on_repo_change() {
+        let _cwd_guard = CWD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct RestoreCwd(PathBuf);
         impl Drop for RestoreCwd {
             fn drop(&mut self) {
@@ -26025,6 +31685,107 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn preview_modals_support_panel_selection_and_wrapped_commit_offset() {
+        use super::{
+            BranchDiffFileEntry, BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState,
+            CommitDetailModalState, DiffPreviewSource, Line, ListState, PanelSelection,
+            SelectionTarget, extract_diff_selection_text, wrapped_single_line_byte_offset,
+        };
+
+        let mut app = test_app();
+        assert!(app.supports_panel_selection());
+
+        app.branch_diff_modal = Some(BranchDiffModalState {
+            source: DiffPreviewSource::BranchVsTarget,
+            current_branch: "feat".to_string(),
+            target_branch: "main".to_string(),
+            files: vec![BranchDiffFileEntry {
+                path: "src/lib.rs".to_string(),
+                badge: 'M',
+                insertions: 2,
+                deletions: 0,
+                diff_lines: vec![
+                    Line::from("@@ -1,2 +1,4 @@"),
+                    Line::from("+let alpha = 1;"),
+                    Line::from("+let beta = 2;"),
+                    Line::from(" let gamma = 3;"),
+                ],
+            }],
+            selected_file: 0,
+            focus: BranchDiffFocus::Diff,
+            diff_scroll_y: 1,
+            diff_scroll_x: 0,
+            diff_wrap: false,
+            total_insertions: 2,
+            total_deletions: 0,
+            diff_viewport_height: 2,
+            diff_viewport_width: 30,
+            files_list_state: ListState::default(),
+            error: None,
+            mode: BranchDiffModalMode::View,
+        });
+        assert!(app.supports_panel_selection());
+
+        let branch_sel = PanelSelection {
+            panel_rect: Rect::new(0, 0, 30, 2),
+            target: SelectionTarget::BranchDiff,
+            anchor: (1, 1),
+            cursor: (13, 2),
+            is_dragging: false,
+            include_single_cell: false,
+        };
+        let entry = app
+            .branch_diff_modal
+            .as_ref()
+            .unwrap()
+            .selected_entry()
+            .unwrap();
+        assert_eq!(
+            extract_diff_selection_text(&entry.diff_lines, false, &branch_sel),
+            "let alpha = 1;\n+let beta = 2;"
+        );
+
+        app.branch_diff_modal.as_mut().unwrap().mode = BranchDiffModalMode::SelectTarget {
+            query: String::new(),
+            branches: vec!["main".to_string()],
+            selected: 0,
+        };
+        assert!(!app.supports_panel_selection());
+
+        app.branch_diff_modal = None;
+        app.commit_detail_modal = Some(CommitDetailModalState {
+            hash: "abcdef1234567890".to_string(),
+            author: "Dev".to_string(),
+            date: "2026-01-01".to_string(),
+            branch: "main".to_string(),
+            message: "feat: title\n\nDetailed body line".to_string(),
+            wrap: false,
+            scroll_y: 0,
+            scroll_x: 0,
+            max_scroll_y: 1,
+            max_scroll_x: 0,
+        });
+        assert!(app.supports_panel_selection());
+
+        app.palette_open = true;
+        assert!(!app.supports_panel_selection());
+        app.palette_open = false;
+
+        let area = Rect::new(10, 5, 5, 3);
+        let msg = "abcde12345ñxy";
+        assert_eq!(wrapped_single_line_byte_offset(msg, area, 0, 10, 5), 0);
+        assert_eq!(wrapped_single_line_byte_offset(msg, area, 0, 12, 6), 7);
+        assert_eq!(
+            wrapped_single_line_byte_offset(msg, area, 0, 11, 7),
+            "abcde12345ñ".len()
+        );
+        assert_eq!(
+            wrapped_single_line_byte_offset(msg, area, 0, 14, 7),
+            msg.len()
+        );
+    }
+
+    #[test]
     fn mouse_capture_setting_parses_toggles_and_persists() {
         let defaults = Settings::default();
         assert!(defaults.mouse_capture);
@@ -26154,7 +31915,7 @@ Host *.internal !excluded
 
         let theme = Theme::default();
         let line_text = |focus: Focus, pass: bool, running: bool, editing: bool| -> String {
-            super::format_status_bar_right(&defaults, &theme, focus, pass, running, editing)
+            super::format_status_bar_right(&defaults, &theme, focus, pass, running, editing, false)
                 .spans
                 .iter()
                 .map(|s| s.content.as_ref())
@@ -26405,12 +32166,14 @@ Host *.internal !excluded
                     command: "claude".into(),
                     active: true,
                     auto_resume: false,
+                    width_percent: None,
                 },
                 AgentLauncher {
                     name: "Codex".into(),
                     command: "codex".into(),
                     active: true,
                     auto_resume: true,
+                    width_percent: None,
                 },
             ]
         );
@@ -26462,24 +32225,28 @@ Host *.internal !excluded
                 command: format!("\"{}\" --flag", exec_path.display()),
                 active: true,
                 auto_resume: true,
+                width_percent: None,
             },
             AgentLauncher {
                 name: "MissingPath".into(),
                 command: missing_path.display().to_string(),
                 active: true,
                 auto_resume: true,
+                width_percent: None,
             },
             AgentLauncher {
                 name: "MissingCmd".into(),
                 command: "definitely_nonexistent_agent_binary_xyz_123".into(),
                 active: true,
                 auto_resume: true,
+                width_percent: None,
             },
             AgentLauncher {
                 name: "NonExec".into(),
                 command: non_exec_path.display().to_string(),
                 active: true,
                 auto_resume: true,
+                width_percent: None,
             },
         ];
 
@@ -26494,6 +32261,36 @@ Host *.internal !excluded
     }
 
     #[test]
+    fn agent_panel_width_override_uses_launcher_width_when_active() {
+        let mut app = test_app();
+        app.settings.agent_panel_width_percent = 32;
+        app.settings.agent_launchers[0].width_percent = None;
+        app.settings.agent_launchers[1].width_percent = Some(55);
+
+        // No active agent -> default width
+        assert_eq!(app.effective_agent_panel_width_percent(), 32);
+
+        // Active launcher without override -> default width
+        app.agent_active_launcher = Some(0);
+        assert_eq!(app.effective_agent_panel_width_percent(), 32);
+
+        // Active launcher with override -> overridden width
+        app.agent_active_launcher = Some(1);
+        assert_eq!(app.effective_agent_panel_width_percent(), 55);
+
+        // Stopped agent -> back to default width
+        app.agent_active_launcher = None;
+        assert_eq!(app.effective_agent_panel_width_percent(), 32);
+
+        // Body width helper reflects override width
+        let w_default = super::compute_agent_panel_body_width(200, 32, AgentPanelPosition::Right);
+        let w_override = super::compute_agent_panel_body_width(200, 55, AgentPanelPosition::Right);
+        assert!(w_override > w_default);
+        assert_eq!(w_default, 61);
+        assert_eq!(w_override, 107);
+    }
+
+    #[test]
     fn agent_launcher_two_line_layout_and_truncation() {
         let theme = Settings::default().theme;
         let launcher = AgentLauncher {
@@ -26501,6 +32298,7 @@ Host *.internal !excluded
             command: "claude --dangerously-skip-permissions".into(),
             active: true,
             auto_resume: false,
+            width_percent: None,
         };
 
         let line_text = |line: &ratatui::text::Line<'_>| -> String {
@@ -28043,6 +33841,64 @@ Host *.internal !excluded
             vp,
         );
         assert_eq!(app.editor_selection_range(), None);
+
+        // macOS Option+key (ALT) and AltGr (CONTROL | ALT) composed symbols (e.g. '#' via Option+3)
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('#'), KeyModifiers::ALT),
+            "test.txt",
+            vp,
+        );
+        app.handle_editor_key(
+            &KeyEvent::new(
+                KeyCode::Char('@'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            "test.txt",
+            vp,
+        );
+        // ASCII letter with ALT (shortcut) is NOT inserted as text
+        app.handle_editor_key(
+            &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT),
+            "test.txt",
+            vp,
+        );
+        assert!(app.editor_buf.contains("#@"));
+        assert!(!app.editor_buf.contains("#@c"));
+
+        // Option-as-Meta diagnostic hint when Option as Meta is disabled in non-text panels
+        let panel_hint = super::option_as_meta_panel_hint(&KeyEvent::new(
+            KeyCode::Char('π'),
+            KeyModifiers::NONE,
+        ));
+        assert!(
+            panel_hint
+                .as_deref()
+                .is_some_and(|m| m.contains("Option as Meta"))
+        );
+        assert_eq!(
+            super::option_as_meta_panel_hint(&KeyEvent::new(
+                KeyCode::Char('x'),
+                KeyModifiers::NONE,
+            )),
+            None
+        );
+
+        // Alt+digit produces an Option-as-Meta hint without inserting text
+        let alt3 = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT);
+        assert!(
+            super::option_meta_symbol_hint(&alt3)
+                .is_some_and(|m| m.contains("Opt+3 captured as Meta"))
+        );
+        assert!(
+            super::option_meta_symbol_hint(&KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE))
+                .is_none()
+        );
+        let before = app.editor_buf.clone();
+        app.handle_editor_key(&alt3, "test.txt", vp);
+        assert_eq!(app.editor_buf, before);
+        if cfg!(target_os = "macos") {
+            assert!(app.status_msg.contains("Opt+3 captured as Meta"));
+        }
         assert!(app.editing_file.is_some());
         assert_eq!(app.editor_prompt, EditorPrompt::None);
 
@@ -28150,5 +34006,829 @@ Host *.internal !excluded
         app.handle_commit_popup_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.commit_popup);
         assert!(app.commit_msg.is_empty());
+    }
+
+    #[test]
+    fn is_markdown_path_detects_markdown_extensions() {
+        assert!(super::is_markdown_path("README.md"));
+        assert!(super::is_markdown_path("docs/GUIDE.MD"));
+        assert!(super::is_markdown_path("notes.markdown"));
+        assert!(super::is_markdown_path("page.mdx"));
+        assert!(!super::is_markdown_path("src/main.rs"));
+        assert!(!super::is_markdown_path("README"));
+        assert!(!super::is_markdown_path("docs/"));
+    }
+
+    #[test]
+    fn render_markdown_lines_formats_blocks_tables_alerts_and_inline_styles() {
+        let md = "\
+---
+title: Demo
+---
+
+# Main Heading
+
+## Section
+
+Paragraph with **bold**, *italic*, ~~strike~~, `inline()`, and [Docs](https://example.com).
+
+> [!NOTE]
+> Important callout message.
+
+- [x] Done task
+- [ ] Pending task
+- Regular bullet
+  - Nested bullet
+1. First item
+
+| Name | Value |
+| --- | ---: |
+| `alpha` | 42 |
+
+```rust
+fn main() {}
+```
+
+---
+";
+        let theme = Theme::default();
+        let lines = super::render_markdown_lines(md, 100, true, &theme);
+        let plain: Vec<String> = lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = plain.join("\n");
+
+        assert!(joined.contains("╭─ frontmatter"));
+        assert!(joined.contains("Main Heading"));
+        assert!(joined.contains("━━━"));
+        assert!(joined.contains("Section"));
+        assert!(joined.contains("inline()"));
+        assert!(joined.contains("Docs"));
+        assert!(!joined.contains("https://example.com"));
+        // With show_link_urls=true, renders the URL instead of the link text (including badge links)
+        let (url_lines, _, url_links, _) = super::render_markdown_full(
+            "[Docs](https://example.com) [![CI](https://img.example/ci.svg)](https://ci.example.com)",
+            120,
+            true,
+            true,
+            &theme,
+        );
+        let url_plain: String = url_lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(url_plain, "https://example.com https://ci.example.com");
+        assert_eq!(url_links[0].len(), 2);
+        assert_eq!(url_links[0][0].url, "https://example.com");
+        assert_eq!(url_links[0][1].url, "https://ci.example.com");
+
+        // Click hitboxes work in Text mode as well
+        let (_, _, text_links, _) = super::render_markdown_full(
+            "See [Docs](https://example.com) now",
+            80,
+            true,
+            false,
+            &theme,
+        );
+        assert_eq!(text_links[0].len(), 1);
+        assert_eq!(text_links[0][0].start_col, 4);
+        assert_eq!(text_links[0][0].end_col, 8);
+        assert_eq!(text_links[0][0].url, "https://example.com");
+
+        // Relative .md link resolution works from nested docs/
+        assert_eq!(
+            super::resolve_markdown_link_path("README.md", "docs/SHORTCUTS.md"),
+            Some("docs/SHORTCUTS.md".to_string())
+        );
+        assert_eq!(
+            super::resolve_markdown_link_path("docs/SHORTCUTS.md", "SETTINGS.md"),
+            Some("docs/SETTINGS.md".to_string())
+        );
+        assert_eq!(
+            super::resolve_markdown_link_path("README.md", "https://example.com"),
+            None
+        );
+
+        // Code block syntax highlighting styles keywords and strings distinctly
+        let rust_spans =
+            super::md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
+        assert!(
+            rust_spans
+                .iter()
+                .any(|s| s.content == "fn" && s.style.fg == Some(theme.palette_color))
+        );
+        assert!(
+            rust_spans
+                .iter()
+                .any(|s| s.content == "\"hi\"" && s.style.fg == Some(theme.diff_add_color))
+        );
+        assert!(
+            rust_spans
+                .iter()
+                .any(|s| s.content == "// ok" && s.style.fg == Some(theme.muted_color))
+        );
+        assert!(joined.contains("ℹ NOTE"));
+        assert!(joined.contains("Important callout message."));
+        assert!(joined.contains("☑ Done task"));
+        assert!(joined.contains("☐ Pending task"));
+        assert!(joined.contains("• Regular bullet"));
+        assert!(joined.contains("◦ Nested bullet"));
+        assert!(joined.contains("1. First item"));
+        assert!(joined.contains("┌"));
+        assert!(joined.contains("Name"));
+        assert!(joined.contains("42"));
+        assert!(joined.contains("╰"));
+        assert!(joined.contains("╭─ rust "));
+        assert!(joined.contains("│ fn main() {}"));
+
+        // Code block top/bottom borders match in width and preserve indentation
+        let code_md = "```json\n{\n  \"key\": \"val\"\n}\n```";
+        let code_lines = super::render_markdown_lines(code_md, 80, true, &theme);
+        assert_eq!(code_lines[0].width(), code_lines.last().unwrap().width());
+        let code_body: String = code_lines[2]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(code_body, "│   \"key\": \"val\"");
+
+        // Narrow width wraps long paragraphs cleanly
+        let wrapped = super::render_markdown_lines(
+            "One two three four five six seven eight nine ten eleven twelve.",
+            24,
+            true,
+            &theme,
+        );
+        assert!(wrapped.len() >= 3);
+        assert!(wrapped.iter().all(|l| l.width() <= 24));
+
+        // With wrap=false, paragraph stays on a single unwrapped line
+        let unwrapped = super::render_markdown_lines(
+            "One two three four five six seven eight nine ten eleven twelve.",
+            24,
+            false,
+            &theme,
+        );
+        assert_eq!(unwrapped.len(), 1);
+        assert!(unwrapped[0].width() > 24);
+
+        // Real docs/SHORTCUTS.md: wide table fits within modal width and keeps the final lines
+        if let Ok(shortcuts_md) = std::fs::read_to_string("docs/SHORTCUTS.md") {
+            let rendered = super::render_markdown_lines(&shortcuts_md, 80, true, &theme);
+            let all_text: String = rendered
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(all_text.contains("\"open_folder\": \"F11\""));
+            assert!(all_text.contains("Shortcut / Action"));
+            assert!(all_text.contains("Description"));
+            // All table border/cell lines must fit within width 80
+            for line in &rendered {
+                let s: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                if s.starts_with('┌')
+                    || s.starts_with('│')
+                    || s.starts_with('├')
+                    || s.starts_with('└')
+                {
+                    assert!(
+                        line.width() <= 80,
+                        "table line exceeded width 80 ({}): {s}",
+                        line.width()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_preview_opens_from_files_and_branch_diff_and_exposes_palette_actions() {
+        let mut app = test_app();
+        app.focus = Focus::Files;
+        app.files = vec![
+            FileEntry {
+                path: "src/main.rs".into(),
+                status: FileStatus::Modified,
+                stats: DiffStats::default(),
+            },
+            FileEntry {
+                path: "README.md".into(),
+                status: FileStatus::Modified,
+                stats: DiffStats::default(),
+            },
+        ];
+
+        // Non-markdown file is rejected cleanly
+        app.selected_file = 0;
+        assert!(!app.selected_file_is_markdown());
+        app.open_selected_markdown_preview();
+        assert!(app.markdown_preview_modal.is_none());
+        assert!(app.status_msg.contains("only supports Markdown"));
+
+        // Status bar shows Preview hint only when a Markdown file is selected
+        app.selected_file = 1;
+        assert!(app.selected_file_is_markdown());
+        let bar_md: String = super::format_status_bar_right(
+            &app.settings.shortcuts,
+            &app.settings.theme,
+            Focus::Files,
+            false,
+            false,
+            false,
+            app.selected_file_is_markdown(),
+        )
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+        assert!(bar_md.contains("p Preview"));
+
+        // Files context palette prioritizes PreviewReadme and opens README.md directly
+        let files_entries = app.context_palette_entries();
+        assert!(
+            files_entries
+                .iter()
+                .take(8)
+                .any(|e| e.action == PaletteAction::PreviewReadme)
+        );
+        app.execute_palette_action(PaletteAction::PreviewReadme);
+        assert!(
+            app.markdown_preview_modal
+                .as_ref()
+                .is_some_and(|m| m.path.eq_ignore_ascii_case("README.md"))
+        );
+        app.markdown_preview_modal = None;
+
+        // BranchDiffModal exposes Markdown preview action when a .md file is selected
+        app.branch_diff_modal = Some(super::BranchDiffModalState {
+            source: super::DiffPreviewSource::BranchVsTarget,
+            current_branch: "feat".into(),
+            target_branch: "main".into(),
+            files: vec![super::BranchDiffFileEntry {
+                path: "README.md".into(),
+                badge: 'M',
+                insertions: 1,
+                deletions: 0,
+                diff_lines: Vec::new(),
+            }],
+            selected_file: 0,
+            focus: super::BranchDiffFocus::Files,
+            diff_scroll_y: 0,
+            diff_scroll_x: 0,
+            diff_wrap: false,
+            total_insertions: 1,
+            total_deletions: 0,
+            diff_viewport_height: 20,
+            diff_viewport_width: 80,
+            files_list_state: ratatui::widgets::ListState::default(),
+            error: None,
+            mode: super::BranchDiffModalMode::View,
+        });
+        let branch_entries = app.context_palette_entries();
+        assert!(
+            branch_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::BranchDiffPreviewMarkdown)
+        );
+
+        // Opening preview modal on top of branch_diff_modal prioritizes Markdown Preview palette entries
+        app.open_markdown_preview(
+            "README.md".into(),
+            super::MarkdownPreviewSource::WorkingTree,
+            "# Hello".into(),
+        );
+        assert!(app.has_modal_open());
+        let preview_entries = app.context_palette_entries();
+        assert!(
+            preview_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::MarkdownPreviewEdit)
+        );
+        assert!(
+            preview_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::MarkdownPreviewOpenInApp)
+        );
+        assert!(
+            preview_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::MarkdownPreviewClose)
+        );
+
+        // Closing preview returns to branch_diff_modal
+        app.execute_palette_action(PaletteAction::MarkdownPreviewClose);
+        assert!(app.markdown_preview_modal.is_none());
+        assert!(app.branch_diff_modal.is_some());
+    }
+
+    #[test]
+    fn markdown_preview_search_find_next_wraps_and_highlights() {
+        let mut app = test_app();
+        app.open_markdown_preview(
+            "README.md".into(),
+            super::MarkdownPreviewSource::WorkingTree,
+            "# Alpha\n\nFirst beta line\n\nSecond BETA line".into(),
+        );
+        let theme = app.settings.theme.clone();
+        if let Some(ref mut modal) = app.markdown_preview_modal {
+            modal.viewport_height = 2;
+            modal.ensure_rendered(80, &theme);
+            modal.max_scroll_y = (modal.rendered_lines.len() as u16).saturating_sub(2);
+            modal.search_query = "beta".into();
+            modal.recompute_search_matches();
+            assert_eq!(modal.search_matches.len(), 2);
+        }
+
+        // First search jumps to match 1/2
+        app.markdown_preview_find_next(false);
+        assert_eq!(app.status_msg, "Found \"beta\" (1/2)");
+
+        // Find Next advances to 2/2 and wraps back to 1/2
+        app.markdown_preview_find_next(true);
+        assert_eq!(app.status_msg, "Found \"beta\" (2/2)");
+        app.markdown_preview_find_next(true);
+        assert_eq!(app.status_msg, "Found \"beta\" (1/2)");
+
+        // Highlight helper marks matched substring with REVERSED
+        let line = ratatui::text::Line::from("First beta line");
+        let highlighted = super::highlight_markdown_line(&line, "BETA", true, &theme);
+        assert!(highlighted.spans.iter().any(|s| {
+            s.content == "beta"
+                && s.style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+        }));
+
+        // Go to line jumps by source line number and clamps cleanly
+        if let Some(ref mut modal) = app.markdown_preview_modal {
+            // Source line 3 is "First beta line"
+            modal.goto_line(3);
+            let landed: String = modal.rendered_lines[modal.scroll_y as usize]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect();
+            assert!(landed.contains("First beta line"));
+            modal.goto_line(999);
+            assert_eq!(modal.scroll_y, modal.max_scroll_y);
+            modal.goto_line(0);
+            assert_eq!(modal.scroll_y, 0);
+        }
+    }
+
+    #[test]
+    fn markdown_preview_summary_extracts_headings_jumps_and_persists_setting() {
+        let md = "# Top Title\n\nIntro\n\n## Section **One**\n\nBody\n\n### Subsection `A`\n\nEnd";
+        let theme = Theme::default();
+        let (lines, headings) = super::render_markdown_with_headings(md, 80, true, &theme);
+        assert_eq!(headings.len(), 3);
+        assert_eq!(headings[0].level, 1);
+        assert_eq!(headings[0].title, "Top Title");
+        assert_eq!(headings[1].level, 2);
+        assert_eq!(headings[1].title, "Section One");
+        assert_eq!(headings[2].level, 3);
+        assert_eq!(headings[2].title, "Subsection A");
+        assert!(headings[0].line_index < headings[1].line_index);
+        assert!(headings[1].line_index < headings[2].line_index);
+        assert!(headings[2].line_index < lines.len());
+
+        // Setting parses cleanly and persists on toggle
+        let parsed = Settings::from_json_str(r#"{ "markdown_preview_summary": false }"#).unwrap();
+        assert!(!parsed.markdown_preview_summary);
+
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-md-summary-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let settings_path = dir.join("settings.json");
+        std::fs::write(&settings_path, "{}\n").unwrap();
+
+        let mut app = test_app();
+        app.settings_path = settings_path.clone();
+        app.open_markdown_preview(
+            "README.md".into(),
+            super::MarkdownPreviewSource::WorkingTree,
+            md.into(),
+        );
+        if let Some(ref mut modal) = app.markdown_preview_modal {
+            assert!(modal.show_summary);
+            modal.ensure_rendered(80, &theme);
+            modal.max_scroll_y = modal.rendered_lines.len() as u16;
+            modal.jump_to_heading(2);
+            assert_eq!(modal.selected_heading, 2);
+            assert_eq!(modal.scroll_y as usize, modal.headings[2].line_index);
+
+            // Scrolling to the bottom highlights the final heading even when it is below scroll_y
+            modal.viewport_height = 6;
+            modal.max_scroll_y = modal.rendered_lines.len().saturating_sub(6) as u16;
+            modal.scroll_y = modal.max_scroll_y;
+            modal.sync_selected_heading_to_scroll();
+            assert_eq!(modal.selected_heading, modal.headings.len() - 1);
+            modal.scroll_y = 0;
+            modal.sync_selected_heading_to_scroll();
+            assert_eq!(modal.selected_heading, 0);
+        }
+
+        app.toggle_markdown_preview_summary();
+        assert!(!app.settings.markdown_preview_summary);
+        assert!(
+            app.markdown_preview_modal
+                .as_ref()
+                .is_some_and(|m| !m.show_summary)
+        );
+
+        app.toggle_markdown_preview_wrap();
+        assert!(!app.settings.markdown_preview_wrap);
+        assert!(app.markdown_preview_modal.as_ref().is_some_and(|m| !m.wrap));
+
+        app.toggle_markdown_preview_link_urls();
+        assert!(app.settings.markdown_preview_link_urls);
+        assert!(
+            app.markdown_preview_modal
+                .as_ref()
+                .is_some_and(|m| m.show_link_urls)
+        );
+
+        let saved = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(saved.contains("\"markdown_preview_summary\": false"));
+        assert!(saved.contains("\"markdown_preview_wrap\": false"));
+        assert!(saved.contains("\"markdown_preview_link_urls\": true"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn browse_markdown_files_collects_recursively_and_cycles_three_panes() {
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-md-browse-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("docs/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("README.md"), "# Root").unwrap();
+        std::fs::write(dir.join("docs/GUIDE.md"), "# Guide").unwrap();
+        std::fs::write(dir.join("docs/sub/notes.mdx"), "# Notes").unwrap();
+        std::fs::write(dir.join("src_code.rs"), "fn main() {}").unwrap();
+        std::fs::write(dir.join("target/ignored.md"), "# Ignored").unwrap();
+        std::fs::write(dir.join("node_modules/ignored.md"), "# Ignored").unwrap();
+
+        let files = super::collect_markdown_files_in_dir(&dir);
+        assert_eq!(
+            files,
+            vec!["docs/GUIDE.md", "docs/sub/notes.mdx", "README.md"]
+        );
+
+        let mut modal = super::MarkdownPreviewModalState::new_browser(
+            files,
+            "# Root".into(),
+            true,
+            true,
+            false,
+        );
+        assert!(modal.has_files_pane());
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Files);
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Summary);
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Content);
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Files);
+        modal.cycle_focus(false);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Content);
+
+        // With summary hidden, cycles only between Files and Content
+        modal.show_summary = false;
+        modal.focus = super::MarkdownPreviewFocus::Files;
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Content);
+        modal.cycle_focus(true);
+        assert_eq!(modal.focus, super::MarkdownPreviewFocus::Files);
+
+        // Files context palette prioritizes BrowseMarkdownFiles
+        let mut app = test_app();
+        app.focus = Focus::Files;
+        let entries = app.context_palette_entries();
+        assert!(
+            entries
+                .iter()
+                .take(10)
+                .any(|e| e.action == PaletteAction::BrowseMarkdownFiles)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn palette_tracks_last_used_action_in_memory_and_pins_it_first() {
+        let mut app = test_app();
+        app.focus = Focus::Files;
+
+        // Initially no entry is marked as last
+        let initial = app.context_palette_entries();
+        assert!(initial.iter().all(|e| !e.is_last));
+
+        // Executing a command in the global palette pins it first with [LAST] across panels
+        app.execute_palette_action(PaletteAction::ToggleDiffWrap);
+        let entries = app.context_palette_entries();
+        assert_eq!(entries[0].action, PaletteAction::ToggleDiffWrap);
+        assert!(entries[0].is_last);
+        assert!(entries[1..].iter().all(|e| !e.is_last));
+
+        app.focus = Focus::History;
+        let history_entries = app.context_palette_entries();
+        assert_eq!(history_entries[0].action, PaletteAction::ToggleDiffWrap);
+        assert!(history_entries[0].is_last);
+        assert!(history_entries[1..].iter().all(|e| !e.is_last));
+
+        // Filtering preserves the is_last flag when matching
+        app.palette_query = "wrap".into();
+        let filtered = app.filtered_context_palette_entries();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].action, PaletteAction::ToggleDiffWrap);
+        assert!(filtered[0].is_last);
+        app.palette_query.clear();
+
+        // Modal contextual palettes do NOT show the global last and track their own last independently
+        app.commit_popup = true;
+        let modal_before = app.context_palette_entries();
+        assert!(modal_before.iter().all(|e| !e.is_last));
+        app.execute_palette_action(PaletteAction::CommitTogglePush);
+        let modal_after = app.context_palette_entries();
+        assert_eq!(modal_after[0].action, PaletteAction::CommitTogglePush);
+        assert!(modal_after[0].is_last);
+        assert!(modal_after[1..].iter().all(|e| !e.is_last));
+
+        // Closing the modal preserves the global palette's last (modal action did not overwrite it)
+        app.commit_popup = false;
+        let global_restored = app.context_palette_entries();
+        assert_eq!(global_restored[0].action, PaletteAction::ToggleDiffWrap);
+        assert!(global_restored[0].is_last);
+        assert!(global_restored[1..].iter().all(|e| !e.is_last));
+    }
+
+    #[test]
+    fn palette_item_line_with_last_badge_styles_and_aligns_shortcut() {
+        let line = super::format_palette_item_line_with_badge(
+            "Diff: Toggle Line Wrap",
+            "Ctrl+W",
+            true,
+            40,
+            Color::Cyan,
+            Color::DarkGray,
+        );
+        assert_eq!(line.spans[0].content.as_ref(), "[LAST] ");
+        assert_eq!(line.spans[0].style.fg, Some(Color::Cyan));
+        assert!(
+            line.spans[0]
+                .style
+                .add_modifier
+                .contains(super::Modifier::BOLD)
+        );
+
+        let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(rendered.chars().count(), 40);
+        assert!(rendered.starts_with("[LAST] Diff: Toggle Line Wrap"));
+        assert!(rendered.ends_with("[ctrl+w]"));
+
+        let no_shortcut = super::format_palette_item_line_with_badge(
+            "Settings: Reload",
+            "",
+            true,
+            30,
+            Color::Cyan,
+            Color::DarkGray,
+        );
+        let rendered_no_shortcut: String = no_shortcut
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(rendered_no_shortcut, "[LAST] Settings: Reload");
+    }
+
+    #[test]
+    fn agent_auto_launch_is_local_only_in_validation_and_loading() {
+        assert!(!Settings::default_json().contains("agent_auto_launch"));
+
+        let local_errs =
+            Settings::validate_json_str_for_scope(r#"{ "agent_auto_launch": "Claude" }"#, true);
+        assert!(
+            local_errs.is_empty(),
+            "expected valid local setting, got {local_errs:?}"
+        );
+
+        let global_errs =
+            Settings::validate_json_str_for_scope(r#"{ "agent_auto_launch": "Claude" }"#, false);
+        assert_eq!(global_errs.len(), 1);
+        assert!(global_errs[0].message.contains("local"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_auto_launch_scope_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = dir.join("global_settings.json");
+        let local_path = dir.join("repo").join(".micro-ide").join("settings.json");
+        std::fs::create_dir_all(local_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &global_path,
+            r#"{ "agent_panel_open": true, "agent_auto_launch": "Claude" }"#,
+        )
+        .unwrap();
+        std::fs::write(&local_path, "{}").unwrap();
+
+        let (loaded_global_only, warn) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(loaded_global_only.agent_auto_launch, None);
+        assert!(
+            warn.as_deref()
+                .is_some_and(|w| w.contains("agent_auto_launch") && w.contains("[global]")),
+            "expected global warning, got {warn:?}"
+        );
+
+        std::fs::write(&local_path, r#"{ "agent_auto_launch": "Codex" }"#).unwrap();
+        let (loaded_with_local, _) =
+            super::load_settings_with_global_projects(&local_path, &global_path).unwrap();
+        assert_eq!(
+            loaded_with_local.agent_auto_launch.as_deref(),
+            Some("Codex")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_auto_launch_respects_panel_visibility_name_lookup_and_project_switch() {
+        let mut app = test_app();
+        app.focus = Focus::Term;
+        app.agent_panel_open = false;
+        app.settings.agent_auto_launch = Some("codex".to_string());
+
+        // Panel hidden -> must NOT launch or open the panel
+        assert!(!app.maybe_queue_auto_launch_agent(Some(PathBuf::from("/tmp/proj")), false));
+        assert!(!app.agent_panel_open);
+        assert_eq!(app.agent_pending_launch, None);
+        assert_eq!(app.focus, Focus::Term);
+
+        // Panel open -> queues matching active launcher (case-insensitive) and preserves focus
+        app.agent_panel_open = true;
+        assert!(app.maybe_queue_auto_launch_agent(Some(PathBuf::from("/tmp/proj")), false));
+        assert_eq!(app.agent_pending_launch, Some((2, None)));
+        assert_eq!(
+            app.agent_pending_launch_cwd,
+            Some(PathBuf::from("/tmp/proj"))
+        );
+        assert_eq!(app.agent_selected_launcher, 2);
+        assert_eq!(app.focus, Focus::Term);
+        assert_eq!(app.agent_error, None);
+
+        // Unknown name -> reports error and stops running agent when switching projects
+        app.agent_pending_launch = None;
+        app.agent_active_launcher = Some(0);
+        app.settings.agent_auto_launch = Some("DoesNotExist".to_string());
+        assert!(!app.maybe_queue_auto_launch_agent(Some(PathBuf::from("/tmp/proj2")), true));
+        assert_eq!(app.agent_pending_launch, None);
+        assert!(app.agent_pending_stop);
+        assert!(
+            app.agent_error
+                .as_deref()
+                .is_some_and(|e| e.contains("DoesNotExist") && e.contains("not found"))
+        );
+
+        // Inactive launcher -> reports inactive error
+        app.agent_pending_stop = false;
+        app.agent_error = None;
+        app.settings.agent_launchers[0].active = false;
+        app.settings.agent_auto_launch = Some("Claude".to_string());
+        assert!(!app.maybe_queue_auto_launch_agent(None, false));
+        assert!(
+            app.agent_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Claude") && e.contains("inactive"))
+        );
+
+        // Project switch integration: project with auto_launch vs project without auto_launch
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_auto_launch_switch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = dir.join("global_settings.json");
+        let proj_a = dir.join("proj_a");
+        let proj_b = dir.join("proj_b");
+        std::fs::create_dir_all(proj_a.join(".micro-ide")).unwrap();
+        std::fs::create_dir_all(proj_b.join(".micro-ide")).unwrap();
+        std::fs::write(&global_path, r#"{ "agent_panel_open": true }"#).unwrap();
+        std::fs::write(
+            proj_a.join(".micro-ide").join("settings.json"),
+            r#"{ "agent_auto_launch": "Antigravity" }"#,
+        )
+        .unwrap();
+        std::fs::write(proj_b.join(".micro-ide").join("settings.json"), "{}").unwrap();
+
+        let mut switch_app = test_app();
+        switch_app.global_settings_path = global_path;
+        switch_app.settings_path = proj_b.join(".micro-ide").join("settings.json");
+
+        switch_app.switch_settings_project(&proj_a);
+        assert_eq!(switch_app.agent_pending_launch, Some((1, None)));
+        assert_eq!(switch_app.agent_pending_launch_cwd, Some(proj_a.clone()));
+
+        // Switching to a project without agent_auto_launch does nothing
+        switch_app.agent_pending_launch = None;
+        switch_app.agent_pending_launch_cwd = None;
+        switch_app.agent_pending_stop = false;
+        switch_app.switch_settings_project(&proj_b);
+        assert_eq!(switch_app.agent_pending_launch, None);
+        assert!(!switch_app.agent_pending_stop);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_auto_launch_status_hint_and_shortcut_persist_locally() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_set_auto_launch_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let global_path = dir.join("global_settings.json");
+        let local_path = dir.join("repo").join(".micro-ide").join("settings.json");
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        std::fs::write(&global_path, r#"{ "agent_panel_open": true }"#).unwrap();
+
+        let mut app = test_app();
+        app.global_settings_path = global_path.clone();
+        app.settings_path = local_path.clone();
+        app.settings.agent_auto_launch = None;
+
+        let key = app
+            .settings
+            .shortcuts
+            .set_agent_auto_launch
+            .primary_display();
+        assert!(!key.is_empty());
+
+        // No auto-launch configured -> launch message hints shortcut
+        let msg_unset = app.agent_launch_status_msg("Claude", "claude --continue");
+        assert!(msg_unset.contains("Launched Claude (claude --continue)"));
+        assert!(msg_unset.contains(&format!("{key} to auto-launch next time")));
+
+        // Different agent configured -> launch message hints shortcut
+        app.settings.agent_auto_launch = Some("Codex".to_string());
+        let msg_diff = app.agent_launch_status_msg("Claude", "claude --continue");
+        assert!(msg_diff.contains(&format!("{key} to auto-launch next time")));
+
+        // Same agent configured (case-insensitive) -> hints disabling auto-launch
+        app.settings.agent_auto_launch = Some("claude".to_string());
+        let msg_same = app.agent_launch_status_msg("Claude", "claude --continue");
+        assert!(msg_same.contains("Launched Claude (claude --continue)"));
+        assert!(msg_same.contains(&format!("{key} to disable auto-launch")));
+
+        // Saving active agent via shortcut/action writes to local settings only
+        app.agent_active_launcher = Some(2); // Codex
+        app.set_active_agent_as_auto_launch();
+        assert_eq!(app.settings.agent_auto_launch.as_deref(), Some("Codex"));
+        assert!(app.status_msg.contains("Codex"));
+
+        let local_raw = std::fs::read_to_string(&local_path).unwrap();
+        assert!(local_raw.contains("\"agent_auto_launch\": \"Codex\""));
+        let global_raw = std::fs::read_to_string(&global_path).unwrap();
+        assert!(!global_raw.contains("agent_auto_launch"));
+
+        // Pressing again on the already auto-launched agent disables auto-launch locally
+        app.set_active_agent_as_auto_launch();
+        assert_eq!(app.settings.agent_auto_launch, None);
+        assert!(app.status_msg.contains("disabled"));
+        let local_raw_cleared = std::fs::read_to_string(&local_path).unwrap();
+        assert!(local_raw_cleared.contains("\"agent_auto_launch\": null"));
+
+        // Unbound shortcut -> no hint even if different
+        app.settings.shortcuts.set_agent_auto_launch =
+            super::ShortcutBinding::parse("none").expect("valid none");
+        let msg_unbound = app.agent_launch_status_msg("Claude", "claude --continue");
+        assert_eq!(msg_unbound, "Launched Claude (claude --continue)");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
