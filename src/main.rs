@@ -1147,7 +1147,10 @@ fn is_text_input_char(key: &KeyEvent, c: char) -> bool {
     if key.modifiers.contains(KeyModifiers::SUPER) || c.is_ascii_control() {
         return false;
     }
-    if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+    if !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
         return true;
     }
     // Allow composed symbols / non-ASCII chars produced via macOS Option+key (ALT)
@@ -4332,8 +4335,8 @@ impl MarkdownPreviewModalState {
         if self.scroll_y >= self.max_scroll_y {
             return total_src;
         }
-        let end_idx = (self.scroll_y as usize + body_h as usize)
-            .min(self.rendered_source_lines.len());
+        let end_idx =
+            (self.scroll_y as usize + body_h as usize).min(self.rendered_source_lines.len());
         for idx in (0..end_idx).rev() {
             if let Some(src) = self.rendered_source_lines[idx] {
                 return src.min(total_src);
@@ -4540,7 +4543,7 @@ fn highlight_markdown_line(
     let mut out_spans: Vec<Span<'static>> = Vec::new();
     let mut cur_text = String::new();
     let mut cur_style: Option<Style> = None;
-    for ((ch, orig_style), matched) in styled_chars.into_iter().zip(is_match.into_iter()) {
+    for ((ch, orig_style), matched) in styled_chars.into_iter().zip(is_match) {
         let style = if matched { match_style } else { orig_style };
         if cur_style == Some(style) {
             cur_text.push(ch);
@@ -4763,11 +4766,7 @@ fn md_split_table_row(line: &str) -> Option<Vec<String>> {
         }
     }
     cells.push(current.trim().to_string());
-    if cells.is_empty() {
-        None
-    } else {
-        Some(cells)
-    }
+    if cells.is_empty() { None } else { Some(cells) }
 }
 
 fn md_parse_table_separator(line: &str) -> Option<Vec<MdTableAlign>> {
@@ -4801,50 +4800,50 @@ fn md_strip_simple_html_tags(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'<' {
-            if let Some(rel_end) = text[i..].find('>') {
-                let tag = &text[i + 1..i + rel_end];
-                let tag_trim = tag.trim();
-                let lower = tag_trim.to_ascii_lowercase();
-                let is_known_html = lower.starts_with('/')
-                    || lower.starts_with("br")
-                    || lower.starts_with("p ")
-                    || lower == "p"
-                    || lower.starts_with("sub")
-                    || lower.starts_with("sup")
-                    || lower.starts_with("img ")
-                    || lower.starts_with("a ")
-                    || lower.starts_with("div")
-                    || lower.starts_with("span")
-                    || lower.starts_with("details")
-                    || lower.starts_with("summary")
-                    || lower.starts_with("kbd")
-                    || lower.starts_with("code")
-                    || lower.starts_with("strong")
-                    || lower.starts_with("em")
-                    || lower.starts_with("b")
-                    || lower.starts_with("i")
-                    || lower.starts_with("h1")
-                    || lower.starts_with("h2")
-                    || lower.starts_with("h3")
-                    || lower.starts_with("!--");
-                if is_known_html {
-                    if lower.starts_with("img ") {
-                        if let Some(alt_pos) = lower.find("alt=\"") {
-                            let start = alt_pos + 5;
-                            if let Some(end_rel) = tag_trim[start..].find('"') {
-                                let alt = &tag_trim[start..start + end_rel];
-                                if !alt.is_empty() {
-                                    out.push_str(&format!("[img: {alt}] "));
-                                }
+        if bytes[i] == b'<'
+            && let Some(rel_end) = text[i..].find('>')
+        {
+            let tag = &text[i + 1..i + rel_end];
+            let tag_trim = tag.trim();
+            let lower = tag_trim.to_ascii_lowercase();
+            let is_known_html = lower.starts_with('/')
+                || lower.starts_with("br")
+                || lower.starts_with("p ")
+                || lower == "p"
+                || lower.starts_with("sub")
+                || lower.starts_with("sup")
+                || lower.starts_with("img ")
+                || lower.starts_with("a ")
+                || lower.starts_with("div")
+                || lower.starts_with("span")
+                || lower.starts_with("details")
+                || lower.starts_with("summary")
+                || lower.starts_with("kbd")
+                || lower.starts_with("code")
+                || lower.starts_with("strong")
+                || lower.starts_with("em")
+                || lower.starts_with("b")
+                || lower.starts_with("i")
+                || lower.starts_with("h1")
+                || lower.starts_with("h2")
+                || lower.starts_with("h3")
+                || lower.starts_with("!--");
+            if is_known_html {
+                if lower.starts_with("img ") {
+                    if let Some(alt_pos) = lower.find("alt=\"") {
+                        let start = alt_pos + 5;
+                        if let Some(end_rel) = tag_trim[start..].find('"') {
+                            let alt = &tag_trim[start..start + end_rel];
+                            if !alt.is_empty() {
+                                out.push_str(&format!("[img: {alt}] "));
                             }
                         }
-                    } else if lower.starts_with("br") {
-                        out.push(' ');
                     }
-                    i += rel_end + 1;
-                    continue;
+                } else if lower.starts_with("br") {
+                    out.push(' ');
                 }
+                i += rel_end + 1;
+                continue;
             }
         }
         let ch = text[i..].chars().next().unwrap();
@@ -4957,7 +4956,22 @@ fn md_parse_inline(
             let next = cleaned[i + 1..].chars().next().unwrap();
             if matches!(
                 next,
-                '\\' | '`' | '*' | '_' | '{' | '}' | '[' | ']' | '(' | ')' | '#' | '+' | '-' | '.' | '!' | '|' | '~'
+                '\\' | '`'
+                    | '*'
+                    | '_'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '('
+                    | ')'
+                    | '#'
+                    | '+'
+                    | '-'
+                    | '.'
+                    | '!'
+                    | '|'
+                    | '~'
             ) {
                 buf.push(next);
                 i += 1 + next.len_utf8();
@@ -4982,36 +4996,38 @@ fn md_parse_inline(
         }
 
         // Image ![alt](url)
-        if bytes[i] == b'!' && i + 1 < len && bytes[i + 1] == b'[' {
-            if let Some(close_bracket) = cleaned[i + 2..].find(']') {
-                let after_bracket = i + 2 + close_bracket + 1;
-                if after_bracket < len && bytes[after_bracket] == b'(' {
-                    if let Some(close_paren) = cleaned[after_bracket + 1..].find(')') {
-                        flush(&mut buf, &mut spans);
-                        let alt = cleaned[i + 2..i + 2 + close_bracket].trim();
-                        let img_url =
-                            cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
-                        let label = if show_link_urls && !img_url.is_empty() {
-                            format!("[img: {img_url}]")
-                        } else if alt.is_empty() {
-                            "[img]".to_string()
-                        } else {
-                            format!("[img: {alt}]")
-                        };
-                        let link_target = (!img_url.is_empty()).then(|| img_url.to_string());
-                        spans.push((
-                            Span::styled(
-                                label,
-                                Style::default()
-                                    .fg(theme.muted_color)
-                                    .add_modifier(Modifier::ITALIC),
-                            ),
-                            link_target,
-                        ));
-                        i = after_bracket + 1 + close_paren + 1;
-                        continue;
-                    }
-                }
+        if bytes[i] == b'!'
+            && i + 1 < len
+            && bytes[i + 1] == b'['
+            && let Some(close_bracket) = cleaned[i + 2..].find(']')
+        {
+            let after_bracket = i + 2 + close_bracket + 1;
+            if after_bracket < len
+                && bytes[after_bracket] == b'('
+                && let Some(close_paren) = cleaned[after_bracket + 1..].find(')')
+            {
+                flush(&mut buf, &mut spans);
+                let alt = cleaned[i + 2..i + 2 + close_bracket].trim();
+                let img_url = cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
+                let label = if show_link_urls && !img_url.is_empty() {
+                    format!("[img: {img_url}]")
+                } else if alt.is_empty() {
+                    "[img]".to_string()
+                } else {
+                    format!("[img: {alt}]")
+                };
+                let link_target = (!img_url.is_empty()).then(|| img_url.to_string());
+                spans.push((
+                    Span::styled(
+                        label,
+                        Style::default()
+                            .fg(theme.muted_color)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                    link_target,
+                ));
+                i = after_bracket + 1 + close_paren + 1;
+                continue;
             }
         }
 
@@ -5035,33 +5051,34 @@ fn md_parse_inline(
             }
             if let Some(cb) = close_bracket {
                 let after_bracket = cb + 1;
-                if after_bracket < len && bytes[after_bracket] == b'(' {
-                    if let Some(close_paren) = cleaned[after_bracket + 1..].find(')') {
-                        flush(&mut buf, &mut spans);
-                        let label_raw = &cleaned[i + 1..cb];
-                        let url = cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
-                        let link_style = Style::default()
-                            .fg(theme.palette_color)
-                            .add_modifier(Modifier::UNDERLINED);
-                        let link_target = (!url.is_empty()).then(|| url.to_string());
-                        if show_link_urls && !url.is_empty() {
-                            spans.push((Span::styled(url.to_string(), link_style), link_target));
-                        } else if label_raw.starts_with("![") {
-                            let inner_spans =
-                                md_parse_inline(label_raw, base_style, show_link_urls, theme);
-                            for (sp, _) in inner_spans {
-                                spans.push((sp, link_target.clone()));
-                            }
-                        } else {
-                            let inner_spans =
-                                md_parse_inline(label_raw, link_style, show_link_urls, theme);
-                            for (sp, _) in inner_spans {
-                                spans.push((sp, link_target.clone()));
-                            }
+                if after_bracket < len
+                    && bytes[after_bracket] == b'('
+                    && let Some(close_paren) = cleaned[after_bracket + 1..].find(')')
+                {
+                    flush(&mut buf, &mut spans);
+                    let label_raw = &cleaned[i + 1..cb];
+                    let url = cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
+                    let link_style = Style::default()
+                        .fg(theme.palette_color)
+                        .add_modifier(Modifier::UNDERLINED);
+                    let link_target = (!url.is_empty()).then(|| url.to_string());
+                    if show_link_urls && !url.is_empty() {
+                        spans.push((Span::styled(url.to_string(), link_style), link_target));
+                    } else if label_raw.starts_with("![") {
+                        let inner_spans =
+                            md_parse_inline(label_raw, base_style, show_link_urls, theme);
+                        for (sp, _) in inner_spans {
+                            spans.push((sp, link_target.clone()));
                         }
-                        i = after_bracket + 1 + close_paren + 1;
-                        continue;
+                    } else {
+                        let inner_spans =
+                            md_parse_inline(label_raw, link_style, show_link_urls, theme);
+                        for (sp, _) in inner_spans {
+                            spans.push((sp, link_target.clone()));
+                        }
                     }
+                    i = after_bracket + 1 + close_paren + 1;
+                    continue;
                 }
             }
         }
@@ -5069,47 +5086,47 @@ fn md_parse_inline(
         // Bold + Italic (***text*** or ___text___)
         if (cleaned[i..].starts_with("***") || cleaned[i..].starts_with("___")) && i + 3 < len {
             let delim = &cleaned[i..i + 3];
-            if let Some(rel_end) = cleaned[i + 3..].find(delim) {
-                if rel_end > 0 {
-                    flush(&mut buf, &mut spans);
-                    let inner = &cleaned[i + 3..i + 3 + rel_end];
-                    let style = base_style.add_modifier(Modifier::BOLD | Modifier::ITALIC);
-                    spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
-                    i += 3 + rel_end + 3;
-                    continue;
-                }
+            if let Some(rel_end) = cleaned[i + 3..].find(delim)
+                && rel_end > 0
+            {
+                flush(&mut buf, &mut spans);
+                let inner = &cleaned[i + 3..i + 3 + rel_end];
+                let style = base_style.add_modifier(Modifier::BOLD | Modifier::ITALIC);
+                spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
+                i += 3 + rel_end + 3;
+                continue;
             }
         }
 
         // Bold (**text** or __text__)
         if (cleaned[i..].starts_with("**") || cleaned[i..].starts_with("__")) && i + 2 < len {
             let delim = &cleaned[i..i + 2];
-            if let Some(rel_end) = cleaned[i + 2..].find(delim) {
-                if rel_end > 0 {
-                    flush(&mut buf, &mut spans);
-                    let inner = &cleaned[i + 2..i + 2 + rel_end];
-                    let style = base_style.add_modifier(Modifier::BOLD);
-                    spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
-                    i += 2 + rel_end + 2;
-                    continue;
-                }
+            if let Some(rel_end) = cleaned[i + 2..].find(delim)
+                && rel_end > 0
+            {
+                flush(&mut buf, &mut spans);
+                let inner = &cleaned[i + 2..i + 2 + rel_end];
+                let style = base_style.add_modifier(Modifier::BOLD);
+                spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
+                i += 2 + rel_end + 2;
+                continue;
             }
         }
 
         // Strikethrough (~~text~~)
-        if cleaned[i..].starts_with("~~") && i + 2 < len {
-            if let Some(rel_end) = cleaned[i + 2..].find("~~") {
-                if rel_end > 0 {
-                    flush(&mut buf, &mut spans);
-                    let inner = &cleaned[i + 2..i + 2 + rel_end];
-                    let style = Style::default()
-                        .fg(theme.muted_color)
-                        .add_modifier(Modifier::CROSSED_OUT);
-                    spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
-                    i += 2 + rel_end + 2;
-                    continue;
-                }
-            }
+        if cleaned[i..].starts_with("~~")
+            && i + 2 < len
+            && let Some(rel_end) = cleaned[i + 2..].find("~~")
+            && rel_end > 0
+        {
+            flush(&mut buf, &mut spans);
+            let inner = &cleaned[i + 2..i + 2 + rel_end];
+            let style = Style::default()
+                .fg(theme.muted_color)
+                .add_modifier(Modifier::CROSSED_OUT);
+            spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
+            i += 2 + rel_end + 2;
+            continue;
         }
 
         // Italic (*text* or _text_)
@@ -5126,22 +5143,22 @@ fn md_parse_inline(
                 .is_some_and(char::is_whitespace);
             if !(delim_byte == b'_' && prev_is_word) && !next_is_space {
                 let delim_char = delim_byte as char;
-                if let Some(rel_end) = cleaned[i + 1..].find(delim_char) {
-                    if rel_end > 0 {
-                        let before_end = &cleaned[i + 1..i + 1 + rel_end];
-                        let after_pos = i + 1 + rel_end + 1;
-                        let after_is_word = delim_byte == b'_'
-                            && cleaned[after_pos..]
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_alphanumeric());
-                        if !before_end.ends_with(char::is_whitespace) && !after_is_word {
-                            flush(&mut buf, &mut spans);
-                            let style = base_style.add_modifier(Modifier::ITALIC);
-                            spans.extend(md_parse_inline(before_end, style, show_link_urls, theme));
-                            i = after_pos;
-                            continue;
-                        }
+                if let Some(rel_end) = cleaned[i + 1..].find(delim_char)
+                    && rel_end > 0
+                {
+                    let before_end = &cleaned[i + 1..i + 1 + rel_end];
+                    let after_pos = i + 1 + rel_end + 1;
+                    let after_is_word = delim_byte == b'_'
+                        && cleaned[after_pos..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_alphanumeric());
+                    if !before_end.ends_with(char::is_whitespace) && !after_is_word {
+                        flush(&mut buf, &mut spans);
+                        let style = base_style.add_modifier(Modifier::ITALIC);
+                        spans.extend(md_parse_inline(before_end, style, show_link_urls, theme));
+                        i = after_pos;
+                        continue;
                     }
                 }
             }
@@ -5311,7 +5328,7 @@ fn md_compute_table_col_widths(natural: &[usize], avail: usize) -> Vec<usize> {
         if distributed == 0 {
             // Give 1 char at a time to columns with the largest remaining need.
             let mut by_need = deficit;
-            by_need.sort_by(|a, b| b.1.cmp(&a.1));
+            by_need.sort_by_key(|a| std::cmp::Reverse(a.1));
             for (c, _) in by_need {
                 if remaining == 0 {
                     break;
@@ -5326,6 +5343,9 @@ fn md_compute_table_col_widths(natural: &[usize], avail: usize) -> Vec<usize> {
     widths
 }
 
+type MdRenderedCell = Vec<(Span<'static>, Option<String>)>;
+
+#[allow(clippy::too_many_arguments)]
 fn md_render_table_with_source(
     header: &[String],
     header_src_line: usize,
@@ -5354,7 +5374,7 @@ fn md_render_table_with_source(
     let cell_style = Style::default().fg(theme.fg_color);
     let border_style = Style::default().fg(theme.divider_color);
 
-    let parse_row = |cells: &[String], style: Style| -> Vec<Vec<(Span<'static>, Option<String>)>> {
+    let parse_row = |cells: &[String], style: Style| -> Vec<MdRenderedCell> {
         (0..col_count)
             .map(|c| {
                 let raw = cells.get(c).map(String::as_str).unwrap_or("");
@@ -5364,7 +5384,7 @@ fn md_render_table_with_source(
     };
 
     let header_spans = parse_row(header, header_style);
-    let body_spans: Vec<(usize, Vec<Vec<(Span<'static>, Option<String>)>>)> = rows
+    let body_spans: Vec<(usize, Vec<MdRenderedCell>)> = rows
         .iter()
         .map(|(src_line, r)| (*src_line, parse_row(r, cell_style)))
         .collect();
@@ -5469,7 +5489,7 @@ fn md_render_table_with_source(
                     row_lines: Vec<Line<'static>>,
                     row_links: Vec<Vec<MarkdownLinkSpan>>,
                     src_line: usize| {
-        for (idx, (l, lks)) in row_lines.into_iter().zip(row_links.into_iter()).enumerate() {
+        for (idx, (l, lks)) in row_lines.into_iter().zip(row_links).enumerate() {
             out.push(l);
             src_lines.push(if idx == 0 { Some(src_line) } else { None });
             links.push(lks);
@@ -5530,29 +5550,29 @@ fn md_parse_list_item(line: &str) -> Option<(usize, String, &str)> {
     let trimmed = line.trim_start();
 
     // Unordered list: -, *, + followed by whitespace
-    if let Some(first) = trimmed.chars().next() {
-        if matches!(first, '-' | '*' | '+') {
-            let after = &trimmed[1..];
-            if after.starts_with(' ') || after.starts_with('\t') {
-                let body = after.trim_start();
-                // Task list checkbox: [x], [X], [ ]
-                if let Some(rest) = body
-                    .strip_prefix("[x] ")
-                    .or_else(|| body.strip_prefix("[X] "))
-                {
-                    return Some((leading_spaces, "☑ ".to_string(), rest));
-                }
-                if let Some(rest) = body.strip_prefix("[ ] ") {
-                    return Some((leading_spaces, "☐ ".to_string(), rest));
-                }
-                let level = leading_spaces / 2;
-                let bullet = match level {
-                    0 => "• ",
-                    1 => "◦ ",
-                    _ => "▪ ",
-                };
-                return Some((leading_spaces, bullet.to_string(), body));
+    if let Some(first) = trimmed.chars().next()
+        && matches!(first, '-' | '*' | '+')
+    {
+        let after = &trimmed[1..];
+        if after.starts_with(' ') || after.starts_with('\t') {
+            let body = after.trim_start();
+            // Task list checkbox: [x], [X], [ ]
+            if let Some(rest) = body
+                .strip_prefix("[x] ")
+                .or_else(|| body.strip_prefix("[X] "))
+            {
+                return Some((leading_spaces, "☑ ".to_string(), rest));
             }
+            if let Some(rest) = body.strip_prefix("[ ] ") {
+                return Some((leading_spaces, "☐ ".to_string(), rest));
+            }
+            let level = leading_spaces / 2;
+            let bullet = match level {
+                0 => "• ",
+                1 => "◦ ",
+                _ => "▪ ",
+            };
+            return Some((leading_spaces, bullet.to_string(), body));
         }
     }
 
@@ -5599,10 +5619,27 @@ fn md_format_spans(
 
 fn md_highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Span<'static>> {
     let lang_lower = lang.to_ascii_lowercase();
-    let is_json_like = matches!(lang_lower.as_str(), "json" | "jsonc" | "yaml" | "yml" | "toml");
+    let is_json_like = matches!(
+        lang_lower.as_str(),
+        "json" | "jsonc" | "yaml" | "yml" | "toml"
+    );
     let hash_comments = matches!(
         lang_lower.as_str(),
-        "" | "sh" | "bash" | "zsh" | "shell" | "py" | "python" | "rb" | "ruby" | "yaml" | "yml" | "toml" | "dockerfile" | "makefile" | "ini" | "conf"
+        "" | "sh"
+            | "bash"
+            | "zsh"
+            | "shell"
+            | "py"
+            | "python"
+            | "rb"
+            | "ruby"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "dockerfile"
+            | "makefile"
+            | "ini"
+            | "conf"
     );
     let slash_comments = !matches!(
         lang_lower.as_str(),
@@ -5642,9 +5679,7 @@ fn md_highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Span<'st
         // Line comments
         if (slash_comments && line[i..].starts_with("//"))
             || (dash_comments && line[i..].starts_with("--"))
-            || (hash_comments
-                && bytes[i] == b'#'
-                && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
+            || (hash_comments && bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
         {
             flush(&mut buf, &mut spans);
             spans.push(Span::styled(line[i..].to_string(), comment_style));
@@ -5682,13 +5717,11 @@ fn md_highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Span<'st
 
         // Standalone numbers
         if bytes[i].is_ascii_digit()
-            && (i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
         {
             let start = i;
             while i < len
-                && (bytes[i].is_ascii_hexdigit()
-                    || matches!(bytes[i], b'.' | b'_' | b'x' | b'X'))
+                && (bytes[i].is_ascii_hexdigit() || matches!(bytes[i], b'.' | b'_' | b'x' | b'X'))
             {
                 i += 1;
             }
@@ -5706,18 +5739,73 @@ fn md_highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Span<'st
             let word = &line[start..i];
             let style = if matches!(
                 word,
-                "true" | "false" | "null" | "None" | "Some" | "Ok" | "Err" | "nil" | "undefined" | "True" | "False"
+                "true"
+                    | "false"
+                    | "null"
+                    | "None"
+                    | "Some"
+                    | "Ok"
+                    | "Err"
+                    | "nil"
+                    | "undefined"
+                    | "True"
+                    | "False"
             ) {
                 Some(bool_style)
             } else if matches!(
                 word,
-                "fn" | "let" | "mut" | "pub" | "struct" | "enum" | "impl" | "trait" | "for"
-                    | "while" | "loop" | "if" | "else" | "match" | "return" | "use" | "mod"
-                    | "const" | "static" | "async" | "await" | "def" | "class" | "import"
-                    | "from" | "export" | "default" | "function" | "var" | "type" | "interface"
-                    | "package" | "func" | "go" | "defer" | "try" | "catch" | "throw" | "new"
-                    | "in" | "as" | "where" | "self" | "Self" | "sudo" | "echo" | "cd" | "curl"
-                    | "git" | "cargo" | "npm" | "npx" | "brew"
+                "fn" | "let"
+                    | "mut"
+                    | "pub"
+                    | "struct"
+                    | "enum"
+                    | "impl"
+                    | "trait"
+                    | "for"
+                    | "while"
+                    | "loop"
+                    | "if"
+                    | "else"
+                    | "match"
+                    | "return"
+                    | "use"
+                    | "mod"
+                    | "const"
+                    | "static"
+                    | "async"
+                    | "await"
+                    | "def"
+                    | "class"
+                    | "import"
+                    | "from"
+                    | "export"
+                    | "default"
+                    | "function"
+                    | "var"
+                    | "type"
+                    | "interface"
+                    | "package"
+                    | "func"
+                    | "go"
+                    | "defer"
+                    | "try"
+                    | "catch"
+                    | "throw"
+                    | "new"
+                    | "in"
+                    | "as"
+                    | "where"
+                    | "self"
+                    | "Self"
+                    | "sudo"
+                    | "echo"
+                    | "cd"
+                    | "curl"
+                    | "git"
+                    | "cargo"
+                    | "npm"
+                    | "npx"
+                    | "brew"
             ) {
                 Some(keyword_style)
             } else {
@@ -5811,10 +5899,16 @@ fn render_markdown_with_headings_opts(
     show_link_urls: bool,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<MarkdownHeading>) {
-    let (lines, _, _, headings) =
-        render_markdown_full(content, width, wrap, show_link_urls, theme);
+    let (lines, _, _, headings) = render_markdown_full(content, width, wrap, show_link_urls, theme);
     (lines, headings)
 }
+
+type RenderedMarkdownFull = (
+    Vec<Line<'static>>,
+    Vec<Option<usize>>,
+    Vec<Vec<MarkdownLinkSpan>>,
+    Vec<MarkdownHeading>,
+);
 
 fn render_markdown_full(
     content: &str,
@@ -5822,12 +5916,7 @@ fn render_markdown_full(
     wrap: bool,
     show_link_urls: bool,
     theme: &Theme,
-) -> (
-    Vec<Line<'static>>,
-    Vec<Option<usize>>,
-    Vec<Vec<MarkdownLinkSpan>>,
-    Vec<MarkdownHeading>,
-) {
+) -> RenderedMarkdownFull {
     let width = width.max(20);
     let raw_lines: Vec<&str> = content.lines().collect();
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -5852,7 +5941,7 @@ fn render_markdown_full(
                                    lines: Vec<Line<'static>>,
                                    line_links: Vec<Vec<MarkdownLinkSpan>>,
                                    src_1based: usize| {
-        for (idx, (l, lks)) in lines.into_iter().zip(line_links.into_iter()).enumerate() {
+        for (idx, (l, lks)) in lines.into_iter().zip(line_links).enumerate() {
             out.push(l);
             src_lines.push(if idx == 0 { Some(src_1based) } else { None });
             all_links.push(lks);
@@ -5860,53 +5949,60 @@ fn render_markdown_full(
     };
 
     // Optional YAML frontmatter at top of file (--- ... ---)
-    if raw_lines.first().is_some_and(|l| l.trim() == "---") {
-        if let Some(end_rel) = raw_lines[1..].iter().position(|l| l.trim() == "---") {
-            let end_idx = 1 + end_rel;
-            let bar_style = Style::default().fg(theme.divider_color);
-            let meta_style = Style::default().fg(theme.muted_color);
+    if raw_lines.first().is_some_and(|l| l.trim() == "---")
+        && let Some(end_rel) = raw_lines[1..].iter().position(|l| l.trim() == "---")
+    {
+        let end_idx = 1 + end_rel;
+        let bar_style = Style::default().fg(theme.divider_color);
+        let meta_style = Style::default().fg(theme.muted_color);
+        push_line(
+            &mut out,
+            &mut src_lines,
+            &mut all_links,
+            Line::from(Span::styled("╭─ frontmatter", bar_style)),
+            Some(1),
+        );
+        for (offset, fm_line) in raw_lines[1..end_idx].iter().enumerate() {
             push_line(
                 &mut out,
                 &mut src_lines,
                 &mut all_links,
-                Line::from(Span::styled("╭─ frontmatter", bar_style)),
-                Some(1),
+                Line::from(vec![
+                    Span::styled("│ ", bar_style),
+                    Span::styled((*fm_line).to_string(), meta_style),
+                ]),
+                Some(offset + 2),
             );
-            for (offset, fm_line) in raw_lines[1..end_idx].iter().enumerate() {
-                push_line(
-                    &mut out,
-                    &mut src_lines,
-                    &mut all_links,
-                    Line::from(vec![
-                        Span::styled("│ ", bar_style),
-                        Span::styled((*fm_line).to_string(), meta_style),
-                    ]),
-                    Some(offset + 2),
-                );
-            }
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(Span::styled("╰─", bar_style)),
-                None,
-            );
-            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
-            i = end_idx + 1;
         }
+        push_line(
+            &mut out,
+            &mut src_lines,
+            &mut all_links,
+            Line::from(Span::styled("╰─", bar_style)),
+            None,
+        );
+        push_line(
+            &mut out,
+            &mut src_lines,
+            &mut all_links,
+            Line::from(""),
+            None,
+        );
+        i = end_idx + 1;
     }
 
-    let push_blank_if_needed = |out: &mut Vec<Line<'static>>,
-                                src_lines: &mut Vec<Option<usize>>,
-                                all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
-        if let Some(last) = out.last() {
-            if last.width() > 0 {
+    let push_blank_if_needed =
+        |out: &mut Vec<Line<'static>>,
+         src_lines: &mut Vec<Option<usize>>,
+         all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
+            if let Some(last) = out.last()
+                && last.width() > 0
+            {
                 out.push(Line::from(""));
                 src_lines.push(None);
                 all_links.push(Vec::new());
             }
-        }
-    };
+        };
 
     while i < raw_lines.len() {
         let line = raw_lines[i];
@@ -5944,7 +6040,8 @@ fn render_markdown_full(
 
             i += 1;
             let mut raw_code_lines: Vec<(usize, String)> = Vec::new();
-            while i < raw_lines.len() && !md_is_fence_close(raw_lines[i].trim(), fence_char, fence_len)
+            while i < raw_lines.len()
+                && !md_is_fence_close(raw_lines[i].trim(), fence_char, fence_len)
             {
                 raw_code_lines.push((i + 1, raw_lines[i].replace('\t', "    ")));
                 i += 1;
@@ -5971,7 +6068,11 @@ fn render_markdown_full(
                 );
             }
 
-            let header_prefix_w = if lang.is_empty() { 2 } else { 2 + md_span_width(lang) + 2 };
+            let header_prefix_w = if lang.is_empty() {
+                2
+            } else {
+                2 + md_span_width(lang) + 2
+            };
             let content_max_w = body_lines.iter().map(Line::width).max().unwrap_or(0);
             let box_w = content_max_w.max(header_prefix_w + 2).min(width);
 
@@ -6008,7 +6109,13 @@ fn render_markdown_full(
                 )),
                 None,
             );
-            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
             continue;
         }
 
@@ -6095,7 +6202,13 @@ fn render_markdown_full(
                     None,
                 );
             }
-            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
             i += 1;
             continue;
         }
@@ -6113,49 +6226,61 @@ fn render_markdown_full(
                 )),
                 Some(i + 1),
             );
-            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
             i += 1;
             continue;
         }
 
         // GFM Table (header row + separator row)
-        if i + 1 < raw_lines.len() {
-            if let (Some(header), Some(aligns)) = (
+        if i + 1 < raw_lines.len()
+            && let (Some(header), Some(aligns)) = (
                 md_split_table_row(line),
                 md_parse_table_separator(raw_lines[i + 1]),
-            ) {
-                push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
-                let header_src_line = i + 1;
-                let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
-                i += 2;
-                while i < raw_lines.len() {
-                    let row_trimmed = raw_lines[i].trim();
-                    if row_trimmed.is_empty() || !row_trimmed.contains('|') {
-                        break;
-                    }
-                    if let Some(cells) = md_split_table_row(raw_lines[i]) {
-                        rows.push((i + 1, cells));
-                        i += 1;
-                    } else {
-                        break;
-                    }
+            )
+        {
+            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
+            let header_src_line = i + 1;
+            let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
+            i += 2;
+            while i < raw_lines.len() {
+                let row_trimmed = raw_lines[i].trim();
+                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
+                    break;
                 }
-                let (table_lines, table_src, table_links) = md_render_table_with_source(
-                    &header,
-                    header_src_line,
-                    &aligns,
-                    &rows,
-                    width,
-                    wrap,
-                    show_link_urls,
-                    theme,
-                );
-                out.extend(table_lines);
-                src_lines.extend(table_src);
-                all_links.extend(table_links);
-                push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
-                continue;
+                if let Some(cells) = md_split_table_row(raw_lines[i]) {
+                    rows.push((i + 1, cells));
+                    i += 1;
+                } else {
+                    break;
+                }
             }
+            let (table_lines, table_src, table_links) = md_render_table_with_source(
+                &header,
+                header_src_line,
+                &aligns,
+                &rows,
+                width,
+                wrap,
+                show_link_urls,
+                theme,
+            );
+            out.extend(table_lines);
+            src_lines.extend(table_src);
+            all_links.extend(table_links);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
+            continue;
         }
 
         // Blockquote (including GitHub alerts: > [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING], > [!CAUTION])
@@ -6165,7 +6290,10 @@ fn render_markdown_full(
             let mut quote_lines: Vec<(usize, String)> = Vec::new();
             while i < raw_lines.len() && raw_lines[i].trim_start().starts_with('>') {
                 let q = raw_lines[i].trim_start();
-                let stripped = q.strip_prefix("> ").or_else(|| q.strip_prefix('>')).unwrap_or(q);
+                let stripped = q
+                    .strip_prefix("> ")
+                    .or_else(|| q.strip_prefix('>'))
+                    .unwrap_or(q);
                 quote_lines.push((i + 1, stripped.to_string()));
                 i += 1;
             }
@@ -6214,33 +6342,34 @@ fn render_markdown_full(
 
             let mut para_buf = String::new();
             let mut para_src: Option<usize> = None;
-            let flush_quote_para = |para_buf: &mut String,
-                                    para_src: &mut Option<usize>,
-                                    out: &mut Vec<Line<'static>>,
-                                    src_lines: &mut Vec<Option<usize>>,
-                                    all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
-                let text = para_buf.trim();
-                if !text.is_empty() {
-                    let spans = md_parse_inline(text, text_style, show_link_urls, theme);
-                    let (wrapped, w_links) = md_format_spans(
-                        vec![bar_span.clone()],
-                        vec![bar_span.clone()],
-                        spans,
-                        width,
-                        wrap,
-                    );
-                    push_wrapped_with_links(
-                        out,
-                        src_lines,
-                        all_links,
-                        wrapped,
-                        w_links,
-                        para_src.unwrap_or(quote_start_line),
-                    );
-                }
-                para_buf.clear();
-                *para_src = None;
-            };
+            let flush_quote_para =
+                |para_buf: &mut String,
+                 para_src: &mut Option<usize>,
+                 out: &mut Vec<Line<'static>>,
+                 src_lines: &mut Vec<Option<usize>>,
+                 all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
+                    let text = para_buf.trim();
+                    if !text.is_empty() {
+                        let spans = md_parse_inline(text, text_style, show_link_urls, theme);
+                        let (wrapped, w_links) = md_format_spans(
+                            vec![bar_span.clone()],
+                            vec![bar_span.clone()],
+                            spans,
+                            width,
+                            wrap,
+                        );
+                        push_wrapped_with_links(
+                            out,
+                            src_lines,
+                            all_links,
+                            wrapped,
+                            w_links,
+                            para_src.unwrap_or(quote_start_line),
+                        );
+                    }
+                    para_buf.clear();
+                    *para_src = None;
+                };
 
             for (ql_src, ql) in &quote_lines {
                 let qt = ql.trim();
@@ -6276,7 +6405,13 @@ fn render_markdown_full(
                 &mut src_lines,
                 &mut all_links,
             );
-            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
             continue;
         }
 
@@ -6397,7 +6532,13 @@ fn render_markdown_full(
                         None,
                     );
                 }
-                push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    &mut all_links,
+                    Line::from(""),
+                    None,
+                );
                 i += 2;
                 continue;
             }
@@ -6445,7 +6586,13 @@ fn render_markdown_full(
                 w_links,
                 para_src_line,
             );
-            push_line(&mut out, &mut src_lines, &mut all_links, Line::from(""), None);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                &mut all_links,
+                Line::from(""),
+                None,
+            );
         }
     }
 
@@ -7368,8 +7515,7 @@ impl App {
                 }
                 KeyCode::Char(c)
                     if is_text_input_char(key, c)
-                        && (self.editor_prompt != EditorPrompt::GotoLine
-                            || c.is_ascii_digit()) =>
+                        && (self.editor_prompt != EditorPrompt::GotoLine || c.is_ascii_digit()) =>
                 {
                     self.editor_prompt_input.push(c);
                 }
@@ -8097,7 +8243,11 @@ impl App {
     }
 
     fn agent_launch_status_msg(&self, launcher_name: &str, launch_cmd: &str) -> String {
-        let key = self.settings.shortcuts.set_agent_auto_launch.primary_display();
+        let key = self
+            .settings
+            .shortcuts
+            .set_agent_auto_launch
+            .primary_display();
         if key.is_empty() {
             return format!("Launched {launcher_name} ({launch_cmd})");
         }
@@ -12416,7 +12566,13 @@ impl App {
     }
 
     fn open_readme_markdown_preview(&mut self) {
-        let candidates = ["README.md", "readme.md", "Readme.md", "README.MD", "README.markdown"];
+        let candidates = [
+            "README.md",
+            "readme.md",
+            "Readme.md",
+            "README.MD",
+            "README.markdown",
+        ];
         let found_path = candidates
             .iter()
             .find(|p| Path::new(p).is_file())
@@ -12472,17 +12628,17 @@ impl App {
             }
             Err(err) => {
                 // If the file was deleted in the working tree, try previewing it from HEAD.
-                if let Ok(repo) = Repository::open(".") {
-                    if let Ok(content) = read_git_blob_text(&repo, "HEAD", &path) {
-                        self.open_markdown_preview(
-                            path,
-                            MarkdownPreviewSource::Commit {
-                                hash: "HEAD".to_string(),
-                            },
-                            content,
-                        );
-                        return;
-                    }
+                if let Ok(repo) = Repository::open(".")
+                    && let Ok(content) = read_git_blob_text(&repo, "HEAD", &path)
+                {
+                    self.open_markdown_preview(
+                        path,
+                        MarkdownPreviewSource::Commit {
+                            hash: "HEAD".to_string(),
+                        },
+                        content,
+                    );
+                    return;
                 }
                 self.status_msg = format!("Cannot preview {path}: {err}");
             }
@@ -12532,15 +12688,11 @@ impl App {
                 }
             }
             DiffPreviewSource::BranchVsTarget | DiffPreviewSource::CommitVsWorkingTree { .. } => {
-                if badge != 'D' {
-                    if let Ok(content) = fs::read_to_string(&path) {
-                        self.open_markdown_preview(
-                            path,
-                            MarkdownPreviewSource::WorkingTree,
-                            content,
-                        );
-                        return;
-                    }
+                if badge != 'D'
+                    && let Ok(content) = fs::read_to_string(&path)
+                {
+                    self.open_markdown_preview(path, MarkdownPreviewSource::WorkingTree, content);
+                    return;
                 }
                 if let Ok(repo) = Repository::open(".") {
                     let fallback_rev = match &source {
@@ -12640,10 +12792,8 @@ impl App {
                 match fs::read_to_string(&local_path) {
                     Ok(content) => {
                         if let Some(ref mut modal) = self.markdown_preview_modal {
-                            if let Some(idx) = modal
-                                .browse_files
-                                .iter()
-                                .position(|p| p == &local_path)
+                            if let Some(idx) =
+                                modal.browse_files.iter().position(|p| p == &local_path)
                             {
                                 modal.selected_file = idx;
                             }
@@ -14119,8 +14269,11 @@ fn wrap_diff_line(line: &Line<'static>, viewport_width: u16) -> Vec<Line<'static
             } else {
                 format!("{pad} │ ")
             };
-            let chunks =
-                split_str_by_display_width(content.content.as_ref(), first_content_w, cont_content_w);
+            let chunks = split_str_by_display_width(
+                content.content.as_ref(),
+                first_content_w,
+                cont_content_w,
+            );
             return chunks
                 .into_iter()
                 .enumerate()
@@ -19295,11 +19448,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     agent_last_size
                 };
-                match PtySession::spawn_in_dir(
-                    Some(&launch_cmd),
-                    spawn_size,
-                    launch_cwd.as_deref(),
-                ) {
+                match PtySession::spawn_in_dir(Some(&launch_cmd), spawn_size, launch_cwd.as_deref())
+                {
                     Ok(pty) => {
                         agent_pty = Some(pty);
                         app.agent_active_launcher = Some(idx);
@@ -22853,9 +23003,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else if markdown_preview_summary_list_area.contains(pos) {
                                     if let Some(ref mut modal) = app.markdown_preview_modal {
                                         modal.focus = MarkdownPreviewFocus::Summary;
-                                        let rel_y =
-                                            mouse.row.saturating_sub(markdown_preview_summary_list_area.y)
-                                                as usize;
+                                        let rel_y = mouse
+                                            .row
+                                            .saturating_sub(markdown_preview_summary_list_area.y)
+                                            as usize;
                                         let idx = modal.summary_list_state.offset() + rel_y;
                                         if idx < modal.headings.len() {
                                             modal.jump_to_heading(idx);
@@ -22877,8 +23028,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     .saturating_sub(markdown_preview_body_area.x)
                                                     as usize;
                                             if let Some(url) = modal.link_at(row, col) {
-                                                modal.pending_link_click =
-                                                    Some((mouse.column, mouse.row, url.to_string()));
+                                                modal.pending_link_click = Some((
+                                                    mouse.column,
+                                                    mouse.row,
+                                                    url.to_string(),
+                                                ));
                                             }
                                         }
                                     }
@@ -22912,25 +23066,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 );
                             }
                             MouseEventKind::Up(MouseButton::Left) => {
-                                let clicked_link = app
-                                    .markdown_preview_modal
-                                    .as_mut()
-                                    .and_then(|m| {
+                                let clicked_link =
+                                    app.markdown_preview_modal.as_mut().and_then(|m| {
                                         m.pending_link_click.take().and_then(|(cx, cy, url)| {
-                                            (cx == mouse.column && cy == mouse.row).then_some((
-                                                url,
-                                                m.path.clone(),
-                                            ))
+                                            (cx == mouse.column && cy == mouse.row)
+                                                .then_some((url, m.path.clone()))
                                         })
                                     });
                                 if let Some((url, cur_path)) = clicked_link {
                                     app.clear_panel_selection();
                                     let local_md_path = resolve_markdown_link_path(&cur_path, &url);
                                     if let Some(ref mut modal) = app.markdown_preview_modal {
-                                        modal.prompt = MarkdownPreviewPrompt::OpenLink {
-                                            url,
-                                            local_md_path,
-                                        };
+                                        modal.prompt =
+                                            MarkdownPreviewPrompt::OpenLink { url, local_md_path };
                                     }
                                 } else {
                                     app.finish_panel_selection(&mut last_selected_text);
@@ -23532,10 +23680,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 mouse.row,
                                                 Instant::now(),
                                             );
-                                    let prev_cursor = clamp_char_boundary(
-                                        &app.commit_msg,
-                                        app.commit_cursor,
-                                    );
+                                    let prev_cursor =
+                                        clamp_char_boundary(&app.commit_msg, app.commit_cursor);
                                     let clicked_offset = wrapped_single_line_byte_offset(
                                         &app.commit_msg,
                                         commit_input_area,
@@ -24168,8 +24314,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // 0b1. If the Markdown preview modal is open (can sit on top of branch diff modal)
                     if app.markdown_preview_modal.is_some() {
-                        let ctrl_or_super =
-                            key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+                        let ctrl_or_super = key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
                         let active_prompt = app
                             .markdown_preview_modal
                             .as_ref()
@@ -24233,9 +24380,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 {
                                     let sanitized = sanitize_single_line_paste(&text);
                                     if active_prompt == MarkdownPreviewPrompt::GotoLine {
-                                        modal.prompt_input.extend(
-                                            sanitized.chars().filter(char::is_ascii_digit),
-                                        );
+                                        modal
+                                            .prompt_input
+                                            .extend(sanitized.chars().filter(char::is_ascii_digit));
                                     } else {
                                         modal.prompt_input.push_str(&sanitized);
                                     }
@@ -28216,11 +28363,7 @@ struct App {"
             .collect();
         assert_eq!(
             texts,
-            vec![
-                "        1 │ +你好",
-                "          │  世界",
-                "          │  abc",
-            ]
+            vec!["        1 │ +你好", "          │  世界", "          │  abc",]
         );
         for l in &wrapped {
             assert!(l.width() <= 17);
@@ -32139,10 +32282,8 @@ Host *.internal !excluded
         assert_eq!(app.effective_agent_panel_width_percent(), 32);
 
         // Body width helper reflects override width
-        let w_default =
-            super::compute_agent_panel_body_width(200, 32, AgentPanelPosition::Right);
-        let w_override =
-            super::compute_agent_panel_body_width(200, 55, AgentPanelPosition::Right);
+        let w_default = super::compute_agent_panel_body_width(200, 32, AgentPanelPosition::Right);
+        let w_override = super::compute_agent_panel_body_width(200, 55, AgentPanelPosition::Right);
         assert!(w_override > w_default);
         assert_eq!(w_default, 61);
         assert_eq!(w_override, 107);
@@ -33707,7 +33848,10 @@ Host *.internal !excluded
             vp,
         );
         app.handle_editor_key(
-            &KeyEvent::new(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            &KeyEvent::new(
+                KeyCode::Char('@'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
             "test.txt",
             vp,
         );
@@ -33725,9 +33869,11 @@ Host *.internal !excluded
             KeyCode::Char('π'),
             KeyModifiers::NONE,
         ));
-        assert!(panel_hint
-            .as_deref()
-            .is_some_and(|m| m.contains("Option as Meta")));
+        assert!(
+            panel_hint
+                .as_deref()
+                .is_some_and(|m| m.contains("Option as Meta"))
+        );
         assert_eq!(
             super::option_as_meta_panel_hint(&KeyEvent::new(
                 KeyCode::Char('x'),
@@ -33738,13 +33884,14 @@ Host *.internal !excluded
 
         // Alt+digit produces an Option-as-Meta hint without inserting text
         let alt3 = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT);
-        assert!(super::option_meta_symbol_hint(&alt3)
-            .is_some_and(|m| m.contains("Opt+3 captured as Meta")));
-        assert!(super::option_meta_symbol_hint(&KeyEvent::new(
-            KeyCode::Char('3'),
-            KeyModifiers::NONE
-        ))
-        .is_none());
+        assert!(
+            super::option_meta_symbol_hint(&alt3)
+                .is_some_and(|m| m.contains("Opt+3 captured as Meta"))
+        );
+        assert!(
+            super::option_meta_symbol_hint(&KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE))
+                .is_none()
+        );
         let before = app.editor_buf.clone();
         app.handle_editor_key(&alt3, "test.txt", vp);
         assert_eq!(app.editor_buf, before);
@@ -33969,16 +34116,23 @@ fn main() {}
         );
 
         // Code block syntax highlighting styles keywords and strings distinctly
-        let rust_spans = super::md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
-        assert!(rust_spans
-            .iter()
-            .any(|s| s.content == "fn" && s.style.fg == Some(theme.palette_color)));
-        assert!(rust_spans
-            .iter()
-            .any(|s| s.content == "\"hi\"" && s.style.fg == Some(theme.diff_add_color)));
-        assert!(rust_spans
-            .iter()
-            .any(|s| s.content == "// ok" && s.style.fg == Some(theme.muted_color)));
+        let rust_spans =
+            super::md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
+        assert!(
+            rust_spans
+                .iter()
+                .any(|s| s.content == "fn" && s.style.fg == Some(theme.palette_color))
+        );
+        assert!(
+            rust_spans
+                .iter()
+                .any(|s| s.content == "\"hi\"" && s.style.fg == Some(theme.diff_add_color))
+        );
+        assert!(
+            rust_spans
+                .iter()
+                .any(|s| s.content == "// ok" && s.style.fg == Some(theme.muted_color))
+        );
         assert!(joined.contains("ℹ NOTE"));
         assert!(joined.contains("Important callout message."));
         assert!(joined.contains("☑ Done task"));
@@ -34043,7 +34197,11 @@ fn main() {}
             // All table border/cell lines must fit within width 80
             for line in &rendered {
                 let s: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
-                if s.starts_with('┌') || s.starts_with('│') || s.starts_with('├') || s.starts_with('└') {
+                if s.starts_with('┌')
+                    || s.starts_with('│')
+                    || s.starts_with('├')
+                    || s.starts_with('└')
+                {
                     assert!(
                         line.width() <= 80,
                         "table line exceeded width 80 ({}): {s}",
@@ -34098,15 +34256,18 @@ fn main() {}
 
         // Files context palette prioritizes PreviewReadme and opens README.md directly
         let files_entries = app.context_palette_entries();
-        assert!(files_entries
-            .iter()
-            .take(8)
-            .any(|e| e.action == PaletteAction::PreviewReadme));
+        assert!(
+            files_entries
+                .iter()
+                .take(8)
+                .any(|e| e.action == PaletteAction::PreviewReadme)
+        );
         app.execute_palette_action(PaletteAction::PreviewReadme);
-        assert!(app
-            .markdown_preview_modal
-            .as_ref()
-            .is_some_and(|m| m.path.eq_ignore_ascii_case("README.md")));
+        assert!(
+            app.markdown_preview_modal
+                .as_ref()
+                .is_some_and(|m| m.path.eq_ignore_ascii_case("README.md"))
+        );
         app.markdown_preview_modal = None;
 
         // BranchDiffModal exposes Markdown preview action when a .md file is selected
@@ -34135,9 +34296,11 @@ fn main() {}
             mode: super::BranchDiffModalMode::View,
         });
         let branch_entries = app.context_palette_entries();
-        assert!(branch_entries
-            .iter()
-            .any(|e| e.action == PaletteAction::BranchDiffPreviewMarkdown));
+        assert!(
+            branch_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::BranchDiffPreviewMarkdown)
+        );
 
         // Opening preview modal on top of branch_diff_modal prioritizes Markdown Preview palette entries
         app.open_markdown_preview(
@@ -34147,15 +34310,21 @@ fn main() {}
         );
         assert!(app.has_modal_open());
         let preview_entries = app.context_palette_entries();
-        assert!(preview_entries
-            .iter()
-            .any(|e| e.action == PaletteAction::MarkdownPreviewEdit));
-        assert!(preview_entries
-            .iter()
-            .any(|e| e.action == PaletteAction::MarkdownPreviewOpenInApp));
-        assert!(preview_entries
-            .iter()
-            .any(|e| e.action == PaletteAction::MarkdownPreviewClose));
+        assert!(
+            preview_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::MarkdownPreviewEdit)
+        );
+        assert!(
+            preview_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::MarkdownPreviewOpenInApp)
+        );
+        assert!(
+            preview_entries
+                .iter()
+                .any(|e| e.action == PaletteAction::MarkdownPreviewClose)
+        );
 
         // Closing preview returns to branch_diff_modal
         app.execute_palette_action(PaletteAction::MarkdownPreviewClose);
@@ -34194,15 +34363,12 @@ fn main() {}
         // Highlight helper marks matched substring with REVERSED
         let line = ratatui::text::Line::from("First beta line");
         let highlighted = super::highlight_markdown_line(&line, "BETA", true, &theme);
-        assert!(highlighted
-            .spans
-            .iter()
-            .any(|s| {
-                s.content == "beta"
-                    && s.style
-                        .add_modifier
-                        .contains(ratatui::style::Modifier::REVERSED)
-            }));
+        assert!(highlighted.spans.iter().any(|s| {
+            s.content == "beta"
+                && s.style
+                    .add_modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+        }));
 
         // Go to line jumps by source line number and clamps cleanly
         if let Some(ref mut modal) = app.markdown_preview_modal {
@@ -34241,10 +34407,8 @@ fn main() {}
         let parsed = Settings::from_json_str(r#"{ "markdown_preview_summary": false }"#).unwrap();
         assert!(!parsed.markdown_preview_summary);
 
-        let dir = std::env::temp_dir().join(format!(
-            "micro-ide-md-summary-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-md-summary-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let settings_path = dir.join("settings.json");
         std::fs::write(&settings_path, "{}\n").unwrap();
@@ -34277,24 +34441,23 @@ fn main() {}
 
         app.toggle_markdown_preview_summary();
         assert!(!app.settings.markdown_preview_summary);
-        assert!(app
-            .markdown_preview_modal
-            .as_ref()
-            .is_some_and(|m| !m.show_summary));
+        assert!(
+            app.markdown_preview_modal
+                .as_ref()
+                .is_some_and(|m| !m.show_summary)
+        );
 
         app.toggle_markdown_preview_wrap();
         assert!(!app.settings.markdown_preview_wrap);
-        assert!(app
-            .markdown_preview_modal
-            .as_ref()
-            .is_some_and(|m| !m.wrap));
+        assert!(app.markdown_preview_modal.as_ref().is_some_and(|m| !m.wrap));
 
         app.toggle_markdown_preview_link_urls();
         assert!(app.settings.markdown_preview_link_urls);
-        assert!(app
-            .markdown_preview_modal
-            .as_ref()
-            .is_some_and(|m| m.show_link_urls));
+        assert!(
+            app.markdown_preview_modal
+                .as_ref()
+                .is_some_and(|m| m.show_link_urls)
+        );
 
         let saved = std::fs::read_to_string(&settings_path).unwrap();
         assert!(saved.contains("\"markdown_preview_summary\": false"));
@@ -34306,10 +34469,8 @@ fn main() {}
 
     #[test]
     fn browse_markdown_files_collects_recursively_and_cycles_three_panes() {
-        let dir = std::env::temp_dir().join(format!(
-            "micro-ide-md-browse-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("micro-ide-md-browse-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("docs/sub")).unwrap();
         std::fs::create_dir_all(dir.join("target")).unwrap();
@@ -34322,7 +34483,10 @@ fn main() {}
         std::fs::write(dir.join("node_modules/ignored.md"), "# Ignored").unwrap();
 
         let files = super::collect_markdown_files_in_dir(&dir);
-        assert_eq!(files, vec!["docs/GUIDE.md", "docs/sub/notes.mdx", "README.md"]);
+        assert_eq!(
+            files,
+            vec!["docs/GUIDE.md", "docs/sub/notes.mdx", "README.md"]
+        );
 
         let mut modal = super::MarkdownPreviewModalState::new_browser(
             files,
@@ -34354,10 +34518,12 @@ fn main() {}
         let mut app = test_app();
         app.focus = Focus::Files;
         let entries = app.context_palette_entries();
-        assert!(entries
-            .iter()
-            .take(10)
-            .any(|e| e.action == PaletteAction::BrowseMarkdownFiles));
+        assert!(
+            entries
+                .iter()
+                .take(10)
+                .any(|e| e.action == PaletteAction::BrowseMarkdownFiles)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -34422,10 +34588,12 @@ fn main() {}
         );
         assert_eq!(line.spans[0].content.as_ref(), "[LAST] ");
         assert_eq!(line.spans[0].style.fg, Some(Color::Cyan));
-        assert!(line.spans[0]
-            .style
-            .add_modifier
-            .contains(super::Modifier::BOLD));
+        assert!(
+            line.spans[0]
+                .style
+                .add_modifier
+                .contains(super::Modifier::BOLD)
+        );
 
         let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(rendered.chars().count(), 40);
@@ -34454,7 +34622,10 @@ fn main() {}
 
         let local_errs =
             Settings::validate_json_str_for_scope(r#"{ "agent_auto_launch": "Claude" }"#, true);
-        assert!(local_errs.is_empty(), "expected valid local setting, got {local_errs:?}");
+        assert!(
+            local_errs.is_empty(),
+            "expected valid local setting, got {local_errs:?}"
+        );
 
         let global_errs =
             Settings::validate_json_str_for_scope(r#"{ "agent_auto_launch": "Claude" }"#, false);
@@ -34516,7 +34687,10 @@ fn main() {}
         app.agent_panel_open = true;
         assert!(app.maybe_queue_auto_launch_agent(Some(PathBuf::from("/tmp/proj")), false));
         assert_eq!(app.agent_pending_launch, Some((2, None)));
-        assert_eq!(app.agent_pending_launch_cwd, Some(PathBuf::from("/tmp/proj")));
+        assert_eq!(
+            app.agent_pending_launch_cwd,
+            Some(PathBuf::from("/tmp/proj"))
+        );
         assert_eq!(app.agent_selected_launcher, 2);
         assert_eq!(app.focus, Focus::Term);
         assert_eq!(app.agent_error, None);
@@ -34528,10 +34702,11 @@ fn main() {}
         assert!(!app.maybe_queue_auto_launch_agent(Some(PathBuf::from("/tmp/proj2")), true));
         assert_eq!(app.agent_pending_launch, None);
         assert!(app.agent_pending_stop);
-        assert!(app
-            .agent_error
-            .as_deref()
-            .is_some_and(|e| e.contains("DoesNotExist") && e.contains("not found")));
+        assert!(
+            app.agent_error
+                .as_deref()
+                .is_some_and(|e| e.contains("DoesNotExist") && e.contains("not found"))
+        );
 
         // Inactive launcher -> reports inactive error
         app.agent_pending_stop = false;
@@ -34539,10 +34714,11 @@ fn main() {}
         app.settings.agent_launchers[0].active = false;
         app.settings.agent_auto_launch = Some("Claude".to_string());
         assert!(!app.maybe_queue_auto_launch_agent(None, false));
-        assert!(app
-            .agent_error
-            .as_deref()
-            .is_some_and(|e| e.contains("Claude") && e.contains("inactive")));
+        assert!(
+            app.agent_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Claude") && e.contains("inactive"))
+        );
 
         // Project switch integration: project with auto_launch vs project without auto_launch
         let dir = std::env::temp_dir().join(format!(
