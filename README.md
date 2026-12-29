@@ -34,7 +34,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 - **Configurable `settings.json`**: customize UI/diff colors, panel proportions, and layered global or per-repo (`.micro-ide/settings.json`) overrides (`Default → Global → Local`), edit `settings.json` inline via the Command Palette with live line-by-line validation (highlighting syntax errors, invalid values, and misspelled keys in red and blocking invalid saves), or reload external edits via `Settings: Reload` (reporting `[global]`/`[local]` and the offending line `L<n>`).
 - **Quick Git actions**: Commit All, Git Push (with confirmation), Git Pull, Revert File / Revert All (with confirmation), and manual Refresh (see [Keyboard Shortcuts & Mouse](docs/SHORTCUTS.md) for all keybindings).
 - **Git Worktrees (`Git: Worktrees` in Command Palette)**: list repository worktrees asynchronously (with `[CURRENT]`, `[MAIN]`, and `[dirty]` indicators), switch worktrees in the same window (prompting to save/discard unsaved editor changes and updating the integrated terminal), open a worktree in a new window, or delete linked worktrees (with optional `--force` and branch deletion).
-- **Projects (`Project: Switch / Manage` in Command Palette)**: manage and switch between repositories with live search, modification-time sorting, and `[LAST]` previous-project tracking.
+- **Projects (`Project: Switch / Manage` in Command Palette)**: manage and switch between repositories with live search, modification-time sorting, `[LAST]` previous-project tracking, and an `Alt+B` startup status-bar shortcut to add unconfigured folders directly for future visits.
 
 ---
 

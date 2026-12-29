@@ -16,6 +16,7 @@
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
   "set_agent_auto_launch": "Alt+S",
+  "add_project": "Alt+B",
   "open_folder": "F9",
   "worktrees": "none",
   "terminal_commands": "none",

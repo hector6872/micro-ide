@@ -839,6 +839,11 @@ const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::Projects,
     },
     PaletteItem {
+        label: "Project: Add Current Path",
+        shortcut: "",
+        action: PaletteAction::ProjectAddCurrent,
+    },
+    PaletteItem {
         label: "View: Focus Files",
         shortcut: "",
         action: PaletteAction::FocusFiles,
@@ -1669,6 +1674,7 @@ struct ShortcutsConfig {
     toggle_agent: ShortcutBinding,
     toggle_agent_passthrough: ShortcutBinding,
     set_agent_auto_launch: ShortcutBinding,
+    add_project: ShortcutBinding,
     open_folder: ShortcutBinding,
     worktrees: ShortcutBinding,
     terminal_commands: ShortcutBinding,
@@ -1696,6 +1702,7 @@ impl Default for ShortcutsConfig {
             toggle_agent: ShortcutBinding::parse("F8").expect("valid default"),
             toggle_agent_passthrough: ShortcutBinding::parse("Alt+A").expect("valid default"),
             set_agent_auto_launch: ShortcutBinding::parse("Alt+S").expect("valid default"),
+            add_project: ShortcutBinding::parse("Alt+B").expect("valid default"),
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
             terminal_commands: ShortcutBinding::parse("none").expect("valid default"),
@@ -1725,6 +1732,7 @@ impl ShortcutsConfig {
   "toggle_agent": "F8",
   "toggle_agent_passthrough": "Alt+A",
   "set_agent_auto_launch": "Alt+S",
+  "add_project": "Alt+B",
   "open_folder": "F9",
   "worktrees": "none",
   "terminal_commands": "none",
@@ -1770,6 +1778,7 @@ impl ShortcutsConfig {
             "toggle_agent" => self.toggle_agent = binding,
             "toggle_agent_passthrough" => self.toggle_agent_passthrough = binding,
             "set_agent_auto_launch" => self.set_agent_auto_launch = binding,
+            "add_project" => self.add_project = binding,
             "open_folder" => self.open_folder = binding,
             "worktrees" => self.worktrees = binding,
             "terminal_commands" => self.terminal_commands = binding,
@@ -1862,6 +1871,7 @@ impl ShortcutsConfig {
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough.display.clone(),
             PaletteAction::SetAgentAutoLaunch => self.set_agent_auto_launch.display.clone(),
+            PaletteAction::ProjectAddCurrent => self.add_project.display.clone(),
             PaletteAction::ToggleMouse => self.toggle_mouse.display.clone(),
             PaletteAction::Worktrees => self.worktrees.display.clone(),
             PaletteAction::TerminalCommands => self.terminal_commands.display.clone(),
@@ -6880,6 +6890,12 @@ struct PendingAgentQueueSend {
     submit: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StatusHintAction {
+    SetAgentAutoLaunch,
+    AddProject,
+}
+
 type GitTagResult = Result<(String, Option<String>), String>;
 
 struct App {
@@ -6898,6 +6914,7 @@ struct App {
     history_branch_commit_count: usize,
     focus: Focus,
     status_msg: String,
+    status_hint: Option<(StatusHintAction, String)>,
     commit_popup: bool,
     commit_msg: String,
     commit_cursor: usize,
@@ -7051,6 +7068,7 @@ impl App {
             history_branch_commit_count: 0,
             focus: Self::initial_focus_for_terminal_maximized(settings.terminal_maximized),
             status_msg: init_status,
+            status_hint: None,
             commit_popup: false,
             commit_msg: String::new(),
             commit_cursor: 0,
@@ -8262,6 +8280,29 @@ impl App {
         } else {
             format!("Launched {launcher_name} ({launch_cmd}) · {key} to auto-launch next time")
         }
+    }
+
+    fn active_status_hint(&self) -> Option<StatusHintAction> {
+        self.status_hint
+            .as_ref()
+            .filter(|(_, msg)| self.status_msg == *msg)
+            .map(|(action, _)| *action)
+    }
+
+    fn set_agent_launch_status(&mut self, launcher_name: &str, launch_cmd: &str) {
+        let msg = self.agent_launch_status_msg(launcher_name, launch_cmd);
+        if !self
+            .settings
+            .shortcuts
+            .set_agent_auto_launch
+            .primary_display()
+            .is_empty()
+        {
+            self.status_hint = Some((StatusHintAction::SetAgentAutoLaunch, msg.clone()));
+        } else {
+            self.status_hint = None;
+        }
+        self.status_msg = msg;
     }
 
     fn set_active_agent_as_auto_launch(&mut self) {
@@ -10395,7 +10436,7 @@ impl App {
                     self.execute_delete_project(entry);
                 }
             }
-            PaletteAction::ProjectClose => self.project_modal = None,
+            PaletteAction::ProjectClose => self.close_project_modal(),
             PaletteAction::ProjectSaveAndSwitch => {
                 let target = self.project_modal.as_ref().and_then(|m| {
                     if let ProjectModalMode::ConfirmUnsavedSwitch { target_path } = &m.mode {
@@ -11150,17 +11191,59 @@ impl App {
         self.persist_terminal_commands();
     }
 
-    fn add_current_project(&mut self) {
-        let current_root = self
-            .local_term_cwd
+    fn current_project_root(&self) -> PathBuf {
+        self.local_term_cwd
             .as_deref()
             .map(resolve_repo_root_from)
-            .unwrap_or_else(resolve_repo_root);
-        let already_exists = self
-            .settings
+            .unwrap_or_else(resolve_repo_root)
+    }
+
+    fn is_path_in_projects(&self, path: &Path) -> bool {
+        self.settings
             .projects
             .iter()
-            .any(|p| paths_refer_to_same_dir(&expand_project_path(p), &current_root));
+            .any(|p| paths_refer_to_same_dir(&expand_project_path(p), path))
+    }
+
+    fn add_project_hint_msg(&self, root: &Path) -> Option<String> {
+        if self.is_path_in_projects(root) {
+            return None;
+        }
+        let key = self.settings.shortcuts.add_project.primary_display();
+        if key.is_empty() {
+            return None;
+        }
+        Some(format!("Not in projects · {key} to add for future visits"))
+    }
+
+    fn maybe_hint_add_current_project(&mut self) -> bool {
+        let current_root = self.current_project_root();
+        self.maybe_hint_add_project_for(&current_root)
+    }
+
+    fn maybe_hint_add_project_for(&mut self, root: &Path) -> bool {
+        if !self.status_msg.is_empty() && self.status_msg != "Ready" {
+            return false;
+        }
+        let Some(msg) = self.add_project_hint_msg(root) else {
+            return false;
+        };
+        self.status_hint = Some((StatusHintAction::AddProject, msg.clone()));
+        self.status_msg = msg;
+        true
+    }
+
+    fn close_project_modal(&mut self) {
+        let was_recents = self.project_modal.as_ref().is_some_and(|m| m.is_recents);
+        self.project_modal = None;
+        if was_recents {
+            self.maybe_hint_add_current_project();
+        }
+    }
+
+    fn add_current_project(&mut self) {
+        let current_root = self.current_project_root();
+        let already_exists = self.is_path_in_projects(&current_root);
 
         if already_exists {
             if let Some(ref mut modal) = self.project_modal {
@@ -11321,9 +11404,19 @@ impl App {
         self.history_limit = 25;
         self.project_modal = None;
         self.pending_worktree_cd = Some(target_path.to_path_buf());
-        self.pending_worktree_refresh =
-            Some(format!("Switched project to {}", target_path.display()));
         let new_root = resolve_repo_root();
+        let switched_msg = if self.add_project_hint_msg(&new_root).is_some() {
+            let key = self.settings.shortcuts.add_project.primary_display();
+            let msg = format!(
+                "Switched project to {} · {key} to add to projects",
+                target_path.display()
+            );
+            self.status_hint = Some((StatusHintAction::AddProject, msg.clone()));
+            msg
+        } else {
+            format!("Switched project to {}", target_path.display())
+        };
+        self.pending_worktree_refresh = Some(switched_msg);
         self.switch_agent_queue_project(&new_root);
         self.status_msg = format!("Switching project to {}...", target_path.display());
         self.switch_settings_project(&new_root);
@@ -19082,6 +19175,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let recents_opened =
         app.maybe_open_startup_recents_modal(has_explicit_startup_dir, cli.recents_override);
     if !recents_opened {
+        app.maybe_hint_add_current_project();
         app.maybe_queue_auto_launch_agent(std::env::current_dir().ok(), false);
     }
 
@@ -19458,7 +19552,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         app.agent_error = None;
                         app.clear_agent_done_notify();
                         app.clear_agent_turn_pending();
-                        app.status_msg = app.agent_launch_status_msg(&launcher.name, &launch_cmd);
+                        app.set_agent_launch_status(&launcher.name, &launch_cmd);
                     }
                     Err(err) => {
                         app.agent_active_launcher = None;
@@ -25061,7 +25155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         match mode {
                             ProjectModalMode::List => {
                                 if key.code == KeyCode::Esc {
-                                    app.project_modal = None;
+                                    app.close_project_modal();
                                     continue;
                                 }
                                 let filtered_len = app
@@ -25611,9 +25705,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             continue;
                         }
                         if app.agent_active_launcher.is_some()
+                            && app.active_status_hint()
+                                == Some(StatusHintAction::SetAgentAutoLaunch)
                             && app.settings.shortcuts.set_agent_auto_launch.matches(&key)
                         {
                             app.set_active_agent_as_auto_launch();
+                            continue;
+                        }
+                        if app.active_status_hint() == Some(StatusHintAction::AddProject)
+                            && app.settings.shortcuts.add_project.matches(&key)
+                        {
+                            app.add_current_project();
                             continue;
                         }
                         if app.settings.shortcuts.worktrees.matches(&key) {
@@ -26166,6 +26268,7 @@ mod tests {
             history_branch_commit_count: 0,
             focus: Focus::Term,
             status_msg: String::new(),
+            status_hint: None,
             commit_popup: false,
             commit_msg: String::new(),
             commit_cursor: 0,
@@ -34828,6 +34931,114 @@ fn main() {}
             super::ShortcutBinding::parse("none").expect("valid none");
         let msg_unbound = app.agent_launch_status_msg("Claude", "claude --continue");
         assert_eq!(msg_unbound, "Launched Claude (claude --continue)");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_add_project_hint_and_shortcut_persist_globally() {
+        let dir = std::env::temp_dir().join(format!(
+            "micro_ide_add_project_hint_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        let global_path = dir.join("global_settings.json");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        std::fs::write(&global_path, Settings::default_json()).unwrap();
+
+        let mut app = test_app();
+        app.global_settings_path = global_path.clone();
+        app.settings_path = global_path.clone();
+        app.settings.projects = vec![repo_a.to_string_lossy().to_string()];
+        app.local_term_cwd = Some(repo_b.clone());
+
+        let key = app
+            .settings
+            .shortcuts
+            .add_project
+            .primary_display()
+            .to_string();
+        assert_eq!(key, format!("{}+B", super::ALT_MOD_LABEL));
+        assert!(
+            app.settings
+                .shortcuts
+                .add_project
+                .matches(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT))
+        );
+
+        // Already configured project -> no hint
+        app.status_msg = "Ready".into();
+        assert!(!app.maybe_hint_add_project_for(&repo_a));
+        assert_eq!(app.status_msg, "Ready");
+
+        // Unconfigured project with warning/error -> does not clobber existing warning
+        app.status_msg = "Settings error: bad json".into();
+        assert!(!app.maybe_hint_add_project_for(&repo_b));
+        assert_eq!(app.status_msg, "Settings error: bad json");
+
+        // Unconfigured project with Ready status -> shows shortcut hint and activates it
+        app.status_msg = "Ready".into();
+        assert!(app.maybe_hint_add_project_for(&repo_b));
+        assert!(app.status_msg.contains("Not in projects"));
+        assert!(app.status_msg.contains(&key));
+        assert_eq!(
+            app.active_status_hint(),
+            Some(super::StatusHintAction::AddProject)
+        );
+
+        // Once status_msg changes/clears, the status hint shortcut is no longer active
+        app.status_msg.clear();
+        assert_eq!(app.active_status_hint(), None);
+
+        // Agent launch status activates SetAgentAutoLaunch hint only while shown
+        app.set_agent_launch_status("Claude", "claude --continue");
+        assert_eq!(
+            app.active_status_hint(),
+            Some(super::StatusHintAction::SetAgentAutoLaunch)
+        );
+        app.status_msg = "Something else".into();
+        assert_eq!(app.active_status_hint(), None);
+
+        // Closing startup Recents modal shows hint when current path is not in projects
+        app.status_msg = "Ready".into();
+        app.project_modal = Some(super::ProjectModalState {
+            entries: Vec::new(),
+            query: String::new(),
+            selected: 0,
+            mode: super::ProjectModalMode::List,
+            error: None,
+            status: None,
+            is_recents: true,
+        });
+        app.close_project_modal();
+        assert!(app.project_modal.is_none());
+        assert!(app.status_msg.contains(&key));
+
+        // Closing regular (non-recents) Projects modal does not trigger startup hint
+        app.status_msg = "Ready".into();
+        app.open_project_modal();
+        app.close_project_modal();
+        assert_eq!(app.status_msg, "Ready");
+
+        // Adding current project persists globally and clears future hints for that path
+        app.add_current_project();
+        assert!(app.status_msg.contains("Added project"));
+        assert!(app.add_project_hint_msg(&repo_b).is_none());
+        let global_raw = std::fs::read_to_string(&global_path).unwrap();
+        assert!(global_raw.contains("repo-b"));
+
+        // Unbound shortcut -> no hint even for an unconfigured path
+        let repo_c = dir.join("repo-c");
+        std::fs::create_dir_all(&repo_c).unwrap();
+        app.settings.shortcuts.add_project =
+            super::ShortcutBinding::parse("none").expect("valid none");
+        assert!(app.add_project_hint_msg(&repo_c).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
