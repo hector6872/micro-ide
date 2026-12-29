@@ -4035,6 +4035,8 @@ struct MarkdownPreviewModalState {
     rendered_wrap: bool,
     rendered_show_link_urls: bool,
     rendered_lines: Vec<Line<'static>>,
+    rendered_source_lines: Vec<Option<usize>>,
+    total_source_lines: usize,
     scroll_y: u16,
     scroll_x: u16,
     max_scroll_y: u16,
@@ -4078,6 +4080,8 @@ impl MarkdownPreviewModalState {
             rendered_wrap: wrap,
             rendered_show_link_urls: show_link_urls,
             rendered_lines: Vec::new(),
+            rendered_source_lines: Vec::new(),
+            total_source_lines: 0,
             scroll_y: 0,
             scroll_x: 0,
             max_scroll_y: 0,
@@ -4131,6 +4135,8 @@ impl MarkdownPreviewModalState {
             .unwrap_or_else(|err| format!("*Cannot read `{path}`: {err}*"));
         self.rendered_width = 0;
         self.rendered_lines.clear();
+        self.rendered_source_lines.clear();
+        self.total_source_lines = 0;
         self.headings.clear();
         self.selected_heading = 0;
         self.summary_list_state = ListState::default();
@@ -4167,12 +4173,36 @@ impl MarkdownPreviewModalState {
     }
 
     fn goto_line(&mut self, line_num_1based: usize) {
-        let total = self.rendered_lines.len().max(1);
-        let target = line_num_1based.clamp(1, total) - 1;
-        self.scroll_y = u16::try_from(target)
+        let total_src = self.total_source_lines.max(1);
+        let target_src = line_num_1based.clamp(1, total_src);
+        let target_rendered = self
+            .rendered_source_lines
+            .iter()
+            .enumerate()
+            .find_map(|(r_idx, src)| src.filter(|&s| s >= target_src).map(|_| r_idx))
+            .unwrap_or_else(|| self.rendered_lines.len().saturating_sub(1));
+        self.scroll_y = u16::try_from(target_rendered)
             .unwrap_or(u16::MAX)
             .min(self.max_scroll_y);
         self.sync_selected_heading_to_scroll();
+    }
+
+    fn current_source_line(&self, body_h: u16) -> usize {
+        let total_src = self.total_source_lines.max(1);
+        if self.rendered_source_lines.is_empty() {
+            return 1;
+        }
+        if self.scroll_y >= self.max_scroll_y {
+            return total_src;
+        }
+        let end_idx = (self.scroll_y as usize + body_h as usize)
+            .min(self.rendered_source_lines.len());
+        for idx in (0..end_idx).rev() {
+            if let Some(src) = self.rendered_source_lines[idx] {
+                return src.min(total_src);
+            }
+        }
+        1
     }
 
     fn ensure_rendered(&mut self, width: u16, theme: &Theme) {
@@ -4187,7 +4217,8 @@ impl MarkdownPreviewModalState {
         self.rendered_width = target_width;
         self.rendered_wrap = self.wrap;
         self.rendered_show_link_urls = self.show_link_urls;
-        let (lines, headings) = render_markdown_with_headings_opts(
+        self.total_source_lines = self.raw_content.lines().count().max(1);
+        let (lines, source_lines, headings) = render_markdown_with_source_lines(
             &self.raw_content,
             target_width as usize,
             self.wrap,
@@ -4195,6 +4226,7 @@ impl MarkdownPreviewModalState {
             theme,
         );
         self.rendered_lines = lines;
+        self.rendered_source_lines = source_lines;
         self.headings = headings;
         if self.headings.is_empty() {
             self.selected_heading = 0;
@@ -5038,21 +5070,22 @@ fn md_compute_table_col_widths(natural: &[usize], avail: usize) -> Vec<usize> {
     widths
 }
 
-fn md_render_table(
+fn md_render_table_with_source(
     header: &[String],
+    header_src_line: usize,
     aligns: &[MdTableAlign],
-    rows: &[Vec<String>],
+    rows: &[(usize, Vec<String>)],
     max_width: usize,
     wrap: bool,
     show_link_urls: bool,
     theme: &Theme,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, Vec<Option<usize>>) {
     let col_count = header
         .len()
         .max(aligns.len())
-        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        .max(rows.iter().map(|(_, r)| r.len()).max().unwrap_or(0));
     if col_count == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let header_style = Style::default()
@@ -5071,14 +5104,16 @@ fn md_render_table(
     };
 
     let header_spans = parse_row(header, header_style);
-    let body_spans: Vec<Vec<Vec<Span<'static>>>> =
-        rows.iter().map(|r| parse_row(r, cell_style)).collect();
+    let body_spans: Vec<(usize, Vec<Vec<Span<'static>>>)> = rows
+        .iter()
+        .map(|(src_line, r)| (*src_line, parse_row(r, cell_style)))
+        .collect();
 
     let mut natural_widths = vec![3usize; col_count];
     for (c, spans) in header_spans.iter().enumerate() {
         natural_widths[c] = natural_widths[c].max(md_spans_width(spans));
     }
-    for row in &body_spans {
+    for (_, row) in &body_spans {
         for (c, spans) in row.iter().enumerate() {
             natural_widths[c] = natural_widths[c].max(md_spans_width(spans));
         }
@@ -5145,20 +5180,38 @@ fn md_render_table(
     };
 
     let mut out = Vec::new();
+    let mut src_lines = Vec::new();
+    let push_row = |out: &mut Vec<Line<'static>>,
+                    src_lines: &mut Vec<Option<usize>>,
+                    row_lines: Vec<Line<'static>>,
+                    src_line: usize| {
+        for (idx, l) in row_lines.into_iter().enumerate() {
+            out.push(l);
+            src_lines.push(if idx == 0 { Some(src_line) } else { None });
+        }
+    };
+
     out.push(make_border("┌", "┬", "┐"));
-    out.extend(wrap_row(header_spans));
+    src_lines.push(None);
+    push_row(&mut out, &mut src_lines, wrap_row(header_spans), header_src_line);
     out.push(make_border("├", "┼", "┤"));
-    let rendered_rows: Vec<Vec<Line<'static>>> = body_spans.into_iter().map(wrap_row).collect();
-    let has_multiline = rendered_rows.iter().any(|r| r.len() > 1);
+    src_lines.push(None);
+    let rendered_rows: Vec<(usize, Vec<Line<'static>>)> = body_spans
+        .into_iter()
+        .map(|(src_line, cells)| (src_line, wrap_row(cells)))
+        .collect();
+    let has_multiline = rendered_rows.iter().any(|(_, r)| r.len() > 1);
     let row_count = rendered_rows.len();
-    for (idx, row_lines) in rendered_rows.into_iter().enumerate() {
-        out.extend(row_lines);
+    for (idx, (src_line, row_lines)) in rendered_rows.into_iter().enumerate() {
+        push_row(&mut out, &mut src_lines, row_lines, src_line);
         if has_multiline && idx + 1 < row_count {
             out.push(make_border("├", "┼", "┤"));
+            src_lines.push(None);
         }
     }
     out.push(make_border("└", "┴", "┘"));
-    out
+    src_lines.push(None);
+    (out, src_lines)
 }
 
 fn md_parse_list_item(line: &str) -> Option<(usize, String, &str)> {
@@ -5434,6 +5487,7 @@ fn render_markdown_with_headings(
     render_markdown_with_headings_opts(content, width, wrap, false, theme)
 }
 
+#[cfg(test)]
 fn render_markdown_with_headings_opts(
     content: &str,
     width: usize,
@@ -5441,11 +5495,42 @@ fn render_markdown_with_headings_opts(
     show_link_urls: bool,
     theme: &Theme,
 ) -> (Vec<Line<'static>>, Vec<MarkdownHeading>) {
+    let (lines, _, headings) =
+        render_markdown_with_source_lines(content, width, wrap, show_link_urls, theme);
+    (lines, headings)
+}
+
+fn render_markdown_with_source_lines(
+    content: &str,
+    width: usize,
+    wrap: bool,
+    show_link_urls: bool,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<Option<usize>>, Vec<MarkdownHeading>) {
     let width = width.max(20);
     let raw_lines: Vec<&str> = content.lines().collect();
     let mut out: Vec<Line<'static>> = Vec::new();
+    let mut src_lines: Vec<Option<usize>> = Vec::new();
     let mut headings: Vec<MarkdownHeading> = Vec::new();
     let mut i = 0usize;
+
+    let push_line = |out: &mut Vec<Line<'static>>,
+                     src_lines: &mut Vec<Option<usize>>,
+                     line: Line<'static>,
+                     src: Option<usize>| {
+        out.push(line);
+        src_lines.push(src);
+    };
+
+    let push_wrapped = |out: &mut Vec<Line<'static>>,
+                        src_lines: &mut Vec<Option<usize>>,
+                        lines: Vec<Line<'static>>,
+                        src_1based: usize| {
+        for (idx, l) in lines.into_iter().enumerate() {
+            out.push(l);
+            src_lines.push(if idx == 0 { Some(src_1based) } else { None });
+        }
+    };
 
     // Optional YAML frontmatter at top of file (--- ... ---)
     if raw_lines.first().is_some_and(|l| l.trim() == "---") {
@@ -5453,26 +5538,43 @@ fn render_markdown_with_headings_opts(
             let end_idx = 1 + end_rel;
             let bar_style = Style::default().fg(theme.divider_color);
             let meta_style = Style::default().fg(theme.muted_color);
-            out.push(Line::from(Span::styled("╭─ frontmatter", bar_style)));
-            for fm_line in &raw_lines[1..end_idx] {
-                out.push(Line::from(vec![
-                    Span::styled("│ ", bar_style),
-                    Span::styled((*fm_line).to_string(), meta_style),
-                ]));
+            push_line(
+                &mut out,
+                &mut src_lines,
+                Line::from(Span::styled("╭─ frontmatter", bar_style)),
+                Some(1),
+            );
+            for (offset, fm_line) in raw_lines[1..end_idx].iter().enumerate() {
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    Line::from(vec![
+                        Span::styled("│ ", bar_style),
+                        Span::styled((*fm_line).to_string(), meta_style),
+                    ]),
+                    Some(offset + 2),
+                );
             }
-            out.push(Line::from(Span::styled("╰─", bar_style)));
-            out.push(Line::from(""));
+            push_line(
+                &mut out,
+                &mut src_lines,
+                Line::from(Span::styled("╰─", bar_style)),
+                None,
+            );
+            push_line(&mut out, &mut src_lines, Line::from(""), None);
             i = end_idx + 1;
         }
     }
 
-    let push_blank_if_needed = |out: &mut Vec<Line<'static>>| {
-        if let Some(last) = out.last() {
-            if last.width() > 0 {
-                out.push(Line::from(""));
+    let push_blank_if_needed =
+        |out: &mut Vec<Line<'static>>, src_lines: &mut Vec<Option<usize>>| {
+            if let Some(last) = out.last() {
+                if last.width() > 0 {
+                    out.push(Line::from(""));
+                    src_lines.push(None);
+                }
             }
-        }
-    };
+        };
 
     while i < raw_lines.len() {
         let line = raw_lines[i];
@@ -5480,7 +5582,7 @@ fn render_markdown_with_headings_opts(
 
         // Blank line
         if trimmed.is_empty() {
-            push_blank_if_needed(&mut out);
+            push_blank_if_needed(&mut out, &mut src_lines);
             i += 1;
             continue;
         }
@@ -5503,15 +5605,16 @@ fn render_markdown_with_headings_opts(
 
         // Fenced code block (``` or ~~~)
         if let Some((fence_char, fence_len, info)) = md_parse_fence(trimmed) {
-            push_blank_if_needed(&mut out);
+            push_blank_if_needed(&mut out, &mut src_lines);
+            let fence_src_line = i + 1;
             let lang = info.split_whitespace().next().unwrap_or("");
             let border_style = Style::default().fg(theme.divider_color);
 
             i += 1;
-            let mut raw_code_lines: Vec<String> = Vec::new();
+            let mut raw_code_lines: Vec<(usize, String)> = Vec::new();
             while i < raw_lines.len() && !md_is_fence_close(raw_lines[i].trim(), fence_char, fence_len)
             {
-                raw_code_lines.push(raw_lines[i].replace('\t', "    "));
+                raw_code_lines.push((i + 1, raw_lines[i].replace('\t', "    ")));
                 i += 1;
             }
             if i < raw_lines.len() {
@@ -5520,9 +5623,11 @@ fn render_markdown_with_headings_opts(
 
             let max_code_w = width.saturating_sub(2).max(1);
             let mut body_lines: Vec<Line<'static>> = Vec::new();
-            for code_line in raw_code_lines {
+            let mut body_src_lines: Vec<Option<usize>> = Vec::new();
+            for (code_src_line, code_line) in raw_code_lines {
                 let highlighted = md_highlight_code_line(&code_line, lang, theme);
-                body_lines.extend(md_wrap_code_spans(highlighted, max_code_w, border_style, wrap));
+                let wrapped = md_wrap_code_spans(highlighted, max_code_w, border_style, wrap);
+                push_wrapped(&mut body_lines, &mut body_src_lines, wrapped, code_src_line);
             }
 
             let header_prefix_w = if lang.is_empty() { 2 } else { 2 + md_span_width(lang) + 2 };
@@ -5542,19 +5647,26 @@ fn render_markdown_with_headings_opts(
             if top_fill > 0 {
                 top_spans.push(Span::styled("─".repeat(top_fill), border_style));
             }
-            out.push(Line::from(top_spans));
+            push_line(&mut out, &mut src_lines, Line::from(top_spans), Some(fence_src_line));
             out.extend(body_lines);
-            out.push(Line::from(Span::styled(
-                format!("╰{}", "─".repeat(box_w.saturating_sub(1))),
-                border_style,
-            )));
-            out.push(Line::from(""));
+            src_lines.extend(body_src_lines);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                Line::from(Span::styled(
+                    format!("╰{}", "─".repeat(box_w.saturating_sub(1))),
+                    border_style,
+                )),
+                None,
+            );
+            push_line(&mut out, &mut src_lines, Line::from(""), None);
             continue;
         }
 
         // ATX Heading (# .. ######)
         if let Some((level, title)) = md_parse_atx_heading(trimmed) {
-            push_blank_if_needed(&mut out);
+            push_blank_if_needed(&mut out, &mut src_lines);
+            let heading_src_line = i + 1;
             let heading_style = match level {
                 1 => Style::default()
                     .fg(theme.accent_color)
@@ -5603,31 +5715,46 @@ fn render_markdown_with_headings_opts(
                 .max()
                 .unwrap_or(0)
                 .min(width);
-            out.extend(heading_lines);
+            push_wrapped(&mut out, &mut src_lines, heading_lines, heading_src_line);
             if level == 1 && rule_w > 0 {
-                out.push(Line::from(Span::styled(
-                    "━".repeat(rule_w),
-                    Style::default().fg(theme.accent_color),
-                )));
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    Line::from(Span::styled(
+                        "━".repeat(rule_w),
+                        Style::default().fg(theme.accent_color),
+                    )),
+                    None,
+                );
             } else if level == 2 && rule_w > 0 {
-                out.push(Line::from(Span::styled(
-                    "─".repeat(rule_w),
-                    Style::default().fg(theme.divider_color),
-                )));
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    Line::from(Span::styled(
+                        "─".repeat(rule_w),
+                        Style::default().fg(theme.divider_color),
+                    )),
+                    None,
+                );
             }
-            out.push(Line::from(""));
+            push_line(&mut out, &mut src_lines, Line::from(""), None);
             i += 1;
             continue;
         }
 
         // Horizontal rule
         if md_is_horizontal_rule(trimmed) {
-            push_blank_if_needed(&mut out);
-            out.push(Line::from(Span::styled(
-                "─".repeat(width.min(24)),
-                Style::default().fg(theme.divider_color),
-            )));
-            out.push(Line::from(""));
+            push_blank_if_needed(&mut out, &mut src_lines);
+            push_line(
+                &mut out,
+                &mut src_lines,
+                Line::from(Span::styled(
+                    "─".repeat(width.min(24)),
+                    Style::default().fg(theme.divider_color),
+                )),
+                Some(i + 1),
+            );
+            push_line(&mut out, &mut src_lines, Line::from(""), None);
             i += 1;
             continue;
         }
@@ -5638,8 +5765,9 @@ fn render_markdown_with_headings_opts(
                 md_split_table_row(line),
                 md_parse_table_separator(raw_lines[i + 1]),
             ) {
-                push_blank_if_needed(&mut out);
-                let mut rows = Vec::new();
+                push_blank_if_needed(&mut out, &mut src_lines);
+                let header_src_line = i + 1;
+                let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
                 i += 2;
                 while i < raw_lines.len() {
                     let row_trimmed = raw_lines[i].trim();
@@ -5647,39 +5775,43 @@ fn render_markdown_with_headings_opts(
                         break;
                     }
                     if let Some(cells) = md_split_table_row(raw_lines[i]) {
-                        rows.push(cells);
+                        rows.push((i + 1, cells));
                         i += 1;
                     } else {
                         break;
                     }
                 }
-                out.extend(md_render_table(
+                let (table_lines, table_src) = md_render_table_with_source(
                     &header,
+                    header_src_line,
                     &aligns,
                     &rows,
                     width,
                     wrap,
                     show_link_urls,
                     theme,
-                ));
-                out.push(Line::from(""));
+                );
+                out.extend(table_lines);
+                src_lines.extend(table_src);
+                push_line(&mut out, &mut src_lines, Line::from(""), None);
                 continue;
             }
         }
 
         // Blockquote (including GitHub alerts: > [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING], > [!CAUTION])
         if trimmed.starts_with('>') {
-            push_blank_if_needed(&mut out);
-            let mut quote_lines: Vec<String> = Vec::new();
+            push_blank_if_needed(&mut out, &mut src_lines);
+            let quote_start_line = i + 1;
+            let mut quote_lines: Vec<(usize, String)> = Vec::new();
             while i < raw_lines.len() && raw_lines[i].trim_start().starts_with('>') {
                 let q = raw_lines[i].trim_start();
                 let stripped = q.strip_prefix("> ").or_else(|| q.strip_prefix('>')).unwrap_or(q);
-                quote_lines.push(stripped.to_string());
+                quote_lines.push((i + 1, stripped.to_string()));
                 i += 1;
             }
 
             let mut alert_header: Option<(&'static str, Color)> = None;
-            if let Some(first) = quote_lines.first() {
+            if let Some((_, first)) = quote_lines.first() {
                 let upper = first.trim().to_ascii_uppercase();
                 alert_header = match upper.as_str() {
                     "[!NOTE]" => Some(("ℹ NOTE", theme.palette_color)),
@@ -5697,13 +5829,18 @@ fn render_markdown_with_headings_opts(
             let bar_color = alert_header.map(|(_, c)| c).unwrap_or(theme.divider_color);
             let bar_span = Span::styled("┃ ", Style::default().fg(bar_color));
             if let Some((label, color)) = alert_header {
-                out.push(Line::from(vec![
-                    bar_span.clone(),
-                    Span::styled(
-                        label,
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                ]));
+                push_line(
+                    &mut out,
+                    &mut src_lines,
+                    Line::from(vec![
+                        bar_span.clone(),
+                        Span::styled(
+                            label,
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                    ]),
+                    Some(quote_start_line),
+                );
             }
 
             let text_style = if alert_header.is_some() {
@@ -5715,40 +5852,55 @@ fn render_markdown_with_headings_opts(
             };
 
             let mut para_buf = String::new();
-            let flush_quote_para = |para_buf: &mut String, out: &mut Vec<Line<'static>>| {
+            let mut para_src: Option<usize> = None;
+            let flush_quote_para = |para_buf: &mut String,
+                                    para_src: &mut Option<usize>,
+                                    out: &mut Vec<Line<'static>>,
+                                    src_lines: &mut Vec<Option<usize>>| {
                 let text = para_buf.trim();
                 if !text.is_empty() {
                     let spans = md_parse_inline(text, text_style, show_link_urls, theme);
-                    out.extend(md_format_spans(
+                    let wrapped = md_format_spans(
                         vec![bar_span.clone()],
                         vec![bar_span.clone()],
                         spans,
                         width,
                         wrap,
-                    ));
+                    );
+                    push_wrapped(out, src_lines, wrapped, para_src.unwrap_or(quote_start_line));
                 }
                 para_buf.clear();
+                *para_src = None;
             };
 
-            for ql in &quote_lines {
+            for (ql_src, ql) in &quote_lines {
                 let qt = ql.trim();
                 if qt.is_empty() {
-                    flush_quote_para(&mut para_buf, &mut out);
-                    out.push(Line::from(vec![bar_span.clone()]));
+                    flush_quote_para(&mut para_buf, &mut para_src, &mut out, &mut src_lines);
+                    push_line(
+                        &mut out,
+                        &mut src_lines,
+                        Line::from(vec![bar_span.clone()]),
+                        None,
+                    );
                 } else {
+                    if para_src.is_none() {
+                        para_src = Some(*ql_src);
+                    }
                     if !para_buf.is_empty() {
                         para_buf.push(' ');
                     }
                     para_buf.push_str(qt);
                 }
             }
-            flush_quote_para(&mut para_buf, &mut out);
-            out.push(Line::from(""));
+            flush_quote_para(&mut para_buf, &mut para_src, &mut out, &mut src_lines);
+            push_line(&mut out, &mut src_lines, Line::from(""), None);
             continue;
         }
 
         // List item (unordered, ordered, task list)
         if let Some((indent, marker, body)) = md_parse_list_item(line) {
+            let item_src_line = i + 1;
             let level = (indent / 2).min(4);
             let pad = "  ".repeat(level);
             let marker_style = if marker == "☑ " {
@@ -5795,7 +5947,8 @@ fn render_markdown_with_headings_opts(
                 show_link_urls,
                 theme,
             );
-            out.extend(md_format_spans(first_prefix, cont_prefix, spans, width, wrap));
+            let wrapped = md_format_spans(first_prefix, cont_prefix, spans, width, wrap);
+            push_wrapped(&mut out, &mut src_lines, wrapped, item_src_line);
             continue;
         }
 
@@ -5805,7 +5958,8 @@ fn render_markdown_with_headings_opts(
             let is_h1 = next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '=');
             let is_h2 = next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '-');
             if is_h1 || is_h2 {
-                push_blank_if_needed(&mut out);
+                push_blank_if_needed(&mut out, &mut src_lines);
+                let heading_src_line = i + 1;
                 let style = Style::default()
                     .fg(if is_h1 {
                         theme.accent_color
@@ -5830,24 +5984,30 @@ fn render_markdown_with_headings_opts(
                     .max()
                     .unwrap_or(0)
                     .min(width);
-                out.extend(heading_lines);
+                push_wrapped(&mut out, &mut src_lines, heading_lines, heading_src_line);
                 if rule_w > 0 {
-                    out.push(Line::from(Span::styled(
-                        (if is_h1 { "━" } else { "─" }).repeat(rule_w),
-                        Style::default().fg(if is_h1 {
-                            theme.accent_color
-                        } else {
-                            theme.divider_color
-                        }),
-                    )));
+                    push_line(
+                        &mut out,
+                        &mut src_lines,
+                        Line::from(Span::styled(
+                            (if is_h1 { "━" } else { "─" }).repeat(rule_w),
+                            Style::default().fg(if is_h1 {
+                                theme.accent_color
+                            } else {
+                                theme.divider_color
+                            }),
+                        )),
+                        None,
+                    );
                 }
-                out.push(Line::from(""));
+                push_line(&mut out, &mut src_lines, Line::from(""), None);
                 i += 2;
                 continue;
             }
         }
 
         // Regular paragraph (join consecutive prose lines)
+        let para_src_line = i + 1;
         let mut para = String::new();
         while i < raw_lines.len() {
             let cur = raw_lines[i];
@@ -5879,14 +6039,16 @@ fn render_markdown_with_headings_opts(
                 show_link_urls,
                 theme,
             );
-            out.extend(md_format_spans(Vec::new(), Vec::new(), spans, width, wrap));
-            out.push(Line::from(""));
+            let wrapped = md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
+            push_wrapped(&mut out, &mut src_lines, wrapped, para_src_line);
+            push_line(&mut out, &mut src_lines, Line::from(""), None);
         }
     }
 
     // Trim trailing blank lines
     while out.last().is_some_and(|l| l.width() == 0) {
         out.pop();
+        src_lines.pop();
     }
     if out.is_empty() {
         out.push(Line::from(Span::styled(
@@ -5895,8 +6057,9 @@ fn render_markdown_with_headings_opts(
                 .fg(theme.muted_color)
                 .add_modifier(Modifier::ITALIC),
         )));
+        src_lines.push(Some(1));
     }
-    (out, headings)
+    (out, src_lines, headings)
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -20797,21 +20960,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (false, false) => inner_probe.width,
                 };
 
-                let est_lines = modal
-                    .rendered_lines
-                    .len()
-                    .max(modal.raw_content.lines().count())
-                    .max(1);
-                let mut gutter_w = editor_gutter_width(est_lines).min(right_probe_w);
-                let mut content_w = right_probe_w.saturating_sub(gutter_w).max(20);
+                let src_line_count = modal.raw_content.lines().count().max(1);
+                let gutter_w = editor_gutter_width(src_line_count).min(right_probe_w);
+                let content_w = right_probe_w.saturating_sub(gutter_w).max(20);
                 modal.ensure_rendered(content_w, &app.settings.theme);
-                let actual_gutter_w =
-                    editor_gutter_width(modal.rendered_lines.len().max(1)).min(right_probe_w);
-                if actual_gutter_w != gutter_w {
-                    gutter_w = actual_gutter_w;
-                    content_w = right_probe_w.saturating_sub(gutter_w).max(20);
-                    modal.ensure_rendered(content_w, &app.settings.theme);
-                }
 
                 let total_lines = u16::try_from(modal.rendered_lines.len()).unwrap_or(u16::MAX);
                 let max_line_width = u16::try_from(
@@ -20855,9 +21007,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let bottom_left = format!(
                     " Ctrl+F: find | F3: next | Ctrl+G: line | {summary_hint} | {wrap_hint} "
                 );
-                let total_rendered = modal.rendered_lines.len().max(1);
-                let current_line = (modal.scroll_y as usize + body_h as usize).min(total_rendered);
-                let bottom_right = format!(" Ln {current_line}/{total_rendered} ");
+                let total_source = modal.total_source_lines.max(1);
+                let current_line = modal.current_source_line(body_h);
+                let bottom_right = format!(" Ln {current_line}/{total_source} ");
                 let block = popup_block(
                     &title,
                     None,
@@ -21069,8 +21221,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let active_match_line = modal
                     .search_match_idx
                     .and_then(|i| modal.search_matches.get(i).copied());
-                let digits = total_rendered.to_string().len();
-                let gutter_lines: Vec<Line> = (0..total_rendered)
+                let digits = total_source.to_string().len();
+                let gutter_lines: Vec<Line> = (0..modal.rendered_lines.len().max(1))
                     .map(|idx| {
                         let style = if active_match_line == Some(idx) {
                             Style::default()
@@ -21079,10 +21231,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             Style::default().fg(app.settings.theme.muted_color)
                         };
-                        Line::from(Span::styled(
-                            format!(" {:>width$} ", idx + 1, width = digits),
-                            style,
-                        ))
+                        let label = match modal.rendered_source_lines.get(idx).copied().flatten() {
+                            Some(src_ln) => format!(" {:>width$} ", src_ln, width = digits),
+                            None => " ".repeat(digits + 2),
+                        };
+                        Line::from(Span::styled(label, style))
                     })
                     .collect();
                 f.render_widget(
@@ -32864,10 +33017,16 @@ fn main() {}
                         .contains(ratatui::style::Modifier::REVERSED)
             }));
 
-        // Go to line jumps and clamps cleanly
+        // Go to line jumps by source line number and clamps cleanly
         if let Some(ref mut modal) = app.markdown_preview_modal {
+            // Source line 3 is "First beta line"
             modal.goto_line(3);
-            assert_eq!(modal.scroll_y, 2);
+            let landed: String = modal.rendered_lines[modal.scroll_y as usize]
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect();
+            assert!(landed.contains("First beta line"));
             modal.goto_line(999);
             assert_eq!(modal.scroll_y, modal.max_scroll_y);
             modal.goto_line(0);
