@@ -13811,11 +13811,164 @@ fn max_horizontal_scroll(lines: &[Line<'_>], viewport_width: u16) -> u16 {
     u16::try_from(max_width.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
 
-fn wrapped_lines_row_count(lines: &[Line<'_>], viewport_width: u16) -> usize {
-    let w = usize::from(viewport_width.max(1));
+fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() && !ch.is_ascii_control() {
+        return 1;
+    }
+    let mut buf = [0u8; 4];
+    let s: &str = ch.encode_utf8(&mut buf);
+    Span::raw(s).width()
+}
+
+fn split_str_by_display_width(text: &str, first_w: usize, cont_w: usize) -> Vec<&str> {
+    let first_w = first_w.max(1);
+    let cont_w = cont_w.max(1);
+    if text.is_empty() {
+        return vec![""];
+    }
+    let mut chunks = Vec::new();
+    let mut chunk_start = 0;
+    let mut chunk_w = 0;
+    let mut limit = first_w;
+    for (byte_idx, ch) in text.char_indices() {
+        let ch_w = char_display_width(ch);
+        if chunk_w > 0 && chunk_w + ch_w > limit {
+            chunks.push(&text[chunk_start..byte_idx]);
+            chunk_start = byte_idx;
+            chunk_w = ch_w;
+            limit = cont_w;
+        } else {
+            chunk_w += ch_w;
+        }
+    }
+    chunks.push(&text[chunk_start..]);
+    chunks
+}
+
+fn wrap_plain_line(line: &Line<'static>, max_w: usize) -> Vec<Line<'static>> {
+    let max_w = max_w.max(1);
+    if line.spans.is_empty() || line.width() <= max_w {
+        return vec![line.clone()];
+    }
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut cur_spans: Vec<Span<'static>> = Vec::new();
+    let mut cur_w = 0usize;
+
+    for span in &line.spans {
+        let style = span.style;
+        let text = span.content.as_ref();
+        let mut seg_start = 0usize;
+        for (byte_idx, ch) in text.char_indices() {
+            let ch_w = char_display_width(ch);
+            if cur_w > 0 && cur_w + ch_w > max_w {
+                if byte_idx > seg_start {
+                    cur_spans.push(Span::styled(text[seg_start..byte_idx].to_string(), style));
+                }
+                out.push(Line::from(std::mem::take(&mut cur_spans)));
+                seg_start = byte_idx;
+                cur_w = ch_w;
+            } else {
+                cur_w += ch_w;
+            }
+        }
+        if seg_start < text.len() {
+            cur_spans.push(Span::styled(text[seg_start..].to_string(), style));
+        }
+    }
+    if !cur_spans.is_empty() || out.is_empty() {
+        out.push(Line::from(cur_spans));
+    }
+    out
+}
+
+fn wrap_diff_line(line: &Line<'static>, viewport_width: u16) -> Vec<Line<'static>> {
+    let max_w = usize::from(viewport_width.max(1));
+    if line.width() <= max_w {
+        return vec![line.clone()];
+    }
+
+    // Standard diff line: [gutter ("{old} {new} │ "), content ("{origin}{code}")]
+    if line.spans.len() == 2 && line.spans[0].content.ends_with(" │ ") {
+        let gutter = &line.spans[0];
+        let content = &line.spans[1];
+        let gutter_w = gutter.width();
+        if max_w > gutter_w {
+            let first_content_w = max_w - gutter_w;
+            let use_sign_indent = max_w > gutter_w + 1;
+            let cont_content_w = if use_sign_indent {
+                max_w - gutter_w - 1
+            } else {
+                first_content_w
+            };
+            let pad = " ".repeat(gutter_w.saturating_sub(3));
+            let cont_gutter = if use_sign_indent {
+                format!("{pad} │  ")
+            } else {
+                format!("{pad} │ ")
+            };
+            let chunks =
+                split_str_by_display_width(content.content.as_ref(), first_content_w, cont_content_w);
+            return chunks
+                .into_iter()
+                .enumerate()
+                .map(|(idx, chunk)| {
+                    let prefix = if idx == 0 {
+                        gutter.clone()
+                    } else {
+                        Span::styled(cont_gutter.clone(), gutter.style)
+                    };
+                    Line::from(vec![prefix, Span::styled(chunk.to_string(), content.style)])
+                })
+                .collect();
+        }
+    }
+
+    // Hunk header: "───────── │ context..."
+    if line.spans.len() == 1 {
+        let span = &line.spans[0];
+        let text = span.content.as_ref();
+        if text.starts_with('─')
+            && let Some(sep_idx) = text.find(" │ ")
+        {
+            let prefix_end = sep_idx + " │ ".len();
+            let prefix_str = &text[..prefix_end];
+            let rest_str = &text[prefix_end..];
+            let prefix_w = Span::raw(prefix_str).width();
+            if max_w > prefix_w {
+                let content_w = max_w - prefix_w;
+                let cont_prefix = format!("{} │ ", " ".repeat(prefix_w.saturating_sub(3)));
+                let chunks = split_str_by_display_width(rest_str, content_w, content_w);
+                return chunks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, chunk)| {
+                        let prefix = if idx == 0 {
+                            prefix_str
+                        } else {
+                            cont_prefix.as_str()
+                        };
+                        Line::from(Span::styled(format!("{prefix}{chunk}"), span.style))
+                    })
+                    .collect();
+            }
+        }
+    }
+
+    wrap_plain_line(line, max_w)
+}
+
+fn wrap_diff_lines(lines: &[Line<'static>], viewport_width: u16) -> Vec<Line<'static>> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        out.extend(wrap_diff_line(line, viewport_width));
+    }
+    out
+}
+
+fn wrapped_lines_row_count(lines: &[Line<'static>], viewport_width: u16) -> usize {
     lines
         .iter()
-        .map(|line| line.width().max(1).div_ceil(w))
+        .map(|line| wrap_diff_line(line, viewport_width).len())
         .sum()
 }
 
@@ -15270,6 +15423,40 @@ fn extract_diff_selection_text(
             end,
         );
     }
+    let wrapped = wrap_diff_lines(diff_lines, sel.panel_rect.width);
+    extract_line_range_selection_text(
+        wrapped.iter().map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        }),
+        start,
+        end,
+    )
+}
+
+fn extract_paragraph_selection_text(
+    lines: &[Line<'static>],
+    wrap: bool,
+    sel: &PanelSelection,
+) -> String {
+    if sel.is_empty() || sel.panel_rect.width == 0 || sel.panel_rect.height == 0 {
+        return String::new();
+    }
+    let (start, end) = normalized_content_bounds(sel);
+    if !wrap {
+        return extract_line_range_selection_text(
+            lines.iter().map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            }),
+            start,
+            end,
+        );
+    }
     let start_row = start.1.max(0) as usize;
     let end_row = end.1.max(0) as usize;
     if end.1 < 0 || start_row > end_row {
@@ -15278,7 +15465,7 @@ fn extract_diff_selection_text(
     let total_rows = (end_row - start_row + 1).min(4096) as u16;
     let tmp_area = Rect::new(0, 0, sel.panel_rect.width, total_rows);
     let mut tmp_buf = ratatui::buffer::Buffer::empty(tmp_area);
-    let widget = Paragraph::new(diff_lines.to_vec())
+    let widget = Paragraph::new(lines.to_vec())
         .wrap(Wrap { trim: false })
         .scroll((start_row.min(u16::MAX as usize) as u16, 0));
     ratatui::widgets::Widget::render(widget, tmp_area, &mut tmp_buf);
@@ -15677,7 +15864,7 @@ fn extract_panel_selection_text_with_sources(
                         .map(|l| Line::from(l.to_string()))
                         .collect()
                 };
-                extract_diff_selection_text(&lines, m.wrap, sel)
+                extract_paragraph_selection_text(&lines, m.wrap, sel)
             })
             .unwrap_or_else(|| extract_panel_selection_text(buf, sel, scroll)),
         SelectionTarget::MarkdownPreview if !fits_viewport => app
@@ -19351,13 +19538,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             app.diff_viewport_height = diff_body.height;
             app.diff_viewport_width = diff_body.width;
             app.clamp_diff_scroll();
-            let mut diff_widget = Paragraph::new(app.diff_lines.clone()).scroll((
+            let rendered_diff_lines = if app.diff_wrap {
+                wrap_diff_lines(&app.diff_lines, diff_body.width)
+            } else {
+                app.diff_lines.clone()
+            };
+            let diff_widget = Paragraph::new(rendered_diff_lines).scroll((
                 app.diff_scroll,
                 if app.diff_wrap { 0 } else { app.diff_h_scroll },
             ));
-            if app.diff_wrap {
-                diff_widget = diff_widget.wrap(Wrap { trim: false });
-            }
             f.render_widget(diff_widget, diff_body);
 
             // 2. Integrated terminals (Local + Remote split 50/50, or maximized with bottom tab)
@@ -21198,18 +21387,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         let diff_lines = modal
                             .selected_entry()
-                            .map(|e| e.diff_lines.clone())
+                            .map(|e| {
+                                if modal.diff_wrap {
+                                    wrap_diff_lines(&e.diff_lines, right_inner.width)
+                                } else {
+                                    e.diff_lines.clone()
+                                }
+                            })
                             .unwrap_or_else(|| {
                                 vec![Line::from(Span::styled(
                                     "Select a file to inspect its diff",
                                     Style::default().fg(app.settings.theme.muted_color),
                                 ))]
                             });
-                        let mut diff_para = Paragraph::new(diff_lines)
-                            .scroll((modal.diff_scroll_y, modal.diff_scroll_x));
-                        if modal.diff_wrap {
-                            diff_para = diff_para.wrap(Wrap { trim: false });
-                        }
+                        let diff_para = Paragraph::new(diff_lines).scroll((
+                            modal.diff_scroll_y,
+                            if modal.diff_wrap {
+                                0
+                            } else {
+                                modal.diff_scroll_x
+                            },
+                        ));
                         f.render_widget(diff_para, right_inner);
                     }
                     BranchDiffModalMode::SelectTarget {
@@ -27714,6 +27912,100 @@ struct App {"
         assert_eq!(
             super::diff_panel_title(true, true),
             "GIT DIFF [ignore-ws, wrap]"
+        );
+    }
+
+    #[test]
+    fn wrap_diff_lines_preserves_gutter_and_aligns_continuation() {
+        let theme = Theme::default();
+        let raw = vec![
+            (
+                'H',
+                None,
+                None,
+                "@@ -10,2 +10,2 @@ fn very_long_function_name(a, b)".to_string(),
+            ),
+            (' ', Some(10), Some(10), "short".to_string()),
+            (
+                '+',
+                None,
+                Some(11),
+                "let value = compute(first_arg, second_arg);".to_string(),
+            ),
+            ('-', Some(11), None, "old_line_text".to_string()),
+        ];
+        let lines = format_diff_lines(&raw, 2, &theme);
+        // Gutter is "  10   10 │ " (width 12). With viewport width 24:
+        // - line 1 content width = 12 (includes '+'/'-'/' ' sign)
+        // - continuation gutter is "          │  " (width 13), content width = 11
+        let wrapped = super::wrap_diff_lines(&lines, 24);
+        let texts: Vec<String> = wrapped
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+
+        assert_eq!(
+            texts,
+            vec![
+                "───────── │ fn very_long",
+                "          │ _function_na",
+                "          │ me(a, b)",
+                "  10   10 │  short",
+                "       11 │ +let value =",
+                "          │   compute(fi",
+                "          │  rst_arg, se",
+                "          │  cond_arg);",
+                "  11      │ -old_line_te",
+                "          │  xt",
+            ]
+        );
+        // Continuation lines preserve gutter muted style and content diff color.
+        assert_eq!(wrapped[5].spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(wrapped[5].spans[1].style.fg, Some(theme.diff_add_color));
+        assert_eq!(wrapped[9].spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(wrapped[9].spans[1].style.fg, Some(theme.diff_del_color));
+        assert_eq!(super::wrapped_lines_row_count(&lines, 24), wrapped.len());
+    }
+
+    #[test]
+    fn wrap_diff_lines_handles_narrow_viewports_and_wide_chars() {
+        let theme = Theme::default();
+        let line = format_diff_line('+', None, Some(1), "你好世界abc", 2, &theme).unwrap();
+        // Gutter width = 12. Viewport width 17 => first_content_w = 5 ("+你好"),
+        // cont_gutter width = 13, cont_content_w = 4 ("世界", "abc").
+        let wrapped = super::wrap_diff_lines(std::slice::from_ref(&line), 17);
+        let texts: Vec<String> = wrapped
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "        1 │ +你好",
+                "          │  世界",
+                "          │  abc",
+            ]
+        );
+        for l in &wrapped {
+            assert!(l.width() <= 17);
+        }
+
+        // Narrow viewport smaller than gutter falls back without panicking.
+        let narrow = super::wrap_diff_lines(std::slice::from_ref(&line), 6);
+        assert!(narrow.len() >= 3);
+        assert_eq!(
+            super::wrapped_lines_row_count(std::slice::from_ref(&line), 6),
+            narrow.len()
         );
     }
 
