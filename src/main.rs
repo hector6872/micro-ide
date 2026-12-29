@@ -4006,6 +4006,7 @@ enum WorktreeListUpdate {
 
 struct GitRefreshSnapshot {
     generation: u64,
+    in_git_repo: bool,
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
     parent_diff_stats: Option<ParentDiffStats>,
@@ -6899,6 +6900,7 @@ enum StatusHintAction {
 type GitTagResult = Result<(String, Option<String>), String>;
 
 struct App {
+    in_git_repo: bool,
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
     parent_diff_stats: Option<ParentDiffStats>,
@@ -7053,6 +7055,7 @@ impl App {
 
         let agent_launcher_available = check_agent_launchers_available(&settings.agent_launchers);
         let mut app = Self {
+            in_git_repo: false,
             files: Vec::new(),
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
@@ -10005,6 +10008,8 @@ impl App {
                 ));
             }
         }
+        let in_git_repo = self.in_git_repo;
+        let has_history = !self.history.is_empty();
         let agent_running = self.agent_active_launcher.is_some();
         let has_queue_items = !self.agent_queue.is_empty();
         let can_reorder_queue = self.agent_queue.len() > 1;
@@ -10013,6 +10018,23 @@ impl App {
         let current_in_projects = self.is_path_in_projects(&self.current_project_root());
         let is_visible = |action: PaletteAction| -> bool {
             match action {
+                PaletteAction::CommitAll => in_git_repo && has_modified_files,
+                PaletteAction::GitPush
+                | PaletteAction::GitPull
+                | PaletteAction::GitRefresh
+                | PaletteAction::ToggleDiffWrap
+                | PaletteAction::Worktrees
+                | PaletteAction::OpenRepoInBrowser
+                | PaletteAction::ToggleHistoryBranchOnly
+                | PaletteAction::BranchDiffPreview => in_git_repo,
+                PaletteAction::CopyCommitHash
+                | PaletteAction::OpenCommitInBrowser
+                | PaletteAction::CommitDiffPreview
+                | PaletteAction::CommitCompareWorkingTree
+                | PaletteAction::ViewCommitMessage
+                | PaletteAction::SoftResetCommit
+                | PaletteAction::HardResetCommit
+                | PaletteAction::TagCommit => in_git_repo && has_history,
                 PaletteAction::LaunchSelectedAgent
                 | PaletteAction::LaunchSelectedAgentNew
                 | PaletteAction::LaunchSelectedAgentResume => !agent_running,
@@ -10035,10 +10057,12 @@ impl App {
                 PaletteAction::BackToRemoteList => {
                     matches!(self.remote_term_state, RemoteTermState::Local)
                 }
-                PaletteAction::EditSelected
-                | PaletteAction::OpenSelectedInApp
-                | PaletteAction::RevertSelectedFile
-                | PaletteAction::RevertAllChanges => has_modified_files,
+                PaletteAction::EditSelected | PaletteAction::OpenSelectedInApp => {
+                    has_modified_files
+                }
+                PaletteAction::RevertSelectedFile | PaletteAction::RevertAllChanges => {
+                    in_git_repo && has_modified_files
+                }
                 PaletteAction::PreviewMarkdown => selected_is_md,
                 PaletteAction::ProjectAddCurrent => !current_in_projects,
                 _ => true,
@@ -12383,6 +12407,7 @@ impl App {
         self.pending_history_load = None;
         self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
         self.pending_diff_load = None;
+        self.in_git_repo = Repository::discover(".").is_ok();
         self.files = get_modified_files();
         self.files_diff_stats = if self.files.is_empty() {
             DiffStats::default()
@@ -12410,6 +12435,7 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending_git_refresh = Some(rx);
         std::thread::spawn(move || {
+            let in_git_repo = Repository::discover(".").is_ok();
             let files = get_modified_files();
             let files_diff_stats = if files.is_empty() {
                 DiffStats::default()
@@ -12428,6 +12454,7 @@ impl App {
             let diff_lines = get_git_diff(&settings, selected);
             let _ = tx.send(GitRefreshSnapshot {
                 generation,
+                in_git_repo,
                 files,
                 files_diff_stats,
                 parent_diff_stats,
@@ -12449,6 +12476,7 @@ impl App {
         self.pending_history_load = None;
         self.diff_load_gen = self.diff_load_gen.wrapping_add(1);
         self.pending_diff_load = None;
+        self.in_git_repo = snapshot.in_git_repo;
         self.files = snapshot.files;
         self.files_diff_stats = snapshot.files_diff_stats;
         self.parent_diff_stats = snapshot.parent_diff_stats;
@@ -26301,6 +26329,7 @@ mod tests {
 
     fn test_app() -> App {
         App {
+            in_git_repo: true,
             files: Vec::new(),
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
@@ -29615,6 +29644,34 @@ prunable gitdir file points to non-existent location
         assert!(files_entries.len() < PALETTE_ITEMS.len());
 
         app.focus = Focus::History;
+        // With empty history, commit-specific actions are hidden
+        let empty_history_entries = app.context_palette_entries();
+        assert_eq!(
+            empty_history_entries[0].action,
+            PaletteAction::ToggleHistoryBranchOnly
+        );
+        assert!(!empty_history_entries.iter().any(|e| matches!(
+            e.action,
+            PaletteAction::CopyCommitHash
+                | PaletteAction::OpenCommitInBrowser
+                | PaletteAction::CommitDiffPreview
+                | PaletteAction::CommitCompareWorkingTree
+                | PaletteAction::ViewCommitMessage
+                | PaletteAction::SoftResetCommit
+                | PaletteAction::HardResetCommit
+                | PaletteAction::TagCommit
+        )));
+
+        app.history = vec![super::HistoryEntry {
+            hash: "abcdef1234567".into(),
+            summary: "init".into(),
+            has_body: false,
+            branch: "main".into(),
+            date: "2026-01-01".into(),
+            author: "Tester".into(),
+            location: super::CommitLocation::Both,
+            on_current_branch: true,
+        }];
         let history_entries = app.context_palette_entries();
         assert_eq!(history_entries[0].action, PaletteAction::CopyCommitHash);
         assert_eq!(
@@ -29737,6 +29794,17 @@ prunable gitdir file points to non-existent location
         assert!(!app.context_palette_entries().iter().any(|e| e.action == PaletteAction::ProjectAddCurrent));
         app.open_project_modal();
         assert!(!app.context_palette_entries().iter().any(|e| e.action == PaletteAction::ProjectAddCurrent));
+        app.project_modal = None;
+
+        // Outside a Git repository: no Git:* or Diff:* actions appear at all
+        app.in_git_repo = false;
+        app.focus = Focus::Files;
+        let no_git_entries = app.context_palette_entries();
+        assert!(!no_git_entries.iter().any(|e| {
+            e.label.starts_with("Git:") || e.label.starts_with("Diff:")
+        }));
+        assert!(no_git_entries.iter().any(|e| e.action == PaletteAction::Projects));
+        assert!(no_git_entries.iter().any(|e| e.action == PaletteAction::Quit));
     }
 
     #[test]
@@ -29746,6 +29814,16 @@ prunable gitdir file points to non-existent location
             path: "src/main.rs".into(),
             status: super::FileStatus::Modified,
             stats: super::DiffStats::default(),
+        }];
+        app.history = vec![super::HistoryEntry {
+            hash: "abcdef1234567".into(),
+            summary: "init".into(),
+            has_body: false,
+            branch: "main".into(),
+            date: "2026-01-01".into(),
+            author: "Tester".into(),
+            location: super::CommitLocation::Both,
+            on_current_branch: true,
         }];
         let shortcut_for = |entries: &[super::PaletteEntry], action: PaletteAction| -> String {
             entries
@@ -31410,6 +31488,7 @@ Host *.internal !excluded
 
         let applied = app.apply_git_refresh_snapshot(super::GitRefreshSnapshot {
             generation: 42,
+            in_git_repo: true,
             files: Vec::new(),
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
@@ -33537,6 +33616,17 @@ Host *.internal !excluded
         };
 
         let mut app = App::new();
+        app.in_git_repo = true;
+        app.history = vec![super::HistoryEntry {
+            hash: "abcdef1234567".into(),
+            summary: "init".into(),
+            has_body: false,
+            branch: "main".into(),
+            date: "2026-01-01".into(),
+            author: "Tester".into(),
+            location: super::CommitLocation::Both,
+            on_current_branch: true,
+        }];
         app.focus = Focus::History;
         let history_entries = app.context_palette_entries();
         assert!(
