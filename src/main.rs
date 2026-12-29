@@ -9734,24 +9734,31 @@ impl App {
 
         if let Some(ref modal) = self.project_modal {
             return match &modal.mode {
-                ProjectModalMode::List => vec![
-                    make_entry(
+                ProjectModalMode::List => {
+                    let mut entries = vec![make_entry(
                         "Project: Switch to Selected",
                         "Enter",
                         PaletteAction::ProjectSwitchCurrent,
-                    ),
-                    make_entry(
-                        "Project: Add Current Path",
-                        "Ctrl+A",
-                        PaletteAction::ProjectAddCurrent,
-                    ),
-                    make_entry(
+                    )];
+                    if !self.is_path_in_projects(&self.current_project_root()) {
+                        entries.push(make_entry(
+                            "Project: Add Current Path",
+                            "Ctrl+A",
+                            PaletteAction::ProjectAddCurrent,
+                        ));
+                    }
+                    entries.push(make_entry(
                         "Project: Delete Selected",
                         "Del, Backspace, Ctrl+D",
                         PaletteAction::ProjectDeleteSelected,
-                    ),
-                    make_entry("Project: Close", "Esc", PaletteAction::ProjectClose),
-                ],
+                    ));
+                    entries.push(make_entry(
+                        "Project: Close",
+                        "Esc",
+                        PaletteAction::ProjectClose,
+                    ));
+                    entries
+                }
                 ProjectModalMode::ConfirmUnsavedSwitch { .. } => vec![
                     make_entry(
                         "Project: Save & Switch",
@@ -9998,14 +10005,30 @@ impl App {
                 ));
             }
         }
+        let agent_running = self.agent_active_launcher.is_some();
+        let selected_is_md = self.selected_file_is_markdown();
+        let current_in_projects = self.is_path_in_projects(&self.current_project_root());
         let is_visible = |action: PaletteAction| -> bool {
-            !(self.agent_active_launcher.is_some()
-                && matches!(
-                    action,
-                    PaletteAction::LaunchSelectedAgent
-                        | PaletteAction::LaunchSelectedAgentNew
-                        | PaletteAction::LaunchSelectedAgentResume
-                ))
+            match action {
+                PaletteAction::LaunchSelectedAgent
+                | PaletteAction::LaunchSelectedAgentNew
+                | PaletteAction::LaunchSelectedAgentResume => !agent_running,
+                PaletteAction::StopAgent
+                | PaletteAction::SetAgentAutoLaunch
+                | PaletteAction::AgentQueueInsert
+                | PaletteAction::AgentQueueSend => agent_running,
+                PaletteAction::ToggleAgentPassthrough => agent_running || self.agent_passthrough,
+                PaletteAction::DisconnectRemoteTerm => matches!(
+                    self.remote_term_state,
+                    RemoteTermState::Connected { .. } | RemoteTermState::Exited { .. }
+                ),
+                PaletteAction::BackToRemoteList => {
+                    matches!(self.remote_term_state, RemoteTermState::Local)
+                }
+                PaletteAction::PreviewMarkdown => selected_is_md,
+                PaletteAction::ProjectAddCurrent => !current_in_projects,
+                _ => true,
+            }
         };
         for &prio in priority_actions {
             if is_visible(prio)
@@ -29557,7 +29580,7 @@ prunable gitdir file points to non-existent location
         assert_eq!(files_entries[2].action, PaletteAction::OpenFolder);
         assert_eq!(files_entries[3].action, PaletteAction::RevertSelectedFile);
         assert_eq!(files_entries[4].action, PaletteAction::RevertAllChanges);
-        assert_eq!(files_entries.len(), PALETTE_ITEMS.len());
+        assert!(files_entries.len() < PALETTE_ITEMS.len());
 
         app.focus = Focus::History;
         let history_entries = app.context_palette_entries();
@@ -29583,12 +29606,24 @@ prunable gitdir file points to non-existent location
             agent_entries[2].action,
             PaletteAction::LaunchSelectedAgentResume
         );
-        assert_eq!(agent_entries[3].action, PaletteAction::StopAgent);
+        // When no agent is running, active-agent actions are hidden
+        assert!(!agent_entries.iter().any(|e| matches!(
+            e.action,
+            PaletteAction::StopAgent
+                | PaletteAction::SetAgentAutoLaunch
+                | PaletteAction::ToggleAgentPassthrough
+                | PaletteAction::AgentQueueInsert
+                | PaletteAction::AgentQueueSend
+        )));
 
-        // When an agent is running, Launch Selected* actions are hidden from the palette
+        // When an agent is running, Launch Selected* actions are hidden and active-agent actions appear
         app.agent_active_launcher = Some(0);
         let running_agent_entries = app.context_palette_entries();
         assert_eq!(running_agent_entries[0].action, PaletteAction::StopAgent);
+        assert!(running_agent_entries.iter().any(|e| e.action == PaletteAction::SetAgentAutoLaunch));
+        assert!(running_agent_entries.iter().any(|e| e.action == PaletteAction::ToggleAgentPassthrough));
+        assert!(running_agent_entries.iter().any(|e| e.action == PaletteAction::AgentQueueInsert));
+        assert!(running_agent_entries.iter().any(|e| e.action == PaletteAction::AgentQueueSend));
         assert!(!running_agent_entries.iter().any(|e| matches!(
             e.action,
             PaletteAction::LaunchSelectedAgent
@@ -29603,6 +29638,44 @@ prunable gitdir file points to non-existent location
                 | PaletteAction::LaunchSelectedAgentNew
                 | PaletteAction::LaunchSelectedAgentResume
         )));
+
+        // PreviewMarkdown only appears when selected file is markdown
+        assert!(!running_files_entries.iter().any(|e| e.action == PaletteAction::PreviewMarkdown));
+        app.files = vec![super::FileEntry {
+            path: "README.md".into(),
+            status: super::FileStatus::Modified,
+            stats: super::DiffStats::default(),
+        }];
+        app.selected_file = 0;
+        let md_files_entries = app.context_palette_entries();
+        assert!(md_files_entries.iter().any(|e| e.action == PaletteAction::PreviewMarkdown));
+
+        // Remote terminal actions match remote_term_state
+        app.remote_term_state = super::RemoteTermState::Selecting;
+        let selecting_entries = app.context_palette_entries();
+        assert!(!selecting_entries.iter().any(|e| matches!(
+            e.action,
+            PaletteAction::DisconnectRemoteTerm | PaletteAction::BackToRemoteList
+        )));
+        app.remote_term_state = super::RemoteTermState::Connected {
+            host: "prod".into(),
+        };
+        let connected_entries = app.context_palette_entries();
+        assert!(connected_entries.iter().any(|e| e.action == PaletteAction::DisconnectRemoteTerm));
+        assert!(!connected_entries.iter().any(|e| e.action == PaletteAction::BackToRemoteList));
+        app.remote_term_state = super::RemoteTermState::Local;
+        let local_entries = app.context_palette_entries();
+        assert!(!local_entries.iter().any(|e| e.action == PaletteAction::DisconnectRemoteTerm));
+        assert!(local_entries.iter().any(|e| e.action == PaletteAction::BackToRemoteList));
+
+        // ProjectAddCurrent is hidden when current path is already in projects (global + modal)
+        let cur_root = app.current_project_root();
+        app.settings.projects.clear();
+        assert!(app.context_palette_entries().iter().any(|e| e.action == PaletteAction::ProjectAddCurrent));
+        app.settings.projects.push(cur_root.to_string_lossy().to_string());
+        assert!(!app.context_palette_entries().iter().any(|e| e.action == PaletteAction::ProjectAddCurrent));
+        app.open_project_modal();
+        assert!(!app.context_palette_entries().iter().any(|e| e.action == PaletteAction::ProjectAddCurrent));
     }
 
     #[test]
