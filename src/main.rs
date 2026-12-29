@@ -9998,13 +9998,24 @@ impl App {
                 ));
             }
         }
+        let is_visible = |action: PaletteAction| -> bool {
+            !(self.agent_active_launcher.is_some()
+                && matches!(
+                    action,
+                    PaletteAction::LaunchSelectedAgent
+                        | PaletteAction::LaunchSelectedAgentNew
+                        | PaletteAction::LaunchSelectedAgentResume
+                ))
+        };
         for &prio in priority_actions {
-            if let Some(item) = PALETTE_ITEMS.iter().find(|i| i.action == prio) {
+            if is_visible(prio)
+                && let Some(item) = PALETTE_ITEMS.iter().find(|i| i.action == prio)
+            {
                 entries.push(to_entry(item));
             }
         }
         for item in PALETTE_ITEMS {
-            if !priority_actions.contains(&item.action) {
+            if is_visible(item.action) && !priority_actions.contains(&item.action) {
                 entries.push(to_entry(item));
             }
         }
@@ -29573,6 +29584,25 @@ prunable gitdir file points to non-existent location
             PaletteAction::LaunchSelectedAgentResume
         );
         assert_eq!(agent_entries[3].action, PaletteAction::StopAgent);
+
+        // When an agent is running, Launch Selected* actions are hidden from the palette
+        app.agent_active_launcher = Some(0);
+        let running_agent_entries = app.context_palette_entries();
+        assert_eq!(running_agent_entries[0].action, PaletteAction::StopAgent);
+        assert!(!running_agent_entries.iter().any(|e| matches!(
+            e.action,
+            PaletteAction::LaunchSelectedAgent
+                | PaletteAction::LaunchSelectedAgentNew
+                | PaletteAction::LaunchSelectedAgentResume
+        )));
+        app.focus = Focus::Files;
+        let running_files_entries = app.context_palette_entries();
+        assert!(!running_files_entries.iter().any(|e| matches!(
+            e.action,
+            PaletteAction::LaunchSelectedAgent
+                | PaletteAction::LaunchSelectedAgentNew
+                | PaletteAction::LaunchSelectedAgentResume
+        )));
     }
 
     #[test]
