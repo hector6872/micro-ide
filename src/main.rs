@@ -4767,7 +4767,11 @@ fn md_parse_inline(
                     if let Some(close_paren) = cleaned[after_bracket + 1..].find(')') {
                         flush(&mut buf, &mut spans);
                         let alt = cleaned[i + 2..i + 2 + close_bracket].trim();
-                        let label = if alt.is_empty() {
+                        let img_url =
+                            cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
+                        let label = if show_link_urls && !img_url.is_empty() {
+                            format!("[img: {img_url}]")
+                        } else if alt.is_empty() {
                             "[img]".to_string()
                         } else {
                             format!("[img: {alt}]")
@@ -4813,12 +4817,12 @@ fn md_parse_inline(
                         let link_style = Style::default()
                             .fg(theme.palette_color)
                             .add_modifier(Modifier::UNDERLINED);
-                        if label_raw.starts_with("![") {
+                        if show_link_urls && !url.is_empty() {
+                            spans.push(Span::styled(url.to_string(), link_style));
+                        } else if label_raw.starts_with("![") {
                             let inner_spans =
                                 md_parse_inline(label_raw, base_style, show_link_urls, theme);
                             spans.extend(inner_spans);
-                        } else if show_link_urls && !url.is_empty() {
-                            spans.push(Span::styled(url.to_string(), link_style));
                         } else {
                             let inner_spans =
                                 md_parse_inline(label_raw, link_style, show_link_urls, theme);
@@ -32766,10 +32770,10 @@ fn main() {}
         assert!(joined.contains("inline()"));
         assert!(joined.contains("Docs"));
         assert!(!joined.contains("https://example.com"));
-        // With show_link_urls=true, renders the URL instead of the link text
+        // With show_link_urls=true, renders the URL instead of the link text (including badge links)
         let (url_lines, _) = super::render_markdown_with_headings_opts(
-            "[Docs](https://example.com)",
-            80,
+            "[Docs](https://example.com) [![CI](https://img.example/ci.svg)](https://ci.example.com)",
+            120,
             true,
             true,
             &theme,
@@ -32779,7 +32783,7 @@ fn main() {}
             .iter()
             .map(|s| s.content.as_ref())
             .collect();
-        assert_eq!(url_plain, "https://example.com");
+        assert_eq!(url_plain, "https://example.com https://ci.example.com");
 
         // Code block syntax highlighting styles keywords and strings distinctly
         let rust_spans = super::md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
