@@ -10006,6 +10006,9 @@ impl App {
             }
         }
         let agent_running = self.agent_active_launcher.is_some();
+        let has_queue_items = !self.agent_queue.is_empty();
+        let can_reorder_queue = self.agent_queue.len() > 1;
+        let has_modified_files = !self.files.is_empty();
         let selected_is_md = self.selected_file_is_markdown();
         let current_in_projects = self.is_path_in_projects(&self.current_project_root());
         let is_visible = |action: PaletteAction| -> bool {
@@ -10013,10 +10016,17 @@ impl App {
                 PaletteAction::LaunchSelectedAgent
                 | PaletteAction::LaunchSelectedAgentNew
                 | PaletteAction::LaunchSelectedAgentResume => !agent_running,
-                PaletteAction::StopAgent
-                | PaletteAction::SetAgentAutoLaunch
-                | PaletteAction::AgentQueueInsert
-                | PaletteAction::AgentQueueSend => agent_running,
+                PaletteAction::StopAgent | PaletteAction::SetAgentAutoLaunch => agent_running,
+                PaletteAction::AgentQueueInsert | PaletteAction::AgentQueueSend => {
+                    agent_running && has_queue_items
+                }
+                PaletteAction::AgentQueueEdit
+                | PaletteAction::AgentQueueCopy
+                | PaletteAction::AgentQueueRemove
+                | PaletteAction::AgentQueueClear => has_queue_items,
+                PaletteAction::AgentQueueMoveUp | PaletteAction::AgentQueueMoveDown => {
+                    can_reorder_queue
+                }
                 PaletteAction::ToggleAgentPassthrough => agent_running || self.agent_passthrough,
                 PaletteAction::DisconnectRemoteTerm => matches!(
                     self.remote_term_state,
@@ -10025,6 +10035,10 @@ impl App {
                 PaletteAction::BackToRemoteList => {
                     matches!(self.remote_term_state, RemoteTermState::Local)
                 }
+                PaletteAction::EditSelected
+                | PaletteAction::OpenSelectedInApp
+                | PaletteAction::RevertSelectedFile
+                | PaletteAction::RevertAllChanges => has_modified_files,
                 PaletteAction::PreviewMarkdown => selected_is_md,
                 PaletteAction::ProjectAddCurrent => !current_in_projects,
                 _ => true,
@@ -29574,6 +29588,24 @@ prunable gitdir file points to non-existent location
         let mut app = test_app();
 
         app.focus = Focus::Files;
+        // When there are no modified files, file-specific actions are hidden
+        let empty_files_entries = app.context_palette_entries();
+        assert_eq!(empty_files_entries[0].action, PaletteAction::OpenFolder);
+        assert!(!empty_files_entries.iter().any(|e| matches!(
+            e.action,
+            PaletteAction::EditSelected
+                | PaletteAction::OpenSelectedInApp
+                | PaletteAction::RevertSelectedFile
+                | PaletteAction::RevertAllChanges
+                | PaletteAction::PreviewMarkdown
+        )));
+
+        // When a non-markdown modified file exists, file actions appear but not PreviewMarkdown
+        app.files = vec![super::FileEntry {
+            path: "src/main.rs".into(),
+            status: super::FileStatus::Modified,
+            stats: super::DiffStats::default(),
+        }];
         let files_entries = app.context_palette_entries();
         assert_eq!(files_entries[0].action, PaletteAction::EditSelected);
         assert_eq!(files_entries[1].action, PaletteAction::OpenSelectedInApp);
@@ -29606,25 +29638,54 @@ prunable gitdir file points to non-existent location
             agent_entries[2].action,
             PaletteAction::LaunchSelectedAgentResume
         );
-        // When no agent is running, active-agent actions are hidden
+        // When no agent is running and queue is empty, active-agent and queue-item actions are hidden (Add stays)
+        assert!(agent_entries.iter().any(|e| e.action == PaletteAction::AgentQueueAdd));
         assert!(!agent_entries.iter().any(|e| matches!(
             e.action,
             PaletteAction::StopAgent
                 | PaletteAction::SetAgentAutoLaunch
                 | PaletteAction::ToggleAgentPassthrough
+                | PaletteAction::AgentQueueEdit
                 | PaletteAction::AgentQueueInsert
                 | PaletteAction::AgentQueueSend
+                | PaletteAction::AgentQueueCopy
+                | PaletteAction::AgentQueueRemove
+                | PaletteAction::AgentQueueMoveUp
+                | PaletteAction::AgentQueueMoveDown
+                | PaletteAction::AgentQueueClear
         )));
 
-        // When an agent is running, Launch Selected* actions are hidden and active-agent actions appear
+        // When an agent is running with empty queue, Stop/AutoLaunch/Passthrough appear, but Insert/Send stay hidden
         app.agent_active_launcher = Some(0);
-        let running_agent_entries = app.context_palette_entries();
-        assert_eq!(running_agent_entries[0].action, PaletteAction::StopAgent);
-        assert!(running_agent_entries.iter().any(|e| e.action == PaletteAction::SetAgentAutoLaunch));
-        assert!(running_agent_entries.iter().any(|e| e.action == PaletteAction::ToggleAgentPassthrough));
-        assert!(running_agent_entries.iter().any(|e| e.action == PaletteAction::AgentQueueInsert));
-        assert!(running_agent_entries.iter().any(|e| e.action == PaletteAction::AgentQueueSend));
-        assert!(!running_agent_entries.iter().any(|e| matches!(
+        let running_empty_q = app.context_palette_entries();
+        assert_eq!(running_empty_q[0].action, PaletteAction::StopAgent);
+        assert!(running_empty_q.iter().any(|e| e.action == PaletteAction::SetAgentAutoLaunch));
+        assert!(running_empty_q.iter().any(|e| e.action == PaletteAction::ToggleAgentPassthrough));
+        assert!(!running_empty_q.iter().any(|e| matches!(
+            e.action,
+            PaletteAction::AgentQueueInsert | PaletteAction::AgentQueueSend
+        )));
+
+        // With 1 queued message: Edit/Insert/Send/Copy/Remove/Clear appear, MoveUp/Down stay hidden
+        app.agent_queue = vec!["first".into()];
+        let running_one_q = app.context_palette_entries();
+        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueInsert));
+        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueSend));
+        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueEdit));
+        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueCopy));
+        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueRemove));
+        assert!(running_one_q.iter().any(|e| e.action == PaletteAction::AgentQueueClear));
+        assert!(!running_one_q.iter().any(|e| matches!(
+            e.action,
+            PaletteAction::AgentQueueMoveUp | PaletteAction::AgentQueueMoveDown
+        )));
+
+        // With 2 queued messages: MoveUp/MoveDown also appear
+        app.agent_queue.push("second".into());
+        let running_two_q = app.context_palette_entries();
+        assert!(running_two_q.iter().any(|e| e.action == PaletteAction::AgentQueueMoveUp));
+        assert!(running_two_q.iter().any(|e| e.action == PaletteAction::AgentQueueMoveDown));
+        assert!(!running_two_q.iter().any(|e| matches!(
             e.action,
             PaletteAction::LaunchSelectedAgent
                 | PaletteAction::LaunchSelectedAgentNew
@@ -29681,6 +29742,11 @@ prunable gitdir file points to non-existent location
     #[test]
     fn palette_hides_non_contextual_panel_shortcuts() {
         let mut app = test_app();
+        app.files = vec![super::FileEntry {
+            path: "src/main.rs".into(),
+            status: super::FileStatus::Modified,
+            stats: super::DiffStats::default(),
+        }];
         let shortcut_for = |entries: &[super::PaletteEntry], action: PaletteAction| -> String {
             entries
                 .iter()
