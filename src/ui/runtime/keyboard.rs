@@ -285,42 +285,40 @@ impl TuiState {
                     target,
                     force,
                     delete_branch,
-                } => {
-                    match key.code {
-                        KeyCode::Char('f') | KeyCode::Char('F') => {
-                            if let Some(ref mut modal) = app.worktree_modal {
-                                modal.mode = WorktreeModalMode::ConfirmDelete {
-                                    target,
-                                    force: !force,
-                                    delete_branch,
-                                };
-                                modal.error = None;
-                            }
+                } => match key.code {
+                    KeyCode::Char('f') | KeyCode::Char('F') => {
+                        if let Some(ref mut modal) = app.worktree_modal {
+                            modal.mode = WorktreeModalMode::ConfirmDelete {
+                                target,
+                                force: !force,
+                                delete_branch,
+                            };
+                            modal.error = None;
                         }
-                        KeyCode::Char('b') | KeyCode::Char('B') => {
-                            if target.branch_ref.is_some()
-                                && let Some(ref mut modal) = app.worktree_modal
-                            {
-                                modal.mode = WorktreeModalMode::ConfirmDelete {
-                                    target,
-                                    force,
-                                    delete_branch: !delete_branch,
-                                };
-                                modal.error = None;
-                            }
-                        }
-                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                            app.execute_delete_worktree(target, force, delete_branch);
-                        }
-                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                            if let Some(ref mut modal) = app.worktree_modal {
-                                modal.mode = WorktreeModalMode::List;
-                                modal.error = None;
-                            }
-                        }
-                        _ => {}
                     }
-                }
+                    KeyCode::Char('b') | KeyCode::Char('B') => {
+                        if target.branch_ref.is_some()
+                            && let Some(ref mut modal) = app.worktree_modal
+                        {
+                            modal.mode = WorktreeModalMode::ConfirmDelete {
+                                target,
+                                force,
+                                delete_branch: !delete_branch,
+                            };
+                            modal.error = None;
+                        }
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        app.execute_delete_worktree(target, force, delete_branch);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                        if let Some(ref mut modal) = app.worktree_modal {
+                            modal.mode = WorktreeModalMode::List;
+                            modal.error = None;
+                        }
+                    }
+                    _ => {}
+                },
             }
             return false;
         }
