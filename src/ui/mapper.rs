@@ -6,12 +6,24 @@ use ratatui::{
     text::{Line, Span},
 };
 
+use crate::domain::git::FileStatus;
 use crate::domain::input::{
     KeyCode as DomainKeyCode, KeyEvent as DomainKeyEvent, KeyModifiers as DomainKeyModifiers,
 };
 use crate::domain::style::{
     DomainColor, StyledLine, StyledSpan, TextModifier, TextStyle, ViewportRect,
 };
+use crate::domain::theme::Theme;
+
+pub trait FileStatusUiExt {
+    fn color(self, theme: &Theme) -> Color;
+}
+
+impl FileStatusUiExt for FileStatus {
+    fn color(self, theme: &Theme) -> Color {
+        self.domain_color(theme).into()
+    }
+}
 
 impl From<ratatui::layout::Rect> for ViewportRect {
     fn from(rect: ratatui::layout::Rect) -> Self {

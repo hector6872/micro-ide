@@ -3,8 +3,10 @@
 //! Nothing inside `domain` may depend on `ratatui` or `crossterm`.
 
 pub mod cli;
+pub mod git;
 pub mod input;
 pub mod json;
+pub mod markdown;
 pub mod os;
 pub mod palette;
 pub mod pty;

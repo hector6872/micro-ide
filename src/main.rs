@@ -2,13 +2,35 @@ mod domain;
 mod ui;
 
 use domain::{
-    cli::{CliCommand, StartupRecentsOverride, apply_startup_dir, help_output, parse_cli_args, version_output},
+    cli::{
+        CliCommand, StartupRecentsOverride, apply_startup_dir, help_output, parse_cli_args,
+        version_output,
+    },
+    git::{
+        CommitLocation, DiffPreviewSource, DiffStats, FileEntry, HistoryEntry, HistoryResetMode,
+        HistoryResetTarget, ParentDiffStats, RevertTarget, WorktreeDeleteOutcome, WorktreeEntry,
+        WorktreeListUpdate, create_tag_in_repo, diff_lineno_col_width, diff_modal_title,
+        diff_panel_title, find_last_annotated_tag, format_git_spawn_error, format_history_status,
+        get_commit_web_url, get_git_diff_stats, get_git_history, get_modified_files,
+        get_parent_diff_stats, get_repo_web_url, has_unignored_diff_lines, is_git_cli_available,
+        is_strict_parent_dir, is_worktree_dirty, list_git_branches_for_diff,
+        list_git_worktrees_fast, paths_refer_to_same_dir, push_git_args, read_git_blob_text,
+        remove_git_worktree, reset_to_commit, resolve_branch_target_oid, resolve_commit_web_url,
+        resolve_default_base_branch, resolve_git_remote, resolve_repo_web_url, revert_all,
+        revert_file, simplify_hunk_header, start_git_watcher,
+    },
+    markdown::{
+        MdTableAlign, collect_markdown_files_in_dir, is_markdown_path, md_compute_table_col_widths,
+        md_is_fence_close, md_is_horizontal_rule, md_parse_atx_heading, md_parse_fence,
+        md_parse_list_item, md_parse_table_separator, md_split_table_row,
+        md_strip_simple_html_tags, resolve_markdown_link_path,
+    },
     os::{
         build_external_terminal_spec, build_new_instance_spec, build_open_file_spec,
-        build_open_folder_spec, default_file_manager_name, default_shell, expand_project_path,
-        files_open_button_label, format_osc7_sequence, format_terminal_title, is_apple_terminal,
-        normalize_path, project_display_name, resolve_repo_root, resolve_repo_root_from,
-        shell_display_name, spawn_open_folder,
+        build_open_folder_spec, copy_to_clipboard, default_file_manager_name, default_shell,
+        expand_project_path, files_open_button_label, format_osc7_sequence, format_terminal_title,
+        is_apple_terminal, normalize_path, open_url, project_display_name, read_from_clipboard,
+        resolve_repo_root, resolve_repo_root_from, shell_display_name, spawn_open_folder,
     },
     palette::{
         PALETTE_ITEMS, PaletteAction, PaletteContext, PaletteEntry, PaletteItem,
@@ -29,7 +51,7 @@ use domain::{
     theme::Theme,
 };
 use ui::{
-    mapper::ShortcutMatchExt,
+    mapper::{FileStatusUiExt, ShortcutMatchExt},
     pty_view::{PtyCrosstermExt, quantize_buffer_rgb_to_256, render_pty_widget},
 };
 
@@ -42,8 +64,7 @@ use crossterm::{
     execute,
     terminal::SetTitle,
 };
-use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, Status, StatusOptions};
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
@@ -54,16 +75,14 @@ use ratatui::{
     },
 };
 use std::{
-    collections::HashSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 use vt100::Parser;
@@ -342,33 +361,6 @@ fn format_status_bar_right(
     ])
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FileStatus {
-    New,
-    Modified,
-    Deleted,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct FileEntry {
-    path: String,
-    status: FileStatus,
-    stats: DiffStats,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
-struct DiffStats {
-    insertions: usize,
-    deletions: usize,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct ParentDiffStats {
-    base_branch: String,
-    files_changed: usize,
-    stats: DiffStats,
-}
-
 fn diff_stat_spans(stats: DiffStats, theme: &Theme) -> Vec<Span<'static>> {
     let add_color = if stats.insertions == 0 {
         theme.muted_color
@@ -553,61 +545,12 @@ fn files_panel_rows(
     }
 }
 
-impl FileStatus {
-    fn from_git2(status: Status) -> Self {
-        if status.intersects(Status::WT_DELETED)
-            || (status.intersects(Status::INDEX_DELETED) && !status.intersects(Status::WT_NEW))
-        {
-            Self::Deleted
-        } else if status.intersects(Status::INDEX_NEW | Status::WT_NEW) {
-            Self::New
-        } else {
-            Self::Modified
-        }
-    }
-
-    fn badge(self) -> &'static str {
-        match self {
-            Self::New => "A",
-            Self::Modified => "M",
-            Self::Deleted => "D",
-        }
-    }
-
-    fn color(self, theme: &Theme) -> Color {
-        match self {
-            Self::New => theme.diff_add_color.into(),
-            Self::Modified => theme.accent_color.into(),
-            Self::Deleted => theme.diff_del_color.into(),
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EditorPrompt {
     None,
     GotoLine,
     Search,
     ConfirmSave,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum RevertTarget {
-    File(String),
-    All,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum HistoryResetMode {
-    Soft,
-    Hard,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct HistoryResetTarget {
-    hash: String,
-    summary: String,
-    mode: HistoryResetMode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -681,19 +624,6 @@ impl TagModalState {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-struct WorktreeEntry {
-    path: PathBuf,
-    branch: String,
-    branch_ref: Option<String>,
-    head_short: String,
-    is_main: bool,
-    is_current: bool,
-    is_dirty: bool,
-    is_locked: bool,
-    is_prunable: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
 enum WorktreeModalMode {
     List,
     ConfirmUnsavedSwitch {
@@ -704,18 +634,6 @@ enum WorktreeModalMode {
         force: bool,
         delete_branch: bool,
     },
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum WorktreeDeleteOutcome {
-    Removed { note: String },
-    RemovedBranchFailed { message: String },
-    Failed { error: String },
-}
-
-enum WorktreeListUpdate {
-    Entries(Result<Vec<WorktreeEntry>, String>),
-    DirtyFlags(Vec<(PathBuf, bool)>),
 }
 
 struct GitRefreshSnapshot {
@@ -1292,293 +1210,12 @@ fn highlight_markdown_line(
     Line::from(out_spans)
 }
 
-fn is_markdown_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("md")
-                || ext.eq_ignore_ascii_case("markdown")
-                || ext.eq_ignore_ascii_case("mdx")
-        })
-}
-
-fn collect_markdown_files_in_dir(root: &Path) -> Vec<String> {
-    const MAX_FILES: usize = 2000;
-    const SKIP_DIRS: &[&str] = &[
-        ".git",
-        ".micro-ide",
-        "target",
-        "node_modules",
-        ".next",
-        "dist",
-        "build",
-        ".venv",
-        "venv",
-        "__pycache__",
-        ".cache",
-    ];
-    let repo = Repository::open(root).ok();
-    let mut results: Vec<String> = Vec::new();
-    let mut stack: Vec<PathBuf> = vec![root.to_path_buf()];
-
-    while let Some(dir) = stack.pop() {
-        if results.len() >= MAX_FILES {
-            break;
-        }
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if results.len() >= MAX_FILES {
-                break;
-            }
-            let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let rel = path.strip_prefix(root).unwrap_or(&path);
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if ft.is_dir() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if SKIP_DIRS.contains(&name_str.as_ref()) {
-                    continue;
-                }
-                if repo
-                    .as_ref()
-                    .is_some_and(|r| r.is_path_ignored(rel).unwrap_or(false))
-                {
-                    continue;
-                }
-                stack.push(path);
-            } else if ft.is_file() && is_markdown_path(&rel_str) {
-                if repo
-                    .as_ref()
-                    .is_some_and(|r| r.is_path_ignored(rel).unwrap_or(false))
-                {
-                    continue;
-                }
-                results.push(rel_str);
-            }
-        }
-    }
-
-    results.sort_by(|a, b| {
-        a.to_ascii_lowercase()
-            .cmp(&b.to_ascii_lowercase())
-            .then_with(|| a.cmp(b))
-    });
-    results
-}
-
-fn read_git_blob_text(repo: &Repository, rev: &str, path: &str) -> Result<String, String> {
-    let obj = repo
-        .revparse_single(rev)
-        .map_err(|e| format!("Could not resolve {rev}: {e}"))?;
-    let commit = obj
-        .peel_to_commit()
-        .map_err(|e| format!("Not a commit ({rev}): {e}"))?;
-    let tree = commit
-        .tree()
-        .map_err(|e| format!("Could not read tree for {rev}: {e}"))?;
-    let entry = tree
-        .get_path(Path::new(path))
-        .map_err(|e| format!("{path} not found in {rev}: {e}"))?;
-    let blob_obj = entry
-        .to_object(repo)
-        .map_err(|e| format!("Could not read object for {path}: {e}"))?;
-    let blob = blob_obj
-        .peel_to_blob()
-        .map_err(|e| format!("{path} is not a file blob: {e}"))?;
-    Ok(String::from_utf8_lossy(blob.content()).into_owned())
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MdTableAlign {
-    Left,
-    Center,
-    Right,
-}
-
 fn md_span_width(text: &str) -> usize {
     Span::raw(text).width()
 }
 
 fn md_spans_width(spans: &[Span<'static>]) -> usize {
     spans.iter().map(Span::width).sum()
-}
-
-fn md_is_horizontal_rule(trimmed: &str) -> bool {
-    if trimmed.len() < 3 {
-        return false;
-    }
-    let mut marker: Option<char> = None;
-    let mut count = 0usize;
-    for ch in trimmed.chars() {
-        if ch.is_whitespace() {
-            continue;
-        }
-        if matches!(ch, '-' | '*' | '_') {
-            if let Some(m) = marker {
-                if m != ch {
-                    return false;
-                }
-            } else {
-                marker = Some(ch);
-            }
-            count += 1;
-        } else {
-            return false;
-        }
-    }
-    count >= 3
-}
-
-fn md_parse_atx_heading(trimmed: &str) -> Option<(usize, &str)> {
-    let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-    if hashes == 0 || hashes > 6 {
-        return None;
-    }
-    let rest = &trimmed[hashes..];
-    if !rest.is_empty() && !rest.starts_with(' ') && !rest.starts_with('\t') {
-        return None;
-    }
-    let title = rest.trim().trim_end_matches('#').trim();
-    Some((hashes, title))
-}
-
-fn md_parse_fence(trimmed: &str) -> Option<(char, usize, &str)> {
-    let first = trimmed.chars().next()?;
-    if first != '`' && first != '~' {
-        return None;
-    }
-    let count = trimmed.chars().take_while(|&c| c == first).count();
-    if count < 3 {
-        return None;
-    }
-    let info = trimmed[count..].trim();
-    if first == '`' && info.contains('`') {
-        return None;
-    }
-    Some((first, count, info))
-}
-
-fn md_is_fence_close(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
-    let count = trimmed.chars().take_while(|&c| c == fence_char).count();
-    count >= fence_len && trimmed[count..].trim().is_empty()
-}
-
-fn md_split_table_row(line: &str) -> Option<Vec<String>> {
-    let trimmed = line.trim();
-    if !trimmed.contains('|') {
-        return None;
-    }
-    let stripped = trimmed
-        .strip_prefix('|')
-        .unwrap_or(trimmed)
-        .strip_suffix('|')
-        .unwrap_or_else(|| trimmed.strip_prefix('|').unwrap_or(trimmed));
-    let mut cells = Vec::new();
-    let mut current = String::new();
-    let mut chars = stripped.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek() == Some(&'|') {
-            current.push('|');
-            chars.next();
-        } else if ch == '|' {
-            cells.push(current.trim().to_string());
-            current.clear();
-        } else {
-            current.push(ch);
-        }
-    }
-    cells.push(current.trim().to_string());
-    if cells.is_empty() { None } else { Some(cells) }
-}
-
-fn md_parse_table_separator(line: &str) -> Option<Vec<MdTableAlign>> {
-    let cells = md_split_table_row(line)?;
-    if cells.is_empty() {
-        return None;
-    }
-    let mut aligns = Vec::with_capacity(cells.len());
-    for cell in &cells {
-        let c = cell.trim();
-        if c.is_empty() {
-            return None;
-        }
-        let left = c.starts_with(':');
-        let right = c.ends_with(':');
-        let dashes = c.trim_matches(':');
-        if dashes.is_empty() || !dashes.chars().all(|ch| ch == '-') {
-            return None;
-        }
-        aligns.push(match (left, right) {
-            (true, true) => MdTableAlign::Center,
-            (false, true) => MdTableAlign::Right,
-            _ => MdTableAlign::Left,
-        });
-    }
-    Some(aligns)
-}
-
-fn md_strip_simple_html_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'<'
-            && let Some(rel_end) = text[i..].find('>')
-        {
-            let tag = &text[i + 1..i + rel_end];
-            let tag_trim = tag.trim();
-            let lower = tag_trim.to_ascii_lowercase();
-            let is_known_html = lower.starts_with('/')
-                || lower.starts_with("br")
-                || lower.starts_with("p ")
-                || lower == "p"
-                || lower.starts_with("sub")
-                || lower.starts_with("sup")
-                || lower.starts_with("img ")
-                || lower.starts_with("a ")
-                || lower.starts_with("div")
-                || lower.starts_with("span")
-                || lower.starts_with("details")
-                || lower.starts_with("summary")
-                || lower.starts_with("kbd")
-                || lower.starts_with("code")
-                || lower.starts_with("strong")
-                || lower.starts_with("em")
-                || lower.starts_with("b")
-                || lower.starts_with("i")
-                || lower.starts_with("h1")
-                || lower.starts_with("h2")
-                || lower.starts_with("h3")
-                || lower.starts_with("!--");
-            if is_known_html {
-                if lower.starts_with("img ") {
-                    if let Some(alt_pos) = lower.find("alt=\"") {
-                        let start = alt_pos + 5;
-                        if let Some(end_rel) = tag_trim[start..].find('"') {
-                            let alt = &tag_trim[start..start + end_rel];
-                            if !alt.is_empty() {
-                                out.push_str(&format!("[img: {alt}] "));
-                            }
-                        }
-                    }
-                } else if lower.starts_with("br") {
-                    out.push(' ');
-                }
-                i += rel_end + 1;
-                continue;
-            }
-        }
-        let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 fn md_push_link_span(
@@ -1602,57 +1239,6 @@ fn md_push_link_span(
         end_col,
         url: url.to_string(),
     });
-}
-
-fn resolve_markdown_link_path(current_md_path: &str, url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('#')
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("mailto:")
-    {
-        return None;
-    }
-    let clean = trimmed
-        .split('#')
-        .next()
-        .unwrap_or(trimmed)
-        .split('?')
-        .next()
-        .unwrap_or(trimmed)
-        .trim();
-    if clean.is_empty() {
-        return None;
-    }
-    let base_dir = Path::new(current_md_path)
-        .parent()
-        .unwrap_or_else(|| Path::new(""));
-    let joined = base_dir.join(clean);
-    let mut normalized = PathBuf::new();
-    for comp in joined.components() {
-        match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                if normalized
-                    .components()
-                    .next_back()
-                    .is_some_and(|c| matches!(c, std::path::Component::Normal(_)))
-                {
-                    normalized.pop();
-                } else {
-                    normalized.push("..");
-                }
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    let norm_str = normalized.to_string_lossy().replace('\\', "/");
-    if is_markdown_path(&norm_str) && Path::new(&norm_str).is_file() {
-        Some(norm_str)
-    } else {
-        None
-    }
 }
 
 fn md_inline_spans_width(spans: &[(Span<'static>, Option<String>)]) -> usize {
@@ -2021,56 +1607,6 @@ fn md_wrap_styled_spans(
     (lines, all_links)
 }
 
-fn md_compute_table_col_widths(natural: &[usize], avail: usize) -> Vec<usize> {
-    let col_count = natural.len();
-    if col_count == 0 {
-        return Vec::new();
-    }
-    let total_natural: usize = natural.iter().sum();
-    if total_natural <= avail {
-        return natural.to_vec();
-    }
-    let min_col = (avail / col_count).clamp(3, 10);
-    let mut widths: Vec<usize> = natural.iter().map(|&w| w.min(min_col)).collect();
-    let mut remaining = avail.saturating_sub(widths.iter().sum::<usize>());
-
-    // Distribute remaining width proportionally to columns that still need space.
-    while remaining > 0 {
-        let deficit: Vec<(usize, usize)> = (0..col_count)
-            .filter_map(|c| {
-                let need = natural[c].saturating_sub(widths[c]);
-                (need > 0).then_some((c, need))
-            })
-            .collect();
-        if deficit.is_empty() {
-            break;
-        }
-        let total_need: usize = deficit.iter().map(|&(_, n)| n).sum();
-        let mut distributed = 0usize;
-        for &(c, need) in &deficit {
-            let share = ((remaining as u128 * need as u128) / total_need as u128) as usize;
-            let add = share.min(need).min(remaining - distributed);
-            widths[c] += add;
-            distributed += add;
-        }
-        if distributed == 0 {
-            // Give 1 char at a time to columns with the largest remaining need.
-            let mut by_need = deficit;
-            by_need.sort_by_key(|a| std::cmp::Reverse(a.1));
-            for (c, _) in by_need {
-                if remaining == 0 {
-                    break;
-                }
-                widths[c] += 1;
-                remaining -= 1;
-            }
-            break;
-        }
-        remaining -= distributed;
-    }
-    widths
-}
-
 type MdRenderedCell = Vec<(Span<'static>, Option<String>)>;
 
 #[allow(clippy::too_many_arguments)]
@@ -2267,57 +1803,6 @@ fn md_render_table_with_source(
     src_lines.push(None);
     links.push(Vec::new());
     (out, src_lines, links)
-}
-
-fn md_parse_list_item(line: &str) -> Option<(usize, String, &str)> {
-    let leading_spaces = line
-        .chars()
-        .take_while(|&c| c == ' ' || c == '\t')
-        .map(|c| if c == '\t' { 2 } else { 1 })
-        .sum::<usize>();
-    let trimmed = line.trim_start();
-
-    // Unordered list: -, *, + followed by whitespace
-    if let Some(first) = trimmed.chars().next()
-        && matches!(first, '-' | '*' | '+')
-    {
-        let after = &trimmed[1..];
-        if after.starts_with(' ') || after.starts_with('\t') {
-            let body = after.trim_start();
-            // Task list checkbox: [x], [X], [ ]
-            if let Some(rest) = body
-                .strip_prefix("[x] ")
-                .or_else(|| body.strip_prefix("[X] "))
-            {
-                return Some((leading_spaces, "☑ ".to_string(), rest));
-            }
-            if let Some(rest) = body.strip_prefix("[ ] ") {
-                return Some((leading_spaces, "☐ ".to_string(), rest));
-            }
-            let level = leading_spaces / 2;
-            let bullet = match level {
-                0 => "• ",
-                1 => "◦ ",
-                _ => "▪ ",
-            };
-            return Some((leading_spaces, bullet.to_string(), body));
-        }
-    }
-
-    // Ordered list: digits followed by '.' or ')' and whitespace
-    let digit_len = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digit_len > 0 && digit_len <= 4 && trimmed.len() > digit_len + 1 {
-        let punct = trimmed.as_bytes()[digit_len];
-        if (punct == b'.' || punct == b')')
-            && matches!(trimmed.as_bytes()[digit_len + 1], b' ' | b'\t')
-        {
-            let marker = format!("{}. ", &trimmed[..digit_len]);
-            let body = trimmed[digit_len + 2..].trim_start();
-            return Some((leading_spaces, marker, body));
-        }
-    }
-
-    None
 }
 
 fn md_format_spans(
@@ -3343,13 +2828,6 @@ fn render_markdown_full(
         all_links.push(Vec::new());
     }
     (out, src_lines, all_links, headings)
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum DiffPreviewSource {
-    BranchVsTarget,
-    CommitVsParent { hash: String },
-    CommitVsWorkingTree { hash: String },
 }
 
 #[derive(Clone, Debug)]
@@ -10709,659 +10187,6 @@ impl App {
 
 const GIT_CLI_MISSING_MSG: &str = "git CLI is not installed (push/pull/worktrees unavailable)";
 
-fn is_git_cli_available() -> bool {
-    Command::new("git")
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-fn format_git_spawn_error(action: &str, err: &std::io::Error) -> String {
-    if err.kind() == std::io::ErrorKind::NotFound {
-        "git CLI is not installed".to_string()
-    } else {
-        format!("{action}: {err}")
-    }
-}
-
-fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
-    if normalize_path(a) == normalize_path(b) {
-        return true;
-    }
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-fn is_strict_parent_dir(parent: &Path, child: &Path) -> bool {
-    let norm_parent = normalize_path(parent);
-    let norm_child = normalize_path(child);
-    if norm_child.starts_with(&norm_parent) && norm_child != norm_parent {
-        return true;
-    }
-    match (fs::canonicalize(parent), fs::canonicalize(child)) {
-        (Ok(cp), Ok(cc)) => cc.starts_with(&cp) && cc != cp,
-        _ => false,
-    }
-}
-
-fn is_worktree_dirty(path: &Path) -> bool {
-    let Ok(repo) = Repository::open(path) else {
-        return false;
-    };
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true).recurse_untracked_dirs(true);
-    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
-        return false;
-    };
-    statuses
-        .iter()
-        .any(|entry| entry.status() != Status::CURRENT && !entry.status().is_ignored())
-}
-
-fn parse_worktree_list_porcelain(output: &str, current_root: &Path) -> Vec<WorktreeEntry> {
-    let mut entries = Vec::new();
-    let mut path: Option<PathBuf> = None;
-    let mut head_short = String::new();
-    let mut branch: Option<String> = None;
-    let mut branch_ref: Option<String> = None;
-    let mut is_bare = false;
-    let mut is_detached = false;
-    let mut is_locked = false;
-    let mut is_prunable = false;
-
-    let flush_entry = |entries: &mut Vec<WorktreeEntry>,
-                       path: &mut Option<PathBuf>,
-                       head_short: &mut String,
-                       branch: &mut Option<String>,
-                       branch_ref: &mut Option<String>,
-                       is_bare: &mut bool,
-                       is_detached: &mut bool,
-                       is_locked: &mut bool,
-                       is_prunable: &mut bool| {
-        if let Some(p) = path.take() {
-            let is_main = entries.is_empty();
-            let is_current = !*is_bare && paths_refer_to_same_dir(&p, current_root);
-            let branch_label = if *is_bare {
-                "(bare)".to_string()
-            } else if let Some(b) = branch.take() {
-                b
-            } else if *is_detached {
-                if head_short.is_empty() {
-                    "(detached)".to_string()
-                } else {
-                    format!("detached ({head_short})")
-                }
-            } else {
-                "(unknown)".to_string()
-            };
-            entries.push(WorktreeEntry {
-                path: p,
-                branch: branch_label,
-                branch_ref: branch_ref.take(),
-                head_short: std::mem::take(head_short),
-                is_main,
-                is_current,
-                is_dirty: false,
-                is_locked: *is_locked,
-                is_prunable: *is_prunable,
-            });
-        }
-        head_short.clear();
-        *branch = None;
-        *branch_ref = None;
-        *is_bare = false;
-        *is_detached = false;
-        *is_locked = false;
-        *is_prunable = false;
-    };
-
-    for raw_line in output.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            flush_entry(
-                &mut entries,
-                &mut path,
-                &mut head_short,
-                &mut branch,
-                &mut branch_ref,
-                &mut is_bare,
-                &mut is_detached,
-                &mut is_locked,
-                &mut is_prunable,
-            );
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("worktree ") {
-            flush_entry(
-                &mut entries,
-                &mut path,
-                &mut head_short,
-                &mut branch,
-                &mut branch_ref,
-                &mut is_bare,
-                &mut is_detached,
-                &mut is_locked,
-                &mut is_prunable,
-            );
-            path = Some(normalize_path(Path::new(rest)));
-        } else if let Some(rest) = line.strip_prefix("HEAD ") {
-            head_short = rest.chars().take(7).collect();
-        } else if let Some(rest) = line.strip_prefix("branch ") {
-            let short = rest.strip_prefix("refs/heads/").unwrap_or(rest).to_string();
-            branch = Some(short.clone());
-            branch_ref = Some(short);
-        } else if line == "bare" {
-            is_bare = true;
-        } else if line == "detached" {
-            is_detached = true;
-        } else if line == "locked" || line.starts_with("locked ") {
-            is_locked = true;
-        } else if line == "prunable" || line.starts_with("prunable ") {
-            is_prunable = true;
-        }
-    }
-
-    flush_entry(
-        &mut entries,
-        &mut path,
-        &mut head_short,
-        &mut branch,
-        &mut branch_ref,
-        &mut is_bare,
-        &mut is_detached,
-        &mut is_locked,
-        &mut is_prunable,
-    );
-
-    entries
-}
-
-fn list_git_worktrees_fast() -> Result<Vec<WorktreeEntry>, String> {
-    let output = Command::new("git")
-        .args(["worktree", "list", "--porcelain"])
-        .output()
-        .map_err(|e| format_git_spawn_error("Failed to run git worktree list", &e))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(err
-            .lines()
-            .next()
-            .unwrap_or("git worktree list failed")
-            .to_string());
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let current_root = resolve_repo_root();
-    Ok(parse_worktree_list_porcelain(&stdout, &current_root))
-}
-
-fn remove_git_worktree(
-    path: &Path,
-    force: bool,
-    delete_branch: Option<&str>,
-) -> WorktreeDeleteOutcome {
-    let path_str = path.to_string_lossy().to_string();
-    let mut args = vec!["worktree", "remove"];
-    if force {
-        args.push("--force");
-    }
-    args.push(&path_str);
-
-    let out = match Command::new("git").args(&args).output() {
-        Ok(out) => out,
-        Err(e) => {
-            return WorktreeDeleteOutcome::Failed {
-                error: format_git_spawn_error("Failed to run git worktree remove", &e),
-            };
-        }
-    };
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return WorktreeDeleteOutcome::Failed {
-            error: err
-                .lines()
-                .next()
-                .unwrap_or("git worktree remove failed")
-                .to_string(),
-        };
-    }
-
-    if let Some(branch) = delete_branch {
-        let branch_flag = if force { "-D" } else { "-d" };
-        let branch_out = match Command::new("git")
-            .args(["branch", branch_flag, branch])
-            .output()
-        {
-            Ok(out) => out,
-            Err(e) => {
-                return WorktreeDeleteOutcome::RemovedBranchFailed {
-                    message: format!(
-                        "Worktree removed, but failed to delete branch {branch}: {}",
-                        format_git_spawn_error("git branch", &e)
-                    ),
-                };
-            }
-        };
-        if !branch_out.status.success() {
-            let err = String::from_utf8_lossy(&branch_out.stderr);
-            return WorktreeDeleteOutcome::RemovedBranchFailed {
-                message: format!(
-                    "Worktree removed, but branch '{branch}' not deleted: {}",
-                    err.lines().next().unwrap_or("failed")
-                ),
-            };
-        }
-        return WorktreeDeleteOutcome::Removed {
-            note: format!("Removed worktree {} and branch '{branch}'", path.display()),
-        };
-    }
-
-    WorktreeDeleteOutcome::Removed {
-        note: format!("Removed worktree {}", path.display()),
-    }
-}
-
-fn compute_per_file_diff_stats(repo: &Repository) -> std::collections::HashMap<String, DiffStats> {
-    let mut map = std::collections::HashMap::new();
-    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .ignore_submodules(true);
-    let Ok(mut diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
-    else {
-        return map;
-    };
-    let _ = diff.find_similar(None);
-    for (idx, delta) in diff.deltas().enumerate() {
-        let Some(path) = delta
-            .new_file()
-            .path()
-            .or_else(|| delta.old_file().path())
-            .map(|p| p.to_string_lossy().to_string())
-        else {
-            continue;
-        };
-        if let Ok(Some(patch)) = git2::Patch::from_diff(&diff, idx)
-            && let Ok((_, ins, del)) = patch.line_stats()
-        {
-            map.insert(
-                path,
-                DiffStats {
-                    insertions: ins,
-                    deletions: del,
-                },
-            );
-        }
-    }
-    map
-}
-
-fn get_modified_files() -> Vec<FileEntry> {
-    let Ok(repo) = Repository::open(".") else {
-        return vec![];
-    };
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true).recurse_untracked_dirs(true);
-    let Ok(statuses) = repo.statuses(Some(&mut opts)) else {
-        return vec![];
-    };
-    let per_file_stats = compute_per_file_diff_stats(&repo);
-    statuses
-        .iter()
-        .filter_map(|entry| {
-            let path = entry.path().ok()?;
-            if path.ends_with('/') || Path::new(path).is_dir() {
-                return None;
-            }
-            let stats = per_file_stats.get(path).copied().unwrap_or_default();
-            Some(FileEntry {
-                path: path.to_string(),
-                status: FileStatus::from_git2(entry.status()),
-                stats,
-            })
-        })
-        .collect()
-}
-
-fn remove_worktree_entry(workdir: &Path, rel_path: &str) -> Result<(), String> {
-    let full_path = workdir.join(rel_path.trim_end_matches('/'));
-    if full_path.is_dir() {
-        std::fs::remove_dir_all(&full_path).map_err(|e| e.to_string())
-    } else if full_path.exists() {
-        std::fs::remove_file(&full_path).map_err(|e| e.to_string())
-    } else {
-        Ok(())
-    }
-}
-
-fn revert_file(path: &str) -> Result<(), String> {
-    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
-    revert_file_in_repo(&repo, path)
-}
-
-fn revert_file_in_repo(repo: &Repository, path: &str) -> Result<(), String> {
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| "repository has no working directory".to_string())?;
-    let status = repo
-        .status_file(Path::new(path))
-        .map_err(|e| e.message().to_string())?;
-
-    let head_commit = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
-    let in_head = head_commit
-        .as_ref()
-        .and_then(|c| c.tree().ok())
-        .map(|tree| tree.get_path(Path::new(path)).is_ok())
-        .unwrap_or(false);
-
-    if !in_head && (status.contains(Status::WT_NEW) || status.contains(Status::INDEX_NEW)) {
-        if status.contains(Status::INDEX_NEW) {
-            let mut idx = repo.index().map_err(|e| e.message().to_string())?;
-            let _ = idx.remove_path(Path::new(path));
-            idx.write().map_err(|e| e.message().to_string())?;
-        }
-        return remove_worktree_entry(workdir, path);
-    }
-
-    if let Some(ref commit) = head_commit {
-        let _ = repo.reset_default(Some(commit.as_object()), [path]);
-    }
-    let mut checkout_opts = git2::build::CheckoutBuilder::new();
-    checkout_opts
-        .path(path)
-        .map_err(|e| e.message().to_string())?
-        .force();
-    repo.checkout_head(Some(&mut checkout_opts))
-        .map_err(|e| e.message().to_string())
-}
-
-fn revert_all() -> Result<(), String> {
-    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
-    revert_all_in_repo(&repo)
-}
-
-fn revert_all_in_repo(repo: &Repository) -> Result<(), String> {
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| "repository has no working directory".to_string())?;
-
-    let mut untracked_paths = Vec::new();
-    let mut opts = StatusOptions::new();
-    opts.include_untracked(true).recurse_untracked_dirs(true);
-    if let Ok(statuses) = repo.statuses(Some(&mut opts)) {
-        for entry in statuses.iter() {
-            if entry.status().contains(Status::WT_NEW)
-                && let Ok(path) = entry.path()
-            {
-                untracked_paths.push(path.to_string());
-            }
-        }
-    }
-
-    match repo.head().and_then(|h| h.peel_to_commit()) {
-        Ok(head_commit) => {
-            repo.reset(head_commit.as_object(), git2::ResetType::Hard, None)
-                .map_err(|e| e.message().to_string())?;
-        }
-        _ => {
-            if let Ok(mut idx) = repo.index() {
-                let _ = idx.clear();
-                idx.write().map_err(|e| e.message().to_string())?;
-            }
-        }
-    }
-
-    for path in untracked_paths {
-        remove_worktree_entry(workdir, &path)?;
-    }
-    Ok(())
-}
-
-fn reset_to_commit(hash: &str, reset_type: git2::ResetType) -> Result<(), String> {
-    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
-    reset_to_commit_in_repo(&repo, hash, reset_type)
-}
-
-fn reset_to_commit_in_repo(
-    repo: &Repository,
-    hash: &str,
-    reset_type: git2::ResetType,
-) -> Result<(), String> {
-    let oid = git2::Oid::from_str(hash).map_err(|e| e.message().to_string())?;
-    let commit = repo.find_commit(oid).map_err(|e| e.message().to_string())?;
-    repo.reset(commit.as_object(), reset_type, None)
-        .map_err(|e| e.message().to_string())
-}
-
-fn create_tag_in_repo(
-    repo_path: &Path,
-    hash: &str,
-    tag_name: &str,
-    tag_message: Option<&str>,
-) -> Result<(), String> {
-    let repo = Repository::open(repo_path).map_err(|e| e.message().to_string())?;
-    let oid = git2::Oid::from_str(hash).map_err(|e| e.message().to_string())?;
-    let obj = repo
-        .find_object(oid, None)
-        .map_err(|e| e.message().to_string())?;
-    let msg = tag_message.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(message) = msg {
-        let sig = repo.signature().map_err(|e| e.message().to_string())?;
-        repo.tag(tag_name, &obj, &sig, message, false)
-            .map_err(|e| e.message().to_string())?;
-    } else {
-        repo.tag_lightweight(tag_name, &obj, false)
-            .map_err(|e| e.message().to_string())?;
-    }
-    Ok(())
-}
-
-fn find_last_annotated_tag(repo_path: &Path) -> Option<String> {
-    let repo = Repository::open(repo_path).ok()?;
-    let opts = git2::DescribeOptions::new();
-    if let Ok(desc) = repo.describe(&opts) {
-        let mut fmt = git2::DescribeFormatOptions::new();
-        fmt.abbreviated_size(0);
-        if let Ok(name) = desc.format(Some(&fmt))
-            && !name.is_empty()
-        {
-            return Some(name);
-        }
-    }
-    let refs = repo.references_glob("refs/tags/*").ok()?;
-    let mut best: Option<(i64, String)> = None;
-    for r in refs.flatten() {
-        let Ok(obj) = r.peel(git2::ObjectType::Tag) else {
-            continue;
-        };
-        let Some(tag) = obj.as_tag() else {
-            continue;
-        };
-        let Ok(name) = tag.name() else {
-            continue;
-        };
-        let ts = tag.tagger().map(|t| t.when().seconds()).unwrap_or(0);
-        if best.as_ref().is_none_or(|(best_ts, _)| ts > *best_ts) {
-            best = Some((ts, name.to_string()));
-        }
-    }
-    best.map(|(_, name)| name)
-}
-
-fn resolve_git_remote(repo_path: &Path) -> String {
-    let Ok(repo) = Repository::open(repo_path) else {
-        return "origin".to_string();
-    };
-    if let Ok(head) = repo.head()
-        && let Ok(branch_ref) = head.name()
-        && let Ok(remote_buf) = repo.branch_upstream_remote(branch_ref)
-        && let Ok(remote) = remote_buf.as_str()
-        && !remote.is_empty()
-    {
-        return remote.to_string();
-    }
-    if let Ok(remotes) = repo.remotes() {
-        let names: Vec<&str> = (0..remotes.len())
-            .filter_map(|i| remotes.get(i).ok().flatten())
-            .collect();
-        if names.contains(&"origin") {
-            return "origin".to_string();
-        }
-        if let Some(first) = names.first() {
-            return (*first).to_string();
-        }
-    }
-    "origin".to_string()
-}
-
-fn compute_repo_diff_stats(repo: &Repository) -> DiffStats {
-    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .ignore_submodules(true);
-    let Ok(mut diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts))
-    else {
-        return DiffStats::default();
-    };
-    let _ = diff.find_similar(None);
-    match diff.stats() {
-        Ok(stats) => DiffStats {
-            insertions: stats.insertions(),
-            deletions: stats.deletions(),
-        },
-        Err(_) => DiffStats::default(),
-    }
-}
-
-fn get_git_diff_stats() -> DiffStats {
-    let Ok(repo) = Repository::open(".") else {
-        return DiffStats::default();
-    };
-    compute_repo_diff_stats(&repo)
-}
-
-fn resolve_default_base_branch(repo: &Repository) -> Option<(String, git2::Oid)> {
-    if let Ok(origin_head) = repo.find_reference("refs/remotes/origin/HEAD")
-        && let Ok(Some(target_ref)) = origin_head.symbolic_target()
-    {
-        if let Some(short) = target_ref.strip_prefix("refs/remotes/origin/")
-            && let Ok(local_ref) = repo.find_reference(&format!("refs/heads/{short}"))
-            && let Some(oid) = local_ref.target()
-        {
-            return Some((short.to_string(), oid));
-        }
-        if let Ok(remote_ref) = repo.find_reference(target_ref)
-            && let Some(oid) = remote_ref.target()
-        {
-            let display = target_ref
-                .strip_prefix("refs/remotes/")
-                .unwrap_or(target_ref);
-            return Some((display.to_string(), oid));
-        }
-    }
-
-    for candidate in ["main", "master", "develop", "dev", "trunk"] {
-        if let Ok(local_ref) = repo.find_reference(&format!("refs/heads/{candidate}"))
-            && let Some(oid) = local_ref.target()
-        {
-            return Some((candidate.to_string(), oid));
-        }
-        if let Ok(remote_ref) = repo.find_reference(&format!("refs/remotes/origin/{candidate}"))
-            && let Some(oid) = remote_ref.target()
-        {
-            return Some((format!("origin/{candidate}"), oid));
-        }
-    }
-
-    None
-}
-
-fn resolve_parent_branch(repo: &Repository) -> Option<(String, git2::Oid)> {
-    let head = repo.head().ok()?;
-    let head_oid = head.peel_to_commit().ok()?.id();
-    let current_branch = if head.is_branch() {
-        head.shorthand().ok().map(str::to_string)
-    } else {
-        None
-    };
-
-    let (default_name, default_oid) = resolve_default_base_branch(repo)?;
-    if current_branch.as_deref() == Some(default_name.as_str()) {
-        return None;
-    }
-
-    let default_merge_base = repo.merge_base(head_oid, default_oid).ok()?;
-    let mut best_name = default_name.clone();
-    let mut best_base = default_merge_base;
-
-    if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
-        for branch_res in branches {
-            let Ok((branch, _)) = branch_res else {
-                continue;
-            };
-            let Ok(name) = branch.name() else {
-                continue;
-            };
-            if current_branch.as_deref() == Some(name) || name == default_name {
-                continue;
-            }
-            let Some(cand_oid) = branch.get().target() else {
-                continue;
-            };
-            if cand_oid == head_oid {
-                continue;
-            }
-            let Ok(mb) = repo.merge_base(head_oid, cand_oid) else {
-                continue;
-            };
-            if mb == cand_oid
-                && mb != best_base
-                && repo.graph_descendant_of(mb, best_base).unwrap_or(false)
-            {
-                best_name = name.to_string();
-                best_base = mb;
-            }
-        }
-    }
-
-    Some((best_name, best_base))
-}
-
-fn compute_parent_diff_stats(repo: &Repository) -> Option<ParentDiffStats> {
-    let (base_branch, merge_base_oid) = resolve_parent_branch(repo)?;
-    let base_tree = repo.find_commit(merge_base_oid).ok()?.tree().ok()?;
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .ignore_submodules(true);
-    let mut diff = repo
-        .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts))
-        .ok()?;
-    let _ = diff.find_similar(None);
-    let stats = diff.stats().ok()?;
-    Some(ParentDiffStats {
-        base_branch,
-        files_changed: stats.files_changed(),
-        stats: DiffStats {
-            insertions: stats.insertions(),
-            deletions: stats.deletions(),
-        },
-    })
-}
-
-fn get_parent_diff_stats() -> Option<ParentDiffStats> {
-    let repo = Repository::open(".").ok()?;
-    compute_parent_diff_stats(&repo)
-}
-
 fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
     let visible = usize::from(viewport_height.max(1));
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
@@ -11537,25 +10362,6 @@ fn wrapped_lines_row_count(lines: &[Line<'static>], viewport_width: u16) -> usiz
         .sum()
 }
 
-fn simplify_hunk_header(text: &str, col_width: usize) -> String {
-    let bar = "─".repeat(col_width * 2 + 1);
-    if let Some(rest) = text.strip_prefix("@@")
-        && let Some(end) = rest.find("@@")
-    {
-        let ctx = rest[end + 2..].trim();
-        return if ctx.is_empty() {
-            bar
-        } else {
-            format!("{bar} │ {ctx}")
-        };
-    }
-    text.to_string()
-}
-
-fn diff_lineno_col_width(max_lineno: u32) -> usize {
-    max_lineno.max(1).to_string().len().max(4)
-}
-
 fn format_diff_line_with_width(
     origin: char,
     old_lineno: Option<u32>,
@@ -11647,36 +10453,6 @@ fn format_diff_lines(
         .collect()
 }
 
-fn has_unignored_diff_lines(
-    repo: &Repository,
-    head_tree: Option<&git2::Tree<'_>>,
-    selected_path: Option<&str>,
-    context_lines: u32,
-) -> bool {
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .context_lines(context_lines)
-        .ignore_whitespace(false);
-    if let Some(path) = selected_path {
-        let _ = opts.disable_pathspec_match(true).pathspec(path);
-    }
-    let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree, Some(&mut opts)) else {
-        return false;
-    };
-    let mut found = false;
-    let _ = diff.print(DiffFormat::Patch, |_, _, line| {
-        if matches!(line.origin(), '+' | '-') {
-            found = true;
-            false
-        } else {
-            true
-        }
-    });
-    found
-}
-
 fn compute_git_diff(
     repo: &Repository,
     settings: &Settings,
@@ -11738,63 +10514,6 @@ fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'s
         return vec![Line::from("Not a Git repository")];
     };
     compute_git_diff(&repo, settings, selected_path)
-}
-
-fn list_git_branches_for_diff(repo: &Repository) -> Vec<String> {
-    let mut local_branches = Vec::new();
-    let mut remote_branches = Vec::new();
-    if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
-        for (branch, _) in branches.flatten() {
-            if let Ok(name) = branch.name() {
-                local_branches.push(name.to_string());
-            }
-        }
-    }
-    if let Ok(branches) = repo.branches(Some(git2::BranchType::Remote)) {
-        for (branch, _) in branches.flatten() {
-            if let Ok(name) = branch.name()
-                && !name.ends_with("/HEAD")
-            {
-                remote_branches.push(name.to_string());
-            }
-        }
-    }
-    local_branches.sort();
-    remote_branches.sort();
-
-    let default_name = resolve_default_base_branch(repo).map(|(n, _)| n);
-    let mut result = Vec::new();
-    if let Some(ref def) = default_name {
-        result.push(def.clone());
-    }
-    for b in local_branches {
-        if !result.contains(&b) {
-            result.push(b);
-        }
-    }
-    for b in remote_branches {
-        if !result.contains(&b) {
-            result.push(b);
-        }
-    }
-    result
-}
-
-fn resolve_branch_target_oid(repo: &Repository, target: &str) -> Result<git2::Oid, String> {
-    if let Ok(branch) = repo.find_branch(target, git2::BranchType::Local)
-        && let Ok(commit) = branch.get().peel_to_commit()
-    {
-        return Ok(commit.id());
-    }
-    if let Ok(branch) = repo.find_branch(target, git2::BranchType::Remote)
-        && let Ok(commit) = branch.get().peel_to_commit()
-    {
-        return Ok(commit.id());
-    }
-    repo.revparse_single(target)
-        .and_then(|obj| obj.peel_to_commit())
-        .map(|c| c.id())
-        .map_err(|e| format!("Could not resolve target '{target}': {}", e.message()))
 }
 
 fn collect_branch_diff_files(
@@ -12153,380 +10872,6 @@ fn build_commit_working_tree_diff_modal_state(
 
 const HISTORY_PAGE_SIZE: usize = 25;
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum CommitLocation {
-    LocalOnly,
-    RemoteOnly,
-    Both,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct HistoryEntry {
-    hash: String,
-    summary: String,
-    has_body: bool,
-    branch: String,
-    date: String,
-    author: String,
-    location: CommitLocation,
-    on_current_branch: bool,
-}
-
-fn format_git_time(time: &git2::Time) -> String {
-    let local_secs = time.seconds() + (time.offset_minutes() as i64) * 60;
-    let days = local_secs.div_euclid(86_400);
-    let secs_of_day = local_secs.rem_euclid(86_400);
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
-}
-
-fn normalize_ssh_web_host(host: &str) -> String {
-    let trimmed = host.trim();
-    for prefix in ["ssh.", "altssh."] {
-        if let Some(rest) = trimmed
-            .get(..prefix.len())
-            .filter(|p| p.eq_ignore_ascii_case(prefix))
-            .and_then(|_| trimmed.get(prefix.len()..))
-            && rest.contains('.')
-        {
-            return rest.to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
-fn resolve_ssh_hostname_from_config(host: &str) -> Option<String> {
-    if host.is_empty() || host.starts_with('-') {
-        return None;
-    }
-    let output = Command::new("ssh")
-        .args(["-G", host])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if let Some(resolved) = line.strip_prefix("hostname ") {
-            let resolved = resolved.trim();
-            if !resolved.is_empty() {
-                return Some(resolved.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn repo_web_url_from_remote_with_resolver<F>(
-    remote_url: &str,
-    resolve_ssh_host: F,
-) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let trimmed = remote_url.trim().trim_end_matches('/');
-    let without_git = trimmed
-        .strip_suffix(".git")
-        .unwrap_or(trimmed)
-        .trim_end_matches('/');
-
-    if let Some((scheme, rest)) = without_git
-        .strip_prefix("https://")
-        .map(|r| ("https://", r))
-        .or_else(|| without_git.strip_prefix("http://").map(|r| ("http://", r)))
-    {
-        let (authority, path) = match rest.split_once('/') {
-            Some((auth, p)) => (auth, Some(p)),
-            None => (rest, None),
-        };
-        let host_port = authority
-            .rsplit_once('@')
-            .map(|(_, h)| h)
-            .unwrap_or(authority);
-        if host_port.is_empty() {
-            return None;
-        }
-        return match path {
-            Some(p) if !p.is_empty() => Some(format!("{scheme}{host_port}/{p}")),
-            _ => Some(format!("{scheme}{host_port}")),
-        };
-    }
-
-    if let Some(rest) = without_git.strip_prefix("ssh://") {
-        let host_and_path = rest.split_once('@').map(|(_, rhs)| rhs).unwrap_or(rest);
-        let (host_port, path) = host_and_path.split_once('/')?;
-        let host = host_port
-            .split_once(':')
-            .map(|(h, _)| h)
-            .unwrap_or(host_port);
-        if host.is_empty() || path.is_empty() {
-            return None;
-        }
-        let resolved = resolve_ssh_host(host).unwrap_or_else(|| host.to_string());
-        let web_host = normalize_ssh_web_host(&resolved);
-        Some(format!("https://{web_host}/{path}"))
-    } else if let Some((left, path)) = without_git.split_once(':') {
-        let host = left.split_once('@').map(|(_, h)| h).unwrap_or(left);
-        if host.is_empty() || path.is_empty() {
-            return None;
-        }
-        let resolved = resolve_ssh_host(host).unwrap_or_else(|| host.to_string());
-        let web_host = normalize_ssh_web_host(&resolved);
-        Some(format!("https://{web_host}/{path}"))
-    } else {
-        None
-    }
-}
-
-fn commit_web_url_from_base(base: &str, hash: &str) -> String {
-    let host = base
-        .strip_prefix("https://")
-        .or_else(|| base.strip_prefix("http://"))
-        .and_then(|s| s.split('/').next())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
-    if host.contains("gitlab") {
-        format!("{base}/-/commit/{hash}")
-    } else if host.contains("bitbucket") {
-        format!("{base}/commits/{hash}")
-    } else {
-        format!("{base}/commit/{hash}")
-    }
-}
-
-fn commit_web_url_from_remote_with_resolver<F>(
-    remote_url: &str,
-    hash: &str,
-    resolve_ssh_host: F,
-) -> Option<String>
-where
-    F: Fn(&str) -> Option<String>,
-{
-    let base = repo_web_url_from_remote_with_resolver(remote_url, resolve_ssh_host)?;
-    Some(commit_web_url_from_base(&base, hash))
-}
-
-#[cfg(test)]
-fn commit_web_url_from_remote(remote_url: &str, hash: &str) -> Option<String> {
-    commit_web_url_from_remote_with_resolver(remote_url, hash, |_| None)
-}
-
-fn get_repo_remote_url() -> Result<String, String> {
-    let repo = Repository::open(".").map_err(|e| e.message().to_string())?;
-    let upstream_remote = repo
-        .head()
-        .ok()
-        .and_then(|h| h.name().ok().map(str::to_string))
-        .and_then(|refname| repo.branch_upstream_remote(&refname).ok())
-        .and_then(|buf| buf.as_str().ok().map(str::to_string));
-
-    let remote_name = upstream_remote
-        .or_else(|| {
-            repo.find_remote("origin")
-                .ok()
-                .map(|_| "origin".to_string())
-        })
-        .or_else(|| {
-            repo.remotes()
-                .ok()
-                .and_then(|r| r.get(0).ok().flatten().map(str::to_string))
-        })
-        .ok_or_else(|| "no git remote configured".to_string())?;
-
-    let remote = repo
-        .find_remote(&remote_name)
-        .map_err(|e| e.message().to_string())?;
-    let url = remote
-        .url()
-        .ok()
-        .ok_or_else(|| format!("remote '{remote_name}' has no URL"))?;
-    Ok(url.to_string())
-}
-
-fn get_repo_web_url() -> Result<String, String> {
-    let url = get_repo_remote_url()?;
-    repo_web_url_from_remote_with_resolver(&url, resolve_ssh_hostname_from_config)
-        .ok_or_else(|| format!("unsupported remote URL: {url}"))
-}
-
-fn get_commit_web_url(hash: &str) -> Result<String, String> {
-    let url = get_repo_remote_url()?;
-    commit_web_url_from_remote_with_resolver(&url, hash, resolve_ssh_hostname_from_config)
-        .ok_or_else(|| format!("unsupported remote URL: {url}"))
-}
-
-fn format_custom_commit_url(template: &str, hash: &str) -> String {
-    let trimmed = template.trim();
-    if trimmed.contains("{hash}") {
-        trimmed.replace("{hash}", hash)
-    } else {
-        format!("{}/{hash}", trimmed.trim_end_matches('/'))
-    }
-}
-
-fn resolve_repo_web_url<F>(custom_repo_url: Option<&str>, fallback: F) -> Result<String, String>
-where
-    F: FnOnce() -> Result<String, String>,
-{
-    if let Some(url) = custom_repo_url.map(str::trim).filter(|u| !u.is_empty()) {
-        return Ok(url.trim_end_matches('/').to_string());
-    }
-    fallback()
-}
-
-fn resolve_commit_web_url<F>(
-    custom_repo_url: Option<&str>,
-    custom_commit_url: Option<&str>,
-    hash: &str,
-    fallback: F,
-) -> Result<String, String>
-where
-    F: FnOnce(&str) -> Result<String, String>,
-{
-    if let Some(template) = custom_commit_url.map(str::trim).filter(|u| !u.is_empty()) {
-        return Ok(format_custom_commit_url(template, hash));
-    }
-    if let Some(repo_url) = custom_repo_url.map(str::trim).filter(|u| !u.is_empty()) {
-        return Ok(commit_web_url_from_base(
-            repo_url.trim_end_matches('/'),
-            hash,
-        ));
-    }
-    fallback(hash)
-}
-
-fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = Command::new("open");
-        c.arg(url);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", url]);
-        c
-    };
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let mut cmd = {
-        let mut c = Command::new("xdg-open");
-        c.arg(url);
-        c
-    };
-
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
-fn format_history_status(entry: &HistoryEntry) -> String {
-    format!("{} · {} · {}", entry.branch, entry.date, entry.author)
-}
-
-fn copy_to_clipboard(text: &str) -> Result<(), String> {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbcopy", &[])];
-    #[cfg(target_os = "windows")]
-    let candidates: &[(&str, &[&str])] = &[("cmd", &["/C", "clip"])];
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-copy", &[]),
-        ("xclip", &["-selection", "clipboard"]),
-        ("xsel", &["--clipboard", "--input"]),
-    ];
-
-    let mut last_err = "no clipboard tool available".to_string();
-    for (cmd, args) in candidates {
-        match Command::new(cmd)
-            .args(*args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            Ok(mut child) => {
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(text.as_bytes());
-                }
-                match child.wait() {
-                    Ok(status) if status.success() => return Ok(()),
-                    Ok(status) => last_err = format!("{cmd} exited with {status}"),
-                    Err(err) => last_err = err.to_string(),
-                }
-            }
-            Err(err) => last_err = err.to_string(),
-        }
-    }
-    Err(last_err)
-}
-
-fn read_from_clipboard() -> Result<String, String> {
-    use std::process::{Command, Stdio};
-
-    #[cfg(target_os = "macos")]
-    let candidates: &[(&str, &[&str])] = &[("pbpaste", &[])];
-    #[cfg(target_os = "windows")]
-    let candidates: &[(&str, &[&str])] =
-        &[("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])];
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-    let candidates: &[(&str, &[&str])] = &[
-        ("wl-paste", &["--no-newline"]),
-        ("xclip", &["-selection", "clipboard", "-o"]),
-        ("xsel", &["--clipboard", "--output"]),
-    ];
-
-    let mut last_err = "no clipboard tool available".to_string();
-    for (cmd, args) in candidates {
-        match Command::new(cmd)
-            .args(*args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .output()
-        {
-            Ok(output) if output.status.success() => {
-                let text = String::from_utf8_lossy(&output.stdout).into_owned();
-                #[cfg(target_os = "windows")]
-                let text = text
-                    .strip_suffix("\r\n")
-                    .or_else(|| text.strip_suffix('\n'))
-                    .unwrap_or(&text)
-                    .to_string();
-                return Ok(text);
-            }
-            Ok(output) => last_err = format!("{cmd} exited with {}", output.status),
-            Err(err) => last_err = err.to_string(),
-        }
-    }
-    Err(last_err)
-}
 
 fn clamp_char_boundary(s: &str, offset: usize) -> usize {
     let mut pos = offset.min(s.len());
@@ -13642,243 +11987,6 @@ fn copy_panel_selection_status(text: &str) -> String {
     }
 }
 
-fn get_git_history(limit: usize, branch_only: bool) -> (Vec<HistoryEntry>, bool, usize) {
-    let Ok(repo) = Repository::open(".") else {
-        return (vec![], false, 0);
-    };
-    get_git_history_from_repo(&repo, limit, branch_only)
-}
-
-fn get_git_history_from_repo(
-    repo: &Repository,
-    limit: usize,
-    branch_only: bool,
-) -> (Vec<HistoryEntry>, bool, usize) {
-    let Ok(head) = repo.head() else {
-        return (vec![], false, 0);
-    };
-    let Some(head_oid) = head.target() else {
-        return (vec![], false, 0);
-    };
-
-    let head_branch = head.shorthand().ok().unwrap_or("HEAD").to_string();
-    let parent_base_oid = resolve_parent_branch(repo).map(|(_, oid)| oid);
-    let mut upstream_name: Option<String> = None;
-    let upstream_oid = if head.is_branch() {
-        head.shorthand()
-            .ok()
-            .and_then(|name| repo.find_branch(name, git2::BranchType::Local).ok())
-            .and_then(|branch| branch.upstream().ok())
-            .and_then(|upstream| {
-                upstream_name = upstream.name().ok().map(|s| s.to_string());
-                upstream.get().target()
-            })
-    } else {
-        None
-    };
-
-    let mut local_branches: Vec<(String, git2::Oid)> = Vec::new();
-    if let Ok(branches) = repo.branches(Some(git2::BranchType::Local)) {
-        for (branch, _) in branches.flatten() {
-            if let (Ok(name), Some(oid)) = (branch.name(), branch.get().target()) {
-                local_branches.push((name.to_string(), oid));
-            }
-        }
-    }
-    let default_base_name = resolve_default_base_branch(repo).map(|(name, _)| name);
-    local_branches.sort_by(|(name_a, tip_a), (name_b, tip_b)| {
-        if tip_a != tip_b {
-            if repo.graph_descendant_of(*tip_b, *tip_a).unwrap_or(false) {
-                return std::cmp::Ordering::Less;
-            }
-            if repo.graph_descendant_of(*tip_a, *tip_b).unwrap_or(false) {
-                return std::cmp::Ordering::Greater;
-            }
-        }
-        let a_is_default = default_base_name.as_deref() == Some(name_a.as_str());
-        let b_is_default = default_base_name.as_deref() == Some(name_b.as_str());
-        b_is_default
-            .cmp(&a_is_default)
-            .then_with(|| name_a.cmp(name_b))
-    });
-
-    let remote_tips: Vec<git2::Oid> = if let Some(u_oid) = upstream_oid {
-        vec![u_oid]
-    } else {
-        match repo.branches(Some(git2::BranchType::Remote)) {
-            Ok(branches) => branches
-                .filter_map(|b| b.ok().and_then(|(branch, _)| branch.get().target()))
-                .collect(),
-            _ => {
-                vec![]
-            }
-        }
-    };
-
-    let branch_commit_count = repo
-        .revwalk()
-        .ok()
-        .map(|mut rw| {
-            let _ = rw.push(head_oid);
-            if let Some(base_oid) = parent_base_oid {
-                let _ = rw.hide(base_oid);
-            }
-            rw.filter_map(Result::ok).count()
-        })
-        .unwrap_or(0);
-
-    let Ok(mut revwalk) = repo.revwalk() else {
-        return (vec![], false, branch_commit_count);
-    };
-    let _ = revwalk.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME);
-    let _ = revwalk.push(head_oid);
-    if let Some(u_oid) = upstream_oid {
-        let _ = revwalk.push(u_oid);
-    }
-    if branch_only && let Some(base_oid) = parent_base_oid {
-        let _ = revwalk.hide(base_oid);
-    }
-
-    let take_count = limit.saturating_add(1);
-    let mut commits: Vec<(git2::Oid, git2::Commit)> = revwalk
-        .take(take_count)
-        .filter_map(|oid| {
-            let oid = oid.ok()?;
-            let commit = repo.find_commit(oid).ok()?;
-            Some((oid, commit))
-        })
-        .collect();
-
-    let has_more = commits.len() > limit;
-    if has_more {
-        commits.truncate(limit);
-    }
-    if commits.is_empty() {
-        return (vec![], has_more, branch_commit_count);
-    }
-
-    let target_set: HashSet<git2::Oid> = commits.iter().map(|(oid, _)| *oid).collect();
-    let min_time = commits
-        .iter()
-        .map(|(_, c)| c.time().seconds())
-        .min()
-        .unwrap_or(0);
-
-    let local_reachable: Option<HashSet<git2::Oid>> =
-        upstream_oid.map(|_| walk_reachable_targets(repo, &[head_oid], &target_set, min_time));
-    let remote_reachable = walk_reachable_targets(repo, &remote_tips, &target_set, min_time);
-    let base_reachable: Option<HashSet<git2::Oid>> = if branch_only {
-        None
-    } else {
-        parent_base_oid
-            .map(|base_oid| walk_reachable_targets(repo, &[base_oid], &target_set, min_time))
-    };
-
-    let branch_reachable: Vec<(&str, HashSet<git2::Oid>)> = local_branches
-        .iter()
-        .map(|(name, tip)| {
-            (
-                name.as_str(),
-                walk_reachable_targets(repo, &[*tip], &target_set, min_time),
-            )
-        })
-        .collect();
-
-    let entries: Vec<HistoryEntry> = commits
-        .into_iter()
-        .map(|(oid, commit)| {
-            let hash = commit.id().to_string();
-            let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
-            let has_body = commit
-                .body()
-                .ok()
-                .flatten()
-                .is_some_and(|b| !b.trim().is_empty());
-            let author = commit.author().name().unwrap_or("unknown").to_string();
-            let date = format_git_time(&commit.time());
-            let in_local = local_reachable
-                .as_ref()
-                .is_none_or(|set| set.contains(&oid));
-            let in_remote = remote_reachable.contains(&oid);
-            let location = match (in_local, in_remote) {
-                (true, true) => CommitLocation::Both,
-                (true, false) => CommitLocation::LocalOnly,
-                (false, true) => CommitLocation::RemoteOnly,
-                (false, false) => CommitLocation::LocalOnly,
-            };
-            let on_current_branch = base_reachable
-                .as_ref()
-                .is_none_or(|set| !set.contains(&oid));
-            let matching_branches: Vec<&str> = branch_reachable
-                .iter()
-                .filter(|(_, set)| set.contains(&oid))
-                .map(|(name, _)| *name)
-                .collect();
-            let branch = if !matching_branches.is_empty() {
-                if matching_branches.len() <= 3 {
-                    matching_branches.join(", ")
-                } else {
-                    format!(
-                        "{} +{}",
-                        matching_branches[..3].join(", "),
-                        matching_branches.len() - 3
-                    )
-                }
-            } else if location == CommitLocation::RemoteOnly {
-                upstream_name.clone().unwrap_or_else(|| head_branch.clone())
-            } else {
-                head_branch.clone()
-            };
-            HistoryEntry {
-                hash,
-                summary,
-                has_body,
-                branch,
-                date,
-                author,
-                location,
-                on_current_branch,
-            }
-        })
-        .collect();
-
-    (entries, has_more, branch_commit_count)
-}
-
-fn walk_reachable_targets(
-    repo: &Repository,
-    tips: &[git2::Oid],
-    targets: &HashSet<git2::Oid>,
-    min_target_time: i64,
-) -> HashSet<git2::Oid> {
-    let mut found = HashSet::new();
-    if tips.is_empty() || targets.is_empty() {
-        return found;
-    }
-    let Ok(mut rw) = repo.revwalk() else {
-        return found;
-    };
-    let _ = rw.set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME);
-    for &tip in tips {
-        let _ = rw.push(tip);
-    }
-    let cutoff = min_target_time.saturating_sub(86_400 * 30);
-    for oid in rw.flatten() {
-        if targets.contains(&oid) {
-            found.insert(oid);
-            if found.len() == targets.len() {
-                break;
-            }
-        }
-        if let Ok(commit) = repo.find_commit(oid)
-            && commit.time().seconds() < cutoff
-        {
-            break;
-        }
-    }
-    found
-}
-
 fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Color) {
     if !entry.on_current_branch {
         return ("  ", theme.status_color.into());
@@ -14042,42 +12150,6 @@ fn compute_agent_panel_body_width(
     panel_w.saturating_sub(3).max(1)
 }
 
-fn diff_panel_title(ignore_whitespace: bool, diff_wrap: bool) -> &'static str {
-    match (ignore_whitespace, diff_wrap) {
-        (true, true) => "GIT DIFF [ignore-ws, wrap]",
-        (true, false) => "GIT DIFF [ignore-ws]",
-        (false, true) => "GIT DIFF [wrap]",
-        (false, false) => "GIT DIFF",
-    }
-}
-
-fn diff_modal_title(
-    source: &DiffPreviewSource,
-    current_branch: &str,
-    target_branch: &str,
-    ignore_whitespace: bool,
-) -> String {
-    match source {
-        DiffPreviewSource::BranchVsTarget => {
-            format!("BRANCH DIFF: {current_branch} vs {target_branch}")
-        }
-        DiffPreviewSource::CommitVsParent { .. } => {
-            if ignore_whitespace {
-                format!("COMMIT DIFF: {current_branch} vs parent [ignore-ws]")
-            } else {
-                format!("COMMIT DIFF: {current_branch} vs parent")
-            }
-        }
-        DiffPreviewSource::CommitVsWorkingTree { .. } => {
-            if ignore_whitespace {
-                format!("COMMIT DIFF: {current_branch} vs working tree [ignore-ws]")
-            } else {
-                format!("COMMIT DIFF: {current_branch} vs working tree")
-            }
-        }
-    }
-}
-
 fn split_panel_with_header(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -14235,14 +12307,6 @@ fn dim_background(f: &mut ratatui::Frame) {
                 cell.set_style(dim);
             }
         }
-    }
-}
-
-fn push_git_args(force_with_lease: bool) -> &'static [&'static str] {
-    if force_with_lease {
-        &["push", "--force-with-lease"]
-    } else {
-        &["push"]
     }
 }
 
@@ -14883,90 +12947,6 @@ fn ensure_editor_cursor_visible(
 
     scroll.0 = sy as u16;
     scroll.1 = sx as u16;
-}
-
-fn is_relevant_path(path: &Path) -> bool {
-    let mut components = path.components().map(|c| c.as_os_str());
-    let mut in_git = false;
-    let mut after_git: Vec<&std::ffi::OsStr> = Vec::new();
-
-    for comp in &mut components {
-        if in_git {
-            after_git.push(comp);
-        } else if comp == "target" || comp == "node_modules" || comp == ".DS_Store" {
-            return false;
-        } else if comp == ".git" {
-            in_git = true;
-        }
-    }
-
-    if !in_git {
-        return true;
-    }
-
-    let relevant_slice = if after_git.first().and_then(|s| s.to_str()) == Some("worktrees") {
-        // Linked worktrees store their state under .git/worktrees/<name>/{index,HEAD,MERGE_HEAD,refs}
-        after_git.get(2..)
-    } else {
-        Some(after_git.as_slice())
-    };
-
-    matches!(
-        relevant_slice
-            .and_then(|s| s.first())
-            .and_then(|s| s.to_str()),
-        Some("index" | "HEAD" | "MERGE_HEAD" | "refs" | "packed-refs")
-    )
-}
-
-fn is_relevant_git_event(event: &notify::Event) -> bool {
-    if matches!(event.kind, EventKind::Access(_)) {
-        return false;
-    }
-    event.paths.iter().any(|p| is_relevant_path(p))
-}
-
-fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
-    let dirty = Arc::new(AtomicBool::new(false));
-    let dirty_clone = Arc::clone(&dirty);
-
-    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        if let Ok(event) = res
-            && is_relevant_git_event(&event)
-        {
-            dirty_clone.store(true, Ordering::Relaxed);
-        }
-    })
-    .ok()?;
-
-    watcher
-        .watch(Path::new("."), RecursiveMode::Recursive)
-        .ok()?;
-
-    // In linked worktrees, `.git` is a file pointing outside `.` (to `<main>/.git/worktrees/<name>`),
-    // so commits/stage changes won't emit events under `.`. Watch the worktree gitdir and shared refs too.
-    if let Ok(repo) = Repository::open(".") {
-        let cwd = std::env::current_dir()
-            .ok()
-            .and_then(|p| std::fs::canonicalize(p).ok());
-        let git_dir =
-            std::fs::canonicalize(repo.path()).unwrap_or_else(|_| repo.path().to_path_buf());
-        let common_dir = std::fs::canonicalize(repo.commondir())
-            .unwrap_or_else(|_| repo.commondir().to_path_buf());
-        let inside_cwd = cwd.as_ref().is_some_and(|c| git_dir.starts_with(c));
-        if !inside_cwd {
-            let _ = watcher.watch(&git_dir, RecursiveMode::Recursive);
-        }
-        if common_dir != git_dir {
-            let refs_dir = common_dir.join("refs");
-            if refs_dir.exists() {
-                let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
-            }
-            let _ = watcher.watch(&common_dir, RecursiveMode::NonRecursive);
-        }
-    }
-
-    Some((watcher, dirty))
 }
 
 fn cycle_index(current: usize, len: usize, forward: bool) -> usize {
@@ -22312,6 +20292,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::domain::cli::CliArgs;
+    use super::domain::git::{
+        FileStatus, commit_web_url_from_remote, commit_web_url_from_remote_with_resolver,
+        compute_parent_diff_stats, compute_repo_diff_stats, format_git_time,
+        get_git_history_from_repo, is_relevant_git_event, is_relevant_path,
+        parse_worktree_list_porcelain, reset_to_commit_in_repo, revert_all_in_repo,
+        revert_file_in_repo,
+    };
     use super::domain::input::{ALT_MOD_LABEL, ShortcutBinding};
     use super::domain::os::{FolderOpenSpec, expand_folder_command_template};
     use super::domain::palette::{OPEN_FOLDER_PALETTE_LABEL, filtered_palette_items};
@@ -22326,24 +20313,21 @@ mod tests {
     };
     use super::domain::ssh::parse_ssh_config_str;
     use super::domain::style::parse_color;
-    use super::ui::mapper::from_crossterm_key_event;
+    use super::ui::mapper::{FileStatusUiExt, from_crossterm_key_event};
     use super::ui::pty_view::{render_pty_screen, rgb_to_xterm256};
     use super::{
         AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats, DomainColor,
-        EditorPrompt, FileEntry, FileStatus, Focus, PALETTE_ITEMS, PaletteAction,
-        ParentDiffStats, Settings, ShortcutMatchExt, ShortcutsConfig, Theme, WorktreeEntry,
-        WorktreeModalMode, WorktreeModalState, build_external_terminal_spec,
-        build_new_instance_spec, build_open_file_spec, build_open_folder_spec,
-        commit_web_url_from_remote, commit_web_url_from_remote_with_resolver,
-        compute_parent_diff_stats, compute_repo_diff_stats, editor_gutter_width,
+        EditorPrompt, FileEntry, Focus, PALETTE_ITEMS, PaletteAction, ParentDiffStats, Settings,
+        ShortcutMatchExt, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode,
+        WorktreeModalState, build_external_terminal_spec, build_new_instance_spec,
+        build_open_file_spec, build_open_folder_spec, editor_gutter_width,
         ensure_editor_cursor_visible, files_open_button_label, files_panel_rows,
-        files_summary_line, find_next_match, format_diff_line, format_diff_lines, format_git_time,
+        files_summary_line, find_next_match, format_diff_line, format_diff_lines,
         format_history_line, format_history_status, format_palette_item_line,
-        get_git_history_from_repo, highlight_editor_line, is_relevant_git_event, is_relevant_path,
-        is_worktree_dirty, line_col_from_offset, max_vertical_scroll, next_char_boundary,
-        normalize_path, offset_from_line_col, parent_summary_line, parse_worktree_list_porcelain,
+        highlight_editor_line, is_worktree_dirty, line_col_from_offset, max_vertical_scroll,
+        next_char_boundary, normalize_path, offset_from_line_col, parent_summary_line,
         prev_char_boundary, resolve_commit_web_url, resolve_repo_root, resolve_repo_web_url,
-        revert_all_in_repo, revert_file_in_repo, spawn_open_folder,
+        spawn_open_folder,
     };
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use git2::{IndexAddOption, Repository, Signature, Status};
@@ -25255,14 +23239,14 @@ struct App {"
         assert_eq!(repo.head().unwrap().target().unwrap(), c2);
 
         // Soft reset to c1: HEAD moves to c1, working tree & index retain v2
-        super::reset_to_commit_in_repo(&repo, &c1.to_string(), git2::ResetType::Soft).unwrap();
+        reset_to_commit_in_repo(&repo, &c1.to_string(), git2::ResetType::Soft).unwrap();
         assert_eq!(repo.head().unwrap().target().unwrap(), c1);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v2\n");
         let status = repo.status_file(Path::new("a.txt")).unwrap();
         assert!(status.contains(Status::INDEX_MODIFIED));
 
         // Hard reset to c1: working tree & index are restored to v1
-        super::reset_to_commit_in_repo(&repo, &c1.to_string(), git2::ResetType::Hard).unwrap();
+        reset_to_commit_in_repo(&repo, &c1.to_string(), git2::ResetType::Hard).unwrap();
         assert_eq!(repo.head().unwrap().target().unwrap(), c1);
         assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "v1\n");
         assert!(repo.statuses(None).unwrap().is_empty());
@@ -25660,7 +23644,7 @@ prunable gitdir file points to non-existent location
         // When a non-markdown modified file exists, file actions appear but not PreviewMarkdown
         app.files = vec![super::FileEntry {
             path: "src/main.rs".into(),
-            status: super::FileStatus::Modified,
+            status: FileStatus::Modified,
             stats: super::DiffStats::default(),
         }];
         let files_entries = app.context_palette_entries();
@@ -25837,7 +23821,7 @@ prunable gitdir file points to non-existent location
         );
         app.files = vec![super::FileEntry {
             path: "README.md".into(),
-            status: super::FileStatus::Modified,
+            status: FileStatus::Modified,
             stats: super::DiffStats::default(),
         }];
         app.selected_file = 0;
@@ -25932,7 +23916,7 @@ prunable gitdir file points to non-existent location
         let mut app = test_app();
         app.files = vec![super::FileEntry {
             path: "src/main.rs".into(),
-            status: super::FileStatus::Modified,
+            status: FileStatus::Modified,
             stats: super::DiffStats::default(),
         }];
         app.history = vec![super::HistoryEntry {
@@ -29231,7 +27215,7 @@ Host *.internal !excluded
         // Switch target to dev: should only include base.txt (M) and feat.txt (A)
         // Add a whitespace-only change to verify parity with compute_parent_diff_stats.
         std::fs::write(dir.join("base.txt"), "line1 \nline2\n").unwrap();
-        let parent_stats = super::compute_parent_diff_stats(&repo).unwrap();
+        let parent_stats = compute_parent_diff_stats(&repo).unwrap();
         let vs_dev =
             super::build_branch_diff_modal_state(&repo, &parent_stats.base_branch, &settings);
         assert!(vs_dev.error.is_none());
@@ -29524,7 +27508,7 @@ Host *.internal !excluded
         repo.commit(Some("HEAD"), &sig, &sig, full_msg, &tree, &[&c1])
             .unwrap();
 
-        let (entries, _, _) = super::get_git_history_from_repo(&repo, 10, false);
+        let (entries, _, _) = get_git_history_from_repo(&repo, 10, false);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].summary, "fix: multi-line commit");
         assert!(entries[0].has_body);
