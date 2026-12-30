@@ -5,6 +5,12 @@
 
 use std::ops::{BitOr, BitOrAssign};
 
+use crate::domain::editor::char_display_width;
+
+pub fn str_display_width(s: &str) -> usize {
+    s.chars().map(char_display_width).sum()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum DomainColor {
     #[default]
@@ -155,6 +161,10 @@ impl StyledSpan {
             style,
         }
     }
+
+    pub fn width(&self) -> usize {
+        str_display_width(&self.text)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -235,5 +245,26 @@ impl StyledLine {
         Self {
             spans: vec![StyledSpan::styled(text, style)],
         }
+    }
+
+    pub fn width(&self) -> usize {
+        self.spans.iter().map(StyledSpan::width).sum()
+    }
+
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for span in &self.spans {
+            out.push_str(&span.text);
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for StyledLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for span in &self.spans {
+            f.write_str(&span.text)?;
+        }
+        Ok(())
     }
 }

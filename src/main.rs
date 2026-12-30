@@ -6,42 +6,44 @@ use domain::{
         CliCommand, StartupRecentsOverride, apply_startup_dir, help_output, parse_cli_args,
         version_output,
     },
+    diff::{
+        BranchDiffModalState, DiffLoadSnapshot, GitRefreshSnapshot, HISTORY_PAGE_SIZE,
+        build_branch_diff_modal_state, build_commit_parent_diff_modal_state,
+        build_commit_working_tree_diff_modal_state, get_git_diff, max_horizontal_scroll_styled,
+        wrap_diff_lines, wrapped_lines_row_count,
+    },
     editor::{
-        EditorPrompt, PageDir, WordCharClass, char_display_width, clamp_char_boundary,
-        classify_word_char, cycle_index, desired_agent_queue_height, editor_gutter_width,
-        ensure_editor_cursor_visible, find_next_match, line_col_from_offset, max_vertical_scroll,
-        next_char_boundary, next_word_boundary, normalize_newlines, normalized_selection_range,
-        offset_from_line_col, page_index, prev_char_boundary, prev_word_boundary,
-        queue_item_index_at_row, sanitize_single_line_paste, single_line_byte_offset_at_col,
-        single_line_insert_str, slice_str_by_cols, split_str_by_display_width,
-        truncate_with_ellipsis, word_byte_bounds_at_offset, wrap_words_to_width,
+        EditorPrompt, PageDir, WordCharClass, clamp_char_boundary, classify_word_char, cycle_index,
+        desired_agent_queue_height, editor_gutter_width, ensure_editor_cursor_visible,
+        find_next_match, line_col_from_offset, max_vertical_scroll, next_char_boundary,
+        next_word_boundary, normalize_newlines, normalized_selection_range, offset_from_line_col,
+        page_index, prev_char_boundary, prev_word_boundary, queue_item_index_at_row,
+        sanitize_single_line_paste, single_line_byte_offset_at_col, single_line_insert_str,
+        slice_str_by_cols, truncate_with_ellipsis, word_byte_bounds_at_offset, wrap_words_to_width,
         wrapped_line_count, wrapped_single_line_byte_offset, wrapped_text_height,
     },
     git::{
         CommitLocation, DiffPreviewSource, DiffStats, FileEntry, HistoryEntry, HistoryResetMode,
         HistoryResetTarget, ParentDiffStats, RevertTarget, WorktreeDeleteOutcome, WorktreeEntry,
-        WorktreeListUpdate, create_tag_in_repo, diff_lineno_col_width, diff_modal_title,
-        diff_panel_title, find_last_annotated_tag, format_git_spawn_error, format_history_status,
-        get_commit_web_url, get_git_diff_stats, get_git_history, get_modified_files,
-        get_parent_diff_stats, get_repo_web_url, has_unignored_diff_lines, is_git_cli_available,
-        is_strict_parent_dir, is_worktree_dirty, list_git_branches_for_diff,
-        list_git_worktrees_fast, paths_refer_to_same_dir, push_git_args, read_git_blob_text,
-        remove_git_worktree, reset_to_commit, resolve_branch_target_oid, resolve_commit_web_url,
-        resolve_default_base_branch, resolve_git_remote, resolve_repo_web_url, revert_all,
-        revert_file, simplify_hunk_header, start_git_watcher,
+        WorktreeListUpdate, create_tag_in_repo, diff_modal_title, diff_panel_title,
+        find_last_annotated_tag, format_git_spawn_error, format_history_status, get_commit_web_url,
+        get_git_diff_stats, get_git_history, get_modified_files, get_parent_diff_stats,
+        get_repo_web_url, is_git_cli_available, is_strict_parent_dir, is_worktree_dirty,
+        list_git_branches_for_diff, list_git_worktrees_fast, paths_refer_to_same_dir,
+        push_git_args, read_git_blob_text, remove_git_worktree, reset_to_commit,
+        resolve_commit_web_url, resolve_default_base_branch, resolve_git_remote,
+        resolve_repo_web_url, revert_all, revert_file, start_git_watcher,
     },
     markdown::{
-        MdTableAlign, collect_markdown_files_in_dir, is_markdown_path, md_compute_table_col_widths,
-        md_is_fence_close, md_is_horizontal_rule, md_parse_atx_heading, md_parse_fence,
-        md_parse_list_item, md_parse_table_separator, md_split_table_row,
-        md_strip_simple_html_tags, resolve_markdown_link_path,
+        MarkdownPreviewModalState, collect_markdown_files_in_dir, highlight_markdown_line,
+        is_markdown_path, md_span_width, resolve_markdown_link_path,
     },
     modals::{
         AgentQueueDeleteTarget, BranchDiffFocus, BranchDiffModalMode, CommitDetailModalState,
-        Focus, GitTagResult, HistoryLoadSnapshot, MarkdownHeading, MarkdownLinkSpan,
-        MarkdownPreviewFocus, MarkdownPreviewPrompt, MarkdownPreviewSource, PendingAgentQueueSend,
-        ProjectEntry, ProjectModalMode, ProjectModalState, StatusHintAction, TagModalField,
-        TagModalState, TerminalCommandsModalMode, TerminalCommandsModalState, WorktreeModalMode,
+        Focus, GitTagResult, HistoryLoadSnapshot, MarkdownPreviewFocus, MarkdownPreviewPrompt,
+        MarkdownPreviewSource, PendingAgentQueueSend, ProjectEntry, ProjectModalMode,
+        ProjectModalState, StatusHintAction, TagModalField, TagModalState,
+        TerminalCommandsModalMode, TerminalCommandsModalState, WorktreeModalMode,
         WorktreeModalState, filtered_project_entries, filtered_terminal_commands,
     },
     os::{
@@ -66,12 +68,13 @@ use domain::{
     },
     shortcuts::ShortcutsConfig,
     ssh::{RemoteHostHit, RemoteTermState, SshHostEntry, load_ssh_config_hosts},
-    style::{DomainColor, ListSelection},
+    style::{DomainColor, ListSelection, StyledLine, TextStyle},
     theme::Theme,
 };
 use ui::{
     mapper::{
-        FileStatusUiExt, ShortcutMatchExt, sync_from_ratatui_list_state, to_ratatui_list_state,
+        FileStatusUiExt, ShortcutMatchExt, sync_from_ratatui_list_state, to_ratatui_line,
+        to_ratatui_lines, to_ratatui_list_state,
     },
     pty_view::{PtyCrosstermExt, quantize_buffer_rgb_to_256, render_pty_widget},
 };
@@ -85,7 +88,7 @@ use crossterm::{
     execute,
     terminal::SetTitle,
 };
-use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository};
+use git2::{IndexAddOption, Repository};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
@@ -524,2167 +527,6 @@ fn files_panel_rows(
     }
 }
 
-struct GitRefreshSnapshot {
-    generation: u64,
-    in_git_repo: bool,
-    files: Vec<FileEntry>,
-    files_diff_stats: DiffStats,
-    parent_diff_stats: Option<ParentDiffStats>,
-    history: Vec<HistoryEntry>,
-    history_has_more: bool,
-    history_branch_commit_count: usize,
-    diff_lines: Vec<Line<'static>>,
-    reset_scroll: bool,
-    status_override: Option<String>,
-}
-
-struct DiffLoadSnapshot {
-    generation: u64,
-    lines: Vec<Line<'static>>,
-    reset_scroll: bool,
-    clear_loading_status: bool,
-}
-
-#[derive(Clone, Debug)]
-struct BranchDiffFileEntry {
-    path: String,
-    badge: char,
-    insertions: usize,
-    deletions: usize,
-    diff_lines: Vec<Line<'static>>,
-}
-
-#[derive(Clone, Debug)]
-struct MarkdownPreviewModalState {
-    path: String,
-    source: MarkdownPreviewSource,
-    raw_content: String,
-    wrap: bool,
-    show_link_urls: bool,
-    show_summary: bool,
-    focus: MarkdownPreviewFocus,
-    browse_files: Vec<String>,
-    selected_file: usize,
-    files_list_state: ListSelection,
-    headings: Vec<MarkdownHeading>,
-    selected_heading: usize,
-    summary_list_state: ListSelection,
-    rendered_width: u16,
-    rendered_wrap: bool,
-    rendered_show_link_urls: bool,
-    rendered_lines: Vec<Line<'static>>,
-    rendered_source_lines: Vec<Option<usize>>,
-    rendered_links: Vec<Vec<MarkdownLinkSpan>>,
-    pending_link_click: Option<(u16, u16, String)>,
-    total_source_lines: usize,
-    scroll_y: u16,
-    scroll_x: u16,
-    max_scroll_y: u16,
-    max_scroll_x: u16,
-    viewport_height: u16,
-    prompt: MarkdownPreviewPrompt,
-    prompt_input: String,
-    prompt_cursor: usize,
-    search_query: String,
-    search_matches: Vec<usize>,
-    search_match_idx: Option<usize>,
-}
-
-impl MarkdownPreviewModalState {
-    fn new(
-        path: String,
-        source: MarkdownPreviewSource,
-        raw_content: String,
-        show_summary: bool,
-        wrap: bool,
-        show_link_urls: bool,
-    ) -> Self {
-        Self {
-            path,
-            source,
-            raw_content,
-            wrap,
-            show_link_urls,
-            show_summary,
-            focus: if show_summary {
-                MarkdownPreviewFocus::Summary
-            } else {
-                MarkdownPreviewFocus::Content
-            },
-            browse_files: Vec::new(),
-            selected_file: 0,
-            files_list_state: ListSelection::default(),
-            headings: Vec::new(),
-            selected_heading: 0,
-            summary_list_state: ListSelection::default(),
-            rendered_width: 0,
-            rendered_wrap: wrap,
-            rendered_show_link_urls: show_link_urls,
-            rendered_lines: Vec::new(),
-            rendered_source_lines: Vec::new(),
-            rendered_links: Vec::new(),
-            pending_link_click: None,
-            total_source_lines: 0,
-            scroll_y: 0,
-            scroll_x: 0,
-            max_scroll_y: 0,
-            max_scroll_x: 0,
-            viewport_height: 0,
-            prompt: MarkdownPreviewPrompt::None,
-            prompt_input: String::new(),
-            prompt_cursor: 0,
-            search_query: String::new(),
-            search_matches: Vec::new(),
-            search_match_idx: None,
-        }
-    }
-
-    fn new_browser(
-        files: Vec<String>,
-        initial_content: String,
-        show_summary: bool,
-        wrap: bool,
-        show_link_urls: bool,
-    ) -> Self {
-        let initial_path = files.first().cloned().unwrap_or_default();
-        let mut state = Self::new(
-            initial_path,
-            MarkdownPreviewSource::WorkingTree,
-            initial_content,
-            show_summary,
-            wrap,
-            show_link_urls,
-        );
-        state.browse_files = files;
-        state.selected_file = 0;
-        state.focus = MarkdownPreviewFocus::Files;
-        state
-    }
-
-    fn has_files_pane(&self) -> bool {
-        !self.browse_files.is_empty()
-    }
-
-    fn select_browse_file(&mut self, idx: usize) {
-        let Some(path) = self.browse_files.get(idx).cloned() else {
-            return;
-        };
-        self.selected_file = idx;
-        if self.path == path && !self.rendered_lines.is_empty() {
-            return;
-        }
-        self.path = path.clone();
-        self.source = MarkdownPreviewSource::WorkingTree;
-        self.raw_content = fs::read_to_string(&path)
-            .unwrap_or_else(|err| format!("*Cannot read `{path}`: {err}*"));
-        self.rendered_width = 0;
-        self.rendered_lines.clear();
-        self.rendered_source_lines.clear();
-        self.rendered_links.clear();
-        self.pending_link_click = None;
-        self.total_source_lines = 0;
-        self.headings.clear();
-        self.selected_heading = 0;
-        self.summary_list_state = ListSelection::default();
-        self.scroll_y = 0;
-        self.scroll_x = 0;
-        self.max_scroll_y = 0;
-        self.max_scroll_x = 0;
-        self.search_matches.clear();
-        self.search_match_idx = None;
-    }
-
-    fn cycle_focus(&mut self, forward: bool) {
-        let mut panes = Vec::with_capacity(3);
-        if self.has_files_pane() {
-            panes.push(MarkdownPreviewFocus::Files);
-        }
-        if self.show_summary {
-            panes.push(MarkdownPreviewFocus::Summary);
-        }
-        panes.push(MarkdownPreviewFocus::Content);
-        if panes.len() <= 1 {
-            self.focus = panes[0];
-            return;
-        }
-        let pos = panes.iter().position(|&p| p == self.focus).unwrap_or(0);
-        let next = if forward {
-            (pos + 1) % panes.len()
-        } else if pos == 0 {
-            panes.len() - 1
-        } else {
-            pos - 1
-        };
-        self.focus = panes[next];
-    }
-
-    fn goto_line(&mut self, line_num_1based: usize) {
-        let total_src = self.total_source_lines.max(1);
-        let target_src = line_num_1based.clamp(1, total_src);
-        let target_rendered = self
-            .rendered_source_lines
-            .iter()
-            .enumerate()
-            .find_map(|(r_idx, src)| src.filter(|&s| s >= target_src).map(|_| r_idx))
-            .unwrap_or_else(|| self.rendered_lines.len().saturating_sub(1));
-        self.scroll_y = u16::try_from(target_rendered)
-            .unwrap_or(u16::MAX)
-            .min(self.max_scroll_y);
-        self.sync_selected_heading_to_scroll();
-    }
-
-    fn current_source_line(&self, body_h: u16) -> usize {
-        let total_src = self.total_source_lines.max(1);
-        if self.rendered_source_lines.is_empty() {
-            return 1;
-        }
-        if self.scroll_y >= self.max_scroll_y {
-            return total_src;
-        }
-        let end_idx =
-            (self.scroll_y as usize + body_h as usize).min(self.rendered_source_lines.len());
-        for idx in (0..end_idx).rev() {
-            if let Some(src) = self.rendered_source_lines[idx] {
-                return src.min(total_src);
-            }
-        }
-        1
-    }
-
-    fn link_at(&self, row: usize, col: usize) -> Option<&str> {
-        self.rendered_links.get(row)?.iter().find_map(|link| {
-            (col >= link.start_col && col < link.end_col).then_some(link.url.as_str())
-        })
-    }
-
-    fn ensure_rendered(&mut self, width: u16, theme: &Theme) {
-        let target_width = width.max(20);
-        if self.rendered_width == target_width
-            && self.rendered_wrap == self.wrap
-            && self.rendered_show_link_urls == self.show_link_urls
-            && !self.rendered_lines.is_empty()
-        {
-            return;
-        }
-        self.rendered_width = target_width;
-        self.rendered_wrap = self.wrap;
-        self.rendered_show_link_urls = self.show_link_urls;
-        self.total_source_lines = self.raw_content.lines().count().max(1);
-        let (lines, source_lines, links, headings) = render_markdown_full(
-            &self.raw_content,
-            target_width as usize,
-            self.wrap,
-            self.show_link_urls,
-            theme,
-        );
-        self.rendered_lines = lines;
-        self.rendered_source_lines = source_lines;
-        self.rendered_links = links;
-        self.headings = headings;
-        if self.headings.is_empty() {
-            self.selected_heading = 0;
-        } else {
-            self.selected_heading = self.selected_heading.min(self.headings.len() - 1);
-        }
-        self.recompute_search_matches();
-    }
-
-    fn sync_selected_heading_to_scroll(&mut self) {
-        if self.headings.is_empty() {
-            self.selected_heading = 0;
-            return;
-        }
-        let anchor = if self.max_scroll_y == 0 {
-            self.scroll_y as usize
-        } else {
-            let sy = self.scroll_y as usize;
-            let max_sy = self.max_scroll_y as usize;
-            let span = self.viewport_height.saturating_sub(1) as usize;
-            sy + (span * sy) / max_sy
-        };
-        let mut active = 0usize;
-        for (idx, h) in self.headings.iter().enumerate() {
-            if h.line_index <= anchor {
-                active = idx;
-            } else {
-                break;
-            }
-        }
-        self.selected_heading = active;
-    }
-
-    fn jump_to_heading(&mut self, heading_idx: usize) {
-        if let Some(h) = self.headings.get(heading_idx) {
-            self.selected_heading = heading_idx;
-            self.scroll_y = u16::try_from(h.line_index)
-                .unwrap_or(u16::MAX)
-                .min(self.max_scroll_y);
-        }
-    }
-
-    fn recompute_search_matches(&mut self) {
-        self.search_matches.clear();
-        if self.search_query.is_empty() {
-            self.search_match_idx = None;
-            return;
-        }
-        let needle = self.search_query.to_lowercase();
-        for (idx, line) in self.rendered_lines.iter().enumerate() {
-            let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-            if plain.to_lowercase().contains(&needle) {
-                self.search_matches.push(idx);
-            }
-        }
-        if self.search_matches.is_empty() {
-            self.search_match_idx = None;
-        } else if let Some(cur) = self.search_match_idx {
-            self.search_match_idx = Some(cur.min(self.search_matches.len() - 1));
-        }
-    }
-
-    fn jump_to_match(&mut self, match_idx: usize) {
-        if let Some(&line_idx) = self.search_matches.get(match_idx) {
-            self.search_match_idx = Some(match_idx);
-            let vh = self.viewport_height.max(1) as usize;
-            let target = line_idx.saturating_sub(vh / 3);
-            self.scroll_y = u16::try_from(target)
-                .unwrap_or(u16::MAX)
-                .min(self.max_scroll_y);
-        }
-    }
-
-    fn find_next(&mut self, advance: bool) -> Option<(usize, usize)> {
-        if self.search_query.is_empty() {
-            return None;
-        }
-        if self.search_matches.is_empty() {
-            self.recompute_search_matches();
-        }
-        let total = self.search_matches.len();
-        if total == 0 {
-            self.search_match_idx = None;
-            return None;
-        }
-        let next_idx = if advance {
-            match self.search_match_idx {
-                Some(cur) => (cur + 1) % total,
-                None => self
-                    .search_matches
-                    .iter()
-                    .position(|&l| l >= self.scroll_y as usize)
-                    .unwrap_or(0),
-            }
-        } else {
-            self.search_matches
-                .iter()
-                .position(|&l| l >= self.scroll_y as usize)
-                .unwrap_or(0)
-        };
-        self.jump_to_match(next_idx);
-        Some((next_idx + 1, total))
-    }
-
-    fn is_editable(&self) -> bool {
-        self.source == MarkdownPreviewSource::WorkingTree
-    }
-}
-
-fn highlight_markdown_line(
-    line: &Line<'static>,
-    query: &str,
-    is_active_line: bool,
-    theme: &Theme,
-) -> Line<'static> {
-    if query.is_empty() {
-        return line.clone();
-    }
-    let query_chars: Vec<char> = query.to_lowercase().chars().collect();
-    let qlen = query_chars.len();
-    if qlen == 0 {
-        return line.clone();
-    }
-
-    let mut styled_chars: Vec<(char, Style)> = Vec::new();
-    for span in &line.spans {
-        for ch in span.content.chars() {
-            styled_chars.push((ch, span.style));
-        }
-    }
-    let lower_chars: Vec<char> = styled_chars
-        .iter()
-        .flat_map(|(ch, _)| ch.to_lowercase())
-        .collect();
-    if lower_chars.len() != styled_chars.len() {
-        return line.clone();
-    }
-
-    let mut is_match = vec![false; styled_chars.len()];
-    if styled_chars.len() >= qlen {
-        let mut i = 0;
-        while i + qlen <= styled_chars.len() {
-            if lower_chars[i..i + qlen] == query_chars[..] {
-                for m in &mut is_match[i..i + qlen] {
-                    *m = true;
-                }
-                i += qlen;
-            } else {
-                i += 1;
-            }
-        }
-    }
-    if !is_match.iter().any(|&b| b) {
-        return line.clone();
-    }
-
-    let match_style = if is_active_line {
-        Style::default()
-            .fg(theme.accent_color.into())
-            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
-    } else {
-        Style::default()
-            .fg(theme.palette_color.into())
-            .add_modifier(Modifier::REVERSED)
-    };
-
-    let mut out_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_text = String::new();
-    let mut cur_style: Option<Style> = None;
-    for ((ch, orig_style), matched) in styled_chars.into_iter().zip(is_match) {
-        let style = if matched { match_style } else { orig_style };
-        if cur_style == Some(style) {
-            cur_text.push(ch);
-        } else {
-            if !cur_text.is_empty() {
-                out_spans.push(Span::styled(
-                    std::mem::take(&mut cur_text),
-                    cur_style.unwrap_or_default(),
-                ));
-            }
-            cur_text.push(ch);
-            cur_style = Some(style);
-        }
-    }
-    if !cur_text.is_empty() {
-        out_spans.push(Span::styled(cur_text, cur_style.unwrap_or_default()));
-    }
-    Line::from(out_spans)
-}
-
-fn md_span_width(text: &str) -> usize {
-    Span::raw(text).width()
-}
-
-fn md_spans_width(spans: &[Span<'static>]) -> usize {
-    spans.iter().map(Span::width).sum()
-}
-
-fn md_push_link_span(
-    line_links: &mut Vec<MarkdownLinkSpan>,
-    start_col: usize,
-    end_col: usize,
-    url: &str,
-) {
-    if end_col <= start_col || url.is_empty() {
-        return;
-    }
-    if let Some(last) = line_links.last_mut()
-        && last.url == url
-        && last.end_col == start_col
-    {
-        last.end_col = end_col;
-        return;
-    }
-    line_links.push(MarkdownLinkSpan {
-        start_col,
-        end_col,
-        url: url.to_string(),
-    });
-}
-
-fn md_inline_spans_width(spans: &[(Span<'static>, Option<String>)]) -> usize {
-    spans.iter().map(|(s, _)| s.width()).sum()
-}
-
-fn md_parse_inline(
-    text: &str,
-    base_style: Style,
-    show_link_urls: bool,
-    theme: &Theme,
-) -> Vec<(Span<'static>, Option<String>)> {
-    let cleaned = md_strip_simple_html_tags(text);
-    let mut spans: Vec<(Span<'static>, Option<String>)> = Vec::new();
-    let mut buf = String::new();
-    let bytes = cleaned.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    let flush = |buf: &mut String, spans: &mut Vec<(Span<'static>, Option<String>)>| {
-        if !buf.is_empty() {
-            spans.push((Span::styled(std::mem::take(buf), base_style), None));
-        }
-    };
-
-    while i < len {
-        // Backslash escape
-        if bytes[i] == b'\\' && i + 1 < len {
-            let next = cleaned[i + 1..].chars().next().unwrap();
-            if matches!(
-                next,
-                '\\' | '`'
-                    | '*'
-                    | '_'
-                    | '{'
-                    | '}'
-                    | '['
-                    | ']'
-                    | '('
-                    | ')'
-                    | '#'
-                    | '+'
-                    | '-'
-                    | '.'
-                    | '!'
-                    | '|'
-                    | '~'
-            ) {
-                buf.push(next);
-                i += 1 + next.len_utf8();
-                continue;
-            }
-        }
-
-        // Inline code (`...` or ``...``)
-        if bytes[i] == b'`' {
-            let tick_count = cleaned[i..].bytes().take_while(|&b| b == b'`').count();
-            let delim = &cleaned[i..i + tick_count];
-            if let Some(rel_end) = cleaned[i + tick_count..].find(delim) {
-                flush(&mut buf, &mut spans);
-                let code = cleaned[i + tick_count..i + tick_count + rel_end].trim();
-                let code_style = Style::default()
-                    .fg(theme.palette_color.into())
-                    .add_modifier(Modifier::BOLD);
-                spans.push((Span::styled(code.to_string(), code_style), None));
-                i += tick_count + rel_end + tick_count;
-                continue;
-            }
-        }
-
-        // Image ![alt](url)
-        if bytes[i] == b'!'
-            && i + 1 < len
-            && bytes[i + 1] == b'['
-            && let Some(close_bracket) = cleaned[i + 2..].find(']')
-        {
-            let after_bracket = i + 2 + close_bracket + 1;
-            if after_bracket < len
-                && bytes[after_bracket] == b'('
-                && let Some(close_paren) = cleaned[after_bracket + 1..].find(')')
-            {
-                flush(&mut buf, &mut spans);
-                let alt = cleaned[i + 2..i + 2 + close_bracket].trim();
-                let img_url = cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
-                let label = if show_link_urls && !img_url.is_empty() {
-                    format!("[img: {img_url}]")
-                } else if alt.is_empty() {
-                    "[img]".to_string()
-                } else {
-                    format!("[img: {alt}]")
-                };
-                let link_target = (!img_url.is_empty()).then(|| img_url.to_string());
-                spans.push((
-                    Span::styled(
-                        label,
-                        Style::default()
-                            .fg(theme.muted_color.into())
-                            .add_modifier(Modifier::ITALIC),
-                    ),
-                    link_target,
-                ));
-                i = after_bracket + 1 + close_paren + 1;
-                continue;
-            }
-        }
-
-        // Link [label](url) — also handles badge links [![alt](img)](url)
-        if bytes[i] == b'[' {
-            // Find matching ']' allowing nested [...] (for badge images)
-            let mut depth = 0usize;
-            let mut close_bracket = None;
-            for (offset, ch) in cleaned[i..].char_indices() {
-                match ch {
-                    '[' => depth += 1,
-                    ']' => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            close_bracket = Some(i + offset);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(cb) = close_bracket {
-                let after_bracket = cb + 1;
-                if after_bracket < len
-                    && bytes[after_bracket] == b'('
-                    && let Some(close_paren) = cleaned[after_bracket + 1..].find(')')
-                {
-                    flush(&mut buf, &mut spans);
-                    let label_raw = &cleaned[i + 1..cb];
-                    let url = cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
-                    let link_style = Style::default()
-                        .fg(theme.palette_color.into())
-                        .add_modifier(Modifier::UNDERLINED);
-                    let link_target = (!url.is_empty()).then(|| url.to_string());
-                    if show_link_urls && !url.is_empty() {
-                        spans.push((Span::styled(url.to_string(), link_style), link_target));
-                    } else if label_raw.starts_with("![") {
-                        let inner_spans =
-                            md_parse_inline(label_raw, base_style, show_link_urls, theme);
-                        for (sp, _) in inner_spans {
-                            spans.push((sp, link_target.clone()));
-                        }
-                    } else {
-                        let inner_spans =
-                            md_parse_inline(label_raw, link_style, show_link_urls, theme);
-                        for (sp, _) in inner_spans {
-                            spans.push((sp, link_target.clone()));
-                        }
-                    }
-                    i = after_bracket + 1 + close_paren + 1;
-                    continue;
-                }
-            }
-        }
-
-        // Bold + Italic (***text*** or ___text___)
-        if (cleaned[i..].starts_with("***") || cleaned[i..].starts_with("___")) && i + 3 < len {
-            let delim = &cleaned[i..i + 3];
-            if let Some(rel_end) = cleaned[i + 3..].find(delim)
-                && rel_end > 0
-            {
-                flush(&mut buf, &mut spans);
-                let inner = &cleaned[i + 3..i + 3 + rel_end];
-                let style = base_style.add_modifier(Modifier::BOLD | Modifier::ITALIC);
-                spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
-                i += 3 + rel_end + 3;
-                continue;
-            }
-        }
-
-        // Bold (**text** or __text__)
-        if (cleaned[i..].starts_with("**") || cleaned[i..].starts_with("__")) && i + 2 < len {
-            let delim = &cleaned[i..i + 2];
-            if let Some(rel_end) = cleaned[i + 2..].find(delim)
-                && rel_end > 0
-            {
-                flush(&mut buf, &mut spans);
-                let inner = &cleaned[i + 2..i + 2 + rel_end];
-                let style = base_style.add_modifier(Modifier::BOLD);
-                spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
-                i += 2 + rel_end + 2;
-                continue;
-            }
-        }
-
-        // Strikethrough (~~text~~)
-        if cleaned[i..].starts_with("~~")
-            && i + 2 < len
-            && let Some(rel_end) = cleaned[i + 2..].find("~~")
-            && rel_end > 0
-        {
-            flush(&mut buf, &mut spans);
-            let inner = &cleaned[i + 2..i + 2 + rel_end];
-            let style = Style::default()
-                .fg(theme.muted_color.into())
-                .add_modifier(Modifier::CROSSED_OUT);
-            spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
-            i += 2 + rel_end + 2;
-            continue;
-        }
-
-        // Italic (*text* or _text_)
-        if (bytes[i] == b'*' || bytes[i] == b'_') && i + 1 < len {
-            let delim_byte = bytes[i];
-            let prev_is_word = i > 0
-                && cleaned[..i]
-                    .chars()
-                    .next_back()
-                    .is_some_and(|c| c.is_alphanumeric());
-            let next_is_space = cleaned[i + 1..]
-                .chars()
-                .next()
-                .is_some_and(char::is_whitespace);
-            if !(delim_byte == b'_' && prev_is_word) && !next_is_space {
-                let delim_char = delim_byte as char;
-                if let Some(rel_end) = cleaned[i + 1..].find(delim_char)
-                    && rel_end > 0
-                {
-                    let before_end = &cleaned[i + 1..i + 1 + rel_end];
-                    let after_pos = i + 1 + rel_end + 1;
-                    let after_is_word = delim_byte == b'_'
-                        && cleaned[after_pos..]
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_alphanumeric());
-                    if !before_end.ends_with(char::is_whitespace) && !after_is_word {
-                        flush(&mut buf, &mut spans);
-                        let style = base_style.add_modifier(Modifier::ITALIC);
-                        spans.extend(md_parse_inline(before_end, style, show_link_urls, theme));
-                        i = after_pos;
-                        continue;
-                    }
-                }
-            }
-        }
-
-        let ch = cleaned[i..].chars().next().unwrap();
-        buf.push(ch);
-        i += ch.len_utf8();
-    }
-
-    flush(&mut buf, &mut spans);
-    spans
-}
-
-fn md_wrap_styled_spans(
-    first_prefix: Vec<Span<'static>>,
-    cont_prefix: Vec<Span<'static>>,
-    spans: Vec<(Span<'static>, Option<String>)>,
-    max_width: usize,
-) -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
-    let max_width = max_width.max(1);
-    let first_prefix_w = md_spans_width(&first_prefix);
-    let cont_prefix_w = md_spans_width(&cont_prefix);
-
-    // Split spans into whitespace and non-whitespace tokens preserving style and link URL.
-    let mut tokens: Vec<(String, Style, bool, Option<String>)> = Vec::new();
-    for (span, url) in spans {
-        let style = span.style;
-        let text = span.content.into_owned();
-        let mut cur = String::new();
-        let mut cur_ws: Option<bool> = None;
-        for ch in text.chars() {
-            let is_ws = ch.is_whitespace();
-            if cur_ws == Some(is_ws) {
-                cur.push(ch);
-            } else {
-                if !cur.is_empty() {
-                    tokens.push((
-                        std::mem::take(&mut cur),
-                        style,
-                        cur_ws.unwrap_or(false),
-                        url.clone(),
-                    ));
-                }
-                cur.push(ch);
-                cur_ws = Some(is_ws);
-            }
-        }
-        if !cur.is_empty() {
-            tokens.push((cur, style, cur_ws.unwrap_or(false), url));
-        }
-    }
-
-    if tokens.is_empty() {
-        return (vec![Line::from(first_prefix)], vec![Vec::new()]);
-    }
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut all_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
-    let mut current: Vec<Span<'static>> = first_prefix;
-    let mut cur_links: Vec<MarkdownLinkSpan> = Vec::new();
-    let mut cur_w = first_prefix_w;
-    let mut line_has_content = false;
-
-    for (tok, style, is_ws, url) in tokens {
-        let tok_w = md_span_width(&tok);
-        if is_ws {
-            if !line_has_content {
-                continue;
-            }
-            if cur_w + tok_w <= max_width {
-                if let Some(ref u) = url {
-                    md_push_link_span(&mut cur_links, cur_w, cur_w + tok_w, u);
-                }
-                current.push(Span::styled(tok, style));
-                cur_w += tok_w;
-            }
-            continue;
-        }
-
-        if line_has_content && cur_w + tok_w > max_width {
-            lines.push(Line::from(current));
-            all_links.push(std::mem::take(&mut cur_links));
-            current = cont_prefix.clone();
-            cur_w = cont_prefix_w;
-            line_has_content = false;
-        }
-
-        let avail = max_width.saturating_sub(cur_w).max(1);
-        if tok_w > avail && !line_has_content && cur_w + tok_w > max_width {
-            let mut chunk = String::new();
-            let mut chunk_w = 0usize;
-            for ch in tok.chars() {
-                let cw = md_span_width(&ch.to_string()).max(1);
-                let line_avail = max_width.saturating_sub(cur_w).max(1);
-                if chunk_w + cw > line_avail && !chunk.is_empty() {
-                    if let Some(ref u) = url {
-                        md_push_link_span(&mut cur_links, cur_w, cur_w + chunk_w, u);
-                    }
-                    current.push(Span::styled(std::mem::take(&mut chunk), style));
-                    lines.push(Line::from(current));
-                    all_links.push(std::mem::take(&mut cur_links));
-                    current = cont_prefix.clone();
-                    cur_w = cont_prefix_w;
-                    chunk_w = 0;
-                }
-                chunk.push(ch);
-                chunk_w += cw;
-            }
-            if !chunk.is_empty() {
-                if let Some(ref u) = url {
-                    md_push_link_span(&mut cur_links, cur_w, cur_w + chunk_w, u);
-                }
-                cur_w += chunk_w;
-                current.push(Span::styled(chunk, style));
-                line_has_content = true;
-            }
-        } else {
-            if let Some(ref u) = url {
-                md_push_link_span(&mut cur_links, cur_w, cur_w + tok_w, u);
-            }
-            current.push(Span::styled(tok, style));
-            cur_w += tok_w;
-            line_has_content = true;
-        }
-    }
-
-    if line_has_content || lines.is_empty() {
-        lines.push(Line::from(current));
-        all_links.push(cur_links);
-    }
-    (lines, all_links)
-}
-
-type MdRenderedCell = Vec<(Span<'static>, Option<String>)>;
-
-#[allow(clippy::too_many_arguments)]
-fn md_render_table_with_source(
-    header: &[String],
-    header_src_line: usize,
-    aligns: &[MdTableAlign],
-    rows: &[(usize, Vec<String>)],
-    max_width: usize,
-    wrap: bool,
-    show_link_urls: bool,
-    theme: &Theme,
-) -> (
-    Vec<Line<'static>>,
-    Vec<Option<usize>>,
-    Vec<Vec<MarkdownLinkSpan>>,
-) {
-    let col_count = header
-        .len()
-        .max(aligns.len())
-        .max(rows.iter().map(|(_, r)| r.len()).max().unwrap_or(0));
-    if col_count == 0 {
-        return (Vec::new(), Vec::new(), Vec::new());
-    }
-
-    let header_style = Style::default()
-        .fg(theme.accent_color.into())
-        .add_modifier(Modifier::BOLD);
-    let cell_style = Style::default().fg(theme.fg_color.into());
-    let border_style = Style::default().fg(theme.divider_color.into());
-
-    let parse_row = |cells: &[String], style: Style| -> Vec<MdRenderedCell> {
-        (0..col_count)
-            .map(|c| {
-                let raw = cells.get(c).map(String::as_str).unwrap_or("");
-                md_parse_inline(raw, style, show_link_urls, theme)
-            })
-            .collect()
-    };
-
-    let header_spans = parse_row(header, header_style);
-    let body_spans: Vec<(usize, Vec<MdRenderedCell>)> = rows
-        .iter()
-        .map(|(src_line, r)| (*src_line, parse_row(r, cell_style)))
-        .collect();
-
-    let mut natural_widths = vec![3usize; col_count];
-    for (c, spans) in header_spans.iter().enumerate() {
-        natural_widths[c] = natural_widths[c].max(md_inline_spans_width(spans));
-    }
-    for (_, row) in &body_spans {
-        for (c, spans) in row.iter().enumerate() {
-            natural_widths[c] = natural_widths[c].max(md_inline_spans_width(spans));
-        }
-    }
-
-    let overhead = 1 + col_count * 3;
-    let col_widths = if wrap {
-        let avail = max_width.saturating_sub(overhead).max(col_count * 3);
-        md_compute_table_col_widths(&natural_widths, avail)
-    } else {
-        natural_widths
-    };
-
-    let make_border = |left: &str, mid: &str, right: &str| -> Line<'static> {
-        let mut s = String::new();
-        s.push_str(left);
-        for (c, &w) in col_widths.iter().enumerate() {
-            s.push_str(&"─".repeat(w + 2));
-            if c + 1 < col_count {
-                s.push_str(mid);
-            }
-        }
-        s.push_str(right);
-        Line::from(Span::styled(s, border_style))
-    };
-
-    let wrap_row = |cells: Vec<Vec<(Span<'static>, Option<String>)>>| -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
-        let wrapped_cols: Vec<(Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>)> = cells
-            .into_iter()
-            .enumerate()
-            .map(|(c, cell_spans)| {
-                md_wrap_styled_spans(Vec::new(), Vec::new(), cell_spans, col_widths[c])
-            })
-            .collect();
-        let row_h = wrapped_cols
-            .iter()
-            .map(|(ls, _)| ls.len())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let mut lines = Vec::with_capacity(row_h);
-        let mut row_links = Vec::with_capacity(row_h);
-        for line_idx in 0..row_h {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            let mut line_links: Vec<MarkdownLinkSpan> = Vec::new();
-            spans.push(Span::styled("│", border_style));
-            let mut col_x = 1usize;
-            for (c, (col_lines, col_link_rows)) in wrapped_cols.iter().enumerate() {
-                let (cell_spans, w) = if let Some(l) = col_lines.get(line_idx) {
-                    (l.spans.clone(), l.width())
-                } else {
-                    (Vec::new(), 0)
-                };
-                let pad = col_widths[c].saturating_sub(w);
-                let align = aligns.get(c).copied().unwrap_or(MdTableAlign::Left);
-                let (left_pad, right_pad) = match align {
-                    MdTableAlign::Left => (1, pad + 1),
-                    MdTableAlign::Right => (pad + 1, 1),
-                    MdTableAlign::Center => {
-                        let l = pad / 2;
-                        (l + 1, pad - l + 1)
-                    }
-                };
-                let cell_content_x = col_x + left_pad;
-                if let Some(cell_links) = col_link_rows.get(line_idx) {
-                    for lk in cell_links {
-                        md_push_link_span(
-                            &mut line_links,
-                            cell_content_x + lk.start_col,
-                            cell_content_x + lk.end_col,
-                            &lk.url,
-                        );
-                    }
-                }
-                spans.push(Span::raw(" ".repeat(left_pad)));
-                spans.extend(cell_spans);
-                spans.push(Span::raw(" ".repeat(right_pad)));
-                spans.push(Span::styled("│", border_style));
-                col_x += left_pad + w + right_pad + 1;
-            }
-            lines.push(Line::from(spans));
-            row_links.push(line_links);
-        }
-        (lines, row_links)
-    };
-
-    let mut out = Vec::new();
-    let mut src_lines = Vec::new();
-    let mut links = Vec::new();
-    let push_row = |out: &mut Vec<Line<'static>>,
-                    src_lines: &mut Vec<Option<usize>>,
-                    links: &mut Vec<Vec<MarkdownLinkSpan>>,
-                    row_lines: Vec<Line<'static>>,
-                    row_links: Vec<Vec<MarkdownLinkSpan>>,
-                    src_line: usize| {
-        for (idx, (l, lks)) in row_lines.into_iter().zip(row_links).enumerate() {
-            out.push(l);
-            src_lines.push(if idx == 0 { Some(src_line) } else { None });
-            links.push(lks);
-        }
-    };
-
-    out.push(make_border("┌", "┬", "┐"));
-    src_lines.push(None);
-    links.push(Vec::new());
-    let (h_lines, h_links) = wrap_row(header_spans);
-    push_row(
-        &mut out,
-        &mut src_lines,
-        &mut links,
-        h_lines,
-        h_links,
-        header_src_line,
-    );
-    out.push(make_border("├", "┼", "┤"));
-    src_lines.push(None);
-    links.push(Vec::new());
-    let rendered_rows: Vec<(usize, Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>)> = body_spans
-        .into_iter()
-        .map(|(src_line, cells)| {
-            let (rl, rlk) = wrap_row(cells);
-            (src_line, rl, rlk)
-        })
-        .collect();
-    let has_multiline = rendered_rows.iter().any(|(_, r, _)| r.len() > 1);
-    let row_count = rendered_rows.len();
-    for (idx, (src_line, row_lines, row_links)) in rendered_rows.into_iter().enumerate() {
-        push_row(
-            &mut out,
-            &mut src_lines,
-            &mut links,
-            row_lines,
-            row_links,
-            src_line,
-        );
-        if has_multiline && idx + 1 < row_count {
-            out.push(make_border("├", "┼", "┤"));
-            src_lines.push(None);
-            links.push(Vec::new());
-        }
-    }
-    out.push(make_border("└", "┴", "┘"));
-    src_lines.push(None);
-    links.push(Vec::new());
-    (out, src_lines, links)
-}
-
-fn md_format_spans(
-    first_prefix: Vec<Span<'static>>,
-    cont_prefix: Vec<Span<'static>>,
-    spans: Vec<(Span<'static>, Option<String>)>,
-    max_width: usize,
-    wrap: bool,
-) -> (Vec<Line<'static>>, Vec<Vec<MarkdownLinkSpan>>) {
-    if wrap {
-        md_wrap_styled_spans(first_prefix, cont_prefix, spans, max_width)
-    } else {
-        let mut cur_w = md_spans_width(&first_prefix);
-        let mut combined = first_prefix;
-        let mut line_links = Vec::new();
-        for (sp, url) in spans {
-            let w = sp.width();
-            if let Some(ref u) = url {
-                md_push_link_span(&mut line_links, cur_w, cur_w + w, u);
-            }
-            combined.push(sp);
-            cur_w += w;
-        }
-        (vec![Line::from(combined)], vec![line_links])
-    }
-}
-
-fn md_highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Span<'static>> {
-    let lang_lower = lang.to_ascii_lowercase();
-    let is_json_like = matches!(
-        lang_lower.as_str(),
-        "json" | "jsonc" | "yaml" | "yml" | "toml"
-    );
-    let hash_comments = matches!(
-        lang_lower.as_str(),
-        "" | "sh"
-            | "bash"
-            | "zsh"
-            | "shell"
-            | "py"
-            | "python"
-            | "rb"
-            | "ruby"
-            | "yaml"
-            | "yml"
-            | "toml"
-            | "dockerfile"
-            | "makefile"
-            | "ini"
-            | "conf"
-    );
-    let slash_comments = !matches!(
-        lang_lower.as_str(),
-        "sh" | "bash" | "zsh" | "shell" | "py" | "python" | "yaml" | "yml" | "toml"
-    );
-    let dash_comments = matches!(lang_lower.as_str(), "sql" | "lua" | "haskell" | "hs");
-
-    let base_style = Style::default().fg(theme.fg_color.into());
-    let comment_style = Style::default()
-        .fg(theme.muted_color.into())
-        .add_modifier(Modifier::ITALIC);
-    let string_style = Style::default().fg(theme.diff_add_color.into());
-    let key_style = Style::default()
-        .fg(theme.palette_color.into())
-        .add_modifier(Modifier::BOLD);
-    let keyword_style = Style::default()
-        .fg(theme.palette_color.into())
-        .add_modifier(Modifier::BOLD);
-    let literal_style = Style::default().fg(theme.accent_color.into());
-    let bool_style = Style::default()
-        .fg(theme.accent_color.into())
-        .add_modifier(Modifier::BOLD);
-
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut buf = String::new();
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    let flush = |buf: &mut String, spans: &mut Vec<Span<'static>>| {
-        if !buf.is_empty() {
-            spans.push(Span::styled(std::mem::take(buf), base_style));
-        }
-    };
-
-    while i < len {
-        // Line comments
-        if (slash_comments && line[i..].starts_with("//"))
-            || (dash_comments && line[i..].starts_with("--"))
-            || (hash_comments && bytes[i] == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()))
-        {
-            flush(&mut buf, &mut spans);
-            spans.push(Span::styled(line[i..].to_string(), comment_style));
-            return spans;
-        }
-
-        // Quoted strings ("..." or '...')
-        if bytes[i] == b'"' || (bytes[i] == b'\'' && !matches!(lang_lower.as_str(), "rs" | "rust"))
-        {
-            let quote = bytes[i];
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                let ch = line[i..].chars().next().unwrap();
-                i += ch.len_utf8();
-            }
-            flush(&mut buf, &mut spans);
-            let after_ws = line[i..].trim_start();
-            let style = if is_json_like && quote == b'"' && after_ws.starts_with(':') {
-                key_style
-            } else {
-                string_style
-            };
-            spans.push(Span::styled(line[start..i].to_string(), style));
-            continue;
-        }
-
-        // Standalone numbers
-        if bytes[i].is_ascii_digit()
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-        {
-            let start = i;
-            while i < len
-                && (bytes[i].is_ascii_hexdigit() || matches!(bytes[i], b'.' | b'_' | b'x' | b'X'))
-            {
-                i += 1;
-            }
-            flush(&mut buf, &mut spans);
-            spans.push(Span::styled(line[start..i].to_string(), literal_style));
-            continue;
-        }
-
-        // Identifiers / keywords / booleans
-        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &line[start..i];
-            let style = if matches!(
-                word,
-                "true"
-                    | "false"
-                    | "null"
-                    | "None"
-                    | "Some"
-                    | "Ok"
-                    | "Err"
-                    | "nil"
-                    | "undefined"
-                    | "True"
-                    | "False"
-            ) {
-                Some(bool_style)
-            } else if matches!(
-                word,
-                "fn" | "let"
-                    | "mut"
-                    | "pub"
-                    | "struct"
-                    | "enum"
-                    | "impl"
-                    | "trait"
-                    | "for"
-                    | "while"
-                    | "loop"
-                    | "if"
-                    | "else"
-                    | "match"
-                    | "return"
-                    | "use"
-                    | "mod"
-                    | "const"
-                    | "static"
-                    | "async"
-                    | "await"
-                    | "def"
-                    | "class"
-                    | "import"
-                    | "from"
-                    | "export"
-                    | "default"
-                    | "function"
-                    | "var"
-                    | "type"
-                    | "interface"
-                    | "package"
-                    | "func"
-                    | "go"
-                    | "defer"
-                    | "try"
-                    | "catch"
-                    | "throw"
-                    | "new"
-                    | "in"
-                    | "as"
-                    | "where"
-                    | "self"
-                    | "Self"
-                    | "sudo"
-                    | "echo"
-                    | "cd"
-                    | "curl"
-                    | "git"
-                    | "cargo"
-                    | "npm"
-                    | "npx"
-                    | "brew"
-            ) {
-                Some(keyword_style)
-            } else {
-                None
-            };
-            if let Some(st) = style {
-                flush(&mut buf, &mut spans);
-                spans.push(Span::styled(word.to_string(), st));
-            } else {
-                buf.push_str(word);
-            }
-            continue;
-        }
-
-        let ch = line[i..].chars().next().unwrap();
-        buf.push(ch);
-        i += ch.len_utf8();
-    }
-
-    flush(&mut buf, &mut spans);
-    spans
-}
-
-fn md_wrap_code_spans(
-    spans: Vec<Span<'static>>,
-    max_code_w: usize,
-    border_style: Style,
-    wrap: bool,
-) -> Vec<Line<'static>> {
-    if !wrap || md_spans_width(&spans) <= max_code_w {
-        let mut line_spans = vec![Span::styled("│ ", border_style)];
-        line_spans.extend(spans);
-        return vec![Line::from(line_spans)];
-    }
-
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let mut cur_line: Vec<Span<'static>> = vec![Span::styled("│ ", border_style)];
-    let mut cur_w = 0usize;
-
-    for span in spans {
-        let style = span.style;
-        let mut chunk = String::new();
-        for ch in span.content.chars() {
-            let cw = md_span_width(&ch.to_string()).max(1);
-            if cur_w + cw > max_code_w && cur_w > 0 {
-                if !chunk.is_empty() {
-                    cur_line.push(Span::styled(std::mem::take(&mut chunk), style));
-                }
-                out.push(Line::from(cur_line));
-                cur_line = vec![Span::styled("│ ", border_style)];
-                cur_w = 0;
-            }
-            chunk.push(ch);
-            cur_w += cw;
-        }
-        if !chunk.is_empty() {
-            cur_line.push(Span::styled(chunk, style));
-        }
-    }
-    if cur_line.len() > 1 || out.is_empty() {
-        out.push(Line::from(cur_line));
-    }
-    out
-}
-
-#[cfg(test)]
-fn render_markdown_lines(
-    content: &str,
-    width: usize,
-    wrap: bool,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    render_markdown_with_headings_opts(content, width, wrap, false, theme).0
-}
-
-#[cfg(test)]
-fn render_markdown_with_headings(
-    content: &str,
-    width: usize,
-    wrap: bool,
-    theme: &Theme,
-) -> (Vec<Line<'static>>, Vec<MarkdownHeading>) {
-    render_markdown_with_headings_opts(content, width, wrap, false, theme)
-}
-
-#[cfg(test)]
-fn render_markdown_with_headings_opts(
-    content: &str,
-    width: usize,
-    wrap: bool,
-    show_link_urls: bool,
-    theme: &Theme,
-) -> (Vec<Line<'static>>, Vec<MarkdownHeading>) {
-    let (lines, _, _, headings) = render_markdown_full(content, width, wrap, show_link_urls, theme);
-    (lines, headings)
-}
-
-type RenderedMarkdownFull = (
-    Vec<Line<'static>>,
-    Vec<Option<usize>>,
-    Vec<Vec<MarkdownLinkSpan>>,
-    Vec<MarkdownHeading>,
-);
-
-fn render_markdown_full(
-    content: &str,
-    width: usize,
-    wrap: bool,
-    show_link_urls: bool,
-    theme: &Theme,
-) -> RenderedMarkdownFull {
-    let width = width.max(20);
-    let raw_lines: Vec<&str> = content.lines().collect();
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let mut src_lines: Vec<Option<usize>> = Vec::new();
-    let mut all_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
-    let mut headings: Vec<MarkdownHeading> = Vec::new();
-    let mut i = 0usize;
-
-    let push_line = |out: &mut Vec<Line<'static>>,
-                     src_lines: &mut Vec<Option<usize>>,
-                     all_links: &mut Vec<Vec<MarkdownLinkSpan>>,
-                     line: Line<'static>,
-                     src: Option<usize>| {
-        out.push(line);
-        src_lines.push(src);
-        all_links.push(Vec::new());
-    };
-
-    let push_wrapped_with_links = |out: &mut Vec<Line<'static>>,
-                                   src_lines: &mut Vec<Option<usize>>,
-                                   all_links: &mut Vec<Vec<MarkdownLinkSpan>>,
-                                   lines: Vec<Line<'static>>,
-                                   line_links: Vec<Vec<MarkdownLinkSpan>>,
-                                   src_1based: usize| {
-        for (idx, (l, lks)) in lines.into_iter().zip(line_links).enumerate() {
-            out.push(l);
-            src_lines.push(if idx == 0 { Some(src_1based) } else { None });
-            all_links.push(lks);
-        }
-    };
-
-    // Optional YAML frontmatter at top of file (--- ... ---)
-    if raw_lines.first().is_some_and(|l| l.trim() == "---")
-        && let Some(end_rel) = raw_lines[1..].iter().position(|l| l.trim() == "---")
-    {
-        let end_idx = 1 + end_rel;
-        let bar_style = Style::default().fg(theme.divider_color.into());
-        let meta_style = Style::default().fg(theme.muted_color.into());
-        push_line(
-            &mut out,
-            &mut src_lines,
-            &mut all_links,
-            Line::from(Span::styled("╭─ frontmatter", bar_style)),
-            Some(1),
-        );
-        for (offset, fm_line) in raw_lines[1..end_idx].iter().enumerate() {
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(vec![
-                    Span::styled("│ ", bar_style),
-                    Span::styled((*fm_line).to_string(), meta_style),
-                ]),
-                Some(offset + 2),
-            );
-        }
-        push_line(
-            &mut out,
-            &mut src_lines,
-            &mut all_links,
-            Line::from(Span::styled("╰─", bar_style)),
-            None,
-        );
-        push_line(
-            &mut out,
-            &mut src_lines,
-            &mut all_links,
-            Line::from(""),
-            None,
-        );
-        i = end_idx + 1;
-    }
-
-    let push_blank_if_needed =
-        |out: &mut Vec<Line<'static>>,
-         src_lines: &mut Vec<Option<usize>>,
-         all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
-            if let Some(last) = out.last()
-                && last.width() > 0
-            {
-                out.push(Line::from(""));
-                src_lines.push(None);
-                all_links.push(Vec::new());
-            }
-        };
-
-    while i < raw_lines.len() {
-        let line = raw_lines[i];
-        let trimmed = line.trim();
-
-        // Blank line
-        if trimmed.is_empty() {
-            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
-            i += 1;
-            continue;
-        }
-
-        // Skip standalone HTML comments <!-- ... -->
-        if trimmed.starts_with("<!--") {
-            if trimmed.contains("-->") {
-                i += 1;
-                continue;
-            }
-            i += 1;
-            while i < raw_lines.len() && !raw_lines[i].contains("-->") {
-                i += 1;
-            }
-            if i < raw_lines.len() {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Fenced code block (``` or ~~~)
-        if let Some((fence_char, fence_len, info)) = md_parse_fence(trimmed) {
-            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
-            let fence_src_line = i + 1;
-            let lang = info.split_whitespace().next().unwrap_or("");
-            let border_style = Style::default().fg(theme.divider_color.into());
-
-            i += 1;
-            let mut raw_code_lines: Vec<(usize, String)> = Vec::new();
-            while i < raw_lines.len()
-                && !md_is_fence_close(raw_lines[i].trim(), fence_char, fence_len)
-            {
-                raw_code_lines.push((i + 1, raw_lines[i].replace('\t', "    ")));
-                i += 1;
-            }
-            if i < raw_lines.len() {
-                i += 1;
-            }
-
-            let max_code_w = width.saturating_sub(2).max(1);
-            let mut body_lines: Vec<Line<'static>> = Vec::new();
-            let mut body_src_lines: Vec<Option<usize>> = Vec::new();
-            let mut body_links: Vec<Vec<MarkdownLinkSpan>> = Vec::new();
-            for (code_src_line, code_line) in raw_code_lines {
-                let highlighted = md_highlight_code_line(&code_line, lang, theme);
-                let wrapped = md_wrap_code_spans(highlighted, max_code_w, border_style, wrap);
-                let empty_links = vec![Vec::new(); wrapped.len()];
-                push_wrapped_with_links(
-                    &mut body_lines,
-                    &mut body_src_lines,
-                    &mut body_links,
-                    wrapped,
-                    empty_links,
-                    code_src_line,
-                );
-            }
-
-            let header_prefix_w = if lang.is_empty() {
-                2
-            } else {
-                2 + md_span_width(lang) + 2
-            };
-            let content_max_w = body_lines.iter().map(Line::width).max().unwrap_or(0);
-            let box_w = content_max_w.max(header_prefix_w + 2).min(width);
-
-            let mut top_spans = vec![Span::styled("╭─", border_style)];
-            if !lang.is_empty() {
-                top_spans.push(Span::styled(
-                    format!(" {lang} "),
-                    Style::default()
-                        .fg(theme.palette_color.into())
-                        .add_modifier(Modifier::BOLD),
-                ));
-            }
-            let top_fill = box_w.saturating_sub(header_prefix_w);
-            if top_fill > 0 {
-                top_spans.push(Span::styled("─".repeat(top_fill), border_style));
-            }
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(top_spans),
-                Some(fence_src_line),
-            );
-            out.extend(body_lines);
-            src_lines.extend(body_src_lines);
-            all_links.extend(body_links);
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(Span::styled(
-                    format!("╰{}", "─".repeat(box_w.saturating_sub(1))),
-                    border_style,
-                )),
-                None,
-            );
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(""),
-                None,
-            );
-            continue;
-        }
-
-        // ATX Heading (# .. ######)
-        if let Some((level, title)) = md_parse_atx_heading(trimmed) {
-            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
-            let heading_src_line = i + 1;
-            let heading_style = match level {
-                1 => Style::default()
-                    .fg(theme.accent_color.into())
-                    .add_modifier(Modifier::BOLD),
-                2 => Style::default()
-                    .fg(theme.palette_color.into())
-                    .add_modifier(Modifier::BOLD),
-                3 => Style::default()
-                    .fg(theme.accent_color.into())
-                    .add_modifier(Modifier::BOLD),
-                4 => Style::default()
-                    .fg(theme.fg_color.into())
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
-                _ => Style::default()
-                    .fg(theme.muted_color.into())
-                    .add_modifier(Modifier::BOLD),
-            };
-            let prefix = match level {
-                3 => vec![Span::styled(
-                    "▸ ",
-                    Style::default()
-                        .fg(theme.accent_color.into())
-                        .add_modifier(Modifier::BOLD),
-                )],
-                _ => Vec::new(),
-            };
-            let cont = if prefix.is_empty() {
-                Vec::new()
-            } else {
-                vec![Span::raw("  ")]
-            };
-            let spans = md_parse_inline(title, heading_style, show_link_urls, theme);
-            let plain_title: String = spans.iter().map(|(s, _)| s.content.as_ref()).collect();
-            let heading_line_index = out.len();
-            if !plain_title.trim().is_empty() {
-                headings.push(MarkdownHeading {
-                    level,
-                    title: plain_title.trim().to_string(),
-                    line_index: heading_line_index,
-                });
-            }
-            let (heading_lines, heading_links) = md_format_spans(prefix, cont, spans, width, wrap);
-            let rule_w = heading_lines
-                .iter()
-                .map(Line::width)
-                .max()
-                .unwrap_or(0)
-                .min(width);
-            push_wrapped_with_links(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                heading_lines,
-                heading_links,
-                heading_src_line,
-            );
-            if level == 1 && rule_w > 0 {
-                push_line(
-                    &mut out,
-                    &mut src_lines,
-                    &mut all_links,
-                    Line::from(Span::styled(
-                        "━".repeat(rule_w),
-                        Style::default().fg(theme.accent_color.into()),
-                    )),
-                    None,
-                );
-            } else if level == 2 && rule_w > 0 {
-                push_line(
-                    &mut out,
-                    &mut src_lines,
-                    &mut all_links,
-                    Line::from(Span::styled(
-                        "─".repeat(rule_w),
-                        Style::default().fg(theme.divider_color.into()),
-                    )),
-                    None,
-                );
-            }
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(""),
-                None,
-            );
-            i += 1;
-            continue;
-        }
-
-        // Horizontal rule
-        if md_is_horizontal_rule(trimmed) {
-            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(Span::styled(
-                    "─".repeat(width.min(24)),
-                    Style::default().fg(theme.divider_color.into()),
-                )),
-                Some(i + 1),
-            );
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(""),
-                None,
-            );
-            i += 1;
-            continue;
-        }
-
-        // GFM Table (header row + separator row)
-        if i + 1 < raw_lines.len()
-            && let (Some(header), Some(aligns)) = (
-                md_split_table_row(line),
-                md_parse_table_separator(raw_lines[i + 1]),
-            )
-        {
-            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
-            let header_src_line = i + 1;
-            let mut rows: Vec<(usize, Vec<String>)> = Vec::new();
-            i += 2;
-            while i < raw_lines.len() {
-                let row_trimmed = raw_lines[i].trim();
-                if row_trimmed.is_empty() || !row_trimmed.contains('|') {
-                    break;
-                }
-                if let Some(cells) = md_split_table_row(raw_lines[i]) {
-                    rows.push((i + 1, cells));
-                    i += 1;
-                } else {
-                    break;
-                }
-            }
-            let (table_lines, table_src, table_links) = md_render_table_with_source(
-                &header,
-                header_src_line,
-                &aligns,
-                &rows,
-                width,
-                wrap,
-                show_link_urls,
-                theme,
-            );
-            out.extend(table_lines);
-            src_lines.extend(table_src);
-            all_links.extend(table_links);
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(""),
-                None,
-            );
-            continue;
-        }
-
-        // Blockquote (including GitHub alerts: > [!NOTE], > [!TIP], > [!IMPORTANT], > [!WARNING], > [!CAUTION])
-        if trimmed.starts_with('>') {
-            push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
-            let quote_start_line = i + 1;
-            let mut quote_lines: Vec<(usize, String)> = Vec::new();
-            while i < raw_lines.len() && raw_lines[i].trim_start().starts_with('>') {
-                let q = raw_lines[i].trim_start();
-                let stripped = q
-                    .strip_prefix("> ")
-                    .or_else(|| q.strip_prefix('>'))
-                    .unwrap_or(q);
-                quote_lines.push((i + 1, stripped.to_string()));
-                i += 1;
-            }
-
-            let mut alert_header: Option<(&'static str, Color)> = None;
-            if let Some((_, first)) = quote_lines.first() {
-                let upper = first.trim().to_ascii_uppercase();
-                alert_header = match upper.as_str() {
-                    "[!NOTE]" => Some(("ℹ NOTE", theme.palette_color.into())),
-                    "[!TIP]" => Some(("✦ TIP", theme.diff_add_color.into())),
-                    "[!IMPORTANT]" => Some(("★ IMPORTANT", theme.accent_color.into())),
-                    "[!WARNING]" => Some(("▲ WARNING", theme.accent_color.into())),
-                    "[!CAUTION]" => Some(("✖ CAUTION", theme.stop_color.into())),
-                    _ => None,
-                };
-                if alert_header.is_some() {
-                    quote_lines.remove(0);
-                }
-            }
-
-            let bar_color = alert_header
-                .map(|(_, c)| c)
-                .unwrap_or(theme.divider_color.into());
-            let bar_span = Span::styled("┃ ", Style::default().fg(bar_color));
-            if let Some((label, color)) = alert_header {
-                push_line(
-                    &mut out,
-                    &mut src_lines,
-                    &mut all_links,
-                    Line::from(vec![
-                        bar_span.clone(),
-                        Span::styled(
-                            label,
-                            Style::default().fg(color).add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
-                    Some(quote_start_line),
-                );
-            }
-
-            let text_style = if alert_header.is_some() {
-                Style::default().fg(theme.fg_color.into())
-            } else {
-                Style::default()
-                    .fg(theme.fg_color.into())
-                    .add_modifier(Modifier::ITALIC)
-            };
-
-            let mut para_buf = String::new();
-            let mut para_src: Option<usize> = None;
-            let flush_quote_para =
-                |para_buf: &mut String,
-                 para_src: &mut Option<usize>,
-                 out: &mut Vec<Line<'static>>,
-                 src_lines: &mut Vec<Option<usize>>,
-                 all_links: &mut Vec<Vec<MarkdownLinkSpan>>| {
-                    let text = para_buf.trim();
-                    if !text.is_empty() {
-                        let spans = md_parse_inline(text, text_style, show_link_urls, theme);
-                        let (wrapped, w_links) = md_format_spans(
-                            vec![bar_span.clone()],
-                            vec![bar_span.clone()],
-                            spans,
-                            width,
-                            wrap,
-                        );
-                        push_wrapped_with_links(
-                            out,
-                            src_lines,
-                            all_links,
-                            wrapped,
-                            w_links,
-                            para_src.unwrap_or(quote_start_line),
-                        );
-                    }
-                    para_buf.clear();
-                    *para_src = None;
-                };
-
-            for (ql_src, ql) in &quote_lines {
-                let qt = ql.trim();
-                if qt.is_empty() {
-                    flush_quote_para(
-                        &mut para_buf,
-                        &mut para_src,
-                        &mut out,
-                        &mut src_lines,
-                        &mut all_links,
-                    );
-                    push_line(
-                        &mut out,
-                        &mut src_lines,
-                        &mut all_links,
-                        Line::from(vec![bar_span.clone()]),
-                        None,
-                    );
-                } else {
-                    if para_src.is_none() {
-                        para_src = Some(*ql_src);
-                    }
-                    if !para_buf.is_empty() {
-                        para_buf.push(' ');
-                    }
-                    para_buf.push_str(qt);
-                }
-            }
-            flush_quote_para(
-                &mut para_buf,
-                &mut para_src,
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-            );
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(""),
-                None,
-            );
-            continue;
-        }
-
-        // List item (unordered, ordered, task list)
-        if let Some((indent, marker, body)) = md_parse_list_item(line) {
-            let item_src_line = i + 1;
-            let level = (indent / 2).min(4);
-            let pad = "  ".repeat(level);
-            let marker_style = if marker == "☑ " {
-                Style::default()
-                    .fg(theme.diff_add_color.into())
-                    .add_modifier(Modifier::BOLD)
-            } else if marker == "☐ " {
-                Style::default().fg(theme.muted_color.into())
-            } else {
-                Style::default()
-                    .fg(theme.accent_color.into())
-                    .add_modifier(Modifier::BOLD)
-            };
-            let first_prefix = vec![
-                Span::raw(pad.clone()),
-                Span::styled(marker.clone(), marker_style),
-            ];
-            let cont_pad = " ".repeat(pad.len() + md_span_width(&marker));
-            let cont_prefix = vec![Span::raw(cont_pad)];
-
-            let mut item_text = body.to_string();
-            i += 1;
-            while i < raw_lines.len() {
-                let next = raw_lines[i];
-                let next_trimmed = next.trim();
-                if next_trimmed.is_empty()
-                    || md_parse_list_item(next).is_some()
-                    || md_parse_atx_heading(next_trimmed).is_some()
-                    || md_parse_fence(next_trimmed).is_some()
-                    || next_trimmed.starts_with('>')
-                    || md_is_horizontal_rule(next_trimmed)
-                {
-                    break;
-                }
-                item_text.push(' ');
-                item_text.push_str(next_trimmed);
-                i += 1;
-            }
-
-            let spans = md_parse_inline(
-                &item_text,
-                Style::default().fg(theme.fg_color.into()),
-                show_link_urls,
-                theme,
-            );
-            let (wrapped, w_links) = md_format_spans(first_prefix, cont_prefix, spans, width, wrap);
-            push_wrapped_with_links(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                wrapped,
-                w_links,
-                item_src_line,
-            );
-            continue;
-        }
-
-        // Setext heading (text followed by === or ---)
-        if i + 1 < raw_lines.len() {
-            let next_trimmed = raw_lines[i + 1].trim();
-            let is_h1 = next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '=');
-            let is_h2 = next_trimmed.len() >= 3 && next_trimmed.chars().all(|c| c == '-');
-            if is_h1 || is_h2 {
-                push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
-                let heading_src_line = i + 1;
-                let style = Style::default()
-                    .fg(if is_h1 {
-                        theme.accent_color.into()
-                    } else {
-                        theme.palette_color.into()
-                    })
-                    .add_modifier(Modifier::BOLD);
-                let spans = md_parse_inline(trimmed, style, show_link_urls, theme);
-                let plain_title: String = spans.iter().map(|(s, _)| s.content.as_ref()).collect();
-                let heading_line_index = out.len();
-                if !plain_title.trim().is_empty() {
-                    headings.push(MarkdownHeading {
-                        level: if is_h1 { 1 } else { 2 },
-                        title: plain_title.trim().to_string(),
-                        line_index: heading_line_index,
-                    });
-                }
-                let (heading_lines, heading_links) =
-                    md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
-                let rule_w = heading_lines
-                    .iter()
-                    .map(Line::width)
-                    .max()
-                    .unwrap_or(0)
-                    .min(width);
-                push_wrapped_with_links(
-                    &mut out,
-                    &mut src_lines,
-                    &mut all_links,
-                    heading_lines,
-                    heading_links,
-                    heading_src_line,
-                );
-                if rule_w > 0 {
-                    push_line(
-                        &mut out,
-                        &mut src_lines,
-                        &mut all_links,
-                        Line::from(Span::styled(
-                            (if is_h1 { "━" } else { "─" }).repeat(rule_w),
-                            Style::default().fg(if is_h1 {
-                                theme.accent_color.into()
-                            } else {
-                                theme.divider_color.into()
-                            }),
-                        )),
-                        None,
-                    );
-                }
-                push_line(
-                    &mut out,
-                    &mut src_lines,
-                    &mut all_links,
-                    Line::from(""),
-                    None,
-                );
-                i += 2;
-                continue;
-            }
-        }
-
-        // Regular paragraph (join consecutive prose lines)
-        let para_src_line = i + 1;
-        let mut para = String::new();
-        while i < raw_lines.len() {
-            let cur = raw_lines[i];
-            let ct = cur.trim();
-            if ct.is_empty()
-                || md_parse_atx_heading(ct).is_some()
-                || md_parse_fence(ct).is_some()
-                || md_is_horizontal_rule(ct)
-                || ct.starts_with('>')
-                || ct.starts_with("<!--")
-                || md_parse_list_item(cur).is_some()
-            {
-                break;
-            }
-            if i + 1 < raw_lines.len() && md_parse_table_separator(raw_lines[i + 1]).is_some() {
-                break;
-            }
-            if !para.is_empty() {
-                para.push(' ');
-            }
-            para.push_str(ct);
-            i += 1;
-        }
-        let cleaned_para = md_strip_simple_html_tags(&para);
-        if !cleaned_para.trim().is_empty() {
-            let spans = md_parse_inline(
-                &para,
-                Style::default().fg(theme.fg_color.into()),
-                show_link_urls,
-                theme,
-            );
-            let (wrapped, w_links) = md_format_spans(Vec::new(), Vec::new(), spans, width, wrap);
-            push_wrapped_with_links(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                wrapped,
-                w_links,
-                para_src_line,
-            );
-            push_line(
-                &mut out,
-                &mut src_lines,
-                &mut all_links,
-                Line::from(""),
-                None,
-            );
-        }
-    }
-
-    // Trim trailing blank lines
-    while out.last().is_some_and(|l| l.width() == 0) {
-        out.pop();
-        src_lines.pop();
-        all_links.pop();
-    }
-    if out.is_empty() {
-        out.push(Line::from(Span::styled(
-            "(empty markdown file)",
-            Style::default()
-                .fg(theme.muted_color.into())
-                .add_modifier(Modifier::ITALIC),
-        )));
-        src_lines.push(Some(1));
-        all_links.push(Vec::new());
-    }
-    (out, src_lines, all_links, headings)
-}
-
-#[derive(Clone, Debug)]
-struct BranchDiffModalState {
-    source: DiffPreviewSource,
-    current_branch: String,
-    target_branch: String,
-    files: Vec<BranchDiffFileEntry>,
-    selected_file: usize,
-    focus: BranchDiffFocus,
-    diff_scroll_y: u16,
-    diff_scroll_x: u16,
-    diff_wrap: bool,
-    total_insertions: usize,
-    total_deletions: usize,
-    diff_viewport_height: u16,
-    diff_viewport_width: u16,
-    files_list_state: ListSelection,
-    error: Option<String>,
-    mode: BranchDiffModalMode,
-}
-
-impl BranchDiffModalState {
-    fn with_error(
-        source: DiffPreviewSource,
-        current_branch: impl Into<String>,
-        target_branch: impl Into<String>,
-        diff_wrap: bool,
-        error: impl Into<String>,
-    ) -> Self {
-        Self {
-            source,
-            current_branch: current_branch.into(),
-            target_branch: target_branch.into(),
-            files: Vec::new(),
-            selected_file: 0,
-            focus: BranchDiffFocus::Files,
-            diff_scroll_y: 0,
-            diff_scroll_x: 0,
-            diff_wrap,
-            total_insertions: 0,
-            total_deletions: 0,
-            diff_viewport_height: 0,
-            diff_viewport_width: 0,
-            files_list_state: ListSelection::default(),
-            error: Some(error.into()),
-            mode: BranchDiffModalMode::View,
-        }
-    }
-
-    fn selected_entry(&self) -> Option<&BranchDiffFileEntry> {
-        self.files.get(self.selected_file)
-    }
-
-    fn rendered_diff_line_count(&self) -> usize {
-        let Some(entry) = self.selected_entry() else {
-            return 0;
-        };
-        if self.diff_wrap && self.diff_viewport_width > 0 {
-            wrapped_lines_row_count(&entry.diff_lines, self.diff_viewport_width)
-        } else {
-            entry.diff_lines.len()
-        }
-    }
-
-    fn max_diff_vertical_scroll(&self) -> u16 {
-        max_vertical_scroll(self.rendered_diff_line_count(), self.diff_viewport_height)
-    }
-
-    fn max_diff_horizontal_scroll(&self) -> u16 {
-        if self.diff_wrap {
-            return 0;
-        }
-        let Some(entry) = self.selected_entry() else {
-            return 0;
-        };
-        max_horizontal_scroll(&entry.diff_lines, self.diff_viewport_width)
-    }
-
-    fn clamp_diff_scroll(&mut self) {
-        self.diff_scroll_y = self.diff_scroll_y.min(self.max_diff_vertical_scroll());
-        self.diff_scroll_x = self.diff_scroll_x.min(self.max_diff_horizontal_scroll());
-    }
-
-    fn filtered_target_branches<'a>(query: &str, branches: &'a [String]) -> Vec<&'a String> {
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            branches.iter().collect()
-        } else {
-            branches
-                .iter()
-                .filter(|b| b.to_lowercase().contains(&q))
-                .collect()
-        }
-    }
-}
-
 struct App {
     in_git_repo: bool,
     files: Vec<FileEntry>,
@@ -2692,7 +534,7 @@ struct App {
     parent_diff_stats: Option<ParentDiffStats>,
     selected_file: usize,
     files_list_state: ListSelection,
-    diff_lines: Vec<Line<'static>>,
+    diff_lines: Vec<StyledLine>,
     history: Vec<HistoryEntry>,
     selected_history: usize,
     history_list_state: ListSelection,
@@ -9366,7 +7208,7 @@ impl App {
         if self.diff_wrap {
             0
         } else {
-            max_horizontal_scroll(&self.diff_lines, self.diff_viewport_width)
+            max_horizontal_scroll_styled(&self.diff_lines, self.diff_viewport_width)
         }
     }
 
@@ -9873,653 +7715,6 @@ impl App {
 
 const GIT_CLI_MISSING_MSG: &str = "git CLI is not installed (push/pull/worktrees unavailable)";
 
-fn max_horizontal_scroll(lines: &[Line<'_>], viewport_width: u16) -> u16 {
-    let max_width = lines.iter().map(Line::width).max().unwrap_or(0);
-    let visible = usize::from(viewport_width.max(1));
-    u16::try_from(max_width.saturating_sub(visible)).unwrap_or(u16::MAX)
-}
-
-fn wrap_plain_line(line: &Line<'static>, max_w: usize) -> Vec<Line<'static>> {
-    let max_w = max_w.max(1);
-    if line.spans.is_empty() || line.width() <= max_w {
-        return vec![line.clone()];
-    }
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let mut cur_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_w = 0usize;
-
-    for span in &line.spans {
-        let style = span.style;
-        let text = span.content.as_ref();
-        let mut seg_start = 0usize;
-        for (byte_idx, ch) in text.char_indices() {
-            let ch_w = char_display_width(ch);
-            if cur_w > 0 && cur_w + ch_w > max_w {
-                if byte_idx > seg_start {
-                    cur_spans.push(Span::styled(text[seg_start..byte_idx].to_string(), style));
-                }
-                out.push(Line::from(std::mem::take(&mut cur_spans)));
-                seg_start = byte_idx;
-                cur_w = ch_w;
-            } else {
-                cur_w += ch_w;
-            }
-        }
-        if seg_start < text.len() {
-            cur_spans.push(Span::styled(text[seg_start..].to_string(), style));
-        }
-    }
-    if !cur_spans.is_empty() || out.is_empty() {
-        out.push(Line::from(cur_spans));
-    }
-    out
-}
-
-fn wrap_diff_line(line: &Line<'static>, viewport_width: u16) -> Vec<Line<'static>> {
-    let max_w = usize::from(viewport_width.max(1));
-    if line.width() <= max_w {
-        return vec![line.clone()];
-    }
-
-    // Standard diff line: [gutter ("{old} {new} │ "), content ("{origin}{code}")]
-    if line.spans.len() == 2 && line.spans[0].content.ends_with(" │ ") {
-        let gutter = &line.spans[0];
-        let content = &line.spans[1];
-        let gutter_w = gutter.width();
-        if max_w > gutter_w {
-            let first_content_w = max_w - gutter_w;
-            let use_sign_indent = max_w > gutter_w + 1;
-            let cont_content_w = if use_sign_indent {
-                max_w - gutter_w - 1
-            } else {
-                first_content_w
-            };
-            let pad = " ".repeat(gutter_w.saturating_sub(3));
-            let cont_gutter = if use_sign_indent {
-                format!("{pad} │  ")
-            } else {
-                format!("{pad} │ ")
-            };
-            let chunks = split_str_by_display_width(
-                content.content.as_ref(),
-                first_content_w,
-                cont_content_w,
-            );
-            return chunks
-                .into_iter()
-                .enumerate()
-                .map(|(idx, chunk)| {
-                    let prefix = if idx == 0 {
-                        gutter.clone()
-                    } else {
-                        Span::styled(cont_gutter.clone(), gutter.style)
-                    };
-                    Line::from(vec![prefix, Span::styled(chunk.to_string(), content.style)])
-                })
-                .collect();
-        }
-    }
-
-    // Hunk header: "───────── │ context..."
-    if line.spans.len() == 1 {
-        let span = &line.spans[0];
-        let text = span.content.as_ref();
-        if text.starts_with('─')
-            && let Some(sep_idx) = text.find(" │ ")
-        {
-            let prefix_end = sep_idx + " │ ".len();
-            let prefix_str = &text[..prefix_end];
-            let rest_str = &text[prefix_end..];
-            let prefix_w = Span::raw(prefix_str).width();
-            if max_w > prefix_w {
-                let content_w = max_w - prefix_w;
-                let cont_prefix = format!("{} │ ", " ".repeat(prefix_w.saturating_sub(3)));
-                let chunks = split_str_by_display_width(rest_str, content_w, content_w);
-                return chunks
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, chunk)| {
-                        let prefix = if idx == 0 {
-                            prefix_str
-                        } else {
-                            cont_prefix.as_str()
-                        };
-                        Line::from(Span::styled(format!("{prefix}{chunk}"), span.style))
-                    })
-                    .collect();
-            }
-        }
-    }
-
-    wrap_plain_line(line, max_w)
-}
-
-fn wrap_diff_lines(lines: &[Line<'static>], viewport_width: u16) -> Vec<Line<'static>> {
-    let mut out = Vec::with_capacity(lines.len());
-    for line in lines {
-        out.extend(wrap_diff_line(line, viewport_width));
-    }
-    out
-}
-
-fn wrapped_lines_row_count(lines: &[Line<'static>], viewport_width: u16) -> usize {
-    lines
-        .iter()
-        .map(|line| wrap_diff_line(line, viewport_width).len())
-        .sum()
-}
-
-fn format_diff_line_with_width(
-    origin: char,
-    old_lineno: Option<u32>,
-    new_lineno: Option<u32>,
-    text: &str,
-    tab_size: usize,
-    theme: &Theme,
-    col_width: usize,
-) -> Option<Line<'static>> {
-    match origin {
-        'F' => return None,
-        'H' | '@' => {
-            return Some(Line::from(Span::styled(
-                simplify_hunk_header(text, col_width),
-                Style::default().fg(theme.diff_hunk_color.into()),
-            )));
-        }
-        'B' | '=' | '>' | '<' => {
-            return Some(Line::from(Span::styled(
-                text.trim_start_matches('\n').to_string(),
-                Style::default().fg(theme.muted_color.into()),
-            )));
-        }
-        _ => {}
-    }
-
-    let color: Color = match origin {
-        '+' => theme.diff_add_color.into(),
-        '-' => theme.diff_del_color.into(),
-        _ => Color::Reset,
-    };
-    let expanded = text.replace('\t', &" ".repeat(tab_size));
-    let content_span = Span::styled(format!("{origin}{expanded}"), Style::default().fg(color));
-    if old_lineno.is_none() && new_lineno.is_none() {
-        return Some(Line::from(content_span));
-    }
-    let old_col = old_lineno.map_or_else(
-        || " ".repeat(col_width),
-        |n| format!("{n:>width$}", width = col_width),
-    );
-    let new_col = new_lineno.map_or_else(
-        || " ".repeat(col_width),
-        |n| format!("{n:>width$}", width = col_width),
-    );
-    let gutter_span = Span::styled(
-        format!("{old_col} {new_col} │ "),
-        Style::default().fg(theme.muted_color.into()),
-    );
-    Some(Line::from(vec![gutter_span, content_span]))
-}
-
-#[cfg(test)]
-fn format_diff_line(
-    origin: char,
-    old_lineno: Option<u32>,
-    new_lineno: Option<u32>,
-    text: &str,
-    tab_size: usize,
-    theme: &Theme,
-) -> Option<Line<'static>> {
-    let max_lineno = old_lineno.unwrap_or(0).max(new_lineno.unwrap_or(0));
-    format_diff_line_with_width(
-        origin,
-        old_lineno,
-        new_lineno,
-        text,
-        tab_size,
-        theme,
-        diff_lineno_col_width(max_lineno),
-    )
-}
-
-fn format_diff_lines(
-    raw_lines: &[(char, Option<u32>, Option<u32>, String)],
-    tab_size: usize,
-    theme: &Theme,
-) -> Vec<Line<'static>> {
-    let max_lineno = raw_lines
-        .iter()
-        .filter_map(|(_, old_l, new_l, _)| (*old_l).max(*new_l))
-        .max()
-        .unwrap_or(0);
-    let col_width = diff_lineno_col_width(max_lineno);
-    raw_lines
-        .iter()
-        .filter_map(|(origin, old_l, new_l, text)| {
-            format_diff_line_with_width(*origin, *old_l, *new_l, text, tab_size, theme, col_width)
-        })
-        .collect()
-}
-
-fn compute_git_diff(
-    repo: &Repository,
-    settings: &Settings,
-    selected_path: Option<&str>,
-) -> Vec<Line<'static>> {
-    let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .context_lines(settings.diff_context_lines)
-        .ignore_whitespace(settings.diff_ignore_whitespace);
-    if let Some(path) = selected_path {
-        let _ = opts.disable_pathspec_match(true).pathspec(path);
-    }
-    let Ok(diff) = repo.diff_tree_to_workdir_with_index(head_tree.as_ref(), Some(&mut opts)) else {
-        return vec![Line::from("No changes")];
-    };
-    let mut raw_lines = Vec::new();
-    let _ = diff.print(DiffFormat::Patch, |_, _, line| {
-        let text = String::from_utf8_lossy(line.content())
-            .trim_end()
-            .to_string();
-        raw_lines.push((line.origin(), line.old_lineno(), line.new_lineno(), text));
-        true
-    });
-    let mut lines = format_diff_lines(&raw_lines, settings.tab_size, &settings.theme);
-    if lines.is_empty() {
-        let whitespace_only = settings.diff_ignore_whitespace
-            && diff.deltas().len() > 0
-            && has_unignored_diff_lines(
-                repo,
-                head_tree.as_ref(),
-                selected_path,
-                settings.diff_context_lines,
-            );
-        if whitespace_only {
-            lines.push(Line::from(Span::styled(
-                "Whitespace-only changes (hidden by ignore-ws)",
-                Style::default().fg(settings.theme.muted_color.into()),
-            )));
-        } else if let Some(path) = selected_path {
-            lines.push(Line::from(Span::styled(
-                format!("No diff for {path}"),
-                Style::default().fg(settings.theme.muted_color.into()),
-            )));
-        } else {
-            lines.push(Line::from(Span::styled(
-                "Clean working tree",
-                Style::default().fg(settings.theme.muted_color.into()),
-            )));
-        }
-    }
-    lines
-}
-
-fn get_git_diff(settings: &Settings, selected_path: Option<&str>) -> Vec<Line<'static>> {
-    let Ok(repo) = Repository::open(".") else {
-        return vec![Line::from("Not a Git repository")];
-    };
-    compute_git_diff(&repo, settings, selected_path)
-}
-
-fn collect_branch_diff_files(
-    diff: &git2::Diff,
-    settings: &Settings,
-    ignore_whitespace: bool,
-) -> (Vec<BranchDiffFileEntry>, usize, usize) {
-    let mut files = Vec::new();
-    let mut total_insertions = 0usize;
-    let mut total_deletions = 0usize;
-
-    for (idx, delta) in diff.deltas().enumerate() {
-        let path = delta
-            .new_file()
-            .path()
-            .or_else(|| delta.old_file().path())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let badge = match delta.status() {
-            git2::Delta::Added | git2::Delta::Untracked => 'A',
-            git2::Delta::Deleted => 'D',
-            git2::Delta::Modified => 'M',
-            git2::Delta::Renamed => 'R',
-            git2::Delta::Copied => 'C',
-            git2::Delta::Typechange => 'T',
-            _ => '?',
-        };
-
-        let mut insertions = 0usize;
-        let mut deletions = 0usize;
-        let mut raw_lines = Vec::new();
-        if let Ok(Some(mut patch)) = git2::Patch::from_diff(diff, idx) {
-            if let Ok((_, ins, del)) = patch.line_stats() {
-                insertions = ins;
-                deletions = del;
-            }
-            let _ = patch.print(&mut |_, _, line| {
-                let text = String::from_utf8_lossy(line.content())
-                    .trim_end()
-                    .to_string();
-                raw_lines.push((line.origin(), line.old_lineno(), line.new_lineno(), text));
-                true
-            });
-        }
-        total_insertions += insertions;
-        total_deletions += deletions;
-
-        let mut diff_lines = format_diff_lines(&raw_lines, settings.tab_size, &settings.theme);
-        if diff_lines.is_empty() {
-            let whitespace_only = ignore_whitespace
-                && !delta.flags().is_binary()
-                && matches!(
-                    delta.status(),
-                    git2::Delta::Modified | git2::Delta::Renamed | git2::Delta::Copied
-                )
-                && delta.old_file().id() != delta.new_file().id();
-            let empty_msg = if whitespace_only {
-                "Whitespace-only changes (hidden by ignore-ws)"
-            } else {
-                "Binary file or no text diff"
-            };
-            diff_lines.push(Line::from(Span::styled(
-                empty_msg,
-                Style::default().fg(settings.theme.muted_color.into()),
-            )));
-        }
-
-        files.push(BranchDiffFileEntry {
-            path,
-            badge,
-            insertions,
-            deletions,
-            diff_lines,
-        });
-    }
-
-    (files, total_insertions, total_deletions)
-}
-
-fn build_diff_modal_from_diff(
-    source: DiffPreviewSource,
-    current_branch: impl Into<String>,
-    target_branch: impl Into<String>,
-    diff: &mut git2::Diff,
-    settings: &Settings,
-) -> BranchDiffModalState {
-    let _ = diff.find_similar(None);
-    let ignore_whitespace =
-        !matches!(source, DiffPreviewSource::BranchVsTarget) && settings.diff_ignore_whitespace;
-    let (files, total_insertions, total_deletions) =
-        collect_branch_diff_files(diff, settings, ignore_whitespace);
-    BranchDiffModalState {
-        source,
-        current_branch: current_branch.into(),
-        target_branch: target_branch.into(),
-        files,
-        selected_file: 0,
-        focus: BranchDiffFocus::Files,
-        diff_scroll_y: 0,
-        diff_scroll_x: 0,
-        diff_wrap: settings.diff_wrap,
-        total_insertions,
-        total_deletions,
-        diff_viewport_height: 0,
-        diff_viewport_width: 0,
-        files_list_state: ListSelection::default(),
-        error: None,
-        mode: BranchDiffModalMode::View,
-    }
-}
-
-fn build_branch_diff_modal_state(
-    repo: &Repository,
-    target_branch: &str,
-    settings: &Settings,
-) -> BranchDiffModalState {
-    let head = match repo.head() {
-        Ok(h) => h,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                DiffPreviewSource::BranchVsTarget,
-                "HEAD",
-                target_branch,
-                settings.diff_wrap,
-                format!("No HEAD commit: {}", e.message()),
-            );
-        }
-    };
-    let head_commit = match head.peel_to_commit() {
-        Ok(c) => c,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                DiffPreviewSource::BranchVsTarget,
-                "HEAD",
-                target_branch,
-                settings.diff_wrap,
-                format!("Could not read HEAD: {}", e.message()),
-            );
-        }
-    };
-    let head_oid = head_commit.id();
-    let current_branch = if head.is_branch() {
-        head.shorthand().unwrap_or("HEAD").to_string()
-    } else {
-        format!("{:.7}", head_oid)
-    };
-
-    let target_oid = match resolve_branch_target_oid(repo, target_branch) {
-        Ok(oid) => oid,
-        Err(err) => {
-            return BranchDiffModalState::with_error(
-                DiffPreviewSource::BranchVsTarget,
-                current_branch,
-                target_branch,
-                settings.diff_wrap,
-                err,
-            );
-        }
-    };
-
-    let base_oid = repo.merge_base(head_oid, target_oid).unwrap_or(target_oid);
-    let base_tree = match repo.find_commit(base_oid).and_then(|c| c.tree()) {
-        Ok(t) => t,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                DiffPreviewSource::BranchVsTarget,
-                current_branch,
-                target_branch,
-                settings.diff_wrap,
-                format!("Could not read base tree: {}", e.message()),
-            );
-        }
-    };
-
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .ignore_submodules(true)
-        .context_lines(settings.diff_context_lines);
-
-    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts)) {
-        Ok(d) => d,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                DiffPreviewSource::BranchVsTarget,
-                current_branch,
-                target_branch,
-                settings.diff_wrap,
-                format!("Diff failed: {}", e.message()),
-            );
-        }
-    };
-
-    build_diff_modal_from_diff(
-        DiffPreviewSource::BranchVsTarget,
-        current_branch,
-        target_branch,
-        &mut diff,
-        settings,
-    )
-}
-
-fn build_commit_parent_diff_modal_state(
-    repo: &Repository,
-    hash: &str,
-    settings: &Settings,
-) -> BranchDiffModalState {
-    let source = DiffPreviewSource::CommitVsParent {
-        hash: hash.to_string(),
-    };
-    let short_hash: String = hash.chars().take(7).collect();
-    let oid = match git2::Oid::from_str(hash) {
-        Ok(oid) => oid,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                source,
-                short_hash,
-                "parent",
-                settings.diff_wrap,
-                format!("Invalid commit hash: {}", e.message()),
-            );
-        }
-    };
-    let commit = match repo.find_commit(oid) {
-        Ok(c) => c,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                source,
-                short_hash,
-                "parent",
-                settings.diff_wrap,
-                format!("Could not load commit: {}", e.message()),
-            );
-        }
-    };
-    let commit_tree = match commit.tree() {
-        Ok(t) => t,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                source,
-                short_hash,
-                "parent",
-                settings.diff_wrap,
-                format!("Could not read commit tree: {}", e.message()),
-            );
-        }
-    };
-    let parent_tree = match commit.parent(0) {
-        Ok(parent) => match parent.tree() {
-            Ok(t) => Some(t),
-            Err(e) => {
-                return BranchDiffModalState::with_error(
-                    source,
-                    short_hash,
-                    "parent",
-                    settings.diff_wrap,
-                    format!("Could not read parent tree: {}", e.message()),
-                );
-            }
-        },
-        Err(_) => None,
-    };
-
-    let mut opts = DiffOptions::new();
-    opts.ignore_submodules(true)
-        .ignore_whitespace(settings.diff_ignore_whitespace)
-        .context_lines(settings.diff_context_lines);
-
-    let mut diff =
-        match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&commit_tree), Some(&mut opts)) {
-            Ok(d) => d,
-            Err(e) => {
-                return BranchDiffModalState::with_error(
-                    source,
-                    short_hash,
-                    "parent",
-                    settings.diff_wrap,
-                    format!("Diff failed: {}", e.message()),
-                );
-            }
-        };
-
-    build_diff_modal_from_diff(source, short_hash, "parent", &mut diff, settings)
-}
-
-fn build_commit_working_tree_diff_modal_state(
-    repo: &Repository,
-    hash: &str,
-    settings: &Settings,
-) -> BranchDiffModalState {
-    let source = DiffPreviewSource::CommitVsWorkingTree {
-        hash: hash.to_string(),
-    };
-    let short_hash: String = hash.chars().take(7).collect();
-    let oid = match git2::Oid::from_str(hash) {
-        Ok(oid) => oid,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                source,
-                short_hash,
-                "working tree",
-                settings.diff_wrap,
-                format!("Invalid commit hash: {}", e.message()),
-            );
-        }
-    };
-    let commit = match repo.find_commit(oid) {
-        Ok(c) => c,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                source,
-                short_hash,
-                "working tree",
-                settings.diff_wrap,
-                format!("Could not load commit: {}", e.message()),
-            );
-        }
-    };
-    let commit_tree = match commit.tree() {
-        Ok(t) => t,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                source,
-                short_hash,
-                "working tree",
-                settings.diff_wrap,
-                format!("Could not read commit tree: {}", e.message()),
-            );
-        }
-    };
-
-    let mut opts = DiffOptions::new();
-    opts.include_untracked(true)
-        .recurse_untracked_dirs(true)
-        .show_untracked_content(true)
-        .ignore_submodules(true)
-        .ignore_whitespace(settings.diff_ignore_whitespace)
-        .context_lines(settings.diff_context_lines);
-
-    let mut diff = match repo.diff_tree_to_workdir_with_index(Some(&commit_tree), Some(&mut opts)) {
-        Ok(d) => d,
-        Err(e) => {
-            return BranchDiffModalState::with_error(
-                source,
-                short_hash,
-                "working tree",
-                settings.diff_wrap,
-                format!("Diff failed: {}", e.message()),
-            );
-        }
-    };
-
-    build_diff_modal_from_diff(source, short_hash, "working tree", &mut diff, settings)
-}
-
-const HISTORY_PAGE_SIZE: usize = 25;
-
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectionTarget {
     ScreenOnly,
@@ -10858,7 +8053,7 @@ fn extract_editor_selection_text(
 }
 
 fn extract_diff_selection_text(
-    diff_lines: &[Line<'static>],
+    diff_lines: &[StyledLine],
     diff_wrap: bool,
     sel: &PanelSelection,
 ) -> String {
@@ -10868,27 +8063,13 @@ fn extract_diff_selection_text(
     let (start, end) = normalized_content_bounds(sel);
     if !diff_wrap {
         return extract_line_range_selection_text(
-            diff_lines.iter().map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            }),
+            diff_lines.iter().map(StyledLine::plain_text),
             start,
             end,
         );
     }
     let wrapped = wrap_diff_lines(diff_lines, sel.panel_rect.width);
-    extract_line_range_selection_text(
-        wrapped.iter().map(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect::<String>()
-        }),
-        start,
-        end,
-    )
+    extract_line_range_selection_text(wrapped.iter().map(StyledLine::plain_text), start, end)
 }
 
 fn extract_paragraph_selection_text(
@@ -13052,7 +10233,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app.diff_lines.clone()
             };
-            let diff_widget = Paragraph::new(rendered_diff_lines).scroll((
+            let diff_widget = Paragraph::new(to_ratatui_lines(&rendered_diff_lines)).scroll((
                 app.diff_scroll,
                 if app.diff_wrap { 0 } else { app.diff_h_scroll },
             ));
@@ -14960,12 +12141,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             })
                             .unwrap_or_else(|| {
-                                vec![Line::from(Span::styled(
+                                vec![StyledLine::styled(
                                     "Select a file to inspect its diff",
-                                    Style::default().fg(app.settings.theme.muted_color.into()),
-                                ))]
+                                    TextStyle::new().fg(app.settings.theme.muted_color),
+                                )]
                             });
-                        let diff_para = Paragraph::new(diff_lines).scroll((
+                        let diff_para = Paragraph::new(to_ratatui_lines(&diff_lines)).scroll((
                             modal.diff_scroll_y,
                             if modal.diff_wrap {
                                 0
@@ -15242,7 +12423,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     modal
                         .rendered_lines
                         .iter()
-                        .map(Line::width)
+                        .map(StyledLine::width)
                         .max()
                         .unwrap_or(0),
                 )
@@ -15512,19 +12693,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
 
                 let display_lines: Vec<Line<'static>> = if modal.search_query.is_empty() {
-                    modal.rendered_lines.clone()
+                    to_ratatui_lines(&modal.rendered_lines)
                 } else {
                     modal
                         .rendered_lines
                         .iter()
                         .enumerate()
                         .map(|(idx, l)| {
-                            highlight_markdown_line(
+                            to_ratatui_line(&highlight_markdown_line(
                                 l,
                                 &modal.search_query,
                                 active_match_line == Some(idx),
                                 &app.settings.theme,
-                            )
+                            ))
                         })
                         .collect()
                 };
@@ -19442,6 +16623,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::domain::cli::CliArgs;
+    use super::domain::diff::{BranchDiffFileEntry, compute_git_diff, format_diff_line, format_diff_lines};
     use super::domain::git::{
         FileStatus, commit_web_url_from_remote, commit_web_url_from_remote_with_resolver,
         compute_parent_diff_stats, compute_repo_diff_stats, format_git_time,
@@ -19450,6 +16632,10 @@ mod tests {
         revert_file_in_repo,
     };
     use super::domain::input::{ALT_MOD_LABEL, ShortcutBinding};
+    use super::domain::markdown::{
+        md_highlight_code_line, render_markdown_full, render_markdown_lines,
+        render_markdown_with_headings,
+    };
     use super::domain::os::{FolderOpenSpec, expand_folder_command_template};
     use super::domain::palette::{OPEN_FOLDER_PALETTE_LABEL, filtered_palette_items};
     use super::domain::settings::{
@@ -19462,7 +16648,7 @@ mod tests {
         scroll_pty_mouse, scroll_pty_page, write_key_to_writer, write_key_to_writer_with_mode,
     };
     use super::domain::ssh::parse_ssh_config_str;
-    use super::domain::style::{ListSelection, parse_color};
+    use super::domain::style::{ListSelection, StyledLine, TextModifier, parse_color};
     use super::ui::mapper::{FileStatusUiExt, from_crossterm_key_event};
     use super::ui::pty_view::{render_pty_screen, rgb_to_xterm256};
     use super::{
@@ -19472,8 +16658,7 @@ mod tests {
         WorktreeModalState, build_external_terminal_spec, build_new_instance_spec,
         build_open_file_spec, build_open_folder_spec, editor_gutter_width,
         ensure_editor_cursor_visible, files_open_button_label, files_panel_rows,
-        files_summary_line, find_next_match, format_diff_line, format_diff_lines,
-        format_history_line, format_history_status, format_palette_item_line,
+        files_summary_line, find_next_match, format_history_line, format_history_status, format_palette_item_line,
         highlight_editor_line, is_worktree_dirty, line_col_from_offset, max_vertical_scroll,
         next_char_boundary, normalize_path, offset_from_line_col, parent_summary_line,
         prev_char_boundary, resolve_commit_web_url, resolve_repo_root, resolve_repo_web_url,
@@ -21103,22 +18288,17 @@ mod tests {
         }
 
         let settings = Settings::default();
-        let line_text = |lines: &[ratatui::text::Line<'_>]| -> String {
+        let line_text = |lines: &[StyledLine]| -> String {
             lines
                 .iter()
-                .map(|l| {
-                    l.spans
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                })
+                .map(StyledLine::plain_text)
                 .collect::<Vec<_>>()
                 .join("\n")
         };
 
         // Unstaged modification
         std::fs::write(dir.join("file.txt"), "line1\nunstaged\n").unwrap();
-        let unstaged = line_text(&super::compute_git_diff(&repo, &settings, Some("file.txt")));
+        let unstaged = line_text(&compute_git_diff(&repo, &settings, Some("file.txt")));
         assert!(unstaged.contains("+unstaged"), "got: {unstaged}");
 
         // Staged modification (index == workdir, HEAD != index)
@@ -21127,18 +18307,18 @@ mod tests {
             idx.add_path(std::path::Path::new("file.txt")).unwrap();
             idx.write().unwrap();
         }
-        let staged = line_text(&super::compute_git_diff(&repo, &settings, Some("file.txt")));
+        let staged = line_text(&compute_git_diff(&repo, &settings, Some("file.txt")));
         assert!(staged.contains("+unstaged"), "got: {staged}");
 
         // Untracked file
         std::fs::write(dir.join("new.txt"), "hello\n").unwrap();
-        let untracked = line_text(&super::compute_git_diff(&repo, &settings, Some("new.txt")));
+        let untracked = line_text(&compute_git_diff(&repo, &settings, Some("new.txt")));
         assert!(untracked.contains("+hello"), "got: {untracked}");
 
         // Untracked file inside a new (untracked) subdirectory
         std::fs::create_dir_all(dir.join("tools")).unwrap();
         std::fs::write(dir.join("tools/export_vsr_to_onnx.py"), "print('ok')\n").unwrap();
-        let nested_untracked = line_text(&super::compute_git_diff(
+        let nested_untracked = line_text(&compute_git_diff(
             &repo,
             &settings,
             Some("tools/export_vsr_to_onnx.py"),
@@ -21156,7 +18336,7 @@ mod tests {
                 .unwrap();
             idx.write().unwrap();
         }
-        let staged_new = line_text(&super::compute_git_diff(
+        let staged_new = line_text(&compute_git_diff(
             &repo,
             &settings,
             Some("staged_new.txt"),
@@ -21172,7 +18352,7 @@ mod tests {
             .set_bool("core.ignorecase", true)
             .unwrap();
         std::fs::write(dir.join("UpperCase.py"), "x = 1\n").unwrap();
-        let upper_untracked = line_text(&super::compute_git_diff(
+        let upper_untracked = line_text(&compute_git_diff(
             &repo,
             &settings,
             Some("UpperCase.py"),
@@ -21184,7 +18364,7 @@ mod tests {
 
         // Untracked file without trailing newline
         std::fs::write(dir.join("no_nl.py"), "hello").unwrap();
-        let no_nl = line_text(&super::compute_git_diff(&repo, &settings, Some("no_nl.py")));
+        let no_nl = line_text(&compute_git_diff(&repo, &settings, Some("no_nl.py")));
         assert!(no_nl.contains("+hello"), "no_nl got: {no_nl}");
         assert!(
             no_nl.contains("\\ No newline at end of file"),
@@ -21202,7 +18382,7 @@ mod tests {
         std::fs::create_dir_all(&unborn_dir).unwrap();
         let unborn_repo = Repository::init(&unborn_dir).unwrap();
         std::fs::write(unborn_dir.join("first.py"), "a = 1\n").unwrap();
-        let unborn_diff = line_text(&super::compute_git_diff(
+        let unborn_diff = line_text(&compute_git_diff(
             &unborn_repo,
             &settings,
             Some("first.py"),
@@ -21237,17 +18417,8 @@ mod tests {
         repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
             .unwrap();
 
-        let line_text = |lines: &[ratatui::text::Line<'static>]| -> String {
-            lines
-                .iter()
-                .map(|l| {
-                    l.spans
-                        .iter()
-                        .map(|s| s.content.as_ref())
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+        let line_text = |lines: &[StyledLine]| -> String {
+            lines.iter().map(StyledLine::plain_text).collect::<Vec<_>>().join("\n")
         };
 
         let mut settings = Settings {
@@ -21256,21 +18427,21 @@ mod tests {
         };
 
         // Clean file should still say "No diff for ..." / "Clean working tree"
-        let clean_file = line_text(&super::compute_git_diff(&repo, &settings, Some("ws.txt")));
+        let clean_file = line_text(&compute_git_diff(&repo, &settings, Some("ws.txt")));
         assert_eq!(clean_file, "No diff for ws.txt");
-        let clean_repo = line_text(&super::compute_git_diff(&repo, &settings, None));
+        let clean_repo = line_text(&compute_git_diff(&repo, &settings, None));
         assert_eq!(clean_repo, "Clean working tree");
 
         // Whitespace-only edit with ignore-ws enabled shows explicit notice
         std::fs::write(dir.join("ws.txt"), "hello    world\n").unwrap();
-        let ws_file = line_text(&super::compute_git_diff(&repo, &settings, Some("ws.txt")));
+        let ws_file = line_text(&compute_git_diff(&repo, &settings, Some("ws.txt")));
         assert_eq!(ws_file, "Whitespace-only changes (hidden by ignore-ws)");
-        let ws_repo = line_text(&super::compute_git_diff(&repo, &settings, None));
+        let ws_repo = line_text(&compute_git_diff(&repo, &settings, None));
         assert_eq!(ws_repo, "Whitespace-only changes (hidden by ignore-ws)");
 
         // With ignore-ws disabled, the actual diff is shown
         settings.diff_ignore_whitespace = false;
-        let shown = line_text(&super::compute_git_diff(&repo, &settings, Some("ws.txt")));
+        let shown = line_text(&compute_git_diff(&repo, &settings, Some("ws.txt")));
         assert!(shown.contains("-hello world"), "shown got: {shown}");
         assert!(shown.contains("+hello    world"), "shown got: {shown}");
 
@@ -21389,20 +18560,20 @@ mod tests {
 
         let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", 2, &theme).unwrap();
         assert_eq!(ctx.spans.len(), 2);
-        assert_eq!(ctx.spans[0].content.as_ref(), "  10   12 │ ");
-        assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color.into()));
-        assert_eq!(ctx.spans[1].content.as_ref(), " unchanged");
-        assert_eq!(ctx.spans[1].style.fg, Some(Color::Reset));
+        assert_eq!(ctx.spans[0].text.as_str(), "  10   12 │ ");
+        assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(ctx.spans[1].text.as_str(), " unchanged");
+        assert_eq!(ctx.spans[1].style.fg, Some(DomainColor::Reset));
 
         let add = format_diff_line('+', None, Some(13), "\tadded", 4, &theme).unwrap();
-        assert_eq!(add.spans[0].content.as_ref(), "       13 │ ");
-        assert_eq!(add.spans[1].content.as_ref(), "+    added");
-        assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color.into()));
+        assert_eq!(add.spans[0].text.as_str(), "       13 │ ");
+        assert_eq!(add.spans[1].text.as_str(), "+    added");
+        assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color));
 
         let del = format_diff_line('-', Some(11), None, "removed", 2, &theme).unwrap();
-        assert_eq!(del.spans[0].content.as_ref(), "  11      │ ");
-        assert_eq!(del.spans[1].content.as_ref(), "-removed");
-        assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color.into()));
+        assert_eq!(del.spans[0].text.as_str(), "  11      │ ");
+        assert_eq!(del.spans[1].text.as_str(), "-removed");
+        assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
 
         let hdr = format_diff_line(
             'H',
@@ -21456,7 +18627,7 @@ struct App {",
         .unwrap();
         assert_eq!(hdr.spans.len(), 1);
         assert_eq!(
-            hdr.spans[0].content.as_ref(),
+            hdr.spans[0].text.as_str(),
             "───────── │ #[derive(Clone, PartialEq, Eq, Debug)]
 enum RevertTarget {
     File(String),
@@ -21500,10 +18671,10 @@ struct PendingAgentQueueSend {
 
 struct App {"
         );
-        assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color.into()));
+        assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
 
         let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
-        assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
+        assert_eq!(hdr_no_ctx.spans[0].text.as_str(), "─────────");
 
         for origin in ['<', '>', '='] {
             let eofnl = format_diff_line(
@@ -21516,10 +18687,10 @@ struct App {"
             )
             .unwrap();
             assert_eq!(
-                eofnl.spans[0].content.as_ref(),
+                eofnl.spans[0].text.as_str(),
                 "\\ No newline at end of file"
             );
-            assert_eq!(eofnl.spans[0].style.fg, Some(theme.muted_color.into()));
+            assert_eq!(eofnl.spans[0].style.fg, Some(theme.muted_color));
         }
     }
 
@@ -21542,13 +18713,13 @@ struct App {"
         let lines = format_diff_lines(&raw, 2, &theme);
         assert_eq!(lines.len(), 5);
         assert_eq!(
-            lines[0].spans[0].content.as_ref(),
+            lines[0].spans[0].text.as_str(),
             "─────────── │ fn big_file()"
         );
-        assert_eq!(lines[1].spans[0].content.as_ref(), " 9999  9999 │ ");
-        assert_eq!(lines[2].spans[0].content.as_ref(), "10000       │ ");
-        assert_eq!(lines[3].spans[0].content.as_ref(), "      10000 │ ");
-        assert_eq!(lines[4].spans[0].content.as_ref(), "      10001 │ ");
+        assert_eq!(lines[1].spans[0].text.as_str(), " 9999  9999 │ ");
+        assert_eq!(lines[2].spans[0].text.as_str(), "10000       │ ");
+        assert_eq!(lines[3].spans[0].text.as_str(), "      10000 │ ");
+        assert_eq!(lines[4].spans[0].text.as_str(), "      10001 │ ");
     }
 
     #[test]
@@ -21560,7 +18731,7 @@ struct App {"
 
         let mut app = test_app();
         app.diff_lines = (0..20)
-            .map(|i| ratatui::text::Line::from(format!("line {i}")))
+            .map(|i| StyledLine::raw(format!("line {i}")))
             .collect();
         app.diff_viewport_height = 8;
 
@@ -21575,8 +18746,8 @@ struct App {"
     fn diff_horizontal_scroll_clamps_to_longest_line() {
         let mut app = test_app();
         app.diff_lines = vec![
-            ratatui::text::Line::from("short"),
-            ratatui::text::Line::from("012345678901234567890123456789"), // 30 chars
+            StyledLine::raw("short"),
+            StyledLine::raw("012345678901234567890123456789"), // 30 chars
         ];
         app.diff_viewport_width = 10;
 
@@ -21598,7 +18769,7 @@ struct App {"
         let mut app = test_app();
         assert!(!app.diff_wrap);
         app.focus = Focus::Diff;
-        app.diff_lines = vec![ratatui::text::Line::from("01234567890123456789")];
+        app.diff_lines = vec![StyledLine::raw("01234567890123456789")];
         app.diff_viewport_width = 10;
         app.scroll_diff_right(5);
         assert_eq!(app.diff_h_scroll, 5);
@@ -21655,15 +18826,7 @@ struct App {"
         // - line 1 content width = 12 (includes '+'/'-'/' ' sign)
         // - continuation gutter is "          │  " (width 13), content width = 11
         let wrapped = super::wrap_diff_lines(&lines, 24);
-        let texts: Vec<String> = wrapped
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect();
+        let texts: Vec<String> = wrapped.iter().map(StyledLine::plain_text).collect();
 
         assert_eq!(
             texts,
@@ -21681,10 +18844,10 @@ struct App {"
             ]
         );
         // Continuation lines preserve gutter muted style and content diff color.
-        assert_eq!(wrapped[5].spans[0].style.fg, Some(theme.muted_color.into()));
-        assert_eq!(wrapped[5].spans[1].style.fg, Some(theme.diff_add_color.into()));
-        assert_eq!(wrapped[9].spans[0].style.fg, Some(theme.muted_color.into()));
-        assert_eq!(wrapped[9].spans[1].style.fg, Some(theme.diff_del_color.into()));
+        assert_eq!(wrapped[5].spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(wrapped[5].spans[1].style.fg, Some(theme.diff_add_color));
+        assert_eq!(wrapped[9].spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(wrapped[9].spans[1].style.fg, Some(theme.diff_del_color));
         assert_eq!(super::wrapped_lines_row_count(&lines, 24), wrapped.len());
     }
 
@@ -21695,15 +18858,7 @@ struct App {"
         // Gutter width = 12. Viewport width 17 => first_content_w = 5 ("+你好"),
         // cont_gutter width = 13, cont_content_w = 4 ("世界", "abc").
         let wrapped = super::wrap_diff_lines(std::slice::from_ref(&line), 17);
-        let texts: Vec<String> = wrapped
-            .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.content.as_ref())
-                    .collect::<String>()
-            })
-            .collect();
+        let texts: Vec<String> = wrapped.iter().map(StyledLine::plain_text).collect();
         assert_eq!(
             texts,
             vec!["        1 │ +你好", "          │  世界", "          │  abc",]
@@ -24755,7 +21910,7 @@ Host *.internal !excluded
                 deletions: 0,
             },
         }];
-        app.diff_lines = vec![ratatui::text::Line::from("+hello from external")];
+        app.diff_lines = vec![StyledLine::raw("+hello from external")];
         app.git_refresh_gen = 42;
 
         let applied = app.apply_git_refresh_snapshot(super::GitRefreshSnapshot {
@@ -24767,7 +21922,7 @@ Host *.internal !excluded
             history: Vec::new(),
             history_has_more: false,
             history_branch_commit_count: 0,
-            diff_lines: vec![ratatui::text::Line::from("Clean working tree")],
+            diff_lines: vec![StyledLine::raw("Clean working tree")],
             reset_scroll: false,
             status_override: None,
         });
@@ -25237,8 +22392,7 @@ Host *.internal !excluded
             PanelSelection, SelectionTarget, extract_diff_selection_text,
             extract_editor_selection_text, highlight_panel_selection,
         };
-        use ratatui::style::{Modifier, Style};
-        use ratatui::text::Line;
+        use ratatui::style::Modifier;
 
         let rect = Rect::new(0, 0, 20, 3);
         let mut sel = PanelSelection::start(rect, SelectionTarget::Editor, 2, 1, (0, 0));
@@ -25263,8 +22417,8 @@ Host *.internal !excluded
             "ne1_abc\nline2\nline3\nline4\nline5\nline6"
         );
 
-        let diff_lines: Vec<Line<'static>> = (0..8)
-            .map(|i| Line::styled(format!("diff_line_{i}"), Style::default()))
+        let diff_lines: Vec<StyledLine> = (0..8)
+            .map(|i| StyledLine::raw(format!("diff_line_{i}")))
             .collect();
         let diff_sel = PanelSelection {
             panel_rect: rect,
@@ -25310,8 +22464,8 @@ Host *.internal !excluded
     #[test]
     fn preview_modals_support_panel_selection_and_wrapped_commit_offset() {
         use super::{
-            BranchDiffFileEntry, BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState,
-            CommitDetailModalState, DiffPreviewSource, Line, PanelSelection,
+            BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState,
+            CommitDetailModalState, DiffPreviewSource, PanelSelection,
             SelectionTarget, extract_diff_selection_text, wrapped_single_line_byte_offset,
         };
 
@@ -25328,10 +22482,10 @@ Host *.internal !excluded
                 insertions: 2,
                 deletions: 0,
                 diff_lines: vec![
-                    Line::from("@@ -1,2 +1,4 @@"),
-                    Line::from("+let alpha = 1;"),
-                    Line::from("+let beta = 2;"),
-                    Line::from(" let gamma = 3;"),
+                    StyledLine::raw("@@ -1,2 +1,4 @@"),
+                    StyledLine::raw("+let alpha = 1;"),
+                    StyledLine::raw("+let beta = 2;"),
+                    StyledLine::raw(" let gamma = 3;"),
                 ],
             }],
             selected_file: 0,
@@ -27015,11 +24169,7 @@ Host *.internal !excluded
         assert!(parent_ignored.error.is_none());
         assert_eq!(parent_ignored.total_insertions, 0);
         assert_eq!(parent_ignored.total_deletions, 0);
-        let parent_ws_text: String = parent_ignored.files[0].diff_lines[0]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
+        let parent_ws_text = parent_ignored.files[0].diff_lines[0].plain_text();
         assert_eq!(
             parent_ws_text,
             "Whitespace-only changes (hidden by ignore-ws)"
@@ -27033,11 +24183,7 @@ Host *.internal !excluded
         assert!(wt_ignored.error.is_none());
         assert_eq!(wt_ignored.total_insertions, 0);
         assert_eq!(wt_ignored.total_deletions, 0);
-        let wt_ws_text: String = wt_ignored.files[0].diff_lines[0]
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect();
+        let wt_ws_text = wt_ignored.files[0].diff_lines[0].plain_text();
         assert_eq!(wt_ws_text, "Whitespace-only changes (hidden by ignore-ws)");
 
         settings.diff_ignore_whitespace = false;
@@ -27875,13 +25021,13 @@ fn main() {}
 ---
 ";
         let theme = Theme::default();
-        let lines = super::render_markdown_lines(md, 100, true, &theme);
+        let lines = render_markdown_lines(md, 100, true, &theme);
         let plain: Vec<String> = lines
             .iter()
             .map(|l| {
                 l.spans
                     .iter()
-                    .map(|s| s.content.as_ref())
+                    .map(|s| s.text.as_str())
                     .collect::<String>()
             })
             .collect();
@@ -27895,7 +25041,7 @@ fn main() {}
         assert!(joined.contains("Docs"));
         assert!(!joined.contains("https://example.com"));
         // With show_link_urls=true, renders the URL instead of the link text (including badge links)
-        let (url_lines, _, url_links, _) = super::render_markdown_full(
+        let (url_lines, _, url_links, _) = render_markdown_full(
             "[Docs](https://example.com) [![CI](https://img.example/ci.svg)](https://ci.example.com)",
             120,
             true,
@@ -27905,7 +25051,7 @@ fn main() {}
         let url_plain: String = url_lines[0]
             .spans
             .iter()
-            .map(|s| s.content.as_ref())
+            .map(|s| s.text.as_str())
             .collect();
         assert_eq!(url_plain, "https://example.com https://ci.example.com");
         assert_eq!(url_links[0].len(), 2);
@@ -27913,7 +25059,7 @@ fn main() {}
         assert_eq!(url_links[0][1].url, "https://ci.example.com");
 
         // Click hitboxes work in Text mode as well
-        let (_, _, text_links, _) = super::render_markdown_full(
+        let (_, _, text_links, _) = render_markdown_full(
             "See [Docs](https://example.com) now",
             80,
             true,
@@ -27941,21 +25087,21 @@ fn main() {}
 
         // Code block syntax highlighting styles keywords and strings distinctly
         let rust_spans =
-            super::md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
+            md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
         assert!(
             rust_spans
                 .iter()
-                .any(|s| s.content == "fn" && s.style.fg == Some(theme.palette_color.into()))
+                .any(|s| s.text == "fn" && s.style.fg == Some(theme.palette_color))
         );
         assert!(
             rust_spans
                 .iter()
-                .any(|s| s.content == "\"hi\"" && s.style.fg == Some(theme.diff_add_color.into()))
+                .any(|s| s.text == "\"hi\"" && s.style.fg == Some(theme.diff_add_color))
         );
         assert!(
             rust_spans
                 .iter()
-                .any(|s| s.content == "// ok" && s.style.fg == Some(theme.muted_color.into()))
+                .any(|s| s.text == "// ok" && s.style.fg == Some(theme.muted_color))
         );
         assert!(joined.contains("ℹ NOTE"));
         assert!(joined.contains("Important callout message."));
@@ -27973,17 +25119,17 @@ fn main() {}
 
         // Code block top/bottom borders match in width and preserve indentation
         let code_md = "```json\n{\n  \"key\": \"val\"\n}\n```";
-        let code_lines = super::render_markdown_lines(code_md, 80, true, &theme);
+        let code_lines = render_markdown_lines(code_md, 80, true, &theme);
         assert_eq!(code_lines[0].width(), code_lines.last().unwrap().width());
         let code_body: String = code_lines[2]
             .spans
             .iter()
-            .map(|s| s.content.as_ref())
+            .map(|s| s.text.as_str())
             .collect();
         assert_eq!(code_body, "│   \"key\": \"val\"");
 
         // Narrow width wraps long paragraphs cleanly
-        let wrapped = super::render_markdown_lines(
+        let wrapped = render_markdown_lines(
             "One two three four five six seven eight nine ten eleven twelve.",
             24,
             true,
@@ -27993,7 +25139,7 @@ fn main() {}
         assert!(wrapped.iter().all(|l| l.width() <= 24));
 
         // With wrap=false, paragraph stays on a single unwrapped line
-        let unwrapped = super::render_markdown_lines(
+        let unwrapped = render_markdown_lines(
             "One two three four five six seven eight nine ten eleven twelve.",
             24,
             false,
@@ -28004,13 +25150,13 @@ fn main() {}
 
         // Real docs/SHORTCUTS.md: wide table fits within modal width and keeps the final lines
         if let Ok(shortcuts_md) = std::fs::read_to_string("docs/SHORTCUTS.md") {
-            let rendered = super::render_markdown_lines(&shortcuts_md, 80, true, &theme);
+            let rendered = render_markdown_lines(&shortcuts_md, 80, true, &theme);
             let all_text: String = rendered
                 .iter()
                 .map(|l| {
                     l.spans
                         .iter()
-                        .map(|s| s.content.as_ref())
+                        .map(|s| s.text.as_str())
                         .collect::<String>()
                 })
                 .collect::<Vec<_>>()
@@ -28020,7 +25166,7 @@ fn main() {}
             assert!(all_text.contains("Description"));
             // All table border/cell lines must fit within width 80
             for line in &rendered {
-                let s: String = line.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                let s: String = line.spans.iter().map(|sp| sp.text.as_str()).collect();
                 if s.starts_with('┌')
                     || s.starts_with('│')
                     || s.starts_with('├')
@@ -28099,7 +25245,7 @@ fn main() {}
             source: super::DiffPreviewSource::BranchVsTarget,
             current_branch: "feat".into(),
             target_branch: "main".into(),
-            files: vec![super::BranchDiffFileEntry {
+            files: vec![BranchDiffFileEntry {
                 path: "README.md".into(),
                 badge: 'M',
                 insertions: 1,
@@ -28185,24 +25331,17 @@ fn main() {}
         assert_eq!(app.status_msg, "Found \"beta\" (1/2)");
 
         // Highlight helper marks matched substring with REVERSED
-        let line = ratatui::text::Line::from("First beta line");
+        let line = StyledLine::raw("First beta line");
         let highlighted = super::highlight_markdown_line(&line, "BETA", true, &theme);
         assert!(highlighted.spans.iter().any(|s| {
-            s.content == "beta"
-                && s.style
-                    .add_modifier
-                    .contains(ratatui::style::Modifier::REVERSED)
+            s.text == "beta" && s.style.modifiers.contains(TextModifier::REVERSED)
         }));
 
         // Go to line jumps by source line number and clamps cleanly
         if let Some(ref mut modal) = app.markdown_preview_modal {
             // Source line 3 is "First beta line"
             modal.goto_line(3);
-            let landed: String = modal.rendered_lines[modal.scroll_y as usize]
-                .spans
-                .iter()
-                .map(|s| s.content.as_ref())
-                .collect();
+            let landed = modal.rendered_lines[modal.scroll_y as usize].plain_text();
             assert!(landed.contains("First beta line"));
             modal.goto_line(999);
             assert_eq!(modal.scroll_y, modal.max_scroll_y);
@@ -28215,7 +25354,7 @@ fn main() {}
     fn markdown_preview_summary_extracts_headings_jumps_and_persists_setting() {
         let md = "# Top Title\n\nIntro\n\n## Section **One**\n\nBody\n\n### Subsection `A`\n\nEnd";
         let theme = Theme::default();
-        let (lines, headings) = super::render_markdown_with_headings(md, 80, true, &theme);
+        let (lines, headings) = render_markdown_with_headings(md, 80, true, &theme);
         assert_eq!(headings.len(), 3);
         assert_eq!(headings[0].level, 1);
         assert_eq!(headings[0].title, "Top Title");

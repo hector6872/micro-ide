@@ -119,9 +119,12 @@ pub fn to_ratatui_span(span: &StyledSpan) -> Span<'static> {
     Span::styled(span.text.clone(), to_ratatui_style(span.style))
 }
 
-#[allow(dead_code)]
 pub fn to_ratatui_line(line: &StyledLine) -> Line<'static> {
     Line::from(line.spans.iter().map(to_ratatui_span).collect::<Vec<_>>())
+}
+
+pub fn to_ratatui_lines(lines: &[StyledLine]) -> Vec<Line<'static>> {
+    lines.iter().map(to_ratatui_line).collect()
 }
 
 pub fn from_crossterm_modifiers(modifiers: ct::KeyModifiers) -> DomainKeyModifiers {
