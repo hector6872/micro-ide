@@ -3960,10 +3960,63 @@ struct TagModalState {
     hash: String,
     summary: String,
     tag_name: String,
+    name_cursor: usize,
+    name_selection_anchor: Option<usize>,
     tag_message: String,
+    message_cursor: usize,
+    message_selection_anchor: Option<usize>,
     active_field: TagModalField,
     last_annotated_tag: Option<String>,
     push_tag: bool,
+}
+
+impl TagModalState {
+    fn field_selection_range(&self, field: TagModalField) -> Option<(usize, usize)> {
+        match field {
+            TagModalField::Name => normalized_selection_range(
+                &self.tag_name,
+                self.name_selection_anchor,
+                self.name_cursor,
+            ),
+            TagModalField::Message => normalized_selection_range(
+                &self.tag_message,
+                self.message_selection_anchor,
+                self.message_cursor,
+            ),
+        }
+    }
+
+    fn active_selection_range(&self) -> Option<(usize, usize)> {
+        self.field_selection_range(self.active_field)
+    }
+
+    fn active_parts_mut(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
+        match self.active_field {
+            TagModalField::Name => (
+                &mut self.tag_name,
+                &mut self.name_cursor,
+                &mut self.name_selection_anchor,
+            ),
+            TagModalField::Message => (
+                &mut self.tag_message,
+                &mut self.message_cursor,
+                &mut self.message_selection_anchor,
+            ),
+        }
+    }
+
+    fn delete_active_selection(&mut self) -> bool {
+        let Some((start, end)) = self.active_selection_range() else {
+            let (_, _, anchor) = self.active_parts_mut();
+            *anchor = None;
+            return false;
+        };
+        let (buf, cursor, anchor) = self.active_parts_mut();
+        buf.drain(start..end);
+        *cursor = start;
+        *anchor = None;
+        true
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -4192,6 +4245,7 @@ struct MarkdownPreviewModalState {
     viewport_height: u16,
     prompt: MarkdownPreviewPrompt,
     prompt_input: String,
+    prompt_cursor: usize,
     search_query: String,
     search_matches: Vec<usize>,
     search_match_idx: Option<usize>,
@@ -4239,6 +4293,7 @@ impl MarkdownPreviewModalState {
             viewport_height: 0,
             prompt: MarkdownPreviewPrompt::None,
             prompt_input: String::new(),
+            prompt_cursor: 0,
             search_query: String::new(),
             search_matches: Vec::new(),
             search_match_idx: None,
@@ -6753,7 +6808,9 @@ enum TerminalCommandsModalMode {
     Form {
         editing_index: Option<usize>,
         command: String,
+        command_cursor: usize,
         alias: String,
+        alias_cursor: usize,
         focus_alias: bool,
     },
     ConfirmDelete {
@@ -6964,6 +7021,7 @@ struct App {
     editor_scroll: (u16, u16),
     editor_prompt: EditorPrompt,
     editor_prompt_input: String,
+    editor_prompt_cursor: usize,
     editor_search_query: String,
     editor_cursor_blink: std::time::Instant,
     diff_scroll: u16,
@@ -7013,6 +7071,7 @@ struct App {
     remote_hosts: Vec<SshHostEntry>,
     remote_selected_host: usize,
     remote_custom_host: String,
+    remote_custom_host_cursor: usize,
     remote_term_state: RemoteTermState,
     remote_pending_connect: Option<String>,
     remote_pending_local: bool,
@@ -7116,6 +7175,7 @@ impl App {
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
             editor_prompt_input: String::new(),
+            editor_prompt_cursor: 0,
             editor_search_query: String::new(),
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
@@ -7165,6 +7225,7 @@ impl App {
             remote_hosts,
             remote_selected_host: 0,
             remote_custom_host: String::new(),
+            remote_custom_host_cursor: 0,
             remote_term_state: RemoteTermState::Selecting,
             remote_pending_connect: None,
             remote_pending_local: false,
@@ -7510,6 +7571,7 @@ impl App {
                 KeyCode::Esc => {
                     self.editor_prompt = EditorPrompt::None;
                     self.editor_prompt_input.clear();
+                    self.editor_prompt_cursor = 0;
                 }
                 KeyCode::Enter => {
                     let input = self.editor_prompt_input.trim().to_string();
@@ -7531,18 +7593,17 @@ impl App {
                     }
                     self.editor_prompt = EditorPrompt::None;
                     self.editor_prompt_input.clear();
-                }
-                KeyCode::Backspace => {
-                    self.editor_prompt_input.pop();
-                }
-                KeyCode::Char(c)
-                    if is_text_input_char(key, c)
-                        && (self.editor_prompt != EditorPrompt::GotoLine || c.is_ascii_digit()) =>
-                {
-                    self.editor_prompt_input.push(c);
+                    self.editor_prompt_cursor = 0;
                 }
                 _ => {
-                    if let Some(hint) = macos_option_meta_hint(key) {
+                    let digits_only = self.editor_prompt == EditorPrompt::GotoLine;
+                    if !handle_single_line_input_key(
+                        &mut self.editor_prompt_input,
+                        &mut self.editor_prompt_cursor,
+                        key,
+                        digits_only,
+                    ) && let Some(hint) = macos_option_meta_hint(key)
+                    {
                         self.status_msg = hint;
                     }
                 }
@@ -7969,15 +8030,20 @@ impl App {
     fn editor_paste_into_prompt(&mut self, text: &str) {
         match self.editor_prompt {
             EditorPrompt::GotoLine => {
-                for c in text.chars() {
-                    if c.is_ascii_digit() {
-                        self.editor_prompt_input.push(c);
-                    }
-                }
+                let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+                single_line_insert_str(
+                    &mut self.editor_prompt_input,
+                    &mut self.editor_prompt_cursor,
+                    &digits,
+                );
             }
             EditorPrompt::Search => {
-                self.editor_prompt_input
-                    .push_str(&sanitize_single_line_paste(text));
+                let sanitized = sanitize_single_line_paste(text);
+                single_line_insert_str(
+                    &mut self.editor_prompt_input,
+                    &mut self.editor_prompt_cursor,
+                    &sanitized,
+                );
             }
             EditorPrompt::None | EditorPrompt::ConfirmSave => {}
         }
@@ -10301,6 +10367,7 @@ impl App {
                 if let Some(ref mut modal) = self.markdown_preview_modal {
                     modal.prompt = MarkdownPreviewPrompt::Search;
                     modal.prompt_input = modal.search_query.clone();
+                    modal.prompt_cursor = modal.prompt_input.len();
                 }
             }
             PaletteAction::MarkdownPreviewFindNext => {
@@ -10310,6 +10377,7 @@ impl App {
                 if let Some(ref mut modal) = self.markdown_preview_modal {
                     modal.prompt = MarkdownPreviewPrompt::GotoLine;
                     modal.prompt_input.clear();
+                    modal.prompt_cursor = 0;
                 }
             }
             PaletteAction::MarkdownPreviewToggleSummary => {
@@ -10677,6 +10745,7 @@ impl App {
                 if self.editing_file.is_some() {
                     self.editor_prompt = EditorPrompt::Search;
                     self.editor_prompt_input = self.editor_search_query.clone();
+                    self.editor_prompt_cursor = self.editor_prompt_input.len();
                 }
             }
             PaletteAction::EditorFindNext => {
@@ -11099,7 +11168,9 @@ impl App {
             modal.mode = TerminalCommandsModalMode::Form {
                 editing_index: None,
                 command: String::new(),
+                command_cursor: 0,
                 alias: String::new(),
+                alias_cursor: 0,
                 focus_alias: false,
             };
             modal.error = None;
@@ -11119,11 +11190,15 @@ impl App {
         } else {
             existing.name
         };
+        let command_cursor = existing.command.len();
+        let alias_cursor = alias.len();
         if let Some(ref mut modal) = self.terminal_commands_modal {
             modal.mode = TerminalCommandsModalMode::Form {
                 editing_index: Some(idx),
                 command: existing.command,
+                command_cursor,
                 alias,
+                alias_cursor,
                 focus_alias: false,
             };
             modal.error = None;
@@ -12210,7 +12285,11 @@ impl App {
             hash: entry.hash.clone(),
             summary: entry.summary.clone(),
             tag_name: String::new(),
+            name_cursor: 0,
+            name_selection_anchor: None,
             tag_message: String::new(),
+            message_cursor: 0,
+            message_selection_anchor: None,
             active_field: TagModalField::Name,
             last_annotated_tag,
             push_tag: false,
@@ -12221,6 +12300,344 @@ impl App {
     fn cancel_tag_modal(&mut self) {
         self.tag_modal = None;
         self.status_msg = "Tag canceled".into();
+    }
+
+    fn tag_modal_paste_str(&mut self, text: &str) {
+        let Some(ref mut modal) = self.tag_modal else {
+            return;
+        };
+        let sanitized: String = text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
+        let insert_text = match modal.active_field {
+            TagModalField::Name => sanitized.trim(),
+            TagModalField::Message => sanitized.as_str(),
+        };
+        if insert_text.is_empty() && modal.active_selection_range().is_none() {
+            return;
+        }
+        modal.delete_active_selection();
+        let (buf, cursor, anchor) = modal.active_parts_mut();
+        let pos = clamp_char_boundary(buf, *cursor);
+        buf.insert_str(pos, insert_text);
+        *cursor = pos + insert_text.len();
+        *anchor = None;
+        self.editor_cursor_blink = std::time::Instant::now();
+    }
+
+    fn handle_tag_modal_key(&mut self, key: &KeyEvent) {
+        if self.tag_modal.is_none() {
+            return;
+        }
+        self.editor_cursor_blink = std::time::Instant::now();
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl_or_super = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+        let word_mod = key
+            .modifiers
+            .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+        let super_mod = key.modifiers.contains(KeyModifiers::SUPER);
+
+        if let Some(ref mut modal) = self.tag_modal {
+            let (buf, cursor, _) = modal.active_parts_mut();
+            *cursor = clamp_char_boundary(buf, *cursor);
+        }
+
+        // Select All: Ctrl+A / Super+A
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
+        {
+            if let Some(ref mut modal) = self.tag_modal {
+                let (buf, cursor, anchor) = modal.active_parts_mut();
+                if !buf.is_empty() {
+                    *anchor = Some(0);
+                    *cursor = buf.len();
+                }
+            }
+            return;
+        }
+        // Copy: Ctrl+C / Super+C
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+        {
+            let text = self.tag_modal.as_ref().map(|modal| {
+                let buf = match modal.active_field {
+                    TagModalField::Name => &modal.tag_name,
+                    TagModalField::Message => &modal.tag_message,
+                };
+                if let Some((s, e)) = modal.active_selection_range() {
+                    buf[s..e].to_string()
+                } else {
+                    buf.clone()
+                }
+            });
+            if let Some(text) = text
+                && !text.is_empty()
+            {
+                match copy_to_clipboard(&text) {
+                    Ok(()) => {
+                        self.status_msg = format!("Copied {} chars", text.chars().count());
+                    }
+                    Err(err) => {
+                        self.status_msg = format!("Copy failed: {err}");
+                    }
+                }
+            }
+            return;
+        }
+        // Cut: Ctrl+X / Super+X
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+        {
+            let cut_text = self.tag_modal.as_mut().and_then(|modal| {
+                let range = modal.active_selection_range().unwrap_or_else(|| {
+                    let len = match modal.active_field {
+                        TagModalField::Name => modal.tag_name.len(),
+                        TagModalField::Message => modal.tag_message.len(),
+                    };
+                    (0, len)
+                });
+                if range.0 < range.1 {
+                    let (buf, cursor, anchor) = modal.active_parts_mut();
+                    let text = buf[range.0..range.1].to_string();
+                    buf.drain(range.0..range.1);
+                    *cursor = range.0;
+                    *anchor = None;
+                    Some(text)
+                } else {
+                    None
+                }
+            });
+            if let Some(text) = cut_text {
+                let copy_res = copy_to_clipboard(&text);
+                let chars = text.chars().count();
+                self.status_msg = match copy_res {
+                    Ok(()) => format!("Cut {chars} chars"),
+                    Err(err) => format!("Cut ({chars} chars; clipboard error: {err})"),
+                };
+            }
+            return;
+        }
+        // Paste: Ctrl+V / Super+V
+        if ctrl_or_super
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+        {
+            match read_from_clipboard() {
+                Ok(text) => {
+                    let chars = text.chars().count();
+                    self.tag_modal_paste_str(&text);
+                    self.status_msg = format!("Pasted {chars} chars");
+                }
+                Err(err) => {
+                    self.status_msg = format!("Paste failed: {err}");
+                }
+            }
+            return;
+        }
+        // Delete previous word: Ctrl+W
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+        {
+            if let Some(ref mut modal) = self.tag_modal
+                && !modal.delete_active_selection()
+            {
+                let (buf, cursor, _) = modal.active_parts_mut();
+                if *cursor > 0 {
+                    let prev = prev_word_boundary(buf, *cursor);
+                    buf.drain(prev..*cursor);
+                    *cursor = prev;
+                }
+            }
+            return;
+        }
+
+        match key.code {
+            KeyCode::Enter => {
+                self.submit_tag_modal();
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    modal.active_field = match modal.active_field {
+                        TagModalField::Name => TagModalField::Message,
+                        TagModalField::Message => TagModalField::Name,
+                    };
+                    let (buf, cursor, _) = modal.active_parts_mut();
+                    *cursor = clamp_char_boundary(buf, *cursor);
+                }
+            }
+            KeyCode::F(8) => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    modal.push_tag = !modal.push_tag;
+                }
+            }
+            KeyCode::Esc => {
+                let had_selection = self
+                    .tag_modal
+                    .as_ref()
+                    .and_then(|m| m.active_selection_range())
+                    .is_some();
+                if had_selection {
+                    if let Some(ref mut modal) = self.tag_modal {
+                        let (_, _, anchor) = modal.active_parts_mut();
+                        *anchor = None;
+                    }
+                } else {
+                    self.cancel_tag_modal();
+                    return;
+                }
+            }
+            KeyCode::Left => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    let sel = modal.active_selection_range();
+                    let (buf, cursor, anchor) = modal.active_parts_mut();
+                    if shift {
+                        if anchor.is_none() {
+                            *anchor = Some(*cursor);
+                        }
+                        *cursor = if super_mod {
+                            0
+                        } else if word_mod {
+                            prev_word_boundary(buf, *cursor)
+                        } else {
+                            prev_char_boundary(buf, *cursor)
+                        };
+                    } else if let Some((start, _)) = sel
+                        && !word_mod
+                        && !super_mod
+                    {
+                        *cursor = start;
+                        *anchor = None;
+                    } else {
+                        *anchor = None;
+                        *cursor = if super_mod {
+                            0
+                        } else if word_mod {
+                            prev_word_boundary(buf, *cursor)
+                        } else {
+                            prev_char_boundary(buf, *cursor)
+                        };
+                    }
+                }
+            }
+            KeyCode::Right => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    let sel = modal.active_selection_range();
+                    let (buf, cursor, anchor) = modal.active_parts_mut();
+                    if shift {
+                        if anchor.is_none() {
+                            *anchor = Some(*cursor);
+                        }
+                        *cursor = if super_mod {
+                            buf.len()
+                        } else if word_mod {
+                            next_word_boundary(buf, *cursor)
+                        } else {
+                            next_char_boundary(buf, *cursor)
+                        };
+                    } else if let Some((_, end)) = sel
+                        && !word_mod
+                        && !super_mod
+                    {
+                        *cursor = end;
+                        *anchor = None;
+                    } else {
+                        *anchor = None;
+                        *cursor = if super_mod {
+                            buf.len()
+                        } else if word_mod {
+                            next_word_boundary(buf, *cursor)
+                        } else {
+                            next_char_boundary(buf, *cursor)
+                        };
+                    }
+                }
+            }
+            KeyCode::Home => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    let (_, cursor, anchor) = modal.active_parts_mut();
+                    if shift {
+                        if anchor.is_none() {
+                            *anchor = Some(*cursor);
+                        }
+                    } else {
+                        *anchor = None;
+                    }
+                    *cursor = 0;
+                }
+            }
+            KeyCode::End => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    let (buf, cursor, anchor) = modal.active_parts_mut();
+                    if shift {
+                        if anchor.is_none() {
+                            *anchor = Some(*cursor);
+                        }
+                    } else {
+                        *anchor = None;
+                    }
+                    *cursor = buf.len();
+                }
+            }
+            KeyCode::Backspace => {
+                if let Some(ref mut modal) = self.tag_modal
+                    && !modal.delete_active_selection()
+                {
+                    let (buf, cursor, _) = modal.active_parts_mut();
+                    if *cursor > 0 {
+                        let prev = if super_mod {
+                            0
+                        } else if word_mod {
+                            prev_word_boundary(buf, *cursor)
+                        } else {
+                            prev_char_boundary(buf, *cursor)
+                        };
+                        buf.drain(prev..*cursor);
+                        *cursor = prev;
+                    }
+                }
+            }
+            KeyCode::Delete => {
+                if let Some(ref mut modal) = self.tag_modal
+                    && !modal.delete_active_selection()
+                {
+                    let (buf, cursor, _) = modal.active_parts_mut();
+                    if *cursor < buf.len() {
+                        let next = if word_mod {
+                            next_word_boundary(buf, *cursor)
+                        } else {
+                            next_char_boundary(buf, *cursor)
+                        };
+                        buf.drain(*cursor..next);
+                    }
+                }
+            }
+            KeyCode::Char(c) if is_text_input_char(key, c) => {
+                if let Some(ref mut modal) = self.tag_modal {
+                    modal.delete_active_selection();
+                    let (buf, cursor, _) = modal.active_parts_mut();
+                    let pos = clamp_char_boundary(buf, *cursor);
+                    buf.insert(pos, c);
+                    *cursor = pos + c.len_utf8();
+                }
+            }
+            _ => {
+                if let Some(hint) = macos_option_meta_hint(key) {
+                    self.status_msg = hint;
+                }
+            }
+        }
+
+        if let Some(ref mut modal) = self.tag_modal {
+            let (_, cursor, anchor) = modal.active_parts_mut();
+            if *anchor == Some(*cursor) {
+                *anchor = None;
+            }
+        }
     }
 
     fn submit_tag_modal(&mut self) {
@@ -13333,7 +13750,12 @@ impl App {
         self.editor_cursor_blink = std::time::Instant::now();
     }
 
+    #[cfg(test)]
     fn handle_commit_popup_key(&mut self, key: &KeyEvent) {
+        self.handle_commit_popup_key_with_width(key, 0);
+    }
+
+    fn handle_commit_popup_key_with_width(&mut self, key: &KeyEvent, wrap_width: usize) {
         self.editor_cursor_blink = std::time::Instant::now();
         self.commit_cursor = clamp_char_boundary(&self.commit_msg, self.commit_cursor);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -13503,6 +13925,48 @@ impl App {
                     } else {
                         next_char_boundary(&self.commit_msg, self.commit_cursor)
                     };
+                }
+            }
+            KeyCode::Up => {
+                if shift {
+                    if self.commit_selection_anchor.is_none() {
+                        self.commit_selection_anchor = Some(self.commit_cursor);
+                    }
+                } else {
+                    self.commit_selection_anchor = None;
+                }
+                let char_idx = self.commit_msg[..self.commit_cursor].chars().count();
+                if wrap_width > 0 && char_idx >= wrap_width {
+                    let target_char = char_idx - wrap_width;
+                    self.commit_cursor = self
+                        .commit_msg
+                        .char_indices()
+                        .nth(target_char)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(0);
+                } else {
+                    self.commit_cursor = 0;
+                }
+            }
+            KeyCode::Down => {
+                if shift {
+                    if self.commit_selection_anchor.is_none() {
+                        self.commit_selection_anchor = Some(self.commit_cursor);
+                    }
+                } else {
+                    self.commit_selection_anchor = None;
+                }
+                let char_idx = self.commit_msg[..self.commit_cursor].chars().count();
+                if wrap_width > 0 {
+                    let target_char = char_idx.saturating_add(wrap_width);
+                    self.commit_cursor = self
+                        .commit_msg
+                        .char_indices()
+                        .nth(target_char)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(self.commit_msg.len());
+                } else {
+                    self.commit_cursor = self.commit_msg.len();
                 }
             }
             KeyCode::Home => {
@@ -16361,6 +16825,177 @@ fn wrapped_single_line_byte_offset(
         .nth(target_char)
         .map(|(idx, _)| idx)
         .unwrap_or(text.len())
+}
+
+fn single_line_byte_offset_at_col(
+    text: &str,
+    input_area: Rect,
+    scroll_x: usize,
+    col: u16,
+) -> usize {
+    if input_area.width == 0 {
+        return text.len();
+    }
+    let rel_col = col.saturating_sub(input_area.x) as usize;
+    let target_char = scroll_x.saturating_add(rel_col);
+    text.char_indices()
+        .nth(target_char)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len())
+}
+
+fn single_line_insert_str(buf: &mut String, cursor: &mut usize, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let pos = clamp_char_boundary(buf, *cursor);
+    buf.insert_str(pos, text);
+    *cursor = pos + text.len();
+}
+
+fn handle_single_line_input_key(
+    buf: &mut String,
+    cursor: &mut usize,
+    key: &KeyEvent,
+    digits_only: bool,
+) -> bool {
+    *cursor = clamp_char_boundary(buf, *cursor);
+    let word_mod = key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+    let super_mod = key.modifiers.contains(KeyModifiers::SUPER);
+
+    // Delete previous word: Ctrl+W
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+    {
+        if *cursor > 0 {
+            let prev = prev_word_boundary(buf, *cursor);
+            buf.drain(prev..*cursor);
+            *cursor = prev;
+        }
+        return true;
+    }
+
+    match key.code {
+        KeyCode::Left => {
+            *cursor = if super_mod {
+                0
+            } else if word_mod {
+                prev_word_boundary(buf, *cursor)
+            } else {
+                prev_char_boundary(buf, *cursor)
+            };
+            true
+        }
+        KeyCode::Right => {
+            *cursor = if super_mod {
+                buf.len()
+            } else if word_mod {
+                next_word_boundary(buf, *cursor)
+            } else {
+                next_char_boundary(buf, *cursor)
+            };
+            true
+        }
+        KeyCode::Home => {
+            *cursor = 0;
+            true
+        }
+        KeyCode::End => {
+            *cursor = buf.len();
+            true
+        }
+        KeyCode::Backspace => {
+            if *cursor > 0 {
+                let prev = if super_mod {
+                    0
+                } else if word_mod {
+                    prev_word_boundary(buf, *cursor)
+                } else {
+                    prev_char_boundary(buf, *cursor)
+                };
+                buf.drain(prev..*cursor);
+                *cursor = prev;
+            }
+            true
+        }
+        KeyCode::Delete => {
+            if *cursor < buf.len() {
+                let next = if word_mod {
+                    next_word_boundary(buf, *cursor)
+                } else {
+                    next_char_boundary(buf, *cursor)
+                };
+                buf.drain(*cursor..next);
+            }
+            true
+        }
+        KeyCode::Char(c) if is_text_input_char(key, c) && (!digits_only || c.is_ascii_digit()) => {
+            let pos = clamp_char_boundary(buf, *cursor);
+            buf.insert(pos, c);
+            *cursor = pos + c.len_utf8();
+            true
+        }
+        _ => false,
+    }
+}
+
+fn build_char_wrapped_lines(
+    text: &str,
+    width: usize,
+    selection: Option<(usize, usize)>,
+) -> Vec<Line<'static>> {
+    let w = width.max(1);
+    if text.is_empty() {
+        return vec![Line::from("")];
+    }
+    let mut lines = Vec::new();
+    let mut row_start = 0usize;
+    let mut col_chars = 0usize;
+    for (idx, _ch) in text.char_indices() {
+        if col_chars == w {
+            lines.push(build_selected_line_slice(text, row_start, idx, selection));
+            row_start = idx;
+            col_chars = 0;
+        }
+        col_chars += 1;
+    }
+    lines.push(build_selected_line_slice(
+        text,
+        row_start,
+        text.len(),
+        selection,
+    ));
+    lines
+}
+
+fn build_selected_line_slice(
+    text: &str,
+    start: usize,
+    end: usize,
+    selection: Option<(usize, usize)>,
+) -> Line<'static> {
+    if let Some((sel_s, sel_e)) = selection {
+        let ov_s = sel_s.max(start).min(end);
+        let ov_e = sel_e.max(start).min(end);
+        if ov_s < ov_e {
+            let mut spans = Vec::new();
+            if start < ov_s {
+                spans.push(Span::raw(text[start..ov_s].to_string()));
+            }
+            spans.push(Span::styled(
+                text[ov_s..ov_e].to_string(),
+                Style::default().add_modifier(Modifier::REVERSED),
+            ));
+            if ov_e < end {
+                spans.push(Span::raw(text[ov_e..end].to_string()));
+            }
+            return Line::from(spans);
+        }
+    }
+    Line::from(text[start..end].to_string())
 }
 
 fn extract_panel_selection_text_with_sources(
@@ -19342,7 +19977,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut push_force_checkbox_hit = Rect::default();
     let mut tag_push_checkbox_hit = Rect::default();
     let mut tag_name_field_hit = Rect::default();
+    let mut tag_name_input_area = Rect::default();
+    let mut tag_name_scroll_x: usize = 0;
     let mut tag_message_field_hit = Rect::default();
+    let mut tag_message_input_area = Rect::default();
+    let mut tag_message_scroll_x: usize = 0;
     let mut agent_quick_hits: Vec<(Rect, Option<usize>)> = Vec::new();
     let mut agent_queue_area = Rect::default();
     let mut agent_queue_list_area = Rect::default();
@@ -20258,8 +20897,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 remote_body,
                             );
                             if host_focused && remote_body.width > 0 {
+                                let host_cursor = clamp_char_boundary(
+                                    &app.remote_custom_host,
+                                    app.remote_custom_host_cursor,
+                                );
                                 let total_chars = prefix.chars().count()
-                                    + app.remote_custom_host.chars().count();
+                                    + app.remote_custom_host[..host_cursor].chars().count();
                                 let w = remote_body.width as usize;
                                 let cx = remote_body.x + (total_chars % w) as u16;
                                 let cy = remote_body.y + (total_chars / w) as u16;
@@ -20395,7 +21038,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             push_force_checkbox_hit = Rect::default();
             tag_push_checkbox_hit = Rect::default();
             tag_name_field_hit = Rect::default();
+            tag_name_input_area = Rect::default();
+            tag_name_scroll_x = 0;
             tag_message_field_hit = Rect::default();
+            tag_message_input_area = Rect::default();
+            tag_message_scroll_x = 0;
             agent_queue_area = Rect::default();
             agent_queue_list_area = Rect::default();
             agent_queue_item_heights.clear();
@@ -21022,20 +21669,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                         EditorPrompt::None => "",
                     };
-                    let prompt_line = Line::from(vec![
-                        Span::styled(
+                    let prefix_w = (prefix.chars().count() as u16).min(p_area.width);
+                    let label_rect = Rect::new(p_area.x, p_area.y, prefix_w, p_area.height);
+                    let val_rect = Rect::new(
+                        p_area.x + prefix_w,
+                        p_area.y,
+                        p_area.width.saturating_sub(prefix_w),
+                        p_area.height,
+                    );
+                    let cursor_byte = clamp_char_boundary(
+                        &app.editor_prompt_input,
+                        app.editor_prompt_cursor,
+                    );
+                    let cursor_chars = app.editor_prompt_input[..cursor_byte].chars().count();
+                    let max_w = val_rect.width.max(1) as usize;
+                    let scroll_x = cursor_chars.saturating_sub(max_w.saturating_sub(1));
+                    f.render_widget(
+                        Paragraph::new(Line::from(Span::styled(
                             prefix,
                             Style::default()
                                 .fg(app.settings.theme.accent_color)
                                 .add_modifier(Modifier::BOLD),
-                        ),
-                        Span::raw(app.editor_prompt_input.as_str()),
-                    ]);
-                    f.render_widget(Paragraph::new(prompt_line), p_area);
-                    let px = p_area.x
-                        + (prefix.chars().count() + app.editor_prompt_input.chars().count()) as u16;
-                    if cursor_visible && px < p_area.right() {
-                        f.set_cursor_position(Position::new(px, p_area.y));
+                        ))),
+                        label_rect,
+                    );
+                    f.render_widget(
+                        Paragraph::new(Line::from(app.editor_prompt_input.as_str()))
+                            .scroll((0, scroll_x as u16)),
+                        val_rect,
+                    );
+                    let px = val_rect.x + (cursor_chars.saturating_sub(scroll_x)) as u16;
+                    if cursor_visible && px < val_rect.right() {
+                        f.set_cursor_position(Position::new(px, val_rect.y));
                     }
                 } else if editor_inner_area.width > 0 && editor_inner_area.height > 0 {
                     let scroll_y = app.editor_scroll.0 as usize;
@@ -21101,21 +21766,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     commit_input_area = input_area;
                     commit_input_scroll_y = scroll_y;
 
-                    let commit_line = if let Some((s, e)) = app.commit_selection_range() {
-                        Line::from(vec![
-                            Span::raw(app.commit_msg[..s].to_string()),
-                            Span::styled(
-                                app.commit_msg[s..e].to_string(),
-                                Style::default().add_modifier(Modifier::REVERSED),
-                            ),
-                            Span::raw(app.commit_msg[e..].to_string()),
-                        ])
-                    } else {
-                        Line::from(app.commit_msg.as_str())
-                    };
-                    let input = Paragraph::new(commit_line)
-                        .wrap(Wrap { trim: false })
-                        .scroll((scroll_y as u16, 0));
+                    let commit_lines =
+                        build_char_wrapped_lines(&app.commit_msg, w, app.commit_selection_range());
+                    let input = Paragraph::new(commit_lines).scroll((scroll_y as u16, 0));
                     f.render_widget(input, input_area);
 
                     if !app.palette_open {
@@ -21298,18 +21951,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         Style::default().fg(app.settings.theme.muted_color)
                     };
-                    let name_prefix_w = name_prefix.chars().count() as u16;
-                    let max_name_w = name_area.width.saturating_sub(name_prefix_w).max(1) as usize;
-                    let name_chars = modal.tag_name.chars().count();
-                    let name_scroll_x =
-                        name_chars.saturating_sub(max_name_w.saturating_sub(1)) as u16;
+                    let name_prefix_w = (name_prefix.chars().count() as u16).min(name_area.width);
+                    let name_label_rect =
+                        Rect::new(name_area.x, name_area.y, name_prefix_w, name_area.height);
+                    let name_val_rect = Rect::new(
+                        name_area.x + name_prefix_w,
+                        name_area.y,
+                        name_area.width.saturating_sub(name_prefix_w),
+                        name_area.height,
+                    );
+                    let max_name_w = name_val_rect.width.max(1) as usize;
+                    let name_cursor_byte =
+                        clamp_char_boundary(&modal.tag_name, modal.name_cursor);
+                    let name_cursor_chars = modal.tag_name[..name_cursor_byte].chars().count();
+                    let name_scroll = name_cursor_chars.saturating_sub(max_name_w.saturating_sub(1));
+                    tag_name_input_area = name_val_rect;
+                    tag_name_scroll_x = name_scroll;
                     f.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(name_prefix, name_prefix_style),
-                            Span::raw(modal.tag_name.as_str()),
-                        ]))
-                        .scroll((0, name_scroll_x)),
-                        name_area,
+                        Paragraph::new(Line::from(Span::styled(name_prefix, name_prefix_style))),
+                        name_label_rect,
+                    );
+                    let name_sel = if modal.active_field == TagModalField::Name {
+                        modal.field_selection_range(TagModalField::Name)
+                    } else {
+                        None
+                    };
+                    let name_val_line = build_selected_line_slice(
+                        &modal.tag_name,
+                        0,
+                        modal.tag_name.len(),
+                        name_sel,
+                    );
+                    f.render_widget(
+                        Paragraph::new(name_val_line).scroll((0, name_scroll as u16)),
+                        name_val_rect,
                     );
 
                     let msg_prefix = "Message (optional): ";
@@ -21320,35 +21995,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         Style::default().fg(app.settings.theme.muted_color)
                     };
-                    let msg_prefix_w = msg_prefix.chars().count() as u16;
-                    let max_msg_w = msg_area.width.saturating_sub(msg_prefix_w).max(1) as usize;
-                    let msg_chars = modal.tag_message.chars().count();
-                    let msg_scroll_x =
-                        msg_chars.saturating_sub(max_msg_w.saturating_sub(1)) as u16;
+                    let msg_prefix_w = (msg_prefix.chars().count() as u16).min(msg_area.width);
+                    let msg_label_rect =
+                        Rect::new(msg_area.x, msg_area.y, msg_prefix_w, msg_area.height);
+                    let msg_val_rect = Rect::new(
+                        msg_area.x + msg_prefix_w,
+                        msg_area.y,
+                        msg_area.width.saturating_sub(msg_prefix_w),
+                        msg_area.height,
+                    );
+                    let max_msg_w = msg_val_rect.width.max(1) as usize;
+                    let msg_cursor_byte =
+                        clamp_char_boundary(&modal.tag_message, modal.message_cursor);
+                    let msg_cursor_chars = modal.tag_message[..msg_cursor_byte].chars().count();
+                    let msg_scroll = msg_cursor_chars.saturating_sub(max_msg_w.saturating_sub(1));
+                    tag_message_input_area = msg_val_rect;
+                    tag_message_scroll_x = msg_scroll;
                     f.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(msg_prefix, msg_prefix_style),
-                            Span::raw(modal.tag_message.as_str()),
-                        ]))
-                        .scroll((0, msg_scroll_x)),
-                        msg_area,
+                        Paragraph::new(Line::from(Span::styled(msg_prefix, msg_prefix_style))),
+                        msg_label_rect,
+                    );
+                    let msg_sel = if modal.active_field == TagModalField::Message {
+                        modal.field_selection_range(TagModalField::Message)
+                    } else {
+                        None
+                    };
+                    let msg_val_line = build_selected_line_slice(
+                        &modal.tag_message,
+                        0,
+                        modal.tag_message.len(),
+                        msg_sel,
+                    );
+                    f.render_widget(
+                        Paragraph::new(msg_val_line).scroll((0, msg_scroll as u16)),
+                        msg_val_rect,
                     );
 
                     if !app.palette_open {
                         let (cx, cy, rect) = match modal.active_field {
                             TagModalField::Name => (
-                                name_area.x
-                                    + name_prefix_w
-                                    + (name_chars as u16).saturating_sub(name_scroll_x),
-                                name_area.y,
-                                name_area,
+                                name_val_rect.x
+                                    + (name_cursor_chars.saturating_sub(name_scroll)) as u16,
+                                name_val_rect.y,
+                                name_val_rect,
                             ),
                             TagModalField::Message => (
-                                msg_area.x
-                                    + msg_prefix_w
-                                    + (msg_chars as u16).saturating_sub(msg_scroll_x),
-                                msg_area.y,
-                                msg_area,
+                                msg_val_rect.x
+                                    + (msg_cursor_chars.saturating_sub(msg_scroll)) as u16,
+                                msg_val_rect.y,
+                                msg_val_rect,
                             ),
                         };
                         if cx < rect.right() && cy < rect.bottom() {
@@ -22548,23 +23243,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 MarkdownPreviewPrompt::GotoLine => "Go to line: ",
                                 _ => "",
                             };
-                            let prompt_line = Line::from(vec![
-                                Span::styled(
+                            let prefix_w = (prefix.chars().count() as u16).min(p_area.width);
+                            let label_rect =
+                                Rect::new(p_area.x, p_area.y, prefix_w, p_area.height);
+                            let val_rect = Rect::new(
+                                p_area.x + prefix_w,
+                                p_area.y,
+                                p_area.width.saturating_sub(prefix_w),
+                                p_area.height,
+                            );
+                            let cursor_byte =
+                                clamp_char_boundary(&modal.prompt_input, modal.prompt_cursor);
+                            let cursor_chars = modal.prompt_input[..cursor_byte].chars().count();
+                            let max_w = val_rect.width.max(1) as usize;
+                            let scroll_x = cursor_chars.saturating_sub(max_w.saturating_sub(1));
+                            f.render_widget(
+                                Paragraph::new(Line::from(Span::styled(
                                     prefix,
                                     Style::default()
                                         .fg(app.settings.theme.accent_color)
                                         .add_modifier(Modifier::BOLD),
-                                ),
-                                Span::raw(modal.prompt_input.as_str()),
-                            ]);
-                            f.render_widget(Paragraph::new(prompt_line), p_area);
+                                ))),
+                                label_rect,
+                            );
+                            f.render_widget(
+                                Paragraph::new(Line::from(modal.prompt_input.as_str()))
+                                    .scroll((0, scroll_x as u16)),
+                                val_rect,
+                            );
                             let cursor_visible =
                                 app.editor_cursor_blink.elapsed().as_millis() % 1000 < 530;
-                            let px = p_area.x
-                                + (prefix.chars().count() + modal.prompt_input.chars().count())
-                                    as u16;
-                            if cursor_visible && px < p_area.right() {
-                                f.set_cursor_position(Position::new(px, p_area.y));
+                            let px = val_rect.x + (cursor_chars.saturating_sub(scroll_x)) as u16;
+                            if cursor_visible && px < val_rect.right() {
+                                f.set_cursor_position(Position::new(px, val_rect.y));
                             }
                         }
                         MarkdownPreviewPrompt::None => {}
@@ -22891,7 +23602,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     TerminalCommandsModalMode::Form {
                         editing_index,
                         command,
+                        command_cursor,
                         alias,
+                        alias_cursor,
                         focus_alias,
                     } => {
                         let area = centered_rect(64, 28, f.area());
@@ -22915,57 +23628,132 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let inner = block.inner(area);
                         f.render_widget(block, area);
 
-                        let cmd_label_style = if !*focus_alias {
-                            Style::default()
-                                .fg(app.settings.theme.accent_color)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(app.settings.theme.muted_color)
-                        };
-                        let alias_label_style = if *focus_alias {
-                            Style::default()
-                                .fg(app.settings.theme.accent_color)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(app.settings.theme.muted_color)
-                        };
+                        if inner.width > 0 && inner.height > 0 {
+                            let chunks = Layout::default()
+                                .direction(Direction::Vertical)
+                                .constraints([
+                                    Constraint::Length(1),
+                                    Constraint::Length(1),
+                                    Constraint::Length(1),
+                                    Constraint::Length(1),
+                                    Constraint::Min(0),
+                                ])
+                                .split(inner);
 
-                        let mut lines = vec![
-                            Line::from(vec![
-                                Span::styled("Command:          ", cmd_label_style),
-                                Span::raw(command.as_str()),
-                                if !*focus_alias {
-                                    Span::styled(
-                                        "▎",
-                                        Style::default().fg(app.settings.theme.accent_color),
+                            let cmd_label = "Command:          ";
+                            let alias_label = "Alias (optional): ";
+                            let cmd_label_style = if !*focus_alias {
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(app.settings.theme.muted_color)
+                            };
+                            let alias_label_style = if *focus_alias {
+                                Style::default()
+                                    .fg(app.settings.theme.accent_color)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(app.settings.theme.muted_color)
+                            };
+
+                            let cmd_area = chunks[0];
+                            let cmd_prefix_w =
+                                (cmd_label.chars().count() as u16).min(cmd_area.width);
+                            let cmd_label_rect =
+                                Rect::new(cmd_area.x, cmd_area.y, cmd_prefix_w, cmd_area.height);
+                            let cmd_val_rect = Rect::new(
+                                cmd_area.x + cmd_prefix_w,
+                                cmd_area.y,
+                                cmd_area.width.saturating_sub(cmd_prefix_w),
+                                cmd_area.height,
+                            );
+                            let cmd_cursor_byte = clamp_char_boundary(command, *command_cursor);
+                            let cmd_cursor_chars = command[..cmd_cursor_byte].chars().count();
+                            let cmd_max_w = cmd_val_rect.width.max(1) as usize;
+                            let cmd_scroll =
+                                cmd_cursor_chars.saturating_sub(cmd_max_w.saturating_sub(1));
+                            f.render_widget(
+                                Paragraph::new(Line::from(Span::styled(
+                                    cmd_label,
+                                    cmd_label_style,
+                                ))),
+                                cmd_label_rect,
+                            );
+                            f.render_widget(
+                                Paragraph::new(Line::from(command.as_str()))
+                                    .scroll((0, cmd_scroll as u16)),
+                                cmd_val_rect,
+                            );
+
+                            let alias_area = chunks[2];
+                            let alias_prefix_w =
+                                (alias_label.chars().count() as u16).min(alias_area.width);
+                            let alias_label_rect = Rect::new(
+                                alias_area.x,
+                                alias_area.y,
+                                alias_prefix_w,
+                                alias_area.height,
+                            );
+                            let alias_val_rect = Rect::new(
+                                alias_area.x + alias_prefix_w,
+                                alias_area.y,
+                                alias_area.width.saturating_sub(alias_prefix_w),
+                                alias_area.height,
+                            );
+                            let alias_cursor_byte = clamp_char_boundary(alias, *alias_cursor);
+                            let alias_cursor_chars = alias[..alias_cursor_byte].chars().count();
+                            let alias_max_w = alias_val_rect.width.max(1) as usize;
+                            let alias_scroll =
+                                alias_cursor_chars.saturating_sub(alias_max_w.saturating_sub(1));
+                            f.render_widget(
+                                Paragraph::new(Line::from(Span::styled(
+                                    alias_label,
+                                    alias_label_style,
+                                ))),
+                                alias_label_rect,
+                            );
+                            f.render_widget(
+                                Paragraph::new(Line::from(alias.as_str()))
+                                    .scroll((0, alias_scroll as u16)),
+                                alias_val_rect,
+                            );
+
+                            if let Some(ref err) = modal.error
+                                && chunks[4].height > 0
+                            {
+                                f.render_widget(
+                                    Paragraph::new(Line::from(Span::styled(
+                                        err.as_str(),
+                                        Style::default().fg(app.settings.theme.stop_color),
+                                    )))
+                                    .wrap(Wrap { trim: false }),
+                                    chunks[4],
+                                );
+                            }
+
+                            if !app.palette_open {
+                                let (cx, cy, rect) = if *focus_alias {
+                                    (
+                                        alias_val_rect.x
+                                            + (alias_cursor_chars.saturating_sub(alias_scroll))
+                                                as u16,
+                                        alias_val_rect.y,
+                                        alias_val_rect,
                                     )
                                 } else {
-                                    Span::raw("")
-                                },
-                            ]),
-                            Line::from(""),
-                            Line::from(vec![
-                                Span::styled("Alias (optional): ", alias_label_style),
-                                Span::raw(alias.as_str()),
-                                if *focus_alias {
-                                    Span::styled(
-                                        "▎",
-                                        Style::default().fg(app.settings.theme.accent_color),
+                                    (
+                                        cmd_val_rect.x
+                                            + (cmd_cursor_chars.saturating_sub(cmd_scroll)) as u16,
+                                        cmd_val_rect.y,
+                                        cmd_val_rect,
                                     )
-                                } else {
-                                    Span::raw("")
-                                },
-                            ]),
-                        ];
-                        if let Some(ref err) = modal.error {
-                            lines.push(Line::from(""));
-                            lines.push(Line::from(Span::styled(
-                                err.as_str(),
-                                Style::default().fg(app.settings.theme.stop_color),
-                            )));
+                                };
+                                if cx < rect.right() && cy < rect.bottom() {
+                                    f.set_cursor_position(Position::new(cx, cy));
+                                }
+                            }
                         }
-                        let form = Paragraph::new(lines).wrap(Wrap { trim: false });
-                        f.render_widget(form, inner);
                     }
                     TerminalCommandsModalMode::ConfirmDelete { name, command, .. } => {
                         let mut lines = vec![Line::from(format!(
@@ -23931,9 +24719,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 modal.push_tag = !modal.push_tag;
                             } else if tag_name_field_hit.contains(pos) {
                                 modal.active_field = TagModalField::Name;
+                                modal.name_cursor = if mouse.column >= tag_name_input_area.x {
+                                    single_line_byte_offset_at_col(
+                                        &modal.tag_name,
+                                        tag_name_input_area,
+                                        tag_name_scroll_x,
+                                        mouse.column,
+                                    )
+                                } else {
+                                    0
+                                };
+                                modal.name_selection_anchor = None;
                                 app.editor_cursor_blink = std::time::Instant::now();
                             } else if tag_message_field_hit.contains(pos) {
                                 modal.active_field = TagModalField::Message;
+                                modal.message_cursor = if mouse.column >= tag_message_input_area.x {
+                                    single_line_byte_offset_at_col(
+                                        &modal.tag_message,
+                                        tag_message_input_area,
+                                        tag_message_scroll_x,
+                                        mouse.column,
+                                    )
+                                } else {
+                                    0
+                                };
+                                modal.message_selection_anchor = None;
                                 app.editor_cursor_blink = std::time::Instant::now();
                             }
                         }
@@ -24551,12 +25361,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 {
                                     let sanitized = sanitize_single_line_paste(&text);
                                     if active_prompt == MarkdownPreviewPrompt::GotoLine {
-                                        modal
-                                            .prompt_input
-                                            .extend(sanitized.chars().filter(char::is_ascii_digit));
+                                        let digits: String = sanitized
+                                            .chars()
+                                            .filter(char::is_ascii_digit)
+                                            .collect();
+                                        single_line_insert_str(
+                                            &mut modal.prompt_input,
+                                            &mut modal.prompt_cursor,
+                                            &digits,
+                                        );
                                     } else {
-                                        modal.prompt_input.push_str(&sanitized);
+                                        single_line_insert_str(
+                                            &mut modal.prompt_input,
+                                            &mut modal.prompt_cursor,
+                                            &sanitized,
+                                        );
                                     }
+                                    app.editor_cursor_blink = std::time::Instant::now();
                                 }
                                 continue;
                             }
@@ -24565,6 +25386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if let Some(ref mut modal) = app.markdown_preview_modal {
                                         modal.prompt = MarkdownPreviewPrompt::None;
                                         modal.prompt_input.clear();
+                                        modal.prompt_cursor = 0;
                                     }
                                 }
                                 KeyCode::Enter => {
@@ -24591,6 +25413,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         modal.prompt = MarkdownPreviewPrompt::None;
                                         modal.prompt_input.clear();
+                                        modal.prompt_cursor = 0;
                                     }
                                     if let Some(bad) = invalid_line {
                                         app.status_msg = format!("Invalid line number: {bad}");
@@ -24598,22 +25421,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         app.markdown_preview_find_next(false);
                                     }
                                 }
-                                KeyCode::Backspace => {
-                                    if let Some(ref mut modal) = app.markdown_preview_modal {
-                                        modal.prompt_input.pop();
-                                    }
-                                }
-                                KeyCode::Char(c)
-                                    if is_text_input_char(&key, c)
-                                        && (active_prompt != MarkdownPreviewPrompt::GotoLine
-                                            || c.is_ascii_digit()) =>
-                                {
-                                    if let Some(ref mut modal) = app.markdown_preview_modal {
-                                        modal.prompt_input.push(c);
-                                    }
-                                }
                                 _ => {
-                                    if let Some(hint) = macos_option_meta_hint(&key) {
+                                    let digits_only =
+                                        active_prompt == MarkdownPreviewPrompt::GotoLine;
+                                    let handled =
+                                        if let Some(ref mut modal) = app.markdown_preview_modal {
+                                            handle_single_line_input_key(
+                                                &mut modal.prompt_input,
+                                                &mut modal.prompt_cursor,
+                                                &key,
+                                                digits_only,
+                                            )
+                                        } else {
+                                            false
+                                        };
+                                    if handled {
+                                        app.editor_cursor_blink = std::time::Instant::now();
+                                    } else if let Some(hint) = macos_option_meta_hint(&key) {
                                         app.status_msg = hint;
                                     }
                                 }
@@ -25480,69 +26304,97 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     }
                                 }
                             }
-                            TerminalCommandsModalMode::Form { .. } => match key.code {
-                                KeyCode::Esc => {
-                                    if let Some(ref mut modal) = app.terminal_commands_modal {
-                                        modal.mode = TerminalCommandsModalMode::List;
-                                        modal.error = None;
-                                    }
-                                }
-                                KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
-                                    if let Some(ref mut modal) = app.terminal_commands_modal
-                                        && let TerminalCommandsModalMode::Form {
-                                            ref mut focus_alias,
-                                            ..
-                                        } = modal.mode
-                                    {
-                                        *focus_alias = !*focus_alias;
-                                        modal.error = None;
-                                    }
-                                }
-                                KeyCode::Enter => {
-                                    app.submit_terminal_command_form();
-                                }
-                                KeyCode::Backspace => {
-                                    if let Some(ref mut modal) = app.terminal_commands_modal
-                                        && let TerminalCommandsModalMode::Form {
-                                            ref mut command,
-                                            ref mut alias,
-                                            focus_alias,
-                                            ..
-                                        } = modal.mode
-                                    {
-                                        if focus_alias {
-                                            alias.pop();
-                                        } else {
-                                            command.pop();
-                                        }
-                                        modal.error = None;
-                                    }
-                                }
-                                KeyCode::Char(c)
-                                    if !key.modifiers.intersects(
-                                        KeyModifiers::CONTROL
-                                            | KeyModifiers::SUPER
-                                            | KeyModifiers::ALT,
-                                    ) =>
+                            TerminalCommandsModalMode::Form { .. } => {
+                                let ctrl_or_super = key
+                                    .modifiers
+                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+                                if ctrl_or_super
+                                    && !key.modifiers.contains(KeyModifiers::ALT)
+                                    && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
                                 {
-                                    if let Some(ref mut modal) = app.terminal_commands_modal
+                                    if let Ok(text) = read_from_clipboard()
+                                        && let Some(ref mut modal) = app.terminal_commands_modal
                                         && let TerminalCommandsModalMode::Form {
                                             ref mut command,
+                                            ref mut command_cursor,
                                             ref mut alias,
+                                            ref mut alias_cursor,
                                             focus_alias,
                                             ..
                                         } = modal.mode
                                     {
+                                        let sanitized = sanitize_single_line_paste(&text);
                                         if focus_alias {
-                                            alias.push(c);
+                                            single_line_insert_str(alias, alias_cursor, &sanitized);
                                         } else {
-                                            command.push(c);
+                                            single_line_insert_str(
+                                                command,
+                                                command_cursor,
+                                                &sanitized,
+                                            );
                                         }
                                         modal.error = None;
                                     }
+                                } else {
+                                    match key.code {
+                                        KeyCode::Esc => {
+                                            if let Some(ref mut modal) = app.terminal_commands_modal
+                                            {
+                                                modal.mode = TerminalCommandsModalMode::List;
+                                                modal.error = None;
+                                            }
+                                        }
+                                        KeyCode::Tab
+                                        | KeyCode::BackTab
+                                        | KeyCode::Up
+                                        | KeyCode::Down => {
+                                            if let Some(ref mut modal) = app.terminal_commands_modal
+                                                && let TerminalCommandsModalMode::Form {
+                                                    ref mut focus_alias,
+                                                    ..
+                                                } = modal.mode
+                                            {
+                                                *focus_alias = !*focus_alias;
+                                                modal.error = None;
+                                            }
+                                        }
+                                        KeyCode::Enter => {
+                                            app.submit_terminal_command_form();
+                                        }
+                                        _ => {
+                                            if let Some(ref mut modal) = app.terminal_commands_modal
+                                                && let TerminalCommandsModalMode::Form {
+                                                    ref mut command,
+                                                    ref mut command_cursor,
+                                                    ref mut alias,
+                                                    ref mut alias_cursor,
+                                                    focus_alias,
+                                                    ..
+                                                } = modal.mode
+                                            {
+                                                let handled = if focus_alias {
+                                                    handle_single_line_input_key(
+                                                        alias,
+                                                        alias_cursor,
+                                                        &key,
+                                                        false,
+                                                    )
+                                                } else {
+                                                    handle_single_line_input_key(
+                                                        command,
+                                                        command_cursor,
+                                                        &key,
+                                                        false,
+                                                    )
+                                                };
+                                                if handled {
+                                                    modal.error = None;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
-                                _ => {}
-                            },
+                            }
                             TerminalCommandsModalMode::ConfirmDelete { index, .. } => {
                                 match key.code {
                                     KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
@@ -25576,7 +26428,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // 2. If the commit popup is open
                     if app.commit_popup {
-                        app.handle_commit_popup_key(&key);
+                        app.handle_commit_popup_key_with_width(
+                            &key,
+                            commit_input_area.width as usize,
+                        );
                         continue;
                     }
 
@@ -25631,78 +26486,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                     // 2b-tag. If the add-tag modal is open
                     if app.tag_modal.is_some() {
-                        match key.code {
-                            KeyCode::Enter => {
-                                app.submit_tag_modal();
-                            }
-                            KeyCode::Tab | KeyCode::BackTab | KeyCode::Up | KeyCode::Down => {
-                                if let Some(ref mut modal) = app.tag_modal {
-                                    modal.active_field = match modal.active_field {
-                                        TagModalField::Name => TagModalField::Message,
-                                        TagModalField::Message => TagModalField::Name,
-                                    };
-                                    app.editor_cursor_blink = std::time::Instant::now();
-                                }
-                            }
-                            KeyCode::F(8) => {
-                                if let Some(ref mut modal) = app.tag_modal {
-                                    modal.push_tag = !modal.push_tag;
-                                }
-                            }
-                            KeyCode::Esc => {
-                                app.cancel_tag_modal();
-                            }
-                            KeyCode::Char('v') | KeyCode::Char('V')
-                                if key
-                                    .modifiers
-                                    .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
-                                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-                            {
-                                if let Ok(text) = read_from_clipboard()
-                                    && let Some(ref mut modal) = app.tag_modal
-                                {
-                                    let sanitized: String = text
-                                        .chars()
-                                        .filter(|c| !matches!(c, '\n' | '\r'))
-                                        .collect();
-                                    match modal.active_field {
-                                        TagModalField::Name => {
-                                            modal.tag_name.push_str(sanitized.trim());
-                                        }
-                                        TagModalField::Message => {
-                                            modal.tag_message.push_str(&sanitized);
-                                        }
-                                    }
-                                    app.editor_cursor_blink = std::time::Instant::now();
-                                }
-                            }
-                            KeyCode::Char(c) => {
-                                if !key.modifiers.intersects(
-                                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                                ) && let Some(ref mut modal) = app.tag_modal
-                                {
-                                    match modal.active_field {
-                                        TagModalField::Name => modal.tag_name.push(c),
-                                        TagModalField::Message => modal.tag_message.push(c),
-                                    }
-                                    app.editor_cursor_blink = std::time::Instant::now();
-                                }
-                            }
-                            KeyCode::Backspace => {
-                                if let Some(ref mut modal) = app.tag_modal {
-                                    match modal.active_field {
-                                        TagModalField::Name => {
-                                            modal.tag_name.pop();
-                                        }
-                                        TagModalField::Message => {
-                                            modal.tag_message.pop();
-                                        }
-                                    }
-                                    app.editor_cursor_blink = std::time::Instant::now();
-                                }
-                            }
-                            _ => {}
-                        }
+                        app.handle_tag_modal_key(&key);
                         continue;
                     }
 
@@ -25958,28 +26742,49 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         }
                                         _ => {}
                                     },
-                                    RemoteTermState::EnteringHost => match key.code {
-                                        KeyCode::Esc => {
-                                            app.remote_term_state = RemoteTermState::Selecting;
-                                        }
-                                        KeyCode::Enter => {
-                                            let target = app.remote_custom_host.trim().to_string();
-                                            if !target.is_empty() {
-                                                app.remote_pending_connect = Some(target);
+                                    RemoteTermState::EnteringHost => {
+                                        let ctrl_or_super = key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::SUPER,
+                                        );
+                                        if ctrl_or_super
+                                            && !key.modifiers.contains(KeyModifiers::ALT)
+                                            && matches!(
+                                                key.code,
+                                                KeyCode::Char('v') | KeyCode::Char('V')
+                                            )
+                                        {
+                                            if let Ok(text) = read_from_clipboard() {
+                                                let sanitized = sanitize_single_line_paste(&text);
+                                                single_line_insert_str(
+                                                    &mut app.remote_custom_host,
+                                                    &mut app.remote_custom_host_cursor,
+                                                    sanitized.trim(),
+                                                );
+                                            }
+                                        } else {
+                                            match key.code {
+                                                KeyCode::Esc => {
+                                                    app.remote_term_state =
+                                                        RemoteTermState::Selecting;
+                                                }
+                                                KeyCode::Enter => {
+                                                    let target =
+                                                        app.remote_custom_host.trim().to_string();
+                                                    if !target.is_empty() {
+                                                        app.remote_pending_connect = Some(target);
+                                                    }
+                                                }
+                                                _ => {
+                                                    handle_single_line_input_key(
+                                                        &mut app.remote_custom_host,
+                                                        &mut app.remote_custom_host_cursor,
+                                                        &key,
+                                                        false,
+                                                    );
+                                                }
                                             }
                                         }
-                                        KeyCode::Backspace => {
-                                            app.remote_custom_host.pop();
-                                        }
-                                        KeyCode::Char(c)
-                                            if !key.modifiers.intersects(
-                                                KeyModifiers::CONTROL | KeyModifiers::ALT,
-                                            ) =>
-                                        {
-                                            app.remote_custom_host.push(c);
-                                        }
-                                        _ => {}
-                                    },
+                                    }
                                     RemoteTermState::Selecting => {
                                         if key.code == KeyCode::Esc && app.remote_error.is_some() {
                                             app.remote_error = None;
@@ -26194,12 +26999,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     {
                         let sanitized = sanitize_single_line_paste(&text);
                         if modal.prompt == MarkdownPreviewPrompt::GotoLine {
-                            modal
-                                .prompt_input
-                                .extend(sanitized.chars().filter(char::is_ascii_digit));
+                            let digits: String =
+                                sanitized.chars().filter(char::is_ascii_digit).collect();
+                            single_line_insert_str(
+                                &mut modal.prompt_input,
+                                &mut modal.prompt_cursor,
+                                &digits,
+                            );
                         } else {
-                            modal.prompt_input.push_str(&sanitized);
+                            single_line_insert_str(
+                                &mut modal.prompt_input,
+                                &mut modal.prompt_cursor,
+                                &sanitized,
+                            );
                         }
+                        app.editor_cursor_blink = std::time::Instant::now();
                     } else if let Some(ref mut modal) = app.worktree_modal {
                         if matches!(modal.mode, WorktreeModalMode::List) {
                             modal.query.push_str(&sanitize_single_line_paste(&text));
@@ -26221,14 +27035,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                             TerminalCommandsModalMode::Form {
                                 ref mut command,
+                                ref mut command_cursor,
                                 ref mut alias,
+                                ref mut alias_cursor,
                                 focus_alias,
                                 ..
                             } => {
                                 if focus_alias {
-                                    alias.push_str(&sanitized);
+                                    single_line_insert_str(alias, alias_cursor, &sanitized);
                                 } else {
-                                    command.push_str(&sanitized);
+                                    single_line_insert_str(command, command_cursor, &sanitized);
                                 }
                                 modal.error = None;
                             }
@@ -26250,21 +27066,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     } else if app.commit_popup {
                         app.commit_paste_str(&text);
-                    } else if let Some(ref mut modal) = app.tag_modal {
-                        let sanitized: String =
-                            text.chars().filter(|c| !matches!(c, '\n' | '\r')).collect();
-                        match modal.active_field {
-                            TagModalField::Name => modal.tag_name.push_str(sanitized.trim()),
-                            TagModalField::Message => modal.tag_message.push_str(&sanitized),
-                        }
-                        app.editor_cursor_blink = std::time::Instant::now();
+                    } else if app.tag_modal.is_some() {
+                        app.tag_modal_paste_str(&text);
                     } else if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
                         app.agent_queue_paste_str(&text);
                     } else if app.focus == Focus::RemoteTerm
                         && app.remote_term_state == RemoteTermState::EnteringHost
                     {
-                        app.remote_custom_host
-                            .push_str(sanitize_single_line_paste(&text).trim());
+                        let sanitized = sanitize_single_line_paste(&text);
+                        single_line_insert_str(
+                            &mut app.remote_custom_host,
+                            &mut app.remote_custom_host_cursor,
+                            sanitized.trim(),
+                        );
                     } else if app.focus == Focus::Agent {
                         if let Some(ref mut pty) = agent_pty {
                             pty.write_paste(&text);
@@ -26390,6 +27204,7 @@ mod tests {
             editor_scroll: (0, 0),
             editor_prompt: EditorPrompt::None,
             editor_prompt_input: String::new(),
+            editor_prompt_cursor: 0,
             editor_search_query: String::new(),
             editor_cursor_blink: std::time::Instant::now(),
             diff_scroll: 0,
@@ -26439,6 +27254,7 @@ mod tests {
             remote_hosts: Vec::new(),
             remote_selected_host: 0,
             remote_custom_host: String::new(),
+            remote_custom_host_cursor: 0,
             remote_term_state: super::RemoteTermState::Selecting,
             remote_pending_connect: None,
             remote_pending_local: false,
@@ -30594,7 +31410,9 @@ Host *.internal !excluded
             modal.mode = super::TerminalCommandsModalMode::Form {
                 editing_index: None,
                 command: "npm run dev".into(),
+                command_cursor: "npm run dev".len(),
                 alias: String::new(),
+                alias_cursor: 0,
                 focus_alias: false,
             };
         }
@@ -30622,7 +31440,9 @@ Host *.internal !excluded
             modal.mode = super::TerminalCommandsModalMode::Form {
                 editing_index: Some(0),
                 command: "cargo build --release".into(),
+                command_cursor: "cargo build --release".len(),
                 alias: "Build".into(),
+                alias_cursor: "Build".len(),
                 focus_alias: true,
             };
         }
@@ -34460,6 +35280,195 @@ Host *.internal !excluded
         app.handle_commit_popup_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(!app.commit_popup);
         assert!(app.commit_msg.is_empty());
+    }
+
+    #[test]
+    fn commit_popup_up_down_and_char_wrapped_lines() {
+        let mut app = test_app();
+        app.commit_popup = true;
+        app.commit_paste_str("abcdefghijkl");
+        assert_eq!(app.commit_cursor, 12);
+
+        // Width 5 => rows: "abcde" (0..5), "fghij" (5..10), "kl" (10..12)
+        // Up from col 2 on row 2 (index 12) -> index 7 ("h")
+        app.handle_commit_popup_key_with_width(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 5);
+        assert_eq!(app.commit_cursor, 7);
+
+        // Up again -> index 2 ("c")
+        app.handle_commit_popup_key_with_width(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 5);
+        assert_eq!(app.commit_cursor, 2);
+
+        // Up from first row clamps to 0
+        app.handle_commit_popup_key_with_width(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 5);
+        assert_eq!(app.commit_cursor, 0);
+
+        // Shift+Down selects from 0 to 5
+        app.handle_commit_popup_key_with_width(
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT),
+            5,
+        );
+        assert_eq!(app.commit_cursor, 5);
+        assert_eq!(app.commit_selection_range(), Some((0, 5)));
+
+        // Down again without shift clears selection and moves to 10
+        app.handle_commit_popup_key_with_width(
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            5,
+        );
+        assert_eq!(app.commit_cursor, 10);
+        assert_eq!(app.commit_selection_range(), None);
+
+        // Down past end clamps to len
+        app.handle_commit_popup_key_with_width(
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            5,
+        );
+        assert_eq!(app.commit_cursor, 12);
+
+        let lines = super::build_char_wrapped_lines("abcde fghij", 5, Some((3, 8)));
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].to_string(), "abcde");
+        assert_eq!(lines[1].to_string(), " fghi");
+        assert_eq!(lines[2].to_string(), "j");
+    }
+
+    #[test]
+    fn tag_modal_cursor_navigation_editing_selection_and_paste() {
+        let mut app = test_app();
+        app.history.push(super::HistoryEntry {
+            hash: "abcdef1234567890".into(),
+            summary: "feat: release".into(),
+            has_body: false,
+            branch: "main".into(),
+            date: "2026-01-01".into(),
+            author: "dev".into(),
+            location: super::CommitLocation::Both,
+            on_current_branch: true,
+        });
+        app.request_tag_commit();
+
+        // Type into tag name, move left, insert in the middle, delete forward
+        for c in "v1.0".chars() {
+            app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Right, KeyModifiers::NONE));
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE));
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE));
+        assert_eq!(app.tag_modal.as_ref().unwrap().tag_name, "v1.5");
+
+        // Home/End and paste at cursor
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        app.tag_modal_paste_str("  rel- \n");
+        assert_eq!(app.tag_modal.as_ref().unwrap().tag_name, "rel-v1.5");
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(
+            app.tag_modal.as_ref().unwrap().name_cursor,
+            "rel-v1.5".len()
+        );
+
+        // Switch to message field with Tab and test cursor + selection + Esc
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(
+            app.tag_modal.as_ref().unwrap().active_field,
+            super::TagModalField::Message
+        );
+        app.tag_modal_paste_str("hello world");
+        app.handle_tag_modal_key(&KeyEvent::new(
+            KeyCode::Left,
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        assert_eq!(
+            app.tag_modal.as_ref().unwrap().active_selection_range(),
+            Some((6, 11))
+        );
+        app.tag_modal_paste_str("tags");
+        assert_eq!(app.tag_modal.as_ref().unwrap().tag_message, "hello tags");
+
+        // Ctrl+A selects all; first Esc clears selection, second Esc closes modal
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert!(
+            app.tag_modal
+                .as_ref()
+                .unwrap()
+                .active_selection_range()
+                .is_some()
+        );
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tag_modal.is_some());
+        assert_eq!(
+            app.tag_modal.as_ref().unwrap().active_selection_range(),
+            None
+        );
+        app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.tag_modal.is_none());
+    }
+
+    #[test]
+    fn single_line_input_helper_and_editor_prompt_support_cursor_editing() {
+        let mut buf = String::from("user@prod-host");
+        let mut cursor = buf.len();
+        assert!(super::handle_single_line_input_key(
+            &mut buf,
+            &mut cursor,
+            &KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+            false,
+        ));
+        assert!(super::handle_single_line_input_key(
+            &mut buf,
+            &mut cursor,
+            &KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+            false,
+        ));
+        assert_eq!(buf, "user@prod-2host");
+        assert!(super::handle_single_line_input_key(
+            &mut buf,
+            &mut cursor,
+            &KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE),
+            false,
+        ));
+        assert_eq!(buf, "user@prod-2ost");
+        assert!(super::handle_single_line_input_key(
+            &mut buf,
+            &mut cursor,
+            &KeyEvent::new(KeyCode::Home, KeyModifiers::NONE),
+            false,
+        ));
+        super::single_line_insert_str(&mut buf, &mut cursor, "ssh ");
+        assert_eq!(buf, "ssh user@prod-2ost");
+        assert!(super::handle_single_line_input_key(
+            &mut buf,
+            &mut cursor,
+            &KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+            false,
+        ));
+        assert_eq!(buf, "user@prod-2ost");
+
+        // Digits-only mode ignores non-digits while allowing cursor moves
+        let mut line_num = String::from("120");
+        let mut line_cursor = line_num.len();
+        assert!(!super::handle_single_line_input_key(
+            &mut line_num,
+            &mut line_cursor,
+            &KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
+            true,
+        ));
+        assert!(super::handle_single_line_input_key(
+            &mut line_num,
+            &mut line_cursor,
+            &KeyEvent::new(KeyCode::Left, KeyModifiers::NONE),
+            true,
+        ));
+        assert!(super::handle_single_line_input_key(
+            &mut line_num,
+            &mut line_cursor,
+            &KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE),
+            true,
+        ));
+        assert_eq!(line_num, "1250");
     }
 
     #[test]
