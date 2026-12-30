@@ -23,7 +23,6 @@ pub fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     }
 }
 
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EditorPrompt {
     None,
@@ -32,12 +31,10 @@ pub enum EditorPrompt {
     ConfirmSave,
 }
 
-
 pub fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
     let visible = usize::from(viewport_height.max(1));
     u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
 }
-
 
 pub fn char_display_width(ch: char) -> usize {
     let cp = ch as u32;
@@ -106,7 +103,6 @@ pub fn split_str_by_display_width(text: &str, first_w: usize, cont_w: usize) -> 
     chunks
 }
 
-
 pub fn clamp_char_boundary(s: &str, offset: usize) -> usize {
     let mut pos = offset.min(s.len());
     while pos > 0 && !s.is_char_boundary(pos) {
@@ -141,7 +137,6 @@ pub fn sanitize_single_line_paste(text: &str) -> String {
         .collect()
 }
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WordCharClass {
     Word,
@@ -158,7 +153,6 @@ pub fn classify_word_char(c: char) -> WordCharClass {
         WordCharClass::Punct
     }
 }
-
 
 pub fn word_byte_bounds_at_offset(buf: &str, offset: usize) -> Option<(usize, usize)> {
     if buf.is_empty() {
@@ -195,7 +189,6 @@ pub fn word_byte_bounds_at_offset(buf: &str, offset: usize) -> Option<(usize, us
     Some((start, end))
 }
 
-
 pub fn slice_str_by_cols(s: &str, start_col: usize, end_col: Option<usize>) -> String {
     let mut out = String::new();
     for (idx, ch) in s.chars().enumerate() {
@@ -211,7 +204,6 @@ pub fn slice_str_by_cols(s: &str, start_col: usize, end_col: Option<usize>) -> S
     }
     out.trim_end_matches(' ').to_string()
 }
-
 
 pub fn wrapped_single_line_byte_offset(
     text: &str,
@@ -260,7 +252,6 @@ pub fn single_line_insert_str(buf: &mut String, cursor: &mut usize, text: &str) 
     buf.insert_str(pos, text);
     *cursor = pos + text.len();
 }
-
 
 pub fn wrap_words_to_width(text: &str, max_width: usize) -> Vec<String> {
     let width = max_width.max(1);
@@ -316,7 +307,6 @@ pub fn wrap_words_to_width(text: &str, max_width: usize) -> Vec<String> {
     lines
 }
 
-
 pub fn wrapped_text_height(text: &str, max_width: u16) -> u16 {
     let w = max_width.saturating_sub(6).max(1) as usize;
     let mut total = 0u16;
@@ -348,7 +338,6 @@ pub fn wrapped_text_height(text: &str, max_width: u16) -> u16 {
     }
     total.max(1)
 }
-
 
 pub fn line_col_from_offset(buf: &str, offset: usize, tab_size: usize) -> (usize, usize) {
     let mut clamped = offset.min(buf.len());
@@ -507,7 +496,6 @@ pub fn desired_agent_queue_height(
     desired_queue_h.min(max_queue_h)
 }
 
-
 pub fn editor_gutter_width(total_lines: usize) -> u16 {
     let digits = total_lines.max(1).to_string().len();
     (digits + 2) as u16
@@ -584,11 +572,6 @@ pub enum PageDir {
     Down,
 }
 
-/// Detect page-up / page-down navigation keys in non-PTY panels, editors, and modals.
-/// Accepts `PageUp`/`PageDown` (including `Shift+PageUp`/`Shift+PageDown`, which macOS
-/// Terminal.app sends for `Shift+Fn+↑`/`↓`) and, when `allow_alt_arrows` is `true`,
-/// `Alt+Up`/`Alt+Down` (`Opt+↑`/`Opt+↓` on macOS).
-
 pub fn page_index(current: usize, len: usize, step: usize, down: bool) -> usize {
     if len == 0 {
         return 0;
@@ -612,4 +595,3 @@ pub fn wrapped_line_count(text: &str, width: u16) -> u16 {
         .sum::<u16>()
         .max(1)
 }
-

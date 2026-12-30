@@ -19,7 +19,6 @@ pub enum Focus {
     AgentQueue,
 }
 
-
 pub fn filtered_project_entries(modal: &ProjectModalState) -> Vec<&ProjectEntry> {
     let q = modal.query.trim().to_lowercase();
     if q.is_empty() {
@@ -35,7 +34,6 @@ pub fn filtered_project_entries(modal: &ProjectModalState) -> Vec<&ProjectEntry>
         })
         .collect()
 }
-
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TagModalField {
@@ -129,7 +127,6 @@ pub struct HistoryLoadSnapshot {
     pub branch_only_empty_hint: bool,
 }
 
-
 #[derive(Clone, Debug)]
 pub struct WorktreeModalState {
     pub entries: Vec<WorktreeEntry>,
@@ -197,7 +194,6 @@ pub enum BranchDiffModalMode {
     },
 }
 
-
 #[derive(Clone, Debug)]
 pub struct CommitDetailModalState {
     pub hash: String,
@@ -249,7 +245,6 @@ pub struct MarkdownHeading {
     pub title: String,
     pub line_index: usize,
 }
-
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ProjectModalMode {
@@ -324,4 +319,3 @@ pub enum StatusHintAction {
 }
 
 pub type GitTagResult = Result<(String, Option<String>), String>;
-

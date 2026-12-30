@@ -44,7 +44,9 @@ use crate::domain::{
         DiffPreviewSource, DiffStats, HistoryResetMode, RevertTarget, diff_modal_title,
         diff_panel_title, start_git_watcher,
     },
-    markdown::{highlight_markdown_line, is_markdown_path, md_span_width, resolve_markdown_link_path},
+    markdown::{
+        highlight_markdown_line, is_markdown_path, md_span_width, resolve_markdown_link_path,
+    },
     modals::{
         AgentQueueDeleteTarget, BranchDiffFocus, BranchDiffModalMode, Focus, MarkdownPreviewFocus,
         MarkdownPreviewPrompt, MarkdownPreviewSource, ProjectModalMode, StatusHintAction,
@@ -89,7 +91,6 @@ use crate::ui::{
         wrapped_lines_height,
     },
 };
-
 
 mod keyboard;
 mod mouse;
@@ -402,12 +403,17 @@ pub fn run_tui(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             if let Some(mut old) = tui.remote_pty.take() {
                 old.kill();
             }
-            match PtySession::spawn_in_dir(None, tui.remote_last_size, tui.app.local_term_cwd.as_deref()) {
+            match PtySession::spawn_in_dir(
+                None,
+                tui.remote_last_size,
+                tui.app.local_term_cwd.as_deref(),
+            ) {
                 Ok(pty) => {
                     tui.remote_pty = Some(pty);
                     tui.app.remote_term_state = RemoteTermState::Local;
                     tui.app.remote_error = None;
-                    tui.app.status_msg = format!("Auxiliary local terminal started ({})", tui.shell_name);
+                    tui.app.status_msg =
+                        format!("Auxiliary local terminal started ({})", tui.shell_name);
                 }
                 Err(err) => {
                     tui.app.remote_term_state = RemoteTermState::Selecting;
@@ -461,7 +467,8 @@ pub fn run_tui(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             if let Some(status) = pty.try_wait_exit() {
                 tui.needs_redraw = true;
-                let launcher_label = tui.app
+                let launcher_label = tui
+                    .app
                     .agent_active_launcher
                     .and_then(|i| tui.app.settings.agent_launchers.get(i))
                     .map(|l| format!("{} ({})", l.name, l.command))
@@ -577,7 +584,8 @@ pub fn run_tui(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
                 if pending.submit {
                     pty.write_command(&pending.text);
                     tui.app.clear_agent_done_notify();
-                    tui.app.note_agent_turn_submitted(Instant::now(), pty.output_seq());
+                    tui.app
+                        .note_agent_turn_submitted(Instant::now(), pty.output_seq());
                 } else {
                     pty.write_paste(&pending.text);
                     tui.app.clear_agent_done_notify();
@@ -603,9 +611,11 @@ pub fn run_tui(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ref pty) = tui.agent_pty {
             let bel = pty.take_bel_seen();
             let (finished, notified) =
-                tui.app.poll_agent_turn_finished(bel, pty.output_seq(), Instant::now());
+                tui.app
+                    .poll_agent_turn_finished(bel, pty.output_seq(), Instant::now());
             if finished {
-                let agent_name = tui.app
+                let agent_name = tui
+                    .app
                     .agent_active_launcher
                     .and_then(|i| tui.app.settings.agent_launchers.get(i))
                     .map(|l| l.name.as_str())
@@ -735,4 +745,3 @@ pub fn run_tui(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     drop(_cleanup_guard);
     Ok(())
 }
-

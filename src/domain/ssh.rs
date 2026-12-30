@@ -24,7 +24,6 @@ pub enum RemoteHostHit {
     Local,
 }
 
-
 pub fn parse_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
     let mut entries: Vec<SshHostEntry> = Vec::new();
     let mut current_aliases: Vec<String> = Vec::new();
@@ -122,4 +121,3 @@ pub fn load_ssh_config_hosts() -> Vec<SshHostEntry> {
         Err(_) => Vec::new(),
     }
 }
-

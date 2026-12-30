@@ -170,7 +170,12 @@ impl App {
         true
     }
 
-    pub fn handle_editor_key(&mut self, key: &KeyEvent, path: &str, editor_inner_area: ViewportRect) {
+    pub fn handle_editor_key(
+        &mut self,
+        key: &KeyEvent,
+        path: &str,
+        editor_inner_area: ViewportRect,
+    ) {
         self.editor_cursor_blink = std::time::Instant::now();
         let ctrl_or_super = key
             .modifiers

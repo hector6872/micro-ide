@@ -46,7 +46,6 @@ pub struct ParentDiffStats {
     pub stats: DiffStats,
 }
 
-
 impl FileStatus {
     pub fn from_git2(status: Status) -> Self {
         if status.intersects(Status::WT_DELETED)
@@ -77,7 +76,6 @@ impl FileStatus {
     }
 }
 
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RevertTarget {
     File(String),
@@ -97,7 +95,6 @@ pub struct HistoryResetTarget {
     pub mode: HistoryResetMode,
 }
 
-
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct WorktreeEntry {
     pub path: PathBuf,
@@ -110,7 +107,6 @@ pub struct WorktreeEntry {
     pub is_locked: bool,
     pub is_prunable: bool,
 }
-
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum WorktreeDeleteOutcome {
@@ -152,7 +148,6 @@ pub fn read_git_blob_text(repo: &Repository, rev: &str, path: &str) -> Result<St
         .map_err(|e| format!("{path} is not a file blob: {e}"))?;
     Ok(String::from_utf8_lossy(blob.content()).into_owned())
 }
-
 
 pub fn is_git_cli_available() -> bool {
     Command::new("git")
@@ -409,7 +404,9 @@ pub fn remove_git_worktree(
     }
 }
 
-pub fn compute_per_file_diff_stats(repo: &Repository) -> std::collections::HashMap<String, DiffStats> {
+pub fn compute_per_file_diff_stats(
+    repo: &Repository,
+) -> std::collections::HashMap<String, DiffStats> {
     let mut map = std::collections::HashMap::new();
     let head_tree = repo.head().ok().and_then(|h| h.peel_to_tree().ok());
     let mut opts = DiffOptions::new();
@@ -807,7 +804,6 @@ pub fn get_parent_diff_stats() -> Option<ParentDiffStats> {
     compute_parent_diff_stats(&repo)
 }
 
-
 pub fn simplify_hunk_header(text: &str, col_width: usize) -> String {
     let bar = "─".repeat(col_width * 2 + 1);
     if let Some(rest) = text.strip_prefix("@@")
@@ -826,7 +822,6 @@ pub fn simplify_hunk_header(text: &str, col_width: usize) -> String {
 pub fn diff_lineno_col_width(max_lineno: u32) -> usize {
     max_lineno.max(1).to_string().len().max(4)
 }
-
 
 pub fn has_unignored_diff_lines(
     repo: &Repository,
@@ -857,7 +852,6 @@ pub fn has_unignored_diff_lines(
     });
     found
 }
-
 
 pub fn list_git_branches_for_diff(repo: &Repository) -> Vec<String> {
     let mut local_branches = Vec::new();
@@ -915,7 +909,6 @@ pub fn resolve_branch_target_oid(repo: &Repository, target: &str) -> Result<git2
         .map(|c| c.id())
         .map_err(|e| format!("Could not resolve target '{target}': {}", e.message()))
 }
-
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CommitLocation {
@@ -1175,11 +1168,9 @@ where
     fallback(hash)
 }
 
-
 pub fn format_history_status(entry: &HistoryEntry) -> String {
     format!("{} · {} · {}", entry.branch, entry.date, entry.author)
 }
-
 
 pub fn get_git_history(limit: usize, branch_only: bool) -> (Vec<HistoryEntry>, bool, usize) {
     let Ok(repo) = Repository::open(".") else {
@@ -1418,7 +1409,6 @@ pub fn walk_reachable_targets(
     found
 }
 
-
 pub fn diff_panel_title(ignore_whitespace: bool, diff_wrap: bool) -> &'static str {
     match (ignore_whitespace, diff_wrap) {
         (true, true) => "GIT DIFF [ignore-ws, wrap]",
@@ -1455,7 +1445,6 @@ pub fn diff_modal_title(
     }
 }
 
-
 pub fn push_git_args(force_with_lease: bool) -> &'static [&'static str] {
     if force_with_lease {
         &["push", "--force-with-lease"]
@@ -1463,7 +1452,6 @@ pub fn push_git_args(force_with_lease: bool) -> &'static [&'static str] {
         &["push"]
     }
 }
-
 
 pub fn is_relevant_path(path: &Path) -> bool {
     let mut components = path.components().map(|c| c.as_os_str());
@@ -1548,4 +1536,3 @@ pub fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
 
     Some((watcher, dirty))
 }
-

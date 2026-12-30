@@ -21,10 +21,7 @@ pub fn to_ratatui_list_state(sel: &ListSelection) -> ratatui::widgets::ListState
         .with_selected(sel.selected())
 }
 
-pub fn sync_from_ratatui_list_state(
-    sel: &mut ListSelection,
-    state: &ratatui::widgets::ListState,
-) {
+pub fn sync_from_ratatui_list_state(sel: &mut ListSelection, state: &ratatui::widgets::ListState) {
     sel.select(state.selected());
     *sel.offset_mut() = state.offset();
 }
@@ -190,8 +187,7 @@ impl ShortcutMatchExt for crate::domain::input::KeyChord {
 }
 
 pub fn is_text_input_char_ct(key: &ct::KeyEvent, c: char) -> bool {
-    from_crossterm_key_event(key)
-        .is_some_and(|ev| crate::domain::input::is_text_input_char(&ev, c))
+    from_crossterm_key_event(key).is_some_and(|ev| crate::domain::input::is_text_input_char(&ev, c))
 }
 
 #[cfg(test)]
@@ -202,8 +198,7 @@ pub fn option_as_meta_panel_hint_ct(key: &ct::KeyEvent) -> Option<String> {
 
 #[cfg(test)]
 pub fn option_meta_symbol_hint_ct(key: &ct::KeyEvent) -> Option<String> {
-    from_crossterm_key_event(key)
-        .and_then(|ev| crate::domain::input::option_meta_symbol_hint(&ev))
+    from_crossterm_key_event(key).and_then(|ev| crate::domain::input::option_meta_symbol_hint(&ev))
 }
 
 pub fn page_nav_direction_ct(
@@ -215,8 +210,7 @@ pub fn page_nav_direction_ct(
 }
 
 pub fn pty_scrollback_page_dir_ct(key: &ct::KeyEvent) -> Option<crate::domain::editor::PageDir> {
-    from_crossterm_key_event(key)
-        .and_then(|ev| crate::domain::input::pty_scrollback_page_dir(&ev))
+    from_crossterm_key_event(key).and_then(|ev| crate::domain::input::pty_scrollback_page_dir(&ev))
 }
 
 pub fn macos_option_meta_hint_ct(key: &ct::KeyEvent) -> Option<String> {
@@ -265,8 +259,7 @@ impl AppCrosstermExt for crate::domain::app::App {
     }
 
     fn matches_agent_passthrough_shortcut_ct(&self, key: &ct::KeyEvent) -> bool {
-        from_crossterm_key_event(key)
-            .is_some_and(|ev| self.matches_agent_passthrough_shortcut(&ev))
+        from_crossterm_key_event(key).is_some_and(|ev| self.matches_agent_passthrough_shortcut(&ev))
     }
 
     fn handle_agent_queue_key_ct(&mut self, key: &ct::KeyEvent) {

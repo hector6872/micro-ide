@@ -1137,7 +1137,12 @@ impl App {
         };
     }
 
-    pub fn execute_delete_worktree(&mut self, target: WorktreeEntry, force: bool, delete_branch: bool) {
+    pub fn execute_delete_worktree(
+        &mut self,
+        target: WorktreeEntry,
+        force: bool,
+        delete_branch: bool,
+    ) {
         if self.pending_worktree_delete.is_some() {
             return;
         }

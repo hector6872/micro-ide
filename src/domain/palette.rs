@@ -562,4 +562,3 @@ pub fn format_palette_shortcut(shortcut: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
-

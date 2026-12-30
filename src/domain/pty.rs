@@ -1,6 +1,8 @@
 //! Presentation-agnostic PTY session and vt100 terminal emulation engine.
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+#[cfg(target_os = "linux")]
+use std::fs;
 use std::{
     io::{Read, Write},
     num::NonZeroU16,
@@ -13,8 +15,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-#[cfg(target_os = "linux")]
-use std::fs;
 use vt100::Parser;
 
 use crate::domain::{
@@ -31,7 +31,6 @@ pub fn vt100_dim(v: u16) -> NonZeroU16 {
 pub fn new_vt100_parser(rows: u16, cols: u16, scrollback: usize) -> Parser {
     Parser::new(vt100_dim(rows), vt100_dim(cols), scrollback)
 }
-
 
 pub const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
 pub const SYNC_END: &[u8] = b"\x1b[?2026l";
@@ -238,7 +237,11 @@ pub fn process_vt100_bytes(parser: &mut Parser, data: &[u8]) {
     process_vt100_bytes_with_state(parser, &mut state, data);
 }
 
-pub fn process_vt100_bytes_with_state(parser: &mut Parser, state: &mut Vt100StreamState, data: &[u8]) {
+pub fn process_vt100_bytes_with_state(
+    parser: &mut Parser,
+    state: &mut Vt100StreamState,
+    data: &[u8],
+) {
     let normalized = normalize_vt100_sequences(data);
     let bytes = normalized.as_ref();
     let mut last = 0;
@@ -623,9 +626,11 @@ pub fn outer_supports_truecolor() -> bool {
     })
 }
 
-
 impl PtySession {
-    pub fn spawn(command: Option<&str>, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn spawn(
+        command: Option<&str>,
+        size: (u16, u16),
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         Self::spawn_in_dir(command, size, None)
     }
 
@@ -1142,4 +1147,3 @@ pub fn write_key_to_writer_with_mode(
         _ => {}
     }
 }
-

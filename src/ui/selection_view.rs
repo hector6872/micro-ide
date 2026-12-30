@@ -716,4 +716,3 @@ pub fn extract_panel_selection_text_with_sources(
         _ => extract_panel_selection_text(buf, sel, scroll),
     }
 }
-

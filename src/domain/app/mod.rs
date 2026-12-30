@@ -68,7 +68,6 @@ use crate::domain::{
     style::{ListSelection, StyledLine, ViewportRect},
 };
 
-
 mod agent;
 mod editor;
 mod git_ops;

@@ -113,7 +113,10 @@ pub fn format_status_bar_items(items: &[(&str, &str)], theme: &Theme) -> Line<'s
         } else {
             format!(" {label}")
         };
-        spans.push(Span::styled(suffix, Style::default().fg(theme.muted_color.into())));
+        spans.push(Span::styled(
+            suffix,
+            Style::default().fg(theme.muted_color.into()),
+        ));
     }
     Line::from(spans)
 }
@@ -319,7 +322,11 @@ pub fn build_agent_launcher_lines(
     }
 }
 
-pub fn parent_summary_line(parent: &ParentDiffStats, max_width: u16, theme: &Theme) -> Line<'static> {
+pub fn parent_summary_line(
+    parent: &ParentDiffStats,
+    max_width: u16,
+    theme: &Theme,
+) -> Line<'static> {
     let count_suffix = format!(" ({})", parent.files_changed);
     let stats_text_len = format!(
         " · +{} -{}",
@@ -381,7 +388,6 @@ pub fn files_panel_rows(
         (rows[0], None, None, rows[1])
     }
 }
-
 
 pub fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Color) {
     if !entry.on_current_branch {
@@ -462,10 +468,16 @@ pub fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'
     };
     let mut spans = vec![
         Span::styled(badge, Style::default().fg(badge_color)),
-        Span::styled(entry.summary.as_str(), Style::default().fg(summary_color.into())),
+        Span::styled(
+            entry.summary.as_str(),
+            Style::default().fg(summary_color.into()),
+        ),
     ];
     if entry.has_body {
-        spans.push(Span::styled(" …", Style::default().fg(theme.accent_color.into())));
+        spans.push(Span::styled(
+            " …",
+            Style::default().fg(theme.accent_color.into()),
+        ));
     }
     Line::from(spans)
 }
@@ -631,7 +643,10 @@ pub fn render_terminal_header(
         && min_tab_rect.width > 0
     {
         f.render_widget(
-            Paragraph::new(Span::styled(text, Style::default().fg(theme.muted_color.into()))),
+            Paragraph::new(Span::styled(
+                text,
+                Style::default().fg(theme.muted_color.into()),
+            )),
             min_tab_rect,
         );
     }
@@ -909,7 +924,12 @@ pub fn build_queue_input_line(
 }
 
 #[cfg(test)]
-pub fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme) -> Line<'static> {
+pub fn highlight_editor_line(
+    line: &str,
+    query: &str,
+    tab_size: usize,
+    theme: &Theme,
+) -> Line<'static> {
     highlight_editor_line_with_selection(line, query, None, tab_size, theme)
 }
 
@@ -1045,4 +1065,3 @@ pub fn highlight_editor_line_search_only(
     }
     Line::from(spans)
 }
-

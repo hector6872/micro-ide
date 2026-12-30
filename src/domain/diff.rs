@@ -51,7 +51,6 @@ pub struct BranchDiffFileEntry {
     pub diff_lines: Vec<StyledLine>,
 }
 
-
 #[derive(Clone, Debug)]
 pub struct BranchDiffModalState {
     pub source: DiffPreviewSource,
@@ -147,7 +146,6 @@ impl BranchDiffModalState {
     }
 }
 
-
 pub fn wrap_plain_line(line: &StyledLine, max_w: usize) -> Vec<StyledLine> {
     let max_w = max_w.max(1);
     if line.spans.is_empty() || line.width() <= max_w {
@@ -165,7 +163,10 @@ pub fn wrap_plain_line(line: &StyledLine, max_w: usize) -> Vec<StyledLine> {
             let ch_w = char_display_width(ch);
             if cur_w > 0 && cur_w + ch_w > max_w {
                 if byte_idx > seg_start {
-                    cur_spans.push(StyledSpan::styled(text[seg_start..byte_idx].to_string(), style));
+                    cur_spans.push(StyledSpan::styled(
+                        text[seg_start..byte_idx].to_string(),
+                        style,
+                    ));
                 }
                 out.push(StyledLine::from_spans(std::mem::take(&mut cur_spans)));
                 seg_start = byte_idx;
@@ -209,11 +210,8 @@ pub fn wrap_diff_line(line: &StyledLine, viewport_width: u16) -> Vec<StyledLine>
             } else {
                 format!("{pad} │ ")
             };
-            let chunks = split_str_by_display_width(
-                content.text.as_str(),
-                first_content_w,
-                cont_content_w,
-            );
+            let chunks =
+                split_str_by_display_width(content.text.as_str(), first_content_w, cont_content_w);
             return chunks
                 .into_iter()
                 .enumerate()
@@ -223,7 +221,10 @@ pub fn wrap_diff_line(line: &StyledLine, viewport_width: u16) -> Vec<StyledLine>
                     } else {
                         StyledSpan::styled(cont_gutter.clone(), gutter.style)
                     };
-                    StyledLine::from_spans(vec![prefix, StyledSpan::styled(chunk.to_string(), content.style)])
+                    StyledLine::from_spans(vec![
+                        prefix,
+                        StyledSpan::styled(chunk.to_string(), content.style),
+                    ])
                 })
                 .collect();
         }
@@ -310,7 +311,8 @@ pub fn format_diff_line_with_width(
         _ => DomainColor::Reset,
     };
     let expanded = text.replace('\t', &" ".repeat(tab_size));
-    let content_span = StyledSpan::styled(format!("{origin}{expanded}"), TextStyle::new().fg(color));
+    let content_span =
+        StyledSpan::styled(format!("{origin}{expanded}"), TextStyle::new().fg(color));
     if old_lineno.is_none() && new_lineno.is_none() {
         return Some(StyledLine::from_spans(vec![content_span]));
     }
@@ -787,5 +789,3 @@ pub fn build_commit_working_tree_diff_modal_state(
 }
 
 pub const HISTORY_PAGE_SIZE: usize = 25;
-
-

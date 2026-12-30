@@ -82,7 +82,6 @@ pub fn quantize_buffer_rgb_to_256(buf: &mut ratatui::buffer::Buffer) {
     }
 }
 
-
 pub fn map_vt100_color(color: vt100::Color) -> Color {
     match color {
         vt100::Color::Default => Color::Reset,
@@ -170,7 +169,6 @@ pub fn render_pty_screen(
     }
 }
 
-
 pub fn render_pty_widget(
     f: &mut ratatui::Frame,
     area: Rect,
@@ -190,4 +188,3 @@ pub fn render_pty_widget(
         unfocused_cursor_bg,
     );
 }
-

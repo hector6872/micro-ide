@@ -95,14 +95,12 @@ pub fn collect_markdown_files_in_dir(root: &Path) -> Vec<String> {
     results
 }
 
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MdTableAlign {
     Left,
     Center,
     Right,
 }
-
 
 pub fn md_is_horizontal_rule(trimmed: &str) -> bool {
     if trimmed.len() < 3 {
@@ -276,7 +274,6 @@ pub fn md_strip_simple_html_tags(text: &str) -> String {
     out
 }
 
-
 pub fn resolve_markdown_link_path(current_md_path: &str, url: &str) -> Option<String> {
     let trimmed = url.trim();
     if trimmed.is_empty()
@@ -327,7 +324,6 @@ pub fn resolve_markdown_link_path(current_md_path: &str, url: &str) -> Option<St
         None
     }
 }
-
 
 pub fn md_compute_table_col_widths(natural: &[usize], avail: usize) -> Vec<usize> {
     let col_count = natural.len();
@@ -429,8 +425,6 @@ pub fn md_parse_list_item(line: &str) -> Option<(usize, String, &str)> {
 
     None
 }
-
-
 
 #[derive(Clone, Debug)]
 pub struct MarkdownPreviewModalState {
@@ -1577,7 +1571,10 @@ pub fn md_highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Styl
                 i += 1;
             }
             flush(&mut buf, &mut spans);
-            spans.push(StyledSpan::styled(line[start..i].to_string(), literal_style));
+            spans.push(StyledSpan::styled(
+                line[start..i].to_string(),
+                literal_style,
+            ));
             continue;
         }
 
@@ -2035,10 +2032,7 @@ pub fn render_markdown_full(
                     &mut out,
                     &mut src_lines,
                     &mut all_links,
-                    StyledLine::styled(
-                        "━".repeat(rule_w),
-                        TextStyle::new().fg(theme.accent_color),
-                    ),
+                    StyledLine::styled("━".repeat(rule_w), TextStyle::new().fg(theme.accent_color)),
                     None,
                 );
             } else if level == 2 && rule_w > 0 {
@@ -2165,9 +2159,7 @@ pub fn render_markdown_full(
                 }
             }
 
-            let bar_color = alert_header
-                .map(|(_, c)| c)
-                .unwrap_or(theme.divider_color);
+            let bar_color = alert_header.map(|(_, c)| c).unwrap_or(theme.divider_color);
             let bar_span = StyledSpan::styled("┃ ", TextStyle::new().fg(bar_color));
             if let Some((label, color)) = alert_header {
                 push_line(
@@ -2467,4 +2459,3 @@ pub fn render_markdown_full(
     }
     (out, src_lines, all_links, headings)
 }
-

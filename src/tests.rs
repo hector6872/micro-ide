@@ -1,8 +1,22 @@
 #[allow(unused_imports)]
 use crate::domain::{
-    app::*, cli::*, diff::*, editor::*, git::*, input::{ALT_MOD_LABEL, ShortcutBinding},
-    markdown::*, modals::*, os::*, palette::*, pty::*, selection::*, settings::*, shortcuts::*,
-    ssh::*, style::*, theme::*,
+    app::*,
+    cli::*,
+    diff::*,
+    editor::*,
+    git::*,
+    input::{ALT_MOD_LABEL, ShortcutBinding},
+    markdown::*,
+    modals::*,
+    os::*,
+    palette::*,
+    pty::*,
+    selection::*,
+    settings::*,
+    shortcuts::*,
+    ssh::*,
+    style::*,
+    theme::*,
 };
 #[allow(unused_imports)]
 use crate::ui::{mapper::*, pty_view::*, selection_view::*, widgets::*};
@@ -167,7 +181,10 @@ fn palette_filtering_matches_case_insensitively() {
 fn parses_named_and_hex_colors() {
     assert_eq!(parse_color("yellow").unwrap(), DomainColor::Yellow);
     assert_eq!(parse_color("DarkGray").unwrap(), DomainColor::DarkGray);
-    assert_eq!(parse_color("#ff8800").unwrap(), DomainColor::Rgb(255, 136, 0));
+    assert_eq!(
+        parse_color("#ff8800").unwrap(),
+        DomainColor::Rgb(255, 136, 0)
+    );
     assert_eq!(parse_color("42").unwrap(), DomainColor::Indexed(42));
     assert!(parse_color("notacolor").is_err());
 }
@@ -542,9 +559,7 @@ fn parses_agent_panel_settings_and_launchers() {
 
     assert!(Settings::from_json_str(r#"{ "agent_panel_position": "top" }"#).is_err());
     assert!(Settings::from_json_str(r#"{ "agent_launchers": "claude" }"#).is_err());
-    assert!(
-        Settings::from_json_str(r#"{ "agent_launchers": [{ "name": "OnlyName" }] }"#).is_err()
-    );
+    assert!(Settings::from_json_str(r#"{ "agent_launchers": [{ "name": "OnlyName" }] }"#).is_err());
     assert!(
         Settings::from_json_str(
             r#"{ "agent_launchers": [{ "name": "Claude", "command": "claude", "active": "yes" }] }"#
@@ -565,12 +580,10 @@ fn parses_agent_panel_settings_and_launchers() {
     );
     assert!(Settings::from_json_str(r#"{ "agent_panel_open": "yes" }"#).is_err());
 
-    let updated =
-        upsert_json_bool(Settings::default_json(), "agent_panel_open", false).unwrap();
+    let updated = upsert_json_bool(Settings::default_json(), "agent_panel_open", false).unwrap();
     assert!(!Settings::from_json_str(&updated).unwrap().agent_panel_open);
 
-    let added =
-        upsert_json_bool(r#"{ "tab_size": 4 }"#, "agent_panel_open", false).unwrap();
+    let added = upsert_json_bool(r#"{ "tab_size": 4 }"#, "agent_panel_open", false).unwrap();
     let parsed_added = Settings::from_json_str(&added).unwrap();
     assert_eq!(parsed_added.tab_size, 4);
     assert!(!parsed_added.agent_panel_open);
@@ -1033,8 +1046,7 @@ fn pty_scrollback_page_dir_matches_shift_and_alt_page_keys_only() {
 
 #[test]
 fn scroll_pty_page_adjusts_normal_scrollback_and_skips_alt_screen() {
-    let parser =
-        std::sync::Arc::new(std::sync::Mutex::new(new_vt100_parser(4, 20, 100)));
+    let parser = std::sync::Arc::new(std::sync::Mutex::new(new_vt100_parser(4, 20, 100)));
     {
         let mut p = parser.lock().unwrap();
         for i in 0..20 {
@@ -1055,8 +1067,7 @@ fn scroll_pty_page_adjusts_normal_scrollback_and_skips_alt_screen() {
 
 #[test]
 fn csi_3j_clears_pty_scrollback() {
-    let parser =
-        std::sync::Arc::new(std::sync::Mutex::new(new_vt100_parser(4, 20, 100)));
+    let parser = std::sync::Arc::new(std::sync::Mutex::new(new_vt100_parser(4, 20, 100)));
     {
         let mut p = parser.lock().unwrap();
         for i in 0..20 {
@@ -1114,7 +1125,10 @@ fn file_status_maps_git2_flags_to_badges_and_colors() {
         FileStatus::Modified
     );
     assert_eq!(FileStatus::Modified.badge(), "M");
-    assert_eq!(FileStatus::Modified.color(&theme), theme.accent_color.into());
+    assert_eq!(
+        FileStatus::Modified.color(&theme),
+        theme.accent_color.into()
+    );
 
     assert_eq!(
         FileStatus::from_git2(Status::WT_DELETED),
@@ -1125,7 +1139,10 @@ fn file_status_maps_git2_flags_to_badges_and_colors() {
         FileStatus::Deleted
     );
     assert_eq!(FileStatus::Deleted.badge(), "D");
-    assert_eq!(FileStatus::Deleted.color(&theme), theme.diff_del_color.into());
+    assert_eq!(
+        FileStatus::Deleted.color(&theme),
+        theme.diff_del_color.into()
+    );
 
     assert_eq!(
         FileStatus::from_git2(Status::INDEX_DELETED | Status::WT_NEW),
@@ -1199,10 +1216,9 @@ fn parses_open_folder_command_settings() {
     let vscode_cfg = Settings::from_json_str(r#"{ "open_folder_command": "code ." }"#).unwrap();
     assert_eq!(vscode_cfg.open_folder_command.as_deref(), Some("code ."));
 
-    let escaped_cfg = Settings::from_json_str(
-        r#"{ "open_folder_command": "open -a \"Visual Studio Code\" ." }"#,
-    )
-    .unwrap();
+    let escaped_cfg =
+        Settings::from_json_str(r#"{ "open_folder_command": "open -a \"Visual Studio Code\" ." }"#)
+            .unwrap();
     assert_eq!(
         escaped_cfg.open_folder_command.as_deref(),
         Some("open -a \"Visual Studio Code\" .")
@@ -1271,8 +1287,7 @@ fn builds_default_and_custom_open_folder_specs() {
 
     #[cfg(not(windows))]
     {
-        let file_spec_custom =
-            build_open_file_spec(Some("code ."), root, Path::new("src/main.rs"));
+        let file_spec_custom = build_open_file_spec(Some("code ."), root, Path::new("src/main.rs"));
         assert!(
             file_spec_custom.args[1].contains("code . ")
                 && file_spec_custom.args[1].contains("src/main.rs")
@@ -1398,8 +1413,14 @@ fn files_summary_line_formats_counts_and_styles() {
         &theme,
     );
     assert_eq!(single_add.to_string(), "  1 file · +7 -0");
-    assert_eq!(single_add.spans[0].style.fg, Some(theme.status_color.into()));
-    assert_eq!(single_add.spans[2].style.fg, Some(theme.diff_add_color.into()));
+    assert_eq!(
+        single_add.spans[0].style.fg,
+        Some(theme.status_color.into())
+    );
+    assert_eq!(
+        single_add.spans[2].style.fg,
+        Some(theme.diff_add_color.into())
+    );
     assert_eq!(single_add.spans[4].style.fg, Some(theme.muted_color.into()));
 
     let mixed = files_summary_line(
@@ -1424,8 +1445,7 @@ fn files_panel_rows_reserves_summary_row_when_tall_enough() {
     assert_eq!(local, Some(Rect::new(2, 5, 30, 1)));
     assert_eq!(body, Rect::new(2, 6, 30, 6));
 
-    let (header_pr, parent_pr, local_pr, body_pr) =
-        files_panel_rows(Rect::new(2, 4, 30, 8), true);
+    let (header_pr, parent_pr, local_pr, body_pr) = files_panel_rows(Rect::new(2, 4, 30, 8), true);
     assert_eq!(header_pr, Rect::new(2, 4, 30, 1));
     assert_eq!(parent_pr, Some(Rect::new(2, 5, 30, 1)));
     assert_eq!(local_pr, Some(Rect::new(2, 6, 30, 1)));
@@ -1457,7 +1477,10 @@ fn parent_summary_line_formats_branch_and_stats() {
     };
     let line_empty = parent_summary_line(&empty_pr, 40, &theme);
     assert_eq!(line_empty.to_string(), "  vs main (0) · +0 -0");
-    assert_eq!(line_empty.spans[0].style.fg, Some(theme.status_color.into()));
+    assert_eq!(
+        line_empty.spans[0].style.fg,
+        Some(theme.status_color.into())
+    );
     assert_eq!(line_empty.spans[2].style.fg, Some(theme.muted_color.into()));
     assert_eq!(line_empty.spans[4].style.fg, Some(theme.muted_color.into()));
 
@@ -1471,9 +1494,18 @@ fn parent_summary_line_formats_branch_and_stats() {
     };
     let line_active = parent_summary_line(&active_pr, 40, &theme);
     assert_eq!(line_active.to_string(), "  vs main (7) · +1299 -445");
-    assert_eq!(line_active.spans[0].style.fg, Some(theme.status_color.into()));
-    assert_eq!(line_active.spans[2].style.fg, Some(theme.diff_add_color.into()));
-    assert_eq!(line_active.spans[4].style.fg, Some(theme.diff_del_color.into()));
+    assert_eq!(
+        line_active.spans[0].style.fg,
+        Some(theme.status_color.into())
+    );
+    assert_eq!(
+        line_active.spans[2].style.fg,
+        Some(theme.diff_add_color.into())
+    );
+    assert_eq!(
+        line_active.spans[4].style.fg,
+        Some(theme.diff_del_color.into())
+    );
 
     let long_branch_pr = ParentDiffStats {
         base_branch: "feature/very-long-parent-branch-name".into(),
@@ -1606,8 +1638,7 @@ fn compute_repo_diff_stats_counts_staged_unstaged_deleted_and_untracked() {
 
 #[test]
 fn compute_git_diff_includes_staged_unstaged_and_untracked() {
-    let dir =
-        std::env::temp_dir().join(format!("micro-ide-git-diff-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("micro-ide-git-diff-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -1678,11 +1709,7 @@ fn compute_git_diff_includes_staged_unstaged_and_untracked() {
             .unwrap();
         idx.write().unwrap();
     }
-    let staged_new = line_text(&compute_git_diff(
-        &repo,
-        &settings,
-        Some("staged_new.txt"),
-    ));
+    let staged_new = line_text(&compute_git_diff(&repo, &settings, Some("staged_new.txt")));
     assert!(
         staged_new.contains("+staged_line"),
         "staged_new got: {staged_new}"
@@ -1694,11 +1721,7 @@ fn compute_git_diff_includes_staged_unstaged_and_untracked() {
         .set_bool("core.ignorecase", true)
         .unwrap();
     std::fs::write(dir.join("UpperCase.py"), "x = 1\n").unwrap();
-    let upper_untracked = line_text(&compute_git_diff(
-        &repo,
-        &settings,
-        Some("UpperCase.py"),
-    ));
+    let upper_untracked = line_text(&compute_git_diff(&repo, &settings, Some("UpperCase.py")));
     assert!(
         upper_untracked.contains("+x = 1"),
         "upper_untracked got: {upper_untracked}"
@@ -1724,11 +1747,7 @@ fn compute_git_diff_includes_staged_unstaged_and_untracked() {
     std::fs::create_dir_all(&unborn_dir).unwrap();
     let unborn_repo = Repository::init(&unborn_dir).unwrap();
     std::fs::write(unborn_dir.join("first.py"), "a = 1\n").unwrap();
-    let unborn_diff = line_text(&compute_git_diff(
-        &unborn_repo,
-        &settings,
-        Some("first.py"),
-    ));
+    let unborn_diff = line_text(&compute_git_diff(&unborn_repo, &settings, Some("first.py")));
     let _ = std::fs::remove_dir_all(&unborn_dir);
     assert!(
         unborn_diff.contains("+a = 1"),
@@ -1760,7 +1779,11 @@ fn compute_git_diff_shows_whitespace_only_notice_when_ignore_ws_enabled() {
         .unwrap();
 
     let line_text = |lines: &[StyledLine]| -> String {
-        lines.iter().map(StyledLine::plain_text).collect::<Vec<_>>().join("\n")
+        lines
+            .iter()
+            .map(StyledLine::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
     };
 
     let mut settings = Settings {
@@ -2028,10 +2051,7 @@ struct App {"
             &theme,
         )
         .unwrap();
-        assert_eq!(
-            eofnl.spans[0].text.as_str(),
-            "\\ No newline at end of file"
-        );
+        assert_eq!(eofnl.spans[0].text.as_str(), "\\ No newline at end of file");
         assert_eq!(eofnl.spans[0].style.fg, Some(theme.muted_color));
     }
 }
@@ -2138,10 +2158,7 @@ fn diff_panel_title_formats_whitespace_and_wrap_flags() {
     assert_eq!(diff_panel_title(false, false), "GIT DIFF");
     assert_eq!(diff_panel_title(false, true), "GIT DIFF [wrap]");
     assert_eq!(diff_panel_title(true, false), "GIT DIFF [ignore-ws]");
-    assert_eq!(
-        diff_panel_title(true, true),
-        "GIT DIFF [ignore-ws, wrap]"
-    );
+    assert_eq!(diff_panel_title(true, true), "GIT DIFF [ignore-ws, wrap]");
 }
 
 #[test]
@@ -2245,8 +2262,7 @@ fn palette_item_line_right_aligns_shortcuts() {
     assert!(rendered.starts_with("Git: Push"));
     assert!(rendered.ends_with("[F3]"));
 
-    let combo =
-        format_palette_item_line("Editor: Find Next", "F3, Ctrl+N", 40, Color::DarkGray);
+    let combo = format_palette_item_line("Editor: Find Next", "F3, Ctrl+N", 40, Color::DarkGray);
     let rendered_combo: String = combo.spans.iter().map(|s| s.content.as_ref()).collect();
     assert!(rendered_combo.ends_with("[F3, ctrl+n]"));
 
@@ -2346,42 +2362,28 @@ fn f1_to_f7_focus_each_panel_globally() {
     assert_eq!(app.focus, Focus::Term);
     assert!(!app.agent_panel_open);
 
-    assert!(
-        app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
-    );
+    assert!(app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)));
     assert_eq!(app.focus, Focus::RemoteTerm);
 
-    assert!(
-        app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE))
-    );
+    assert!(app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(3), KeyModifiers::NONE)));
     assert_eq!(app.focus, Focus::Files);
 
-    assert!(
-        app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE))
-    );
+    assert!(app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)));
     assert_eq!(app.focus, Focus::History);
 
-    assert!(
-        app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE))
-    );
+    assert!(app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)));
     assert_eq!(app.focus, Focus::Diff);
 
-    assert!(
-        app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE))
-    );
+    assert!(app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(6), KeyModifiers::NONE)));
     assert_eq!(app.focus, Focus::Agent);
     assert!(app.agent_panel_open);
 
     app.agent_panel_open = false;
-    assert!(
-        app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE))
-    );
+    assert!(app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(7), KeyModifiers::NONE)));
     assert_eq!(app.focus, Focus::AgentQueue);
     assert!(app.agent_panel_open);
 
-    assert!(
-        app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE))
-    );
+    assert!(app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE)));
     assert_eq!(app.focus, Focus::Term);
 }
 
@@ -2400,16 +2402,12 @@ fn directional_and_alt_jk_focus_navigation_and_palette_actions() {
     assert_eq!(app.settings.shortcuts.toggle_mouse.display, "");
 
     // Alt+arrow keys are never bound to global focus so PTY apps receive Option/Alt+arrow word motions.
-    assert!(
-        !app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT))
-    );
+    assert!(!app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)));
     assert!(
         !app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::Right, KeyModifiers::ALT))
     );
     assert!(!app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::Up, KeyModifiers::ALT)));
-    assert!(
-        !app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT))
-    );
+    assert!(!app.handle_global_focus_shortcut_ct(&KeyEvent::new(KeyCode::Down, KeyModifiers::ALT)));
 
     // Palette actions for FocusNext / FocusPrev / FocusAgentQueue
     app.agent_panel_open = true;
@@ -2423,8 +2421,7 @@ fn directional_and_alt_jk_focus_navigation_and_palette_actions() {
 
 #[test]
 fn loads_keybindings_file_and_ui_helpers_reflect_custom_shortcuts() {
-    let parsed_default =
-        ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
+    let parsed_default = ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
     assert_eq!(parsed_default, ShortcutsConfig::default());
 
     let dir =
@@ -2489,8 +2486,7 @@ fn loads_keybindings_file_and_ui_helpers_reflect_custom_shortcuts() {
 
 #[test]
 fn git_history_omits_hash_and_marks_local_remote_commits() {
-    let dir =
-        std::env::temp_dir().join(format!("micro-ide-history-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("micro-ide-history-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -2592,7 +2588,10 @@ fn git_history_omits_hash_and_marks_local_remote_commits() {
     let theme = Theme::default();
     let local_line = format_history_line(local_entry, &theme);
     assert_eq!(local_line.spans[0].content.as_ref(), "↑ ");
-    assert_eq!(local_line.spans[0].style.fg, Some(theme.accent_color.into()));
+    assert_eq!(
+        local_line.spans[0].style.fg,
+        Some(theme.accent_color.into())
+    );
     assert_eq!(local_line.spans[1].content.as_ref(), "local only commit");
     assert_eq!(local_line.spans[1].style.fg, Some(theme.fg_color.into()));
 
@@ -2602,16 +2601,25 @@ fn git_history_omits_hash_and_marks_local_remote_commits() {
         .unwrap();
     let inherited_line = format_history_line(inherited_entry, &theme);
     assert_eq!(inherited_line.spans[0].content.as_ref(), "  ");
-    assert_eq!(inherited_line.spans[1].style.fg, Some(theme.status_color.into()));
+    assert_eq!(
+        inherited_line.spans[1].style.fg,
+        Some(theme.status_color.into())
+    );
 
     let remote_line = format_history_line(remote_entry, &theme);
     assert_eq!(remote_line.spans[0].content.as_ref(), "↓ ");
-    assert_eq!(remote_line.spans[0].style.fg, Some(theme.diff_hunk_color.into()));
+    assert_eq!(
+        remote_line.spans[0].style.fg,
+        Some(theme.diff_hunk_color.into())
+    );
     assert_eq!(remote_line.spans[1].content.as_ref(), "remote only commit");
 
     let both_line = format_history_line(both_entry, &theme);
     assert_eq!(both_line.spans[0].content.as_ref(), "✓ ");
-    assert_eq!(both_line.spans[0].style.fg, Some(theme.diff_add_color.into()));
+    assert_eq!(
+        both_line.spans[0].style.fg,
+        Some(theme.diff_add_color.into())
+    );
     assert_eq!(both_line.spans[1].content.as_ref(), "base commit");
 
     assert_eq!(format_git_time(&git2::Time::new(0, 60)), "1970-01-01 01:00");
@@ -2659,11 +2667,9 @@ fn git_history_omits_hash_and_marks_local_remote_commits() {
         Some("https://bitbucket.org/team/repo/commits/abc1234")
     );
     assert_eq!(
-        commit_web_url_from_remote_with_resolver(
-            "git@work-bb:team/repo.git",
-            "abc1234",
-            |host| (host == "work-bb").then(|| "bitbucket.org".to_string())
-        )
+        commit_web_url_from_remote_with_resolver("git@work-bb:team/repo.git", "abc1234", |host| {
+            (host == "work-bb").then(|| "bitbucket.org".to_string())
+        })
         .as_deref(),
         Some("https://bitbucket.org/team/repo/commits/abc1234")
     );
@@ -2781,8 +2787,7 @@ fn history_selected_commit_wraps_and_maps_rows_for_scroll() {
 
 #[test]
 fn revert_file_and_revert_all_discard_tracked_staged_and_untracked_changes() {
-    let dir =
-        std::env::temp_dir().join(format!("micro-ide-revert-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("micro-ide-revert-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -3923,8 +3928,7 @@ fn persists_and_loads_terminal_maximized_and_agent_panel_position() {
     );
     assert!(Settings::from_json_str(r#"{ "terminal_maximized": "both" }"#).is_err());
 
-    let tmp =
-        std::env::temp_dir().join(format!("micro_ide_layout_persist_{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("micro_ide_layout_persist_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&tmp);
     let settings_path = tmp.join("settings.json");
     std::fs::write(&settings_path, Settings::default_json()).unwrap();
@@ -3967,8 +3971,7 @@ fn persist_settings_value_creates_local_file_without_touching_global() {
     std::fs::write(&global_path, Settings::default_json()).unwrap();
     let global_before = std::fs::read_to_string(&global_path).unwrap();
 
-    let (loaded, _) =
-        load_settings_with_global_projects(&local_path, &global_path).unwrap();
+    let (loaded, _) = load_settings_with_global_projects(&local_path, &global_path).unwrap();
     assert!(!local_path.exists());
     assert_eq!(loaded.terminal_maximized, TerminalMaximized::None);
 
@@ -3990,8 +3993,7 @@ fn persist_settings_value_creates_local_file_without_touching_global() {
         global_before
     );
 
-    let (reloaded, _) =
-        load_settings_with_global_projects(&local_path, &global_path).unwrap();
+    let (reloaded, _) = load_settings_with_global_projects(&local_path, &global_path).unwrap();
     assert_eq!(reloaded.terminal_maximized, TerminalMaximized::Local);
     assert!(reloaded.diff_wrap);
 
@@ -4078,20 +4080,12 @@ fn switching_project_worktree_or_cwd_reloads_and_persists_local_settings() {
     app.focus = Focus::Term;
     app.toggle_term_maximize();
     assert!(repo_c.join(".micro-ide/settings.json").exists());
-    let (reloaded_c, _) = load_settings_with_global_projects(
-        &repo_c.join(".micro-ide/settings.json"),
-        &global_path,
-    )
-    .unwrap();
-    assert_eq!(
-        reloaded_c.terminal_maximized,
-        TerminalMaximized::Local
-    );
+    let (reloaded_c, _) =
+        load_settings_with_global_projects(&repo_c.join(".micro-ide/settings.json"), &global_path)
+            .unwrap();
+    assert_eq!(reloaded_c.terminal_maximized, TerminalMaximized::Local);
     let (global_after, _) = Settings::load_from_file(&global_path).unwrap();
-    assert_eq!(
-        global_after.terminal_maximized,
-        TerminalMaximized::None
-    );
+    assert_eq!(global_after.terminal_maximized, TerminalMaximized::None);
 
     // Switching worktree reloads target settings
     app.switch_to_worktree(&repo_a);
@@ -4921,10 +4915,7 @@ fn format_git_spawn_error_distinguishes_missing_git_cli() {
     );
 
     let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
-    assert_eq!(
-        format_git_spawn_error("Error", &perm),
-        "Error: denied"
-    );
+    assert_eq!(format_git_spawn_error("Error", &perm), "Error: denied");
 }
 
 #[test]
@@ -4933,8 +4924,7 @@ fn write_key_forwards_shift_tab_as_backtab_escape() {
     let mut buf = Vec::new();
     write_key_to_writer(
         &mut buf,
-        &from_crossterm_key_event(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
-            .unwrap(),
+        &from_crossterm_key_event(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)).unwrap(),
     );
     assert_eq!(buf, b"\x1b[Z");
 
@@ -5109,9 +5099,7 @@ fn standalone_bel_detector_ignores_osc_and_string_terminators() {
 
     // OSC title updates (e.g. Claude spinner) terminated with BEL must not trigger.
     assert!(!detector.feed(b"\x1b]0;\xe2\xa0\x8b Thinking...\x07"));
-    assert!(
-        !detector.feed(b"\x1b]2;Working\x07\x1b]8;;https://example.com\x07link\x1b]8;;\x07")
-    );
+    assert!(!detector.feed(b"\x1b]2;Working\x07\x1b]8;;https://example.com\x07link\x1b]8;;\x07"));
 
     // Other string control sequences (DCS, PM, APC, SOS) terminated with BEL must not trigger.
     assert!(!detector.feed(b"\x1bP1$q\x07\x1b^pm\x07\x1b_apc\x07\x1bXsos\x07"));
@@ -5136,8 +5124,7 @@ fn standalone_bel_detector_ignores_osc_and_string_terminators() {
 #[test]
 fn agent_folder_diff_label_detects_mismatch() {
     let mut app = test_app();
-    let base =
-        std::env::temp_dir().join(format!("micro_ide_folder_diff_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("micro_ide_folder_diff_{}", std::process::id()));
     let dir_a = base.join("folder_diff_a");
     let dir_b = base.join("folder_diff_b");
     std::fs::create_dir_all(&dir_a).unwrap();
@@ -5226,9 +5213,7 @@ fn sync_terminal_cwd_refreshes_panels_on_repo_change() {
         &repo_b
     ));
     let start = std::time::Instant::now();
-    while app.pending_git_refresh.is_some()
-        && start.elapsed() < std::time::Duration::from_secs(5)
-    {
+    while app.pending_git_refresh.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
         app.poll_pending_git_refresh();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -5480,7 +5465,6 @@ fn panel_selection_clamps_to_panel_and_extracts_only_panel_text() {
 
 #[test]
 fn panel_selection_single_click_produces_empty_text() {
-
     let buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 10, 2));
     let sel = PanelSelection::screen_only(Rect::new(0, 0, 10, 2), (3, 1), (3, 1));
     assert_eq!(extract_panel_selection_text(&buf, &sel, (0, 0)), "");
@@ -5542,8 +5526,7 @@ fn double_click_word_selection_in_panel_and_editor_respects_bounds_and_auto_copy
     // Single-character word ("x") is highlighted and extracted
     let (sx, ex) = word_col_bounds_in_buffer(&buf, panel_rect, 9, 0).unwrap();
     assert_eq!((sx, ex), (9, 9));
-    let sel_x =
-        PanelSelection::word(panel_rect, SelectionTarget::ScreenOnly, sx, ex, 0, (0, 0));
+    let sel_x = PanelSelection::word(panel_rect, SelectionTarget::ScreenOnly, sx, ex, 0, (0, 0));
     assert_eq!(extract_panel_selection_text(&buf, &sel_x, (0, 0)), "x");
     highlight_panel_selection(&mut buf, &sel_x, (0, 0));
     assert!(buf[(9, 0)].modifier.contains(Modifier::REVERSED));
@@ -5552,8 +5535,7 @@ fn double_click_word_selection_in_panel_and_editor_respects_bounds_and_auto_copy
 
     // Punctuation run ("::")
     let (sp, ep) = word_col_bounds_in_buffer(&buf, panel_rect, 20, 0).unwrap();
-    let sel_p =
-        PanelSelection::word(panel_rect, SelectionTarget::ScreenOnly, sp, ep, 0, (0, 0));
+    let sel_p = PanelSelection::word(panel_rect, SelectionTarget::ScreenOnly, sp, ep, 0, (0, 0));
     assert_eq!(extract_panel_selection_text(&buf, &sel_p, (0, 0)), "::");
 
     // Whitespace returns None
@@ -5591,14 +5573,8 @@ fn double_click_word_selection_in_panel_and_editor_respects_bounds_and_auto_copy
 
     // Status message uses char count for single-line selections and line count for multi-line.
     assert_eq!(format_copied_selection_status("x"), "Copied 1 char");
-    assert_eq!(
-        format_copied_selection_status("foo_bar"),
-        "Copied 7 chars"
-    );
-    assert_eq!(
-        format_copied_selection_status("a\nb\nc"),
-        "Copied 3 lines"
-    );
+    assert_eq!(format_copied_selection_status("foo_bar"), "Copied 7 chars");
+    assert_eq!(format_copied_selection_status("a\nb\nc"), "Copied 3 lines");
 
     // Highlighting toggles REVERSED so it remains visible even on already-reversed rows
     // (such as focused Files / History / Agent Queue items).
@@ -5662,9 +5638,7 @@ fn unfocused_pty_render_uses_underline_without_cursor_glyph() {
 
 #[test]
 fn auto_copy_selection_setting_toggles_persists_and_controls_mouse_up_copy() {
-
-    let dir =
-        std::env::temp_dir().join(format!("micro-ide-autocopy-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("micro-ide-autocopy-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let settings_path = dir.join("settings.json");
@@ -5788,7 +5762,6 @@ fn panel_selection_extracts_across_pty_scrollback_and_restores_scrollback() {
 
 #[test]
 fn preview_modals_support_panel_selection_and_wrapped_commit_offset() {
-
     let mut app = test_app();
     assert!(app.supports_panel_selection());
 
@@ -5870,8 +5843,14 @@ fn preview_modals_support_panel_selection_and_wrapped_commit_offset() {
 
     let area = Rect::new(10, 5, 5, 3);
     let msg = "abcde12345ñxy";
-    assert_eq!(wrapped_single_line_byte_offset(msg, area.into(), 0, 10, 5), 0);
-    assert_eq!(wrapped_single_line_byte_offset(msg, area.into(), 0, 12, 6), 7);
+    assert_eq!(
+        wrapped_single_line_byte_offset(msg, area.into(), 0, 10, 5),
+        0
+    );
+    assert_eq!(
+        wrapped_single_line_byte_offset(msg, area.into(), 0, 12, 6),
+        7
+    );
     assert_eq!(
         wrapped_single_line_byte_offset(msg, area.into(), 0, 11, 7),
         "abcde12345ñ".len()
@@ -5939,8 +5918,7 @@ fn diff_wrap_setting_parses_toggles_and_persists() {
     assert!(enabled.diff_wrap);
     assert!(Settings::from_json_str(r#"{ "diff_wrap": "yes" }"#).is_err());
 
-    let dir =
-        std::env::temp_dir().join(format!("micro-ide-diff-wrap-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("micro-ide-diff-wrap-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let settings_path = dir.join("settings.json");
@@ -6006,8 +5984,7 @@ fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
             .matches_crossterm(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT))
     );
 
-    let custom =
-        ShortcutsConfig::from_json_val(r#"{"toggle_agent_passthrough": "F11"}"#).unwrap();
+    let custom = ShortcutsConfig::from_json_val(r#"{"toggle_agent_passthrough": "F11"}"#).unwrap();
     assert_eq!(custom.toggle_agent_passthrough.primary_display(), "F11");
 
     let theme = Theme::default();
@@ -6110,8 +6087,7 @@ fn pty_scrollback_and_mouse_scroll_modes() {
     }
 
     let shared = SharedBuf::default();
-    let writer: Arc<Mutex<Box<dyn Write + Send>>> =
-        Arc::new(Mutex::new(Box::new(shared.clone())));
+    let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(shared.clone())));
     let parser = Arc::new(Mutex::new(new_vt100_parser(4, 20, 100)));
     {
         let mut p = parser.lock().unwrap();
@@ -6191,10 +6167,7 @@ fn agent_resume_last_conversation_setting_and_command_resolution() {
         resolve_agent_launch_command("opencode -s abc", true),
         "opencode -s abc"
     );
-    assert_eq!(
-        resolve_agent_launch_command("pi", true),
-        "pi --continue"
-    );
+    assert_eq!(resolve_agent_launch_command("pi", true), "pi --continue");
     assert_eq!(
         resolve_agent_launch_command("pi --no-session", true),
         "pi --no-session"
@@ -6215,15 +6188,9 @@ fn agent_resume_last_conversation_setting_and_command_resolution() {
         resolve_agent_launch_command("my-custom-agent", true),
         "my-custom-agent"
     );
-    assert_eq!(
-        resolve_agent_launch_command("claude", false),
-        "claude"
-    );
+    assert_eq!(resolve_agent_launch_command("claude", false), "claude");
     assert_eq!(resolve_agent_launch_command("codex", false), "codex");
-    assert_eq!(
-        resolve_agent_launch_command("opencode", false),
-        "opencode"
-    );
+    assert_eq!(resolve_agent_launch_command("opencode", false), "opencode");
     assert_eq!(resolve_agent_launch_command("pi", false), "pi");
 
     let mut app = App::new();
@@ -6251,8 +6218,7 @@ fn migrate_settings_json_removes_deprecated_and_adds_launcher_fields() {
 { "name": "Codex", "command": "codex", "auto_resume": true }
   ]
 }"#;
-    let migrated =
-        migrate_settings_json(legacy, Settings::default_json(), true).unwrap();
+    let migrated = migrate_settings_json(legacy, Settings::default_json(), true).unwrap();
     let parsed = Settings::from_json_str(&migrated).unwrap();
     assert_eq!(parsed.tab_size, 4);
     assert_eq!(
@@ -6290,8 +6256,7 @@ fn agent_launcher_availability_checks_paths_and_commands() {
     );
     assert_eq!(extract_agent_executable("   "), None);
 
-    let dir =
-        std::env::temp_dir().join(format!("micro-ide-agent-avail-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("micro-ide-agent-avail-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -6403,8 +6368,7 @@ fn agent_launcher_two_line_layout_and_truncation() {
     };
 
     // Full width: title + tags on line 1, indented command without parentheses on line 2
-    let full_unselected =
-        build_agent_launcher_lines(0, &launcher, false, false, 80, &theme);
+    let full_unselected = build_agent_launcher_lines(0, &launcher, false, false, 80, &theme);
     assert_eq!(full_unselected.len(), 2);
     assert_eq!(
         line_text(&full_unselected[0]),
@@ -6415,16 +6379,13 @@ fn agent_launcher_two_line_layout_and_truncation() {
         "    claude --dangerously-skip-permissions"
     );
 
-    let full_selected =
-        build_agent_launcher_lines(0, &launcher, false, true, 80, &theme);
+    let full_selected = build_agent_launcher_lines(0, &launcher, false, true, 80, &theme);
     assert_eq!(line_text(&full_selected[0]), line_text(&full_unselected[0]));
     assert_eq!(line_text(&full_selected[1]), line_text(&full_unselected[1]));
 
     // Narrow width: both lines truncated at the end with ellipsis, matching between selected and unselected
-    let narrow_unselected =
-        build_agent_launcher_lines(0, &launcher, false, false, 20, &theme);
-    let narrow_selected =
-        build_agent_launcher_lines(0, &launcher, false, true, 20, &theme);
+    let narrow_unselected = build_agent_launcher_lines(0, &launcher, false, false, 20, &theme);
+    let narrow_selected = build_agent_launcher_lines(0, &launcher, false, true, 20, &theme);
     assert_eq!(line_text(&narrow_unselected[0]), "[1] Claude Code  [n…");
     assert_eq!(line_text(&narrow_unselected[1]), "    claude --danger…");
     assert_eq!(
@@ -6555,18 +6516,12 @@ fn agent_queue_expands_only_selected_item_and_maps_rows() {
         queue_item_index_at_row(0, &heights, heights[0] - 1),
         Some(0)
     );
-    assert_eq!(
-        queue_item_index_at_row(0, &heights, heights[0]),
-        Some(1)
-    );
+    assert_eq!(queue_item_index_at_row(0, &heights, heights[0]), Some(1));
     assert_eq!(
         queue_item_index_at_row(0, &heights, heights[0] + 1),
         Some(2)
     );
-    assert_eq!(
-        queue_item_index_at_row(0, &heights, heights[0] + 2),
-        None
-    );
+    assert_eq!(queue_item_index_at_row(0, &heights, heights[0] + 2), None);
 
     // max_list_offset accounts for the expanded selected item's height.
     let items_sel_last = build_agent_queue_list_items(
@@ -6635,15 +6590,9 @@ fn agent_queue_expands_only_selected_item_and_maps_rows() {
     );
     let single_long = vec!["alpha beta gamma delta epsilon zeta".to_string()];
     // width=18 -> body_width=12 -> wraps to 3 lines => 2 + 3 = 5
-    assert_eq!(
-        desired_agent_queue_height(&single_long, 0, None, 18, 20),
-        5
-    );
+    assert_eq!(desired_agent_queue_height(&single_long, 0, None, 18, 20), 5);
     // Clamps to agent_inner_height.saturating_sub(4).max(3) when panel is short.
-    assert_eq!(
-        desired_agent_queue_height(&single_long, 0, None, 18, 7),
-        3
-    );
+    assert_eq!(desired_agent_queue_height(&single_long, 0, None, 18, 7), 3);
 
     // Pressing '2' in AgentQueue selects and inserts item #2 into the agent input.
     let mut app = test_app();
@@ -6837,8 +6786,7 @@ fn build_branch_diff_modal_state_groups_commits_and_switches_target() {
     // Add a whitespace-only change to verify parity with compute_parent_diff_stats.
     std::fs::write(dir.join("base.txt"), "line1 \nline2\n").unwrap();
     let parent_stats = compute_parent_diff_stats(&repo).unwrap();
-    let vs_dev =
-        build_branch_diff_modal_state(&repo, &parent_stats.base_branch, &settings);
+    let vs_dev = build_branch_diff_modal_state(&repo, &parent_stats.base_branch, &settings);
     assert!(vs_dev.error.is_none());
     assert_eq!(vs_dev.target_branch, "dev");
     assert_eq!(vs_dev.files.len(), parent_stats.files_changed);
@@ -6955,10 +6903,7 @@ fn format_terminal_title_uses_folder_or_root() {
         format_terminal_title(Path::new("/tmp/my-repo")),
         "micro-ide — my-repo"
     );
-    assert_eq!(
-        format_terminal_title(Path::new("/")),
-        "micro-ide — /"
-    );
+    assert_eq!(format_terminal_title(Path::new("/")), "micro-ide — /");
 }
 
 #[test]
@@ -7055,8 +7000,7 @@ fn layered_settings_reads_local_then_global_then_default_and_tags_errors() {
     )
     .unwrap();
 
-    let (loaded, warn) =
-        load_settings_with_global_projects(&local_path, &global_path).unwrap();
+    let (loaded, warn) = load_settings_with_global_projects(&local_path, &global_path).unwrap();
     assert_eq!(loaded.tab_size, 8);
     assert!(loaded.diff_wrap);
     assert_eq!(
@@ -7072,8 +7016,7 @@ fn layered_settings_reads_local_then_global_then_default_and_tags_errors() {
     // Invalid value in global still loads local & reports [global] error with line number
     std::fs::write(&global_path, "{\n  \"tab_size\": \"bad\"\n}\n").unwrap();
     std::fs::write(&local_path, "{\n  \"diff_wrap\": true\n}\n").unwrap();
-    let (loaded2, warn2) =
-        load_settings_with_global_projects(&local_path, &global_path).unwrap();
+    let (loaded2, warn2) = load_settings_with_global_projects(&local_path, &global_path).unwrap();
     assert!(loaded2.diff_wrap);
     let w2 = warn2.expect("expected global error warning");
     assert!(w2.contains("[global]"), "got: {w2}");
@@ -7217,8 +7160,7 @@ fn commit_diff_vs_parent_and_root_commit() {
     let settings = Settings::default();
 
     // Second commit vs its parent
-    let c2_modal =
-        build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
+    let c2_modal = build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
     assert!(c2_modal.error.is_none());
     assert_eq!(
         c2_modal.source,
@@ -7241,8 +7183,7 @@ fn commit_diff_vs_parent_and_root_commit() {
     );
 
     // Root commit (no parent)
-    let c1_modal =
-        build_commit_parent_diff_modal_state(&repo, &c1_oid.to_string(), &settings);
+    let c1_modal = build_commit_parent_diff_modal_state(&repo, &c1_oid.to_string(), &settings);
     assert!(c1_modal.error.is_none());
     assert_eq!(c1_modal.files.len(), 1);
     assert_eq!(c1_modal.files[0].path, "a.txt");
@@ -7354,7 +7295,6 @@ fn commit_compare_with_working_tree_includes_later_commits_and_uncommitted_edits
 
 #[test]
 fn history_context_palette_includes_commit_diff_actions_and_hides_target_picker() {
-
     let mut app = App::new();
     app.in_git_repo = true;
     app.history = vec![HistoryEntry {
@@ -7489,11 +7429,8 @@ fn commit_diff_and_compare_inherit_ignore_whitespace_and_title_indicator() {
         "Whitespace-only changes (hidden by ignore-ws)"
     );
 
-    let wt_ignored = build_commit_working_tree_diff_modal_state(
-        &repo,
-        &c1_oid.to_string(),
-        &settings,
-    );
+    let wt_ignored =
+        build_commit_working_tree_diff_modal_state(&repo, &c1_oid.to_string(), &settings);
     assert!(wt_ignored.error.is_none());
     assert_eq!(wt_ignored.total_insertions, 0);
     assert_eq!(wt_ignored.total_deletions, 0);
@@ -7501,15 +7438,11 @@ fn commit_diff_and_compare_inherit_ignore_whitespace_and_title_indicator() {
     assert_eq!(wt_ws_text, "Whitespace-only changes (hidden by ignore-ws)");
 
     settings.diff_ignore_whitespace = false;
-    let parent_shown =
-        build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
+    let parent_shown = build_commit_parent_diff_modal_state(&repo, &c2_oid.to_string(), &settings);
     assert!(parent_shown.total_insertions > 0 || parent_shown.total_deletions > 0);
 
-    let wt_shown = build_commit_working_tree_diff_modal_state(
-        &repo,
-        &c1_oid.to_string(),
-        &settings,
-    );
+    let wt_shown =
+        build_commit_working_tree_diff_modal_state(&repo, &c1_oid.to_string(), &settings);
     assert!(wt_shown.total_insertions > 0 || wt_shown.total_deletions > 0);
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -7700,16 +7633,12 @@ fn create_tag_in_repo_creates_lightweight_tag_and_rejects_duplicates() {
     assert_eq!(find_last_annotated_tag(&dir), None);
 
     // Annotated tag (non-empty message)
-    create_tag_in_repo(&dir, &_c2_oid.to_string(), "v1.1.0", Some("Release v1.1.0"))
-        .unwrap();
+    create_tag_in_repo(&dir, &_c2_oid.to_string(), "v1.1.0", Some("Release v1.1.0")).unwrap();
     let ann_ref = repo.find_reference("refs/tags/v1.1.0").unwrap();
     let ann_obj = ann_ref.peel(git2::ObjectType::Tag).unwrap();
     let ann_tag = ann_obj.as_tag().expect("annotated tag object");
     assert_eq!(ann_tag.message(), Ok(Some("Release v1.1.0")));
-    assert_eq!(
-        find_last_annotated_tag(&dir),
-        Some("v1.1.0".to_string())
-    );
+    assert_eq!(find_last_annotated_tag(&dir), Some("v1.1.0".to_string()));
 
     assert!(create_tag_in_repo(&dir, &c1_oid.to_string(), "v1.0.0", None).is_err());
     assert!(create_tag_in_repo(&dir, &c1_oid.to_string(), "bad tag", None).is_err());
@@ -7959,28 +7888,22 @@ fn editor_selection_word_nav_replace_paste_and_undo_redo() {
     assert!(!app.editor_buf.contains("#@c"));
 
     // Option-as-Meta diagnostic hint when Option as Meta is disabled in non-text panels
-    let panel_hint = option_as_meta_panel_hint_ct(&KeyEvent::new(
-        KeyCode::Char('π'),
-        KeyModifiers::NONE,
-    ));
+    let panel_hint =
+        option_as_meta_panel_hint_ct(&KeyEvent::new(KeyCode::Char('π'), KeyModifiers::NONE));
     assert!(
         panel_hint
             .as_deref()
             .is_some_and(|m| m.contains("Option as Meta"))
     );
     assert_eq!(
-        option_as_meta_panel_hint_ct(&KeyEvent::new(
-            KeyCode::Char('x'),
-            KeyModifiers::NONE,
-        )),
+        option_as_meta_panel_hint_ct(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE,)),
         None
     );
 
     // Alt+digit produces an Option-as-Meta hint without inserting text
     let alt3 = KeyEvent::new(KeyCode::Char('3'), KeyModifiers::ALT);
     assert!(
-        option_meta_symbol_hint_ct(&alt3)
-            .is_some_and(|m| m.contains("Opt+3 captured as Meta"))
+        option_meta_symbol_hint_ct(&alt3).is_some_and(|m| m.contains("Opt+3 captured as Meta"))
     );
     assert!(
         option_meta_symbol_hint_ct(&KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE))
@@ -8011,8 +7934,7 @@ fn editor_selection_word_nav_replace_paste_and_undo_redo() {
 fn editor_selection_highlighting_renders_reversed_spans() {
     use ratatui::style::Modifier;
     let theme = Theme::default();
-    let line =
-        highlight_editor_line_with_selection("hello world", "", Some((0, 5)), 4, &theme);
+    let line = highlight_editor_line_with_selection("hello world", "", Some((0, 5)), 4, &theme);
     assert_eq!(line.spans.len(), 2);
     assert_eq!(line.spans[0].content.as_ref(), "hello");
     assert!(
@@ -8130,18 +8052,12 @@ fn commit_popup_up_down_and_char_wrapped_lines() {
     assert_eq!(app.commit_selection_range(), Some((0, 5)));
 
     // Down again without shift clears selection and moves to 10
-    app.handle_commit_popup_key_with_width_ct(
-        &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-        5,
-    );
+    app.handle_commit_popup_key_with_width_ct(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 5);
     assert_eq!(app.commit_cursor, 10);
     assert_eq!(app.commit_selection_range(), None);
 
     // Down past end clamps to len
-    app.handle_commit_popup_key_with_width_ct(
-        &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
-        5,
-    );
+    app.handle_commit_popup_key_with_width_ct(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 5);
     assert_eq!(app.commit_cursor, 12);
 
     let lines = build_char_wrapped_lines("abcde fghij", 5, Some((3, 8)));
@@ -8337,12 +8253,7 @@ fn main() {}
     let lines = render_markdown_lines(md, 100, true, &theme);
     let plain: Vec<String> = lines
         .iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.text.as_str())
-                .collect::<String>()
-        })
+        .map(|l| l.spans.iter().map(|s| s.text.as_str()).collect::<String>())
         .collect();
     let joined = plain.join("\n");
 
@@ -8361,11 +8272,7 @@ fn main() {}
         true,
         &theme,
     );
-    let url_plain: String = url_lines[0]
-        .spans
-        .iter()
-        .map(|s| s.text.as_str())
-        .collect();
+    let url_plain: String = url_lines[0].spans.iter().map(|s| s.text.as_str()).collect();
     assert_eq!(url_plain, "https://example.com https://ci.example.com");
     assert_eq!(url_links[0].len(), 2);
     assert_eq!(url_links[0][0].url, "https://example.com");
@@ -8399,8 +8306,7 @@ fn main() {}
     );
 
     // Code block syntax highlighting styles keywords and strings distinctly
-    let rust_spans =
-        md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
+    let rust_spans = md_highlight_code_line("fn main() { let s = \"hi\"; // ok", "rust", &theme);
     assert!(
         rust_spans
             .iter()
@@ -8466,12 +8372,7 @@ fn main() {}
         let rendered = render_markdown_lines(&shortcuts_md, 80, true, &theme);
         let all_text: String = rendered
             .iter()
-            .map(|l| {
-                l.spans
-                    .iter()
-                    .map(|s| s.text.as_str())
-                    .collect::<String>()
-            })
+            .map(|l| l.spans.iter().map(|s| s.text.as_str()).collect::<String>())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(all_text.contains("\"open_folder\": \"F11\""));
@@ -8480,10 +8381,7 @@ fn main() {}
         // All table border/cell lines must fit within width 80
         for line in &rendered {
             let s: String = line.spans.iter().map(|sp| sp.text.as_str()).collect();
-            if s.starts_with('┌')
-                || s.starts_with('│')
-                || s.starts_with('├')
-                || s.starts_with('└')
+            if s.starts_with('┌') || s.starts_with('│') || s.starts_with('├') || s.starts_with('└')
             {
                 assert!(
                     line.width() <= 80,
@@ -8646,9 +8544,12 @@ fn markdown_preview_search_find_next_wraps_and_highlights() {
     // Highlight helper marks matched substring with REVERSED
     let line = StyledLine::raw("First beta line");
     let highlighted = highlight_markdown_line(&line, "BETA", true, &theme);
-    assert!(highlighted.spans.iter().any(|s| {
-        s.text == "beta" && s.style.modifiers.contains(TextModifier::REVERSED)
-    }));
+    assert!(
+        highlighted
+            .spans
+            .iter()
+            .any(|s| { s.text == "beta" && s.style.modifiers.contains(TextModifier::REVERSED) })
+    );
 
     // Go to line jumps by source line number and clamps cleanly
     if let Some(ref mut modal) = app.markdown_preview_modal {
@@ -8745,8 +8646,7 @@ fn markdown_preview_summary_extracts_headings_jumps_and_persists_setting() {
 
 #[test]
 fn browse_markdown_files_collects_recursively_and_cycles_three_panes() {
-    let dir =
-        std::env::temp_dir().join(format!("micro-ide-md-browse-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("micro-ide-md-browse-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("docs/sub")).unwrap();
     std::fs::create_dir_all(dir.join("target")).unwrap();
@@ -8764,13 +8664,8 @@ fn browse_markdown_files_collects_recursively_and_cycles_three_panes() {
         vec!["docs/GUIDE.md", "docs/sub/notes.mdx", "README.md"]
     );
 
-    let mut modal = MarkdownPreviewModalState::new_browser(
-        files,
-        "# Root".into(),
-        true,
-        true,
-        false,
-    );
+    let mut modal =
+        MarkdownPreviewModalState::new_browser(files, "# Root".into(), true, true, false);
     assert!(modal.has_files_pane());
     assert_eq!(modal.focus, MarkdownPreviewFocus::Files);
     modal.cycle_focus(true);
@@ -8864,12 +8759,7 @@ fn palette_item_line_with_last_badge_styles_and_aligns_shortcut() {
     );
     assert_eq!(line.spans[0].content.as_ref(), "[LAST] ");
     assert_eq!(line.spans[0].style.fg, Some(Color::Cyan));
-    assert!(
-        line.spans[0]
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD)
-    );
+    assert!(line.spans[0].style.add_modifier.contains(Modifier::BOLD));
 
     let rendered: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
     assert_eq!(rendered.chars().count(), 40);
@@ -9159,10 +9049,7 @@ fn startup_add_project_hint_and_shortcut_persist_globally() {
     assert!(app.maybe_hint_add_project_for(&repo_b));
     assert!(app.status_msg.contains("Not in projects"));
     assert!(app.status_msg.contains(&key));
-    assert_eq!(
-        app.active_status_hint(),
-        Some(StatusHintAction::AddProject)
-    );
+    assert_eq!(app.active_status_hint(), Some(StatusHintAction::AddProject));
 
     // Once status_msg changes/clears, the status hint shortcut is no longer active
     app.status_msg.clear();
@@ -9208,8 +9095,7 @@ fn startup_add_project_hint_and_shortcut_persist_globally() {
     // Unbound shortcut -> no hint even for an unconfigured path
     let repo_c = dir.join("repo-c");
     std::fs::create_dir_all(&repo_c).unwrap();
-    app.settings.shortcuts.add_project =
-        ShortcutBinding::parse("none").expect("valid none");
+    app.settings.shortcuts.add_project = ShortcutBinding::parse("none").expect("valid none");
     assert!(app.add_project_hint_msg(&repo_c).is_none());
 
     let _ = std::fs::remove_dir_all(&dir);

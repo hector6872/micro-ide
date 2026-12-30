@@ -49,7 +49,6 @@ pub struct TerminalCommand {
     pub command: String,
 }
 
-
 #[derive(Clone)]
 pub struct Settings {
     pub theme_path: Option<String>,
@@ -1691,4 +1690,3 @@ pub fn ensure_settings_file(path: &Path) {
         }
     }
 }
-

@@ -138,7 +138,11 @@ impl App {
         self.request_launch_agent_with_resume(index, None);
     }
 
-    pub fn request_launch_agent_with_resume(&mut self, index: usize, resume_override: Option<bool>) {
+    pub fn request_launch_agent_with_resume(
+        &mut self,
+        index: usize,
+        resume_override: Option<bool>,
+    ) {
         if let Some(launcher) = self.settings.agent_launchers.get(index)
             && launcher.active
         {

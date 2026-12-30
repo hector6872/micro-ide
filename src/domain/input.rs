@@ -317,7 +317,6 @@ impl ShortcutBinding {
     }
 }
 
-
 pub fn is_text_input_char(key: &KeyEvent, c: char) -> bool {
     if key.modifiers.contains(KeyModifiers::SUPER) || c.is_ascii_control() {
         return false;
@@ -374,7 +373,6 @@ pub fn macos_option_meta_hint(key: &KeyEvent) -> Option<String> {
         None
     }
 }
-
 
 pub fn handle_single_line_input_key(
     buf: &mut String,
@@ -465,7 +463,6 @@ pub fn handle_single_line_input_key(
     }
 }
 
-
 pub fn page_nav_direction(key: &KeyEvent, allow_alt_arrows: bool) -> Option<PageDir> {
     match key.code {
         KeyCode::PageUp
@@ -504,4 +501,3 @@ pub fn pty_scrollback_page_dir(key: &KeyEvent) -> Option<PageDir> {
         _ => None,
     }
 }
-

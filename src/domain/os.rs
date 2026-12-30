@@ -120,7 +120,6 @@ pub fn format_osc7_sequence(root: &Path, host: &str) -> String {
     format!("\x1b]7;file://{host}{encoded}\x07")
 }
 
-
 pub fn expand_project_path(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed
@@ -151,7 +150,6 @@ pub fn project_display_name(path: &Path) -> String {
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| path.display().to_string())
 }
-
 
 pub fn shell_quote_path(path: &Path) -> String {
     let s = path.to_string_lossy();
@@ -428,7 +426,6 @@ pub fn open_url(url: &str) -> Result<(), String> {
     });
     Ok(())
 }
-
 
 pub fn copy_to_clipboard(text: &str) -> Result<(), String> {
     use std::io::Write;
