@@ -20,6 +20,7 @@
   "open_folder": "F9",
   "worktrees": "none",
   "terminal_commands": "none",
-  "toggle_term_maximize": "F12",
+  "toggle_term_maximize": "Alt+M",
+  "toggle_panel_zoom": "F12",
   "quit": "Mod+Q"
 }

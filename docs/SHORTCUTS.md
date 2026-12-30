@@ -59,12 +59,15 @@
 | `F9` (in `Files` / `Diff`) | Open the repository root folder in Finder / Explorer / File Manager (or custom `open_folder_command` from `settings.json`) |
 | *(unbound — via Command Palette)* | Open the **Git Worktrees** modal (type to filter, `Enter`: switch in same window, `Ctrl+O`: open in new window, `Ctrl+D`/`Delete`: delete worktree with `[f]` `--force` and `[b]` delete branch toggles, `Ctrl+R`: refresh, `Esc`: close) |
 | *(unbound — via Command Palette)* | Open the **Branch Diff / PR Preview** modal (`Git: Branch Diff / PR Preview`, prioritized when `Files`, `History`, or `Diff` is focused) to review changes between the current branch and a target branch (`Tab` or `Enter`: switch to/between Files and Diff panes, `t`: change target branch with live filter, `r`: refresh, `w`: toggle line wrap `[on]`/`[off]` inherited from `diff_wrap`, `p`: preview selected `.md` file, `↑`/`↓` or `j`/`k`: navigate files or scroll diff, `PageUp`/`PageDown`: scroll diff, `←`/`→` when Diff pane is focused or `Shift + Mouse Wheel` / `ScrollLeft` / `ScrollRight` over Diff pane when wrap is off: scroll horizontally, `Esc`/`q`: close; mouse click & wheel also supported) |
-| `F12` | Maximize or restore the active terminal (`Local` / `Remote`, minimizing the other to a bottom tab; persisted to `.micro-ide/settings.json`) |
+| `F12` | Toggle 100% zoom on the currently focused panel (`Files`, `History`, `Diff`, `Local Terminal`, `Remote Terminal`, `Agent`, or `Agent Queue`; also via `Layout: Toggle Panel Zoom` in the Command Palette; switching focus to another panel restores the layout) |
+| `Alt+M` (in `Local` / `Remote Terminal`) | Maximize or restore the active terminal (`Terminal: Toggle Maximize` — expands `Local` or `Remote` while minimizing the other to a clickable bottom tab, or restores the 50/50 split; persisted to `terminal_maximized` in `.micro-ide/settings.json`) |
+| *(unbound — via Command Palette)* | Enter **Layout: Resize Mode** (`←`/`→`/`↑`/`↓` or `h`/`j`/`k`/`l`: resize the active panel in 5% steps, hold `Shift` for 1% fine steps, `Tab`/`Shift+Tab` or `F1`–`F7`: switch panel, `=`/`0`/`r`: reset defaults, `Esc`/`Enter`/`q`: exit and optionally confirm saving in the `SAVE LAYOUT` modal). Also available directly in the Command Palette: **Layout: Save** and **Layout: Reset** |
 | *(unbound — via Command Palette)* | Open the current `Local Terminal` working directory in an external OS terminal (`Terminal: Open External`, or click `↗ External` in the `Local Terminal` header) |
 | `r` (in `Files`) | Revert (discard) changes in the selected file (with confirmation) |
 | `Alt+R` (in `Files`) | Revert (discard) all working tree changes (with confirmation) |
 | *(unbound — via Command Palette)* | Manually refresh Git status, diff, and history (`Git: Refresh`) |
 | `r` (in `Remote Terminal` selector) | Reload `~/.ssh/config` hosts (also available as `Terminal: Reload SSH Hosts` in the Command Palette) |
+| *(unbound — via Command Palette)* | Check for updates (`App: Check for Updates`, or click `[↑ vX.Y.Z]` in the status bar when an update is available; modal keys: `o`: open release notes, `c`: copy update command, `d`: ignore version, `Esc`/`q`: close) |
 | `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
 > **Tip (native terminal selection):** While mouse capture is ON, dragging or double-clicking selects text inside the active panel (`micro-ide` copies on release by default, or on `Alt+C` if `auto_copy_selection` is `false`). To use your terminal's native selection instead, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging, or run `View: Toggle Mouse Capture` from the Command Palette (`Ctrl+P`).
@@ -102,7 +105,8 @@ Set `"keybindings"` in [`settings.json`](SETTINGS.md) to a JSON file path (absol
   "open_folder": "F9",
   "worktrees": "none",
   "terminal_commands": "none",
-  "toggle_term_maximize": "F12",
+  "toggle_term_maximize": "Alt+M",
+  "toggle_panel_zoom": "F12",
   "quit": "Mod+Q"
 }
 ```
