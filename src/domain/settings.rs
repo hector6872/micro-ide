@@ -77,6 +77,7 @@ pub struct Settings {
     pub projects: Vec<String>,
     pub last_project: Option<String>,
     pub open_recents_on_startup: bool,
+    pub check_for_updates: bool,
     pub tab_size: usize,
     pub insert_spaces: bool,
     pub diff_ignore_whitespace: bool,
@@ -155,6 +156,7 @@ impl Default for Settings {
             projects: Vec::new(),
             last_project: None,
             open_recents_on_startup: true,
+            check_for_updates: true,
             tab_size: 2,
             insert_spaces: true,
             diff_ignore_whitespace: true,
@@ -209,6 +211,7 @@ impl Settings {
   "projects": [],
   "last_project": null,
   "open_recents_on_startup": true,
+  "check_for_updates": true,
   "tab_size": 2,
   "insert_spaces": true,
   "diff_ignore_whitespace": true,
@@ -257,6 +260,7 @@ pub const KNOWN_SETTING_KEYS: &[&str] = &[
     "projects",
     "last_project",
     "open_recents_on_startup",
+    "check_for_updates",
     "tab_size",
     "insert_spaces",
     "diff_ignore_whitespace",
@@ -578,6 +582,17 @@ impl Settings {
                             _ => {
                                 return Err(format!(
                                     "Invalid boolean for open_recents_on_startup: {val}"
+                                ));
+                            }
+                        };
+                    }
+                    "check_for_updates" => {
+                        self.check_for_updates = match val {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(format!(
+                                    "Invalid boolean for check_for_updates: {val}"
                                 ));
                             }
                         };

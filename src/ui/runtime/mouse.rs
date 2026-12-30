@@ -44,6 +44,7 @@ impl TuiState {
             agent_body_area,
             agent_passthrough_hit,
             status_passthrough_hit,
+            status_update_hit,
             commit_push_checkbox_hit,
             commit_input_area,
             commit_input_scroll_y,
@@ -849,6 +850,7 @@ impl TuiState {
             && app.branch_diff_modal.is_none()
             && app.commit_detail_modal.is_none()
             && app.markdown_preview_modal.is_none()
+            && app.update_modal.is_none()
         {
             let pos = Position::new(mouse.column, mouse.row);
             match mouse.kind {
@@ -862,7 +864,11 @@ impl TuiState {
                         Instant::now(),
                     );
                     let mut selection_rect: Option<(Rect, SelectionTarget)> = None;
-                    if agent_passthrough_hit.contains(pos) || status_passthrough_hit.contains(pos) {
+                    if status_update_hit.contains(pos) {
+                        app.open_update_modal();
+                    } else if agent_passthrough_hit.contains(pos)
+                        || status_passthrough_hit.contains(pos)
+                    {
                         app.toggle_agent_passthrough();
                     } else if agent_queue_area.contains(pos) {
                         app.set_focus(Focus::AgentQueue);

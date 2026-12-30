@@ -20,6 +20,8 @@ pub enum CliCommand {
     Run,
     PrintHelp,
     PrintVersion,
+    CheckUpdate,
+    Update,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +44,7 @@ pub fn version_output() -> &'static str {
 
 pub fn help_output() -> String {
     format!(
-        "{version}\nLightweight terminal IDE for Git workflows and AI coding agents\n\nUSAGE:\n  micro-ide [OPTIONS] [PATH]\n\nARGS:\n  [PATH]             Directory to open on startup (defaults to current directory)\n\nOPTIONS:\n  -r, --recents      Always open the Recents modal on startup\n  -R, --no-recents   Do not open the Recents modal on startup\n  -h, --help         Print this help message and exit\n  -V, --version      Print version information and exit",
+        "{version}\nLightweight terminal IDE for Git workflows and AI coding agents\n\nUSAGE:\n  micro-ide [OPTIONS] [PATH]\n  micro-ide update\n\nARGS:\n  [PATH]             Directory to open on startup (defaults to current directory)\n\nCOMMANDS:\n  update             Download and install the latest release in place\n\nOPTIONS:\n  -r, --recents      Always open the Recents modal on startup\n  -R, --no-recents   Do not open the Recents modal on startup\n      --check-update Check if a newer release is available and exit\n      --update       Download and install the latest release in place\n  -h, --help         Print this help message and exit\n  -V, --version      Print version information and exit",
         version = version_output()
     )
 }
@@ -70,6 +72,22 @@ where
             }
             if os == "-V" || os == "--version" {
                 command = CliCommand::PrintVersion;
+                continue;
+            }
+            if os == "--check-update" {
+                command = CliCommand::CheckUpdate;
+                continue;
+            }
+            if os == "--update" {
+                command = CliCommand::Update;
+                continue;
+            }
+            if os == "update"
+                && command == CliCommand::Run
+                && startup_dir.is_none()
+                && !std::path::Path::new("update").is_dir()
+            {
+                command = CliCommand::Update;
                 continue;
             }
             if os == "-r" || os == "--recents" {

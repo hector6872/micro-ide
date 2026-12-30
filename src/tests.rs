@@ -78,6 +78,9 @@ fn test_app() -> App {
         branch_diff_modal: None,
         commit_detail_modal: None,
         markdown_preview_modal: None,
+        update_modal: None,
+        available_update: None,
+        pending_update_check: None,
         pending_worktree_cd: None,
         pending_worktree_refresh: None,
         editing_file: None,
@@ -9097,6 +9100,201 @@ fn startup_add_project_hint_and_shortcut_persist_globally() {
     std::fs::create_dir_all(&repo_c).unwrap();
     app.settings.shortcuts.add_project = ShortcutBinding::parse("none").expect("valid none");
     assert!(app.add_project_hint_msg(&repo_c).is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_semver_comparison_and_header_parsing() {
+    use crate::domain::update::{
+        is_newer_version, parse_checksum_for_asset, parse_latest_version_from_headers, parse_semver,
+    };
+
+    assert!(parse_semver("1.5.2").is_some());
+    assert!(parse_semver("v1.5.2").is_some());
+    assert!(parse_semver("1.5.2-rc.1").is_some());
+    assert!(parse_semver("not-a-version").is_none());
+
+    assert!(is_newer_version("1.5.2", "1.5.3"));
+    assert!(is_newer_version("1.5.2", "v1.6.0"));
+    assert!(is_newer_version("1.5.2", "2.0.0"));
+    assert!(is_newer_version("1.6.0-rc.1", "1.6.0"));
+    assert!(!is_newer_version("1.5.2", "1.5.2"));
+    assert!(!is_newer_version("1.6.0", "1.5.2"));
+    assert!(!is_newer_version("1.6.0", "1.6.0-rc.1"));
+
+    let headers = "HTTP/2 302 \r\ncontent-type: text/html\r\nLocation: https://github.com/hector6872/micro-ide/releases/tag/v1.7.0\r\n\r\n";
+    assert_eq!(
+        parse_latest_version_from_headers(headers).as_deref(),
+        Some("1.7.0")
+    );
+    assert_eq!(parse_latest_version_from_headers("HTTP/2 200\r\n"), None);
+
+    let sha = "a".repeat(64);
+    let checksums = format!(
+        "# comment\n{sha}  micro-ide-macos-arm64.tar.gz\n{}  micro-ide-linux-x86_64.tar.gz\n",
+        "b".repeat(64)
+    );
+    assert_eq!(
+        parse_checksum_for_asset(&checksums, "micro-ide-macos-arm64.tar.gz").as_deref(),
+        Some(sha.as_str())
+    );
+    assert_eq!(
+        parse_checksum_for_asset(&checksums, "micro-ide-windows-x86_64.zip"),
+        None
+    );
+}
+
+#[test]
+fn update_cache_roundtrip_and_dismiss() {
+    use crate::domain::update::{
+        UpdateCache, UpdateCheckOutcome, check_for_updates, dismiss_update_version,
+        load_update_cache, save_update_cache, unix_now_secs,
+    };
+
+    let dir = std::env::temp_dir().join(format!("micro_ide_update_cache_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cache_path = dir.join("update-check.json");
+
+    let now = unix_now_secs();
+    save_update_cache(
+        &cache_path,
+        &UpdateCache {
+            checked_at: now,
+            latest_version: "9.9.9".to_string(),
+            dismissed_version: None,
+        },
+    )
+    .expect("save cache");
+
+    let loaded = load_update_cache(&cache_path).expect("load cache");
+    assert_eq!(loaded.latest_version, "9.9.9");
+    assert_eq!(loaded.dismissed_version, None);
+
+    // Fresh cache returns UpdateAvailable without hitting the network
+    let outcome = check_for_updates(&cache_path, "1.5.2", false);
+    assert_eq!(
+        outcome,
+        UpdateCheckOutcome::UpdateAvailable {
+            current: "1.5.2".to_string(),
+            latest: "9.9.9".to_string(),
+            dismissed: false,
+        }
+    );
+
+    // Dismissing version persists and marks subsequent cached checks as dismissed
+    dismiss_update_version(&cache_path, "9.9.9").expect("dismiss");
+    let outcome2 = check_for_updates(&cache_path, "1.5.2", false);
+    assert_eq!(
+        outcome2,
+        UpdateCheckOutcome::UpdateAvailable {
+            current: "1.5.2".to_string(),
+            latest: "9.9.9".to_string(),
+            dismissed: true,
+        }
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn update_install_kind_and_cli_parsing() {
+    use crate::domain::cli::{CliCommand, parse_cli_args};
+    use crate::domain::update::{InstallKind, detect_install_kind};
+
+    assert_eq!(
+        detect_install_kind(Path::new("/Users/dev/micro-ide/target/release/micro-ide")),
+        InstallKind::CargoBuild
+    );
+    assert_eq!(
+        detect_install_kind(Path::new(
+            "/opt/homebrew/Cellar/micro-ide/1.5.2/bin/micro-ide"
+        )),
+        InstallKind::Homebrew
+    );
+    assert_eq!(
+        detect_install_kind(Path::new("/usr/local/bin/micro-ide")),
+        InstallKind::Standalone
+    );
+    assert_eq!(
+        detect_install_kind(Path::new("/Users/dev/bin/micro-ide")),
+        InstallKind::Standalone
+    );
+
+    assert_eq!(
+        parse_cli_args(["--check-update"]).unwrap().command,
+        CliCommand::CheckUpdate
+    );
+    assert_eq!(
+        parse_cli_args(["--update"]).unwrap().command,
+        CliCommand::Update
+    );
+    assert_eq!(
+        parse_cli_args(["update"]).unwrap().command,
+        CliCommand::Update
+    );
+}
+
+#[test]
+fn check_for_updates_setting_and_app_modal_flow() {
+    use crate::domain::update::UpdateCheckOutcome;
+
+    let def = Settings::default();
+    assert!(def.check_for_updates);
+    let disabled = Settings::from_json_str(r#"{ "check_for_updates": false }"#).unwrap();
+    assert!(!disabled.check_for_updates);
+    assert!(Settings::from_json_str(r#"{ "check_for_updates": "yes" }"#).is_err());
+
+    let dir = std::env::temp_dir().join(format!("micro_ide_update_app_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut app = test_app();
+    app.global_settings_path = dir.join("settings.json");
+
+    // Auto check with dismissed update does not show badge
+    app.apply_update_check_outcome(
+        UpdateCheckOutcome::UpdateAvailable {
+            current: "1.5.2".to_string(),
+            latest: "9.9.9".to_string(),
+            dismissed: true,
+        },
+        false,
+    );
+    assert_eq!(app.available_update, None);
+    assert!(app.update_modal.is_none());
+
+    // Auto check with non-dismissed update shows badge without forcing modal
+    app.apply_update_check_outcome(
+        UpdateCheckOutcome::UpdateAvailable {
+            current: "1.5.2".to_string(),
+            latest: "9.9.9".to_string(),
+            dismissed: false,
+        },
+        false,
+    );
+    assert_eq!(app.available_update.as_deref(), Some("9.9.9"));
+    assert!(app.update_modal.is_none());
+
+    // Opening modal and dismissing clears badge and closes modal
+    app.open_update_modal();
+    assert!(app.update_modal.is_some());
+    assert!(app.has_modal_open());
+    app.dismiss_available_update();
+    assert!(app.update_modal.is_none());
+    assert!(app.available_update.is_none());
+
+    // Manual check opens modal even if previously dismissed
+    app.apply_update_check_outcome(
+        UpdateCheckOutcome::UpdateAvailable {
+            current: "1.5.2".to_string(),
+            latest: "9.9.9".to_string(),
+            dismissed: true,
+        },
+        true,
+    );
+    assert_eq!(app.available_update.as_deref(), Some("9.9.9"));
+    assert!(app.update_modal.is_some());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

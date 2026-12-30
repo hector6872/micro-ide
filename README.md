@@ -44,6 +44,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 - **Command Palette**: fuzzy-filterable global and modal-contextual commands with `[LAST]` action pinning.
 - **Mouse & multi-window**: panel-scoped drag/double-click text selection (with auto-copy toggle), wheel scrolling, and `App: New Instance`.
 - **Layered configuration**: `Default → Global → Local` (`.micro-ide/settings.json`) with inline editor & live validation, custom keybindings (`keybindings.json` with per-OS overrides), and custom themes (`themes/*.json`).
+- **Update notifications & self-update**: non-blocking startup check (24h cache, toggleable via `check_for_updates`) with a clickable `[↑ vX.Y.Z]` status-bar badge, `App: Check for Updates` in the Command Palette, and in-place CLI updates via `micro-ide update` (with SHA-256 checksum verification).
 
 > See [Keyboard Shortcuts & Mouse](docs/SHORTCUTS.md), [Configuration](docs/SETTINGS.md), and [Themes](docs/THEME.md) for full details.
 
@@ -77,6 +78,17 @@ sudo mv micro-ide /usr/local/bin/
 > xattr -d com.apple.quarantine /path/to/micro-ide
 > ```
 > Or go to **System Settings → Privacy & Security** and click **Open Anyway**.
+
+### Updating
+
+If you installed a pre-built binary, update it in place at its current location (e.g. `~/bin/micro-ide` or `/usr/local/bin/micro-ide`):
+
+```bash
+micro-ide update           # Downloads the latest GitHub release, verifies SHA-256, and replaces the binary
+micro-ide --check-update   # Checks if a newer release is available without modifying anything
+```
+
+If the binary is installed in a root-owned directory such as `/usr/local/bin`, run `sudo micro-ide update`. Inside the TUI, `micro-ide` also checks for updates in the background once every 24 hours (configurable via `check_for_updates` in `settings.json` or `MICRO_IDE_NO_UPDATE_CHECK=1`) and shows a clickable `[↑ vX.Y.Z]` badge in the status bar — or run `App: Check for Updates` from the Command Palette (`Ctrl+P`).
 
 ---
 
@@ -159,6 +171,8 @@ You can also pass a target directory or CLI flags:
 
 ```bash
 micro-ide [PATH]              # Open a specific directory (defaults to current directory)
+micro-ide update              # Download and install the latest release in place (also: --update)
+micro-ide --check-update      # Check if a newer release is available and exit
 micro-ide --recents           # or: -r — always open the Recents modal on startup
 micro-ide --no-recents        # or: -R — do not open the Recents modal on startup
 micro-ide --help              # or: -h — show CLI usage and exit

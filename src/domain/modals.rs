@@ -318,4 +318,13 @@ pub enum StatusHintAction {
     AddProject,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct UpdateModalState {
+    pub current_version: String,
+    pub latest_version: String,
+    pub release_url: String,
+    pub update_command: String,
+    pub install_path: Option<String>,
+}
+
 pub type GitTagResult = Result<(String, Option<String>), String>;

@@ -45,7 +45,7 @@ use crate::domain::{
         Focus, GitTagResult, HistoryLoadSnapshot, MarkdownPreviewFocus, MarkdownPreviewPrompt,
         MarkdownPreviewSource, PendingAgentQueueSend, ProjectEntry, ProjectModalMode,
         ProjectModalState, StatusHintAction, TagModalField, TagModalState,
-        TerminalCommandsModalMode, TerminalCommandsModalState, WorktreeModalMode,
+        TerminalCommandsModalMode, TerminalCommandsModalState, UpdateModalState, WorktreeModalMode,
         WorktreeModalState, filtered_project_entries, filtered_terminal_commands,
     },
     os::{
@@ -66,6 +66,11 @@ use crate::domain::{
     },
     ssh::{RemoteTermState, SshHostEntry, load_ssh_config_hosts},
     style::{ListSelection, StyledLine, ViewportRect},
+    update::{
+        UpdateCheckOutcome, check_for_updates, dismiss_update_version,
+        is_update_check_disabled_by_env, recommended_update_command, release_page_url,
+        update_cache_path,
+    },
 };
 
 mod agent;
@@ -128,6 +133,9 @@ pub struct App {
     pub branch_diff_modal: Option<BranchDiffModalState>,
     pub commit_detail_modal: Option<CommitDetailModalState>,
     pub markdown_preview_modal: Option<MarkdownPreviewModalState>,
+    pub update_modal: Option<UpdateModalState>,
+    pub available_update: Option<String>,
+    pub pending_update_check: Option<(bool, std::sync::mpsc::Receiver<UpdateCheckOutcome>)>,
     pub pending_worktree_cd: Option<PathBuf>,
     pub pending_worktree_refresh: Option<String>,
     pub editing_file: Option<String>,
@@ -282,6 +290,9 @@ impl App {
             branch_diff_modal: None,
             commit_detail_modal: None,
             markdown_preview_modal: None,
+            update_modal: None,
+            available_update: None,
+            pending_update_check: None,
             pending_worktree_cd: None,
             pending_worktree_refresh: None,
             editing_file: None,
@@ -476,5 +487,132 @@ impl App {
             self.editor_selection_anchor,
             self.editor_cursor,
         )
+    }
+
+    pub fn maybe_start_startup_update_check(&mut self) {
+        if self.settings.check_for_updates && !is_update_check_disabled_by_env() {
+            self.start_update_check(false);
+        }
+    }
+
+    pub fn start_update_check(&mut self, manual: bool) {
+        if self.pending_update_check.is_some() {
+            if manual {
+                self.status_msg = "Checking for updates...".to_string();
+            }
+            return;
+        }
+        if manual {
+            self.status_msg = "Checking for updates...".to_string();
+        }
+        let cache_path = update_cache_path(&self.global_settings_path);
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending_update_check = Some((manual, rx));
+        std::thread::spawn(move || {
+            let outcome = check_for_updates(&cache_path, &current, manual);
+            let _ = tx.send(outcome);
+        });
+    }
+
+    pub fn poll_pending_update_check(&mut self) -> bool {
+        let Some((manual, rx)) = self.pending_update_check.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.apply_update_check_outcome(outcome, manual);
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                self.pending_update_check = Some((manual, rx));
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if manual {
+                    self.status_msg = "Update check failed".to_string();
+                }
+                manual
+            }
+        }
+    }
+
+    pub fn apply_update_check_outcome(&mut self, outcome: UpdateCheckOutcome, manual: bool) {
+        match outcome {
+            UpdateCheckOutcome::UpdateAvailable {
+                latest, dismissed, ..
+            } => {
+                if manual || !dismissed {
+                    self.available_update = Some(latest.clone());
+                }
+                if manual {
+                    self.open_update_modal();
+                }
+            }
+            UpdateCheckOutcome::UpToDate { current, .. } => {
+                self.available_update = None;
+                if manual {
+                    self.status_msg = format!("micro-ide v{current} is up to date");
+                }
+            }
+            UpdateCheckOutcome::Failed(err) => {
+                if manual {
+                    self.status_msg = format!("Update check failed: {err}");
+                }
+            }
+        }
+    }
+
+    pub fn open_update_modal(&mut self) {
+        let Some(latest) = self.available_update.clone() else {
+            return;
+        };
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
+        let update_command = recommended_update_command(exe.as_deref());
+        let install_path = exe.map(|p| p.display().to_string());
+        self.update_modal = Some(UpdateModalState {
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+            latest_version: latest.clone(),
+            release_url: release_page_url(&latest),
+            update_command,
+            install_path,
+        });
+    }
+
+    pub fn dismiss_available_update(&mut self) {
+        let version = self
+            .update_modal
+            .as_ref()
+            .map(|m| m.latest_version.clone())
+            .or_else(|| self.available_update.clone());
+        self.update_modal = None;
+        self.available_update = None;
+        if let Some(ver) = version {
+            let cache_path = update_cache_path(&self.global_settings_path);
+            let _ = dismiss_update_version(&cache_path, &ver);
+            self.status_msg = format!("Dismissed update v{ver}");
+        }
+    }
+
+    pub fn copy_update_command(&mut self) {
+        let Some(cmd) = self.update_modal.as_ref().map(|m| m.update_command.clone()) else {
+            return;
+        };
+        match copy_to_clipboard(&cmd) {
+            Ok(()) => self.status_msg = format!("Copied: {cmd}"),
+            Err(err) => self.status_msg = format!("Failed to copy command: {err}"),
+        }
+    }
+
+    pub fn open_update_release_page(&mut self) {
+        let Some(url) = self.update_modal.as_ref().map(|m| m.release_url.clone()) else {
+            return;
+        };
+        match open_url(&url) {
+            Ok(()) => self.status_msg = format!("Opened {url}"),
+            Err(err) => self.status_msg = format!("Failed to open {url}: {err}"),
+        }
     }
 }

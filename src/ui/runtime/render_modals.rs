@@ -44,6 +44,7 @@ impl TuiState {
             agent_body_area,
             agent_passthrough_hit,
             status_passthrough_hit,
+            status_update_hit,
             commit_push_checkbox_hit,
             commit_input_area,
             commit_input_scroll_y,
@@ -659,6 +660,85 @@ impl TuiState {
                         cb_area,
                     );
                 }
+            }
+        }
+
+        // Update available popup
+        if let Some(ref modal) = app.update_modal {
+            let mut lines: Vec<Line> = vec![
+                Line::from(vec![
+                    Span::styled(
+                        "Version:  ",
+                        Style::default().fg(app.settings.theme.muted_color.into()),
+                    ),
+                    Span::raw(format!("v{}", modal.current_version)),
+                    Span::styled(
+                        "  →  ",
+                        Style::default().fg(app.settings.theme.muted_color.into()),
+                    ),
+                    Span::styled(
+                        format!("v{}", modal.latest_version),
+                        Style::default()
+                            .fg(app.settings.theme.accent_color.into())
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(
+                        "Update:   ",
+                        Style::default().fg(app.settings.theme.muted_color.into()),
+                    ),
+                    Span::styled(
+                        modal.update_command.as_str(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled(
+                        "Release:  ",
+                        Style::default().fg(app.settings.theme.muted_color.into()),
+                    ),
+                    Span::raw(modal.release_url.as_str()),
+                ]),
+            ];
+            if let Some(ref path) = modal.install_path {
+                lines.push(Line::from(vec![
+                    Span::styled(
+                        "Binary:   ",
+                        Style::default().fg(app.settings.theme.muted_color.into()),
+                    ),
+                    Span::styled(
+                        path.as_str(),
+                        Style::default().fg(app.settings.theme.muted_color.into()),
+                    ),
+                ]));
+            }
+            let max_line_w = lines.iter().map(Line::width).max().unwrap_or(0) as u16;
+            let footer = "o: open release notes | c: copy command | d: ignore version";
+            let min_w = (footer.chars().count() as u16) + 6;
+            let desired_w = (max_line_w + 6)
+                .max(min_w)
+                .min(f.area().width.saturating_sub(2).max(20));
+            let inner_w = desired_w.saturating_sub(6).max(1);
+            let content_h = wrapped_lines_height(&lines, inner_w).max(lines.len() as u16);
+            let height = content_h + 4;
+            let area = centered_fixed_rect(desired_w, height, f.area());
+            f.render_widget(Clear, area);
+            if app.settings.theme.bg_color != DomainColor::Reset
+                || app.settings.theme.fg_color != DomainColor::Reset
+            {
+                f.render_widget(Block::default().style(base_style), area);
+            }
+            let block = popup_block(
+                "UPDATE AVAILABLE",
+                Some(footer),
+                app.settings.theme.accent_color,
+                app.settings.theme.muted_color,
+            );
+            let inner = block.inner(area);
+            f.render_widget(block, area);
+            if inner.width > 0 && inner.height > 0 {
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
             }
         }
 

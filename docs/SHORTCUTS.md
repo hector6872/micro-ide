@@ -65,6 +65,7 @@
 | `Alt+R` (in `Files`) | Revert (discard) all working tree changes (with confirmation) |
 | *(unbound — via Command Palette)* | Manually refresh Git status, diff, and history (`Git: Refresh`) |
 | `r` (in `Remote Terminal` selector) | Reload `~/.ssh/config` hosts (also available as `Terminal: Reload SSH Hosts` in the Command Palette) |
+| *(unbound — via Command Palette)* | Check for updates (`App: Check for Updates`, or click `[↑ vX.Y.Z]` in the status bar when an update is available; modal keys: `o`: open release notes, `c`: copy update command, `d`: ignore version, `Esc`/`q`: close) |
 | `Ctrl+Q` (or `exit` in Local Terminal) | Quit `micro-ide` |
 
 > **Tip (native terminal selection):** While mouse capture is ON, dragging or double-clicking selects text inside the active panel (`micro-ide` copies on release by default, or on `Alt+C` if `auto_copy_selection` is `false`). To use your terminal's native selection instead, hold `Fn` (Terminal.app) / `Option` (iTerm2) / `Shift` (VS Code, Ghostty, Linux) while dragging, or run `View: Toggle Mouse Capture` from the Command Palette (`Ctrl+P`).

@@ -44,6 +44,7 @@ impl TuiState {
             agent_body_area,
             agent_passthrough_hit,
             status_passthrough_hit,
+            status_update_hit,
             commit_push_checkbox_hit,
             commit_input_area,
             commit_input_scroll_y,
@@ -711,6 +712,7 @@ impl TuiState {
         agent_quick_hits.clear();
         *agent_passthrough_hit = Rect::default();
         *status_passthrough_hit = Rect::default();
+        *status_update_hit = Rect::default();
         *commit_push_checkbox_hit = Rect::default();
         *commit_input_area = Rect::default();
         *commit_input_scroll_y = 0;
@@ -1111,10 +1113,23 @@ impl TuiState {
         } else {
             Style::default().fg(app.settings.theme.status_color.into())
         };
-        let status_left = Paragraph::new(Line::from(vec![
-            Span::raw(" "),
-            Span::styled(app.status_msg.as_str(), status_style),
-        ]));
+        let mut status_spans = vec![Span::raw(" ")];
+        if let Some(ref latest) = app.available_update {
+            let badge = format!("[↑ v{latest}]");
+            let badge_w = badge.chars().count() as u16;
+            if status_cols[0].width > badge_w + 2 {
+                *status_update_hit = Rect::new(status_cols[0].x + 1, status_cols[0].y, badge_w, 1);
+                status_spans.push(Span::styled(
+                    badge,
+                    Style::default()
+                        .fg(app.settings.theme.accent_color.into())
+                        .add_modifier(Modifier::BOLD),
+                ));
+                status_spans.push(Span::raw(" "));
+            }
+        }
+        status_spans.push(Span::styled(app.status_msg.as_str(), status_style));
+        let status_left = Paragraph::new(Line::from(status_spans));
         f.render_widget(status_left, status_cols[0]);
 
         let shortcuts = Paragraph::new(format_status_bar_right(
@@ -1145,6 +1160,7 @@ impl TuiState {
             || app.branch_diff_modal.is_some()
             || app.commit_detail_modal.is_some()
             || app.markdown_preview_modal.is_some()
+            || app.update_modal.is_some()
             || app.palette_open
         {
             dim_background(f);

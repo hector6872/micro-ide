@@ -892,7 +892,8 @@ impl App {
             && self.confirm_revert.is_none()
             && self.confirm_push.is_none()
             && self.confirm_history_reset.is_none()
-            && self.confirm_agent_queue_delete.is_none();
+            && self.confirm_agent_queue_delete.is_none()
+            && self.update_modal.is_none();
         if !no_blocking_modal {
             return false;
         }
@@ -919,6 +920,7 @@ impl App {
             || self.confirm_history_reset.is_some()
             || self.tag_modal.is_some()
             || self.confirm_agent_queue_delete.is_some()
+            || self.update_modal.is_some()
     }
 
     #[cfg(test)]
@@ -1175,6 +1177,7 @@ impl App {
             PaletteAction::EditSettingsGlobal => self.open_global_settings_editor(),
             PaletteAction::EditSettingsLocal => self.open_local_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
+            PaletteAction::CheckForUpdates => self.start_update_check(true),
             PaletteAction::NewInstance => self.launch_new_instance(),
             PaletteAction::Quit => self.should_quit = true,
             // Modal-specific actions

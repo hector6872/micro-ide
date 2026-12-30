@@ -20,3 +20,4 @@ pub mod shortcuts;
 pub mod ssh;
 pub mod style;
 pub mod theme;
+pub mod update;

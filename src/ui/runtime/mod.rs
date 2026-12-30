@@ -135,6 +135,7 @@ pub(super) struct TuiState {
     pub(super) agent_body_area: Rect,
     pub(super) agent_passthrough_hit: Rect,
     pub(super) status_passthrough_hit: Rect,
+    pub(super) status_update_hit: Rect,
     pub(super) commit_push_checkbox_hit: Rect,
     pub(super) commit_input_area: Rect,
     pub(super) commit_input_scroll_y: usize,
@@ -162,6 +163,7 @@ pub(super) struct TuiState {
 pub fn run_tui(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     let has_explicit_startup_dir = apply_startup_dir(cli.startup_dir);
     let mut app = App::new();
+    app.maybe_start_startup_update_check();
     let recents_opened =
         app.maybe_open_startup_recents_modal(has_explicit_startup_dir, cli.recents_override);
     if !recents_opened {
@@ -259,6 +261,7 @@ pub fn run_tui(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         agent_body_area: Rect::default(),
         agent_passthrough_hit: Rect::default(),
         status_passthrough_hit: Rect::default(),
+        status_update_hit: Rect::default(),
         commit_push_checkbox_hit: Rect::default(),
         commit_input_area: Rect::default(),
         commit_input_scroll_y: 0,
@@ -323,6 +326,9 @@ pub fn run_tui(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             tui.needs_redraw = true;
         }
         if tui.app.poll_pending_diff_load() {
+            tui.needs_redraw = true;
+        }
+        if tui.app.poll_pending_update_check() {
             tui.needs_redraw = true;
         }
         if main_seq != last_draw_main_seq {

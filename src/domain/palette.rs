@@ -59,6 +59,7 @@ pub enum PaletteAction {
     EditSettingsGlobal,
     EditSettingsLocal,
     ReloadSettings,
+    CheckForUpdates,
     NewInstance,
     Quit,
     // Modal-specific actions
@@ -510,6 +511,11 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "Settings: Reload",
         shortcut: "",
         action: PaletteAction::ReloadSettings,
+    },
+    PaletteItem {
+        label: "App: Check for Updates",
+        shortcut: "",
+        action: PaletteAction::CheckForUpdates,
     },
     PaletteItem {
         label: "App: New Instance",

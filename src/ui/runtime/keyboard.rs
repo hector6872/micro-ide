@@ -45,6 +45,7 @@ impl TuiState {
             agent_body_area,
             agent_passthrough_hit,
             status_passthrough_hit,
+            status_update_hit,
             commit_push_checkbox_hit,
             commit_input_area,
             commit_input_scroll_y,
@@ -126,6 +127,7 @@ impl TuiState {
                             && app.branch_diff_modal.is_none()
                             && app.commit_detail_modal.is_none()
                             && app.markdown_preview_modal.is_none()
+                            && app.update_modal.is_none()
                             && app.editing_file.is_none()
                             && !app.commit_popup
                             && app.confirm_revert.is_none()
@@ -654,6 +656,24 @@ impl TuiState {
             return false;
         }
         // 0b2. If the commit detail modal is open
+        if app.update_modal.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.update_modal = None;
+                }
+                KeyCode::Char('o') => {
+                    app.open_update_release_page();
+                }
+                KeyCode::Char('c') => {
+                    app.copy_update_command();
+                }
+                KeyCode::Char('d') => {
+                    app.dismiss_available_update();
+                }
+                _ => {}
+            }
+            return false;
+        }
         if app.commit_detail_modal.is_some() {
             if app.panel_selection.is_some()
                 && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
@@ -1915,6 +1935,7 @@ impl TuiState {
             agent_body_area,
             agent_passthrough_hit,
             status_passthrough_hit,
+            status_update_hit,
             commit_push_checkbox_hit,
             commit_input_area,
             commit_input_scroll_y,
