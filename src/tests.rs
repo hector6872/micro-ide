@@ -2478,7 +2478,6 @@ fn loads_keybindings_file_and_ui_helpers_reflect_custom_shortcuts() {
         false,
         false,
         false,
-        false,
     );
     let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
     assert!(rendered.contains(&format!("{}+Space Palette", ALT_MOD_LABEL)));
@@ -4098,7 +4097,6 @@ fn resize_mode_adjusts_panels_prompts_on_exit_and_layout_save_reset_work() {
         &app.settings.shortcuts,
         &theme,
         Focus::Files,
-        false,
         false,
         false,
         false,
@@ -6193,7 +6191,7 @@ fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
     let theme = Theme::default();
     let line_text = |focus: Focus, pass: bool, running: bool, editing: bool| -> String {
         format_status_bar_right(
-            &defaults, &theme, focus, pass, running, editing, false, false, false,
+            &defaults, &theme, focus, pass, running, editing, false, false,
         )
         .spans
         .iter()
@@ -6206,6 +6204,8 @@ fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
     assert!(normal_text.contains("r Revert"));
     assert!(normal_text.contains(&format!("{} Revert All", REVERT_ALL_SHORTCUT)));
     assert!(normal_text.contains("Palette"));
+    assert!(!normal_text.contains("Zoom"));
+    assert!(!normal_text.contains("F12"));
     assert!(!normal_text.contains("Quit"));
     assert!(!normal_text.contains("PASSTHROUGH ON"));
 
@@ -8633,7 +8633,6 @@ fn markdown_preview_opens_from_files_and_branch_diff_and_exposes_palette_actions
         false,
         false,
         app.selected_file_is_markdown(),
-        false,
         false,
     )
     .spans
