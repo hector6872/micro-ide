@@ -1,0 +1,182 @@
+//! Presentation-agnostic colors and styled text primitives.
+//!
+//! Frontends (ratatui today, iced or others in the future) map these types to their own
+//! rendering primitives via `ui::mapper`.
+
+use std::ops::{BitOr, BitOrAssign};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum DomainColor {
+    #[default]
+    Reset,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    Gray,
+    DarkGray,
+    LightRed,
+    LightGreen,
+    LightYellow,
+    LightBlue,
+    LightMagenta,
+    LightCyan,
+    White,
+    Rgb(u8, u8, u8),
+    Indexed(u8),
+}
+
+pub fn parse_color(spec: &str) -> Result<DomainColor, String> {
+    let s = spec.trim().to_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        if hex.len() == 6 {
+            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| format!("Bad hex: {spec}"))?;
+            return Ok(DomainColor::Rgb(r, g, b));
+        }
+        return Err(format!("Expected #RRGGBB hex color: {spec}"));
+    }
+    if let Ok(idx) = s.parse::<u8>() {
+        return Ok(DomainColor::Indexed(idx));
+    }
+    match s.as_str() {
+        "black" => Ok(DomainColor::Black),
+        "red" => Ok(DomainColor::Red),
+        "green" => Ok(DomainColor::Green),
+        "yellow" => Ok(DomainColor::Yellow),
+        "blue" => Ok(DomainColor::Blue),
+        "magenta" => Ok(DomainColor::Magenta),
+        "cyan" => Ok(DomainColor::Cyan),
+        "gray" | "grey" => Ok(DomainColor::Gray),
+        "darkgray" | "darkgrey" | "dark_gray" => Ok(DomainColor::DarkGray),
+        "lightred" | "light_red" => Ok(DomainColor::LightRed),
+        "lightgreen" | "light_green" => Ok(DomainColor::LightGreen),
+        "lightyellow" | "light_yellow" => Ok(DomainColor::LightYellow),
+        "lightblue" | "light_blue" => Ok(DomainColor::LightBlue),
+        "lightmagenta" | "light_magenta" => Ok(DomainColor::LightMagenta),
+        "lightcyan" | "light_cyan" => Ok(DomainColor::LightCyan),
+        "white" => Ok(DomainColor::White),
+        "reset" | "default" => Ok(DomainColor::Reset),
+        _ => Err(format!("Unknown color: {spec}")),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct TextModifier(u8);
+
+#[allow(dead_code)]
+impl TextModifier {
+    pub const NONE: Self = Self(0);
+    pub const BOLD: Self = Self(1 << 0);
+    pub const DIM: Self = Self(1 << 1);
+    pub const ITALIC: Self = Self(1 << 2);
+    pub const UNDERLINED: Self = Self(1 << 3);
+    pub const REVERSED: Self = Self(1 << 4);
+    pub const CROSSED_OUT: Self = Self(1 << 5);
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl BitOr for TextModifier {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for TextModifier {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub struct TextStyle {
+    pub fg: Option<DomainColor>,
+    pub bg: Option<DomainColor>,
+    pub modifiers: TextModifier,
+}
+
+#[allow(dead_code)]
+impl TextStyle {
+    pub const fn new() -> Self {
+        Self {
+            fg: None,
+            bg: None,
+            modifiers: TextModifier::NONE,
+        }
+    }
+
+    pub const fn fg(mut self, color: DomainColor) -> Self {
+        self.fg = Some(color);
+        self
+    }
+
+    pub const fn bg(mut self, color: DomainColor) -> Self {
+        self.bg = Some(color);
+        self
+    }
+
+    pub fn add_modifier(mut self, modifier: TextModifier) -> Self {
+        self.modifiers |= modifier;
+        self
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StyledSpan {
+    pub text: String,
+    pub style: TextStyle,
+}
+
+#[allow(dead_code)]
+impl StyledSpan {
+    pub fn raw(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            style: TextStyle::default(),
+        }
+    }
+
+    pub fn styled(text: impl Into<String>, style: TextStyle) -> Self {
+        Self {
+            text: text.into(),
+            style,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct StyledLine {
+    pub spans: Vec<StyledSpan>,
+}
+
+#[allow(dead_code)]
+impl StyledLine {
+    pub fn from_spans(spans: Vec<StyledSpan>) -> Self {
+        Self { spans }
+    }
+
+    pub fn raw(text: impl Into<String>) -> Self {
+        Self {
+            spans: vec![StyledSpan::raw(text)],
+        }
+    }
+
+    pub fn styled(text: impl Into<String>, style: TextStyle) -> Self {
+        Self {
+            spans: vec![StyledSpan::styled(text, style)],
+        }
+    }
+}

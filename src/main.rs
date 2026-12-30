@@ -1,3 +1,17 @@
+mod domain;
+mod ui;
+
+use domain::{
+    input::ShortcutBinding,
+    json::{
+        parse_json_string, split_json_key_value, split_json_top_level,
+        split_json_top_level_with_offsets, unquote_json,
+    },
+    style::DomainColor,
+    theme::Theme,
+};
+use ui::mapper::ShortcutMatchExt;
+
 use crossterm::{
     event::{
         self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
@@ -691,11 +705,6 @@ struct PaletteEntry {
 }
 
 #[cfg(target_os = "macos")]
-const ALT_MOD_LABEL: &str = "Opt";
-#[cfg(not(target_os = "macos"))]
-const ALT_MOD_LABEL: &str = "Alt";
-
-#[cfg(target_os = "macos")]
 const REVERT_ALL_SHORTCUT: &str = "Opt+R";
 #[cfg(not(target_os = "macos"))]
 const REVERT_ALL_SHORTCUT: &str = "Alt+R";
@@ -1085,9 +1094,11 @@ fn format_palette_item_line_with_badge(
     shortcut: &str,
     is_last: bool,
     width: usize,
-    palette_color: Color,
-    muted_color: Color,
+    palette_color: impl Into<Color>,
+    muted_color: impl Into<Color>,
 ) -> Line<'static> {
+    let palette_color = palette_color.into();
+    let muted_color = muted_color.into();
     let badge = if is_last { "[LAST] " } else { "" };
     let mut spans = Vec::new();
     if is_last {
@@ -1131,19 +1142,19 @@ fn format_status_bar_items(items: &[(&str, &str)], theme: &Theme) -> Line<'stati
         if idx > 0 {
             spans.push(Span::styled(
                 "  ·  ",
-                Style::default().fg(theme.muted_color),
+                Style::default().fg(theme.muted_color.into()),
             ));
         }
         spans.push(Span::styled(
             (*key).to_string(),
-            Style::default().fg(theme.status_color),
+            Style::default().fg(theme.status_color.into()),
         ));
         let suffix = if idx + 1 == items.len() {
             format!(" {label} ")
         } else {
             format!(" {label}")
         };
-        spans.push(Span::styled(suffix, Style::default().fg(theme.muted_color)));
+        spans.push(Span::styled(suffix, Style::default().fg(theme.muted_color.into())));
     }
     Line::from(spans)
 }
@@ -1291,11 +1302,11 @@ fn format_status_bar_right(
         Span::styled(
             " PASSTHROUGH ON ",
             Style::default()
-                .fg(theme.accent_color)
+                .fg(theme.accent_color.into())
                 .add_modifier(Modifier::BOLD | Modifier::REVERSED),
         ),
-        Span::styled("  ·  ", Style::default().fg(theme.muted_color)),
-        Span::styled(exit_hint, Style::default().fg(theme.status_color)),
+        Span::styled("  ·  ", Style::default().fg(theme.muted_color.into())),
+        Span::styled(exit_hint, Style::default().fg(theme.status_color.into())),
         Span::raw(" "),
     ])
 }
@@ -1325,334 +1336,6 @@ struct AgentLauncher {
 struct TerminalCommand {
     name: String,
     command: String,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct Theme {
-    bg_color: Color,
-    fg_color: Color,
-    accent_color: Color,
-    palette_color: Color,
-    palette_select_bg: Color,
-    palette_select_fg: Color,
-    divider_color: Color,
-    status_color: Color,
-    muted_color: Color,
-    stop_color: Color,
-    diff_add_color: Color,
-    diff_del_color: Color,
-    diff_hunk_color: Color,
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        Self {
-            bg_color: Color::Reset,
-            fg_color: Color::Reset,
-            accent_color: Color::Yellow,
-            palette_color: Color::Cyan,
-            palette_select_bg: Color::DarkGray,
-            palette_select_fg: Color::White,
-            divider_color: Color::DarkGray,
-            status_color: Color::DarkGray,
-            muted_color: Color::DarkGray,
-            stop_color: Color::Red,
-            diff_add_color: Color::Green,
-            diff_del_color: Color::Red,
-            diff_hunk_color: Color::Cyan,
-        }
-    }
-}
-
-impl Theme {
-    fn default_json() -> &'static str {
-        r#"{
-  "bg_color": "reset",
-  "fg_color": "reset",
-  "accent_color": "yellow",
-  "palette_color": "cyan",
-  "palette_select_bg": "darkgray",
-  "palette_select_fg": "white",
-  "divider_color": "darkgray",
-  "status_color": "darkgray",
-  "muted_color": "darkgray",
-  "stop_color": "red",
-  "diff_add_color": "green",
-  "diff_del_color": "red",
-  "diff_hunk_color": "cyan"
-}
-"#
-    }
-
-    fn from_json_str(raw: &str) -> Result<Self, String> {
-        let mut t = Self::default();
-        let trimmed = raw.trim();
-        let inner = trimmed
-            .strip_prefix('{')
-            .and_then(|v| v.strip_suffix('}'))
-            .ok_or_else(|| "Expected JSON object".to_string())?;
-
-        for entry in split_json_top_level(inner, ',')? {
-            let entry = entry.trim();
-            if entry.is_empty() {
-                continue;
-            }
-            let (k_raw, v_raw) = split_json_key_value(entry)?;
-            let key = unquote_json(k_raw.trim())?;
-            let val = v_raw.trim();
-
-            match key {
-                "bg_color" => t.bg_color = parse_color(unquote_json(val)?)?,
-                "fg_color" => t.fg_color = parse_color(unquote_json(val)?)?,
-                "accent_color" => t.accent_color = parse_color(unquote_json(val)?)?,
-                "palette_color" => t.palette_color = parse_color(unquote_json(val)?)?,
-                "palette_select_bg" => t.palette_select_bg = parse_color(unquote_json(val)?)?,
-                "palette_select_fg" => t.palette_select_fg = parse_color(unquote_json(val)?)?,
-                "divider_color" => t.divider_color = parse_color(unquote_json(val)?)?,
-                "status_color" => t.status_color = parse_color(unquote_json(val)?)?,
-                "muted_color" => t.muted_color = parse_color(unquote_json(val)?)?,
-                "stop_color" => t.stop_color = parse_color(unquote_json(val)?)?,
-                "diff_add_color" => t.diff_add_color = parse_color(unquote_json(val)?)?,
-                "diff_del_color" => t.diff_del_color = parse_color(unquote_json(val)?)?,
-                "diff_hunk_color" => t.diff_hunk_color = parse_color(unquote_json(val)?)?,
-                _ => {}
-            }
-        }
-        Ok(t)
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct KeyChord {
-    modifiers: KeyModifiers,
-    allow_super_as_mod: bool,
-    code: KeyCode,
-    display: String,
-}
-
-impl KeyChord {
-    fn parse(raw: &str) -> Result<Self, String> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("Empty shortcut chord".to_string());
-        }
-
-        // Handle trailing '+' like "Ctrl++" as well as standard "Ctrl+P".
-        let mut parts: Vec<&str> = trimmed.split('+').map(str::trim).collect();
-        let key_part = if trimmed.ends_with("++") {
-            parts.pop();
-            parts.pop();
-            "+"
-        } else {
-            parts.pop().unwrap_or("")
-        };
-
-        if key_part.is_empty() {
-            return Err(format!("Missing key in shortcut '{raw}'"));
-        }
-
-        let mut modifiers = KeyModifiers::NONE;
-        let mut allow_super_as_mod = false;
-
-        for m in parts {
-            if m.is_empty() {
-                return Err(format!("Empty modifier in shortcut '{raw}'"));
-            }
-            match m.to_ascii_lowercase().as_str() {
-                "mod" | "cmdorctrl" | "primary" => {
-                    modifiers |= KeyModifiers::CONTROL;
-                    allow_super_as_mod = true;
-                }
-                "ctrl" | "control" => {
-                    modifiers |= KeyModifiers::CONTROL;
-                }
-                "alt" | "opt" | "option" | "meta" => {
-                    modifiers |= KeyModifiers::ALT;
-                }
-                "shift" => {
-                    modifiers |= KeyModifiers::SHIFT;
-                }
-                "super" | "cmd" | "command" | "win" => {
-                    modifiers |= KeyModifiers::SUPER;
-                }
-                _ => return Err(format!("Unknown modifier '{m}' in shortcut '{raw}'")),
-            }
-        }
-
-        let (code, key_label) = parse_shortcut_key(key_part, !modifiers.is_empty(), raw)?;
-
-        let mut labels = Vec::new();
-        if modifiers.contains(KeyModifiers::CONTROL) {
-            labels.push("Ctrl");
-        }
-        if modifiers.contains(KeyModifiers::ALT) {
-            labels.push(ALT_MOD_LABEL);
-        }
-        if modifiers.contains(KeyModifiers::SHIFT) {
-            labels.push("Shift");
-        }
-        if modifiers.contains(KeyModifiers::SUPER) {
-            #[cfg(target_os = "macos")]
-            labels.push("Cmd");
-            #[cfg(not(target_os = "macos"))]
-            labels.push("Super");
-        }
-        labels.push(&key_label);
-
-        Ok(Self {
-            modifiers,
-            allow_super_as_mod,
-            code,
-            display: labels.join("+"),
-        })
-    }
-
-    fn matches(&self, key: &KeyEvent) -> bool {
-        let code_matches = match (self.code, key.code) {
-            (KeyCode::Char(expected), KeyCode::Char(actual)) => {
-                if self
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-                    || self.modifiers.contains(KeyModifiers::SHIFT)
-                    || self.allow_super_as_mod
-                {
-                    expected.eq_ignore_ascii_case(&actual)
-                } else {
-                    expected == actual
-                }
-            }
-            _ => self.code == key.code,
-        };
-        if !code_matches {
-            return false;
-        }
-
-        let actual = key.modifiers;
-        let ctrl_ok = if self.allow_super_as_mod {
-            actual.contains(KeyModifiers::CONTROL) || actual.contains(KeyModifiers::SUPER)
-        } else {
-            actual.contains(KeyModifiers::CONTROL) == self.modifiers.contains(KeyModifiers::CONTROL)
-        };
-        if !ctrl_ok {
-            return false;
-        }
-
-        let super_ok = if self.allow_super_as_mod && !self.modifiers.contains(KeyModifiers::SUPER) {
-            true
-        } else {
-            actual.contains(KeyModifiers::SUPER) == self.modifiers.contains(KeyModifiers::SUPER)
-        };
-        if !super_ok {
-            return false;
-        }
-
-        if actual.contains(KeyModifiers::ALT) != self.modifiers.contains(KeyModifiers::ALT) {
-            return false;
-        }
-
-        let allow_implicit_shift = self.modifiers.is_empty()
-            && matches!(self.code, KeyCode::Char(c) if c.is_ascii_uppercase());
-        allow_implicit_shift
-            || actual.contains(KeyModifiers::SHIFT) == self.modifiers.contains(KeyModifiers::SHIFT)
-    }
-}
-
-fn parse_shortcut_key(
-    key_part: &str,
-    has_modifiers: bool,
-    raw: &str,
-) -> Result<(KeyCode, String), String> {
-    let lower = key_part.to_ascii_lowercase();
-    if let Some(num_str) = lower.strip_prefix('f')
-        && let Ok(n) = num_str.parse::<u8>()
-        && (1..=24).contains(&n)
-    {
-        return Ok((KeyCode::F(n), format!("F{n}")));
-    }
-    match lower.as_str() {
-        "enter" | "return" => return Ok((KeyCode::Enter, "Enter".to_string())),
-        "esc" | "escape" => return Ok((KeyCode::Esc, "Esc".to_string())),
-        "tab" => return Ok((KeyCode::Tab, "Tab".to_string())),
-        "space" => return Ok((KeyCode::Char(' '), "Space".to_string())),
-        "backspace" => return Ok((KeyCode::Backspace, "Backspace".to_string())),
-        "delete" | "del" => return Ok((KeyCode::Delete, "Del".to_string())),
-        "insert" | "ins" => return Ok((KeyCode::Insert, "Ins".to_string())),
-        "home" => return Ok((KeyCode::Home, "Home".to_string())),
-        "end" => return Ok((KeyCode::End, "End".to_string())),
-        "pageup" | "pgup" => return Ok((KeyCode::PageUp, "PageUp".to_string())),
-        "pagedown" | "pgdn" => return Ok((KeyCode::PageDown, "PageDown".to_string())),
-        "up" => return Ok((KeyCode::Up, "Up".to_string())),
-        "down" => return Ok((KeyCode::Down, "Down".to_string())),
-        "left" => return Ok((KeyCode::Left, "Left".to_string())),
-        "right" => return Ok((KeyCode::Right, "Right".to_string())),
-        "plus" => return Ok((KeyCode::Char('+'), "+".to_string())),
-        _ => {}
-    }
-
-    let mut chars = key_part.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next()) {
-        if has_modifiers {
-            return Ok((
-                KeyCode::Char(ch.to_ascii_lowercase()),
-                ch.to_ascii_uppercase().to_string(),
-            ));
-        }
-        return Ok((KeyCode::Char(ch), ch.to_string()));
-    }
-
-    Err(format!("Unknown key '{key_part}' in shortcut '{raw}'"))
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct ShortcutBinding {
-    chords: Vec<KeyChord>,
-    display: String,
-}
-
-impl ShortcutBinding {
-    fn parse(spec: &str) -> Result<Self, String> {
-        let trimmed = spec.trim();
-        if trimmed.is_empty()
-            || trimmed.eq_ignore_ascii_case("none")
-            || trimmed.eq_ignore_ascii_case("unbound")
-        {
-            return Ok(Self {
-                chords: Vec::new(),
-                display: String::new(),
-            });
-        }
-        let mut chords = Vec::new();
-        for part in trimmed.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            chords.push(KeyChord::parse(part)?);
-        }
-        if chords.is_empty() {
-            return Ok(Self {
-                chords,
-                display: String::new(),
-            });
-        }
-        let display = chords
-            .iter()
-            .map(|c| c.display.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        Ok(Self { chords, display })
-    }
-
-    fn matches(&self, key: &KeyEvent) -> bool {
-        self.chords.iter().any(|c| c.matches(key))
-    }
-
-    fn primary_display(&self) -> &str {
-        self.chords
-            .first()
-            .map(|c| c.display.as_str())
-            .unwrap_or("")
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -2630,97 +2313,6 @@ fn resolve_config_path(settings_path: &Path, spec: &str) -> PathBuf {
     expanded
 }
 
-/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays),
-/// returning `(byte_offset, slice)` for each part or `(byte_offset, error_message)` on syntax errors.
-fn split_json_top_level_with_offsets(
-    input: &str,
-    delimiter: char,
-) -> Result<Vec<(usize, &str)>, (usize, String)> {
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut start = 0usize;
-    let mut last_open_string = 0usize;
-    let mut last_open_bracket = 0usize;
-
-    for (idx, ch) in input.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => {
-                in_string = true;
-                last_open_string = idx;
-            }
-            '{' | '[' => {
-                if depth == 0 {
-                    last_open_bracket = idx;
-                }
-                depth += 1;
-            }
-            '}' | ']' => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| (idx, "Unexpected closing bracket in JSON".to_string()))?;
-            }
-            c if c == delimiter && depth == 0 => {
-                parts.push((start, &input[start..idx]));
-                start = idx + ch.len_utf8();
-            }
-            _ => {}
-        }
-    }
-    if in_string {
-        return Err((last_open_string, "Unterminated string in JSON".to_string()));
-    }
-    if depth != 0 {
-        return Err((
-            last_open_bracket,
-            "Unterminated bracket in JSON".to_string(),
-        ));
-    }
-    parts.push((start, &input[start..]));
-    Ok(parts)
-}
-
-/// Splits a JSON fragment at `delimiter` only at nesting depth 0 (outside strings, objects, and arrays).
-fn split_json_top_level(input: &str, delimiter: char) -> Result<Vec<&str>, String> {
-    split_json_top_level_with_offsets(input, delimiter)
-        .map(|parts| parts.into_iter().map(|(_, s)| s).collect())
-        .map_err(|(_, msg)| msg)
-}
-
-fn split_json_key_value(entry: &str) -> Result<(&str, &str), String> {
-    let mut in_string = false;
-    let mut escaped = false;
-    for (idx, ch) in entry.char_indices() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            ':' => return Ok((&entry[..idx], &entry[idx + 1..])),
-            _ => {}
-        }
-    }
-    Err(format!("Invalid entry: {entry}"))
-}
-
 fn parse_agent_launchers(val: &str) -> Result<Vec<AgentLauncher>, String> {
     let trimmed = val.trim();
     let inner = trimmed
@@ -3271,37 +2863,6 @@ fn upsert_json_bool(raw: &str, key: &str, value: bool) -> Option<String> {
     Some(out)
 }
 
-fn unquote_json(s: &str) -> Result<&str, String> {
-    s.strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .ok_or_else(|| format!("Expected quoted string: {s}"))
-}
-
-fn parse_json_string(val: &str) -> Result<String, String> {
-    let inner = unquote_json(val)?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('/') => out.push('/'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some(other) => {
-                    return Err(format!("Unsupported escape sequence \\{other} in {val}"));
-                }
-                None => return Err(format!("Unterminated escape sequence in {val}")),
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    Ok(out)
-}
-
 fn parse_percent(val: &str, name: &str) -> Result<u16, String> {
     parse_percent_range(val, name, 20, 80)
 }
@@ -3311,42 +2872,6 @@ fn parse_percent_range(val: &str, name: &str, min: u16, max: u16) -> Result<u16,
         .parse()
         .map_err(|_| format!("Invalid number for {name}: {val}"))?;
     Ok(n.clamp(min, max))
-}
-
-fn parse_color(spec: &str) -> Result<Color, String> {
-    let s = spec.trim().to_lowercase();
-    if let Some(hex) = s.strip_prefix('#') {
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| format!("Bad hex: {spec}"))?;
-            let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| format!("Bad hex: {spec}"))?;
-            let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| format!("Bad hex: {spec}"))?;
-            return Ok(Color::Rgb(r, g, b));
-        }
-        return Err(format!("Expected #RRGGBB hex color: {spec}"));
-    }
-    if let Ok(idx) = s.parse::<u8>() {
-        return Ok(Color::Indexed(idx));
-    }
-    match s.as_str() {
-        "black" => Ok(Color::Black),
-        "red" => Ok(Color::Red),
-        "green" => Ok(Color::Green),
-        "yellow" => Ok(Color::Yellow),
-        "blue" => Ok(Color::Blue),
-        "magenta" => Ok(Color::Magenta),
-        "cyan" => Ok(Color::Cyan),
-        "gray" | "grey" => Ok(Color::Gray),
-        "darkgray" | "darkgrey" | "dark_gray" => Ok(Color::DarkGray),
-        "lightred" | "light_red" => Ok(Color::LightRed),
-        "lightgreen" | "light_green" => Ok(Color::LightGreen),
-        "lightyellow" | "light_yellow" => Ok(Color::LightYellow),
-        "lightblue" | "light_blue" => Ok(Color::LightBlue),
-        "lightmagenta" | "light_magenta" => Ok(Color::LightMagenta),
-        "lightcyan" | "light_cyan" => Ok(Color::LightCyan),
-        "white" => Ok(Color::White),
-        "reset" | "default" => Ok(Color::Reset),
-        _ => Err(format!("Unknown color: {spec}")),
-    }
 }
 
 fn global_settings_file_path() -> Option<PathBuf> {
@@ -3720,15 +3245,15 @@ fn diff_stat_spans(stats: DiffStats, theme: &Theme) -> Vec<Span<'static>> {
         theme.diff_del_color
     };
     vec![
-        Span::styled(" · ", Style::default().fg(theme.muted_color)),
+        Span::styled(" · ", Style::default().fg(theme.muted_color.into())),
         Span::styled(
             format!("+{}", stats.insertions),
-            Style::default().fg(add_color),
+            Style::default().fg(add_color.into()),
         ),
         Span::raw(" "),
         Span::styled(
             format!("-{}", stats.deletions),
-            Style::default().fg(del_color),
+            Style::default().fg(del_color.into()),
         ),
     ]
 }
@@ -3804,26 +3329,26 @@ fn build_agent_launcher_lines(
         ]
     } else {
         let mut title_segments = vec![
-            (idx_prefix, Style::default().fg(theme.accent_color)),
+            (idx_prefix, Style::default().fg(theme.accent_color.into())),
             (launcher.name.clone(), Style::default()),
         ];
         if !resume_tag.is_empty() {
             title_segments.push((
                 resume_tag.to_string(),
-                Style::default().fg(theme.muted_color),
+                Style::default().fg(theme.muted_color.into()),
             ));
         }
         if !avail_tag.is_empty() {
             title_segments.push((
                 avail_tag.to_string(),
-                Style::default().fg(theme.muted_color),
+                Style::default().fg(theme.muted_color.into()),
             ));
         }
         let title_line = truncate_styled_segments(title_segments, max_width);
         let cmd_raw = format!("{}{}", cmd_indent, launcher.command);
         let cmd_line = Line::from(Span::styled(
             truncate_with_ellipsis(&cmd_raw, max_width),
-            Style::default().fg(theme.muted_color),
+            Style::default().fg(theme.muted_color.into()),
         ));
         vec![title_line, cmd_line]
     }
@@ -3842,7 +3367,7 @@ fn parent_summary_line(parent: &ParentDiffStats, max_width: u16, theme: &Theme) 
     let branch = truncate_with_ellipsis(&parent.base_branch, avail);
     let mut spans = vec![Span::styled(
         format!("  vs {branch}{count_suffix}"),
-        Style::default().fg(theme.status_color),
+        Style::default().fg(theme.status_color.into()),
     )];
     spans.extend(diff_stat_spans(parent.stats, theme));
     Line::from(spans)
@@ -3852,7 +3377,7 @@ fn files_summary_line(file_count: usize, stats: DiffStats, theme: &Theme) -> Lin
     let noun = if file_count == 1 { "file" } else { "files" };
     let mut spans = vec![Span::styled(
         format!("  {file_count} {noun}"),
-        Style::default().fg(theme.status_color),
+        Style::default().fg(theme.status_color.into()),
     )];
     spans.extend(diff_stat_spans(stats, theme));
     Line::from(spans)
@@ -3915,9 +3440,9 @@ impl FileStatus {
 
     fn color(self, theme: &Theme) -> Color {
         match self {
-            Self::New => theme.diff_add_color,
-            Self::Modified => theme.accent_color,
-            Self::Deleted => theme.diff_del_color,
+            Self::New => theme.diff_add_color.into(),
+            Self::Modified => theme.accent_color.into(),
+            Self::Deleted => theme.diff_del_color.into(),
         }
     }
 }
@@ -4599,11 +4124,11 @@ fn highlight_markdown_line(
 
     let match_style = if is_active_line {
         Style::default()
-            .fg(theme.accent_color)
+            .fg(theme.accent_color.into())
             .add_modifier(Modifier::REVERSED | Modifier::BOLD)
     } else {
         Style::default()
-            .fg(theme.palette_color)
+            .fg(theme.palette_color.into())
             .add_modifier(Modifier::REVERSED)
     };
 
@@ -5054,7 +4579,7 @@ fn md_parse_inline(
                 flush(&mut buf, &mut spans);
                 let code = cleaned[i + tick_count..i + tick_count + rel_end].trim();
                 let code_style = Style::default()
-                    .fg(theme.palette_color)
+                    .fg(theme.palette_color.into())
                     .add_modifier(Modifier::BOLD);
                 spans.push((Span::styled(code.to_string(), code_style), None));
                 i += tick_count + rel_end + tick_count;
@@ -5088,7 +4613,7 @@ fn md_parse_inline(
                     Span::styled(
                         label,
                         Style::default()
-                            .fg(theme.muted_color)
+                            .fg(theme.muted_color.into())
                             .add_modifier(Modifier::ITALIC),
                     ),
                     link_target,
@@ -5126,7 +4651,7 @@ fn md_parse_inline(
                     let label_raw = &cleaned[i + 1..cb];
                     let url = cleaned[after_bracket + 1..after_bracket + 1 + close_paren].trim();
                     let link_style = Style::default()
-                        .fg(theme.palette_color)
+                        .fg(theme.palette_color.into())
                         .add_modifier(Modifier::UNDERLINED);
                     let link_target = (!url.is_empty()).then(|| url.to_string());
                     if show_link_urls && !url.is_empty() {
@@ -5189,7 +4714,7 @@ fn md_parse_inline(
             flush(&mut buf, &mut spans);
             let inner = &cleaned[i + 2..i + 2 + rel_end];
             let style = Style::default()
-                .fg(theme.muted_color)
+                .fg(theme.muted_color.into())
                 .add_modifier(Modifier::CROSSED_OUT);
             spans.extend(md_parse_inline(inner, style, show_link_urls, theme));
             i += 2 + rel_end + 2;
@@ -5436,10 +4961,10 @@ fn md_render_table_with_source(
     }
 
     let header_style = Style::default()
-        .fg(theme.accent_color)
+        .fg(theme.accent_color.into())
         .add_modifier(Modifier::BOLD);
-    let cell_style = Style::default().fg(theme.fg_color);
-    let border_style = Style::default().fg(theme.divider_color);
+    let cell_style = Style::default().fg(theme.fg_color.into());
+    let border_style = Style::default().fg(theme.divider_color.into());
 
     let parse_row = |cells: &[String], style: Style| -> Vec<MdRenderedCell> {
         (0..col_count)
@@ -5714,20 +5239,20 @@ fn md_highlight_code_line(line: &str, lang: &str, theme: &Theme) -> Vec<Span<'st
     );
     let dash_comments = matches!(lang_lower.as_str(), "sql" | "lua" | "haskell" | "hs");
 
-    let base_style = Style::default().fg(theme.fg_color);
+    let base_style = Style::default().fg(theme.fg_color.into());
     let comment_style = Style::default()
-        .fg(theme.muted_color)
+        .fg(theme.muted_color.into())
         .add_modifier(Modifier::ITALIC);
-    let string_style = Style::default().fg(theme.diff_add_color);
+    let string_style = Style::default().fg(theme.diff_add_color.into());
     let key_style = Style::default()
-        .fg(theme.palette_color)
+        .fg(theme.palette_color.into())
         .add_modifier(Modifier::BOLD);
     let keyword_style = Style::default()
-        .fg(theme.palette_color)
+        .fg(theme.palette_color.into())
         .add_modifier(Modifier::BOLD);
-    let literal_style = Style::default().fg(theme.accent_color);
+    let literal_style = Style::default().fg(theme.accent_color.into());
     let bool_style = Style::default()
-        .fg(theme.accent_color)
+        .fg(theme.accent_color.into())
         .add_modifier(Modifier::BOLD);
 
     let mut spans: Vec<Span<'static>> = Vec::new();
@@ -6020,8 +5545,8 @@ fn render_markdown_full(
         && let Some(end_rel) = raw_lines[1..].iter().position(|l| l.trim() == "---")
     {
         let end_idx = 1 + end_rel;
-        let bar_style = Style::default().fg(theme.divider_color);
-        let meta_style = Style::default().fg(theme.muted_color);
+        let bar_style = Style::default().fg(theme.divider_color.into());
+        let meta_style = Style::default().fg(theme.muted_color.into());
         push_line(
             &mut out,
             &mut src_lines,
@@ -6103,7 +5628,7 @@ fn render_markdown_full(
             push_blank_if_needed(&mut out, &mut src_lines, &mut all_links);
             let fence_src_line = i + 1;
             let lang = info.split_whitespace().next().unwrap_or("");
-            let border_style = Style::default().fg(theme.divider_color);
+            let border_style = Style::default().fg(theme.divider_color.into());
 
             i += 1;
             let mut raw_code_lines: Vec<(usize, String)> = Vec::new();
@@ -6148,7 +5673,7 @@ fn render_markdown_full(
                 top_spans.push(Span::styled(
                     format!(" {lang} "),
                     Style::default()
-                        .fg(theme.palette_color)
+                        .fg(theme.palette_color.into())
                         .add_modifier(Modifier::BOLD),
                 ));
             }
@@ -6192,26 +5717,26 @@ fn render_markdown_full(
             let heading_src_line = i + 1;
             let heading_style = match level {
                 1 => Style::default()
-                    .fg(theme.accent_color)
+                    .fg(theme.accent_color.into())
                     .add_modifier(Modifier::BOLD),
                 2 => Style::default()
-                    .fg(theme.palette_color)
+                    .fg(theme.palette_color.into())
                     .add_modifier(Modifier::BOLD),
                 3 => Style::default()
-                    .fg(theme.accent_color)
+                    .fg(theme.accent_color.into())
                     .add_modifier(Modifier::BOLD),
                 4 => Style::default()
-                    .fg(theme.fg_color)
+                    .fg(theme.fg_color.into())
                     .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
                 _ => Style::default()
-                    .fg(theme.muted_color)
+                    .fg(theme.muted_color.into())
                     .add_modifier(Modifier::BOLD),
             };
             let prefix = match level {
                 3 => vec![Span::styled(
                     "▸ ",
                     Style::default()
-                        .fg(theme.accent_color)
+                        .fg(theme.accent_color.into())
                         .add_modifier(Modifier::BOLD),
                 )],
                 _ => Vec::new(),
@@ -6253,7 +5778,7 @@ fn render_markdown_full(
                     &mut all_links,
                     Line::from(Span::styled(
                         "━".repeat(rule_w),
-                        Style::default().fg(theme.accent_color),
+                        Style::default().fg(theme.accent_color.into()),
                     )),
                     None,
                 );
@@ -6264,7 +5789,7 @@ fn render_markdown_full(
                     &mut all_links,
                     Line::from(Span::styled(
                         "─".repeat(rule_w),
-                        Style::default().fg(theme.divider_color),
+                        Style::default().fg(theme.divider_color.into()),
                     )),
                     None,
                 );
@@ -6289,7 +5814,7 @@ fn render_markdown_full(
                 &mut all_links,
                 Line::from(Span::styled(
                     "─".repeat(width.min(24)),
-                    Style::default().fg(theme.divider_color),
+                    Style::default().fg(theme.divider_color.into()),
                 )),
                 Some(i + 1),
             );
@@ -6369,11 +5894,11 @@ fn render_markdown_full(
             if let Some((_, first)) = quote_lines.first() {
                 let upper = first.trim().to_ascii_uppercase();
                 alert_header = match upper.as_str() {
-                    "[!NOTE]" => Some(("ℹ NOTE", theme.palette_color)),
-                    "[!TIP]" => Some(("✦ TIP", theme.diff_add_color)),
-                    "[!IMPORTANT]" => Some(("★ IMPORTANT", theme.accent_color)),
-                    "[!WARNING]" => Some(("▲ WARNING", theme.accent_color)),
-                    "[!CAUTION]" => Some(("✖ CAUTION", theme.stop_color)),
+                    "[!NOTE]" => Some(("ℹ NOTE", theme.palette_color.into())),
+                    "[!TIP]" => Some(("✦ TIP", theme.diff_add_color.into())),
+                    "[!IMPORTANT]" => Some(("★ IMPORTANT", theme.accent_color.into())),
+                    "[!WARNING]" => Some(("▲ WARNING", theme.accent_color.into())),
+                    "[!CAUTION]" => Some(("✖ CAUTION", theme.stop_color.into())),
                     _ => None,
                 };
                 if alert_header.is_some() {
@@ -6381,7 +5906,9 @@ fn render_markdown_full(
                 }
             }
 
-            let bar_color = alert_header.map(|(_, c)| c).unwrap_or(theme.divider_color);
+            let bar_color = alert_header
+                .map(|(_, c)| c)
+                .unwrap_or(theme.divider_color.into());
             let bar_span = Span::styled("┃ ", Style::default().fg(bar_color));
             if let Some((label, color)) = alert_header {
                 push_line(
@@ -6400,10 +5927,10 @@ fn render_markdown_full(
             }
 
             let text_style = if alert_header.is_some() {
-                Style::default().fg(theme.fg_color)
+                Style::default().fg(theme.fg_color.into())
             } else {
                 Style::default()
-                    .fg(theme.fg_color)
+                    .fg(theme.fg_color.into())
                     .add_modifier(Modifier::ITALIC)
             };
 
@@ -6489,13 +6016,13 @@ fn render_markdown_full(
             let pad = "  ".repeat(level);
             let marker_style = if marker == "☑ " {
                 Style::default()
-                    .fg(theme.diff_add_color)
+                    .fg(theme.diff_add_color.into())
                     .add_modifier(Modifier::BOLD)
             } else if marker == "☐ " {
-                Style::default().fg(theme.muted_color)
+                Style::default().fg(theme.muted_color.into())
             } else {
                 Style::default()
-                    .fg(theme.accent_color)
+                    .fg(theme.accent_color.into())
                     .add_modifier(Modifier::BOLD)
             };
             let first_prefix = vec![
@@ -6526,7 +6053,7 @@ fn render_markdown_full(
 
             let spans = md_parse_inline(
                 &item_text,
-                Style::default().fg(theme.fg_color),
+                Style::default().fg(theme.fg_color.into()),
                 show_link_urls,
                 theme,
             );
@@ -6552,9 +6079,9 @@ fn render_markdown_full(
                 let heading_src_line = i + 1;
                 let style = Style::default()
                     .fg(if is_h1 {
-                        theme.accent_color
+                        theme.accent_color.into()
                     } else {
-                        theme.palette_color
+                        theme.palette_color.into()
                     })
                     .add_modifier(Modifier::BOLD);
                 let spans = md_parse_inline(trimmed, style, show_link_urls, theme);
@@ -6591,9 +6118,9 @@ fn render_markdown_full(
                         Line::from(Span::styled(
                             (if is_h1 { "━" } else { "─" }).repeat(rule_w),
                             Style::default().fg(if is_h1 {
-                                theme.accent_color
+                                theme.accent_color.into()
                             } else {
-                                theme.divider_color
+                                theme.divider_color.into()
                             }),
                         )),
                         None,
@@ -6640,7 +6167,7 @@ fn render_markdown_full(
         if !cleaned_para.trim().is_empty() {
             let spans = md_parse_inline(
                 &para,
-                Style::default().fg(theme.fg_color),
+                Style::default().fg(theme.fg_color.into()),
                 show_link_urls,
                 theme,
             );
@@ -6673,7 +6200,7 @@ fn render_markdown_full(
         out.push(Line::from(Span::styled(
             "(empty markdown file)",
             Style::default()
-                .fg(theme.muted_color)
+                .fg(theme.muted_color.into())
                 .add_modifier(Modifier::ITALIC),
         )));
         src_lines.push(Some(1));
@@ -8433,7 +7960,7 @@ impl App {
                 .settings
                 .shortcuts
                 .toggle_agent_passthrough
-                .matches(key)
+                .matches_crossterm(key)
     }
 
     fn toggle_agent_passthrough(&mut self) {
@@ -10214,32 +9741,32 @@ impl App {
     }
 
     fn handle_global_focus_shortcut(&mut self, key: &KeyEvent) -> bool {
-        if self.settings.shortcuts.focus_term.matches(key) {
+        if self.settings.shortcuts.focus_term.matches_crossterm(key) {
             self.focus_local_term();
             return true;
         }
-        if self.settings.shortcuts.focus_remote_term.matches(key) {
+        if self.settings.shortcuts.focus_remote_term.matches_crossterm(key) {
             self.focus_remote_term();
             return true;
         }
-        if self.settings.shortcuts.focus_files.matches(key) {
+        if self.settings.shortcuts.focus_files.matches_crossterm(key) {
             self.set_focus(Focus::Files);
             return true;
         }
-        if self.settings.shortcuts.focus_history.matches(key) {
+        if self.settings.shortcuts.focus_history.matches_crossterm(key) {
             self.set_focus(Focus::History);
             self.update_history_status();
             return true;
         }
-        if self.settings.shortcuts.focus_diff.matches(key) {
+        if self.settings.shortcuts.focus_diff.matches_crossterm(key) {
             self.set_focus(Focus::Diff);
             return true;
         }
-        if self.settings.shortcuts.focus_agent.matches(key) {
+        if self.settings.shortcuts.focus_agent.matches_crossterm(key) {
             self.focus_agent_panel();
             return true;
         }
-        if self.settings.shortcuts.focus_agent_queue.matches(key) {
+        if self.settings.shortcuts.focus_agent_queue.matches_crossterm(key) {
             self.focus_agent_queue_panel();
             return true;
         }
@@ -15005,21 +14532,21 @@ fn format_diff_line_with_width(
         'H' | '@' => {
             return Some(Line::from(Span::styled(
                 simplify_hunk_header(text, col_width),
-                Style::default().fg(theme.diff_hunk_color),
+                Style::default().fg(theme.diff_hunk_color.into()),
             )));
         }
         'B' | '=' | '>' | '<' => {
             return Some(Line::from(Span::styled(
                 text.trim_start_matches('\n').to_string(),
-                Style::default().fg(theme.muted_color),
+                Style::default().fg(theme.muted_color.into()),
             )));
         }
         _ => {}
     }
 
-    let color = match origin {
-        '+' => theme.diff_add_color,
-        '-' => theme.diff_del_color,
+    let color: Color = match origin {
+        '+' => theme.diff_add_color.into(),
+        '-' => theme.diff_del_color.into(),
         _ => Color::Reset,
     };
     let expanded = text.replace('\t', &" ".repeat(tab_size));
@@ -15037,7 +14564,7 @@ fn format_diff_line_with_width(
     );
     let gutter_span = Span::styled(
         format!("{old_col} {new_col} │ "),
-        Style::default().fg(theme.muted_color),
+        Style::default().fg(theme.muted_color.into()),
     );
     Some(Line::from(vec![gutter_span, content_span]))
 }
@@ -15151,17 +14678,17 @@ fn compute_git_diff(
         if whitespace_only {
             lines.push(Line::from(Span::styled(
                 "Whitespace-only changes (hidden by ignore-ws)",
-                Style::default().fg(settings.theme.muted_color),
+                Style::default().fg(settings.theme.muted_color.into()),
             )));
         } else if let Some(path) = selected_path {
             lines.push(Line::from(Span::styled(
                 format!("No diff for {path}"),
-                Style::default().fg(settings.theme.muted_color),
+                Style::default().fg(settings.theme.muted_color.into()),
             )));
         } else {
             lines.push(Line::from(Span::styled(
                 "Clean working tree",
-                Style::default().fg(settings.theme.muted_color),
+                Style::default().fg(settings.theme.muted_color.into()),
             )));
         }
     }
@@ -15293,7 +14820,7 @@ fn collect_branch_diff_files(
             };
             diff_lines.push(Line::from(Span::styled(
                 empty_msg,
-                Style::default().fg(settings.theme.muted_color),
+                Style::default().fg(settings.theme.muted_color.into()),
             )));
         }
 
@@ -17316,12 +16843,12 @@ fn walk_reachable_targets(
 
 fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Color) {
     if !entry.on_current_branch {
-        return ("  ", theme.status_color);
+        return ("  ", theme.status_color.into());
     }
     match entry.location {
-        CommitLocation::LocalOnly => ("↑ ", theme.accent_color),
-        CommitLocation::RemoteOnly => ("↓ ", theme.diff_hunk_color),
-        CommitLocation::Both => ("✓ ", theme.diff_add_color),
+        CommitLocation::LocalOnly => ("↑ ", theme.accent_color.into()),
+        CommitLocation::RemoteOnly => ("↓ ", theme.diff_hunk_color.into()),
+        CommitLocation::Both => ("✓ ", theme.diff_add_color.into()),
     }
 }
 
@@ -17408,12 +16935,12 @@ fn format_history_selected_lines<'a>(
             } else if idx == 0 {
                 Line::from(vec![
                     Span::styled(badge, Style::default().fg(badge_color)),
-                    Span::styled(chunk, Style::default().fg(summary_color)),
+                    Span::styled(chunk, Style::default().fg(summary_color.into())),
                 ])
             } else {
                 Line::from(vec![
                     Span::raw("  "),
-                    Span::styled(chunk, Style::default().fg(summary_color)),
+                    Span::styled(chunk, Style::default().fg(summary_color.into())),
                 ])
             }
         })
@@ -17447,10 +16974,10 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     };
     let mut spans = vec![
         Span::styled(badge, Style::default().fg(badge_color)),
-        Span::styled(entry.summary.as_str(), Style::default().fg(summary_color)),
+        Span::styled(entry.summary.as_str(), Style::default().fg(summary_color.into())),
     ];
     if entry.has_body {
-        spans.push(Span::styled(" …", Style::default().fg(theme.accent_color)));
+        spans.push(Span::styled(" …", Style::default().fg(theme.accent_color.into())));
     }
     Line::from(spans)
 }
@@ -17638,27 +17165,27 @@ fn split_panel_with_header(
             Span::styled(
                 "▶ ",
                 Style::default()
-                    .fg(theme.accent_color)
+                    .fg(theme.accent_color.into())
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {title} "),
                 Style::default()
-                    .fg(theme.accent_color)
+                    .fg(theme.accent_color.into())
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             ),
         ]
     } else {
         vec![
             Span::raw("  "),
-            Span::styled(title, Style::default().fg(theme.muted_color)),
+            Span::styled(title, Style::default().fg(theme.muted_color.into())),
         ]
     };
 
     if let Some(h) = hint {
         spans.push(Span::styled(
             format!("  {h}"),
-            Style::default().fg(theme.muted_color),
+            Style::default().fg(theme.muted_color.into()),
         ));
     }
 
@@ -17724,20 +17251,20 @@ fn render_terminal_header(
             Span::styled(
                 "▶ ",
                 Style::default()
-                    .fg(theme.accent_color)
+                    .fg(theme.accent_color.into())
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 format!(" {title} "),
                 Style::default()
-                    .fg(theme.accent_color)
+                    .fg(theme.accent_color.into())
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD),
             ),
         ]
     } else {
         vec![
             Span::raw("  "),
-            Span::styled(title, Style::default().fg(theme.muted_color)),
+            Span::styled(title, Style::default().fg(theme.muted_color.into())),
         ]
     };
 
@@ -17759,7 +17286,7 @@ fn render_terminal_header(
         && min_tab_rect.width > 0
     {
         f.render_widget(
-            Paragraph::new(Span::styled(text, Style::default().fg(theme.muted_color))),
+            Paragraph::new(Span::styled(text, Style::default().fg(theme.muted_color.into()))),
             min_tab_rect,
         );
     }
@@ -17791,9 +17318,11 @@ fn push_git_args(force_with_lease: bool) -> &'static [&'static str] {
 fn popup_block<'a>(
     title: &'a str,
     hint: Option<&'a str>,
-    accent: Color,
-    muted: Color,
+    accent: impl Into<Color>,
+    muted: impl Into<Color>,
 ) -> Block<'a> {
+    let accent = accent.into();
+    let muted = muted.into();
     let spans = vec![
         Span::styled(
             "▶ ",
@@ -18092,7 +17621,7 @@ fn build_agent_queue_list_items(
                     edit_selection,
                     list_width.saturating_sub(2),
                     q_active,
-                    theme.accent_color,
+                    theme.accent_color.into(),
                 ))
             } else if i == sel && !is_adding && editing_idx.is_none() {
                 let body_width = content_width.saturating_sub(prefix_w).max(1);
@@ -18113,7 +17642,7 @@ fn build_agent_queue_list_items(
                                 Line::from(vec![
                                     Span::styled(
                                         prefix.clone(),
-                                        Style::default().fg(theme.accent_color),
+                                        Style::default().fg(theme.accent_color.into()),
                                     ),
                                     Span::raw(part),
                                 ])
@@ -18128,7 +17657,7 @@ fn build_agent_queue_list_items(
                 let body_width = content_width.saturating_sub(prefix_w);
                 let truncated = truncate_with_ellipsis(msg, body_width);
                 ListItem::new(Line::from(vec![
-                    Span::styled(prefix, Style::default().fg(theme.muted_color)),
+                    Span::styled(prefix, Style::default().fg(theme.muted_color.into())),
                     Span::raw(truncated),
                 ]))
             }
@@ -18295,7 +17824,7 @@ fn highlight_editor_line_with_selection(
 
     let sel_style = Style::default().add_modifier(Modifier::REVERSED);
     let match_style = Style::default()
-        .bg(theme.accent_color)
+        .bg(theme.accent_color.into())
         .fg(Color::Black)
         .add_modifier(Modifier::BOLD);
 
@@ -18359,7 +17888,7 @@ fn highlight_editor_line_search_only(
             spans.push(Span::styled(
                 matched.replace('\t', tab_spaces),
                 Style::default()
-                    .bg(theme.accent_color)
+                    .bg(theme.accent_color.into())
                     .fg(Color::Black)
                     .add_modifier(Modifier::BOLD),
             ));
@@ -20391,10 +19920,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             terminal.draw(|f| {
             let base_style = Style::default()
-                .bg(app.settings.theme.bg_color)
-                .fg(app.settings.theme.fg_color);
-            if app.settings.theme.bg_color != Color::Reset
-                || app.settings.theme.fg_color != Color::Reset
+                .bg(app.settings.theme.bg_color.into())
+                .fg(app.settings.theme.fg_color.into());
+            if app.settings.theme.bg_color != DomainColor::Reset
+                || app.settings.theme.fg_color != DomainColor::Reset
             {
                 f.render_widget(Block::default().style(base_style), f.area());
             }
@@ -20449,7 +19978,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Single vertical divider between left sidebar and diff
             let left_block = Block::default()
                 .borders(Borders::RIGHT)
-                .border_style(Style::default().fg(app.settings.theme.divider_color))
+                .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
                 .padding(Padding::horizontal(1));
             let left_inner = left_block.inner(cols[0]);
             f.render_widget(left_block, cols[0]);
@@ -20492,7 +20021,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(
                     Paragraph::new(Span::styled(
                         open_label,
-                        Style::default().fg(app.settings.theme.accent_color),
+                        Style::default().fg(app.settings.theme.accent_color.into()),
                     )),
                     header_cols[1],
                 );
@@ -20532,7 +20061,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let file_items: Vec<ListItem> = if app.files.is_empty() {
                 vec![ListItem::new(Span::styled(
                     "  No changes",
-                    Style::default().fg(app.settings.theme.muted_color),
+                    Style::default().fg(app.settings.theme.muted_color.into()),
                 ))]
             } else {
                 app.files
@@ -20615,7 +20144,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             history_open_label,
-                            Style::default().fg(app.settings.theme.accent_color),
+                            Style::default().fg(app.settings.theme.accent_color.into()),
                         )),
                         header_cols[1],
                     );
@@ -20652,7 +20181,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 f.render_widget(
                     Paragraph::new(Line::from(Span::styled(
                         format!("  {} {noun}", app.history_branch_commit_count),
-                        Style::default().fg(app.settings.theme.status_color),
+                        Style::default().fg(app.settings.theme.status_color.into()),
                     ))),
                     summary_row,
                 );
@@ -20731,7 +20260,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 2. Integrated terminals (Local + Remote split 50/50, or maximized with bottom tab)
             let term_block = Block::default()
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(app.settings.theme.divider_color))
+                .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
                 .padding(Padding::horizontal(1));
             let term_inner = term_block.inner(main_rows[1]);
             f.render_widget(term_block, main_rows[1]);
@@ -20780,7 +20309,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     local_rect,
                     &local_title,
                     app.focus == Focus::Term,
-                    Some(("↗ External", app.settings.theme.accent_color)),
+                    Some(("↗ External", app.settings.theme.accent_color.into())),
                     min_tab,
                     &app.settings.theme,
                 );
@@ -20795,7 +20324,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut main_pty,
                     app.focus == Focus::Term,
                     !app.has_modal_open(),
-                    app.settings.theme.muted_color,
+                    app.settings.theme.muted_color.into(),
                 );
             } else {
                 term_body_area = Rect::default();
@@ -20806,7 +20335,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let remote_inner = if app.terminal_maximized == TerminalMaximized::None {
                     let r_block = Block::default()
                         .borders(Borders::LEFT)
-                        .border_style(Style::default().fg(app.settings.theme.divider_color))
+                        .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
                         .padding(Padding::left(1));
                     let inner = r_block.inner(remote_rect);
                     f.render_widget(r_block, remote_rect);
@@ -20819,7 +20348,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let min_tab = (app.terminal_maximized == TerminalMaximized::Remote)
                     .then_some(local_title.as_str());
                 let right_action = (app.remote_term_state == RemoteTermState::Local)
-                    .then_some(("exit to return", app.settings.theme.muted_color));
+                    .then_some(("exit to return", app.settings.theme.muted_color.into()));
                 let (remote_body, min_hit, exit_hit) = render_terminal_header(
                     f,
                     remote_inner,
@@ -20843,7 +20372,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         pty,
                         app.focus == Focus::RemoteTerm,
                         !app.has_modal_open(),
-                        app.settings.theme.muted_color,
+                        app.settings.theme.muted_color.into(),
                     );
                 } else {
                     match &app.remote_term_state {
@@ -20852,12 +20381,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Line::from(Span::styled(
                                     format!("[Disconnected] {host} (exit {code})"),
                                     Style::default()
-                                        .fg(app.settings.theme.stop_color)
+                                        .fg(app.settings.theme.stop_color.into())
                                         .add_modifier(Modifier::BOLD),
                                 )),
                                 Line::from(Span::styled(
                                     "Press Enter to reconnect or Esc to close",
-                                    Style::default().fg(app.settings.theme.muted_color),
+                                    Style::default().fg(app.settings.theme.muted_color.into()),
                                 )),
                             ];
                             f.render_widget(
@@ -20872,7 +20401,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let mut host_spans = vec![
                                 Span::styled(
                                     prefix,
-                                    Style::default().fg(app.settings.theme.accent_color),
+                                    Style::default().fg(app.settings.theme.accent_color.into()),
                                 ),
                                 Span::styled(
                                     app.remote_custom_host.as_str(),
@@ -20882,14 +20411,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if !host_focused {
                                 host_spans.push(Span::styled(
                                     " ",
-                                    Style::default().bg(app.settings.theme.muted_color),
+                                    Style::default().bg(app.settings.theme.muted_color.into()),
                                 ));
                             }
                             let lines = vec![
                                 Line::from(host_spans),
                                 Line::from(Span::styled(
                                     "Enter to connect · Esc to go back",
-                                    Style::default().fg(app.settings.theme.muted_color),
+                                    Style::default().fg(app.settings.theme.muted_color.into()),
                                 )),
                             ];
                             f.render_widget(
@@ -20921,11 +20450,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     Paragraph::new(vec![
                                         Line::from(Span::styled(
                                             err.as_str(),
-                                            Style::default().fg(app.settings.theme.stop_color),
+                                            Style::default().fg(app.settings.theme.stop_color.into()),
                                         )),
                                         Line::from(Span::styled(
                                             "Esc to dismiss",
-                                            Style::default().fg(app.settings.theme.muted_color),
+                                            Style::default().fg(app.settings.theme.muted_color.into()),
                                         )),
                                     ])
                                     .wrap(Wrap { trim: false }),
@@ -20964,7 +20493,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if let Some(ref detail) = entry.detail {
                                         spans.push(Span::styled(
                                             format!("  ({detail})"),
-                                            Style::default().fg(app.settings.theme.muted_color),
+                                            Style::default().fg(app.settings.theme.muted_color.into()),
                                         ));
                                     }
                                     items.push(ListItem::new(Line::from(spans)));
@@ -20978,7 +20507,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 items.push(ListItem::new(Line::from(Span::styled(
                                     "+ Custom user@host...",
-                                    Style::default().fg(app.settings.theme.status_color),
+                                    Style::default().fg(app.settings.theme.status_color.into()),
                                 ))));
                             }
 
@@ -20989,7 +20518,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             } else {
                                 items.push(ListItem::new(Line::from(Span::styled(
                                     "+ Aux terminal",
-                                    Style::default().fg(app.settings.theme.status_color),
+                                    Style::default().fg(app.settings.theme.status_color.into()),
                                 ))));
                             }
 
@@ -21054,7 +20583,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let agent_block = Block::default()
                     .borders(side_border)
-                    .border_style(Style::default().fg(app.settings.theme.divider_color))
+                    .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
                     .padding(Padding::horizontal(1));
                 let agent_inner = agent_block.inner(a_area);
                 f.render_widget(agent_block, a_area);
@@ -21121,10 +20650,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     let pass_style = if app.agent_passthrough {
                         Style::default()
-                            .fg(app.settings.theme.accent_color)
+                            .fg(app.settings.theme.accent_color.into())
                             .add_modifier(Modifier::BOLD | Modifier::REVERSED)
                     } else {
-                        Style::default().fg(app.settings.theme.muted_color)
+                        Style::default().fg(app.settings.theme.muted_color.into())
                     };
                     f.render_widget(
                         Paragraph::new(Span::styled(pass_label, pass_style)),
@@ -21134,7 +20663,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.render_widget(
                         Paragraph::new(Span::styled(
                             stop_label,
-                            Style::default().fg(app.settings.theme.stop_color),
+                            Style::default().fg(app.settings.theme.stop_color.into()),
                         )),
                         header_cols[3],
                     );
@@ -21148,7 +20677,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             pty,
                             app.focus == Focus::Agent,
                             !app.has_modal_open(),
-                            app.settings.theme.muted_color,
+                            app.settings.theme.muted_color.into(),
                         );
                     }
                 } else {
@@ -21174,16 +20703,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let err_block = Block::default()
                             .borders(Borders::ALL)
                             .border_type(BorderType::Rounded)
-                            .border_style(Style::default().fg(app.settings.theme.stop_color))
+                            .border_style(Style::default().fg(app.settings.theme.stop_color.into()))
                             .title(Span::styled(
                                 " Error (Esc to dismiss) ",
                                 Style::default()
-                                    .fg(app.settings.theme.stop_color)
+                                    .fg(app.settings.theme.stop_color.into())
                                     .add_modifier(Modifier::BOLD),
                             ));
                         let err_para = Paragraph::new(err_msg.as_str())
                             .block(err_block)
-                            .style(Style::default().fg(app.settings.theme.stop_color))
+                            .style(Style::default().fg(app.settings.theme.stop_color.into()))
                             .wrap(Wrap { trim: false });
                         f.render_widget(err_para, chunks[0]);
                         chunks[1]
@@ -21196,7 +20725,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(
                             Paragraph::new(Span::styled(
                                 "  No agent_launchers configured in settings.json",
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )),
                             list_area,
                         );
@@ -21204,7 +20733,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(
                             Paragraph::new(Span::styled(
                                 "  No active agent_launchers (set \"active\": true in settings.json)",
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )),
                             list_area,
                         );
@@ -21268,7 +20797,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         f.render_widget(
                             Paragraph::new(Span::styled(
                                 diff_text.as_str(),
-                                Style::default().fg(app.settings.theme.accent_color),
+                                Style::default().fg(app.settings.theme.accent_color.into()),
                             )),
                             folder_diff_row,
                         );
@@ -21285,7 +20814,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     };
                     let q_block = Block::default()
                         .borders(Borders::TOP)
-                        .border_style(Style::default().fg(q_border_color));
+                        .border_style(Style::default().fg(q_border_color.into()));
                     let q_inner = q_block.inner(queue_area);
                     f.render_widget(q_block, queue_area);
 
@@ -21330,7 +20859,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 f.render_widget(
                                     Paragraph::new(Span::styled(
                                         "  Empty",
-                                        Style::default().fg(app.settings.theme.muted_color),
+                                        Style::default().fg(app.settings.theme.muted_color.into()),
                                     )),
                                     q_list_area,
                                 );
@@ -21406,7 +20935,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 app.agent_queue_selection_range(),
                                 q_input_area.width,
                                 q_active,
-                                app.settings.theme.accent_color,
+                                app.settings.theme.accent_color.into(),
                             );
                             f.render_widget(Paragraph::new(input_line), q_input_area);
                         }
@@ -21429,14 +20958,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let status_blink = app.should_blink_agent_done(Instant::now());
             let status_style = if status_blink {
                 Style::default()
-                    .fg(app.settings.theme.accent_color)
+                    .fg(app.settings.theme.accent_color.into())
                     .add_modifier(Modifier::REVERSED | Modifier::BOLD)
             } else if app.agent_done_notify {
                 Style::default()
-                    .fg(app.settings.theme.accent_color)
+                    .fg(app.settings.theme.accent_color.into())
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(app.settings.theme.status_color)
+                Style::default().fg(app.settings.theme.status_color.into())
             };
             let status_left = Paragraph::new(Line::from(vec![
                 Span::raw(" "),
@@ -21485,8 +21014,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.area(),
                 );
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -21530,18 +21059,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     (
                         format!(" L{}: {}{} ", err.line, err.message, suffix),
                         Style::default()
-                            .fg(app.settings.theme.stop_color)
+                            .fg(app.settings.theme.stop_color.into())
                             .add_modifier(Modifier::BOLD),
                     )
                 } else if is_settings_file {
                     (
                         " Settings OK · Ctrl+S: save | Ctrl+F: find | Ctrl+G: line ".to_string(),
-                        Style::default().fg(app.settings.theme.muted_color),
+                        Style::default().fg(app.settings.theme.muted_color.into()),
                     )
                 } else {
                     (
                         " Ctrl+F: find | F3: next | Ctrl+G: line ".to_string(),
-                        Style::default().fg(app.settings.theme.muted_color),
+                        Style::default().fg(app.settings.theme.muted_color.into()),
                     )
                 };
                 let block = popup_block(
@@ -21557,7 +21086,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .title_bottom(
                     Line::from(Span::styled(
                         bottom_info,
-                        Style::default().fg(app.settings.theme.muted_color),
+                        Style::default().fg(app.settings.theme.muted_color.into()),
                     ))
                     .alignment(Alignment::Right),
                 );
@@ -21597,14 +21126,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .any(|e| e.line == idx + 1);
                         let style = if has_error {
                             Style::default()
-                                .fg(app.settings.theme.stop_color)
+                                .fg(app.settings.theme.stop_color.into())
                                 .add_modifier(Modifier::BOLD)
                         } else if idx == cur_row {
                             Style::default()
-                                .fg(app.settings.theme.accent_color)
+                                .fg(app.settings.theme.accent_color.into())
                                 .add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default().fg(app.settings.theme.muted_color)
+                            Style::default().fg(app.settings.theme.muted_color.into())
                         };
                         Line::from(Span::styled(
                             format!(" {:>width$} ", idx + 1, width = digits),
@@ -21650,7 +21179,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &app.settings.theme,
                         );
                         if has_error {
-                            rendered.style(Style::default().fg(app.settings.theme.stop_color))
+                            rendered.style(Style::default().fg(app.settings.theme.stop_color.into()))
                         } else {
                             rendered
                         }
@@ -21688,7 +21217,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Paragraph::new(Line::from(Span::styled(
                             prefix,
                             Style::default()
-                                .fg(app.settings.theme.accent_color)
+                                .fg(app.settings.theme.accent_color.into())
                                 .add_modifier(Modifier::BOLD),
                         ))),
                         label_rect,
@@ -21731,8 +21260,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 area.height = area.height.max(5).min(f.area().height);
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -21785,13 +21314,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             (
                                 "[x] Push after commit",
                                 Style::default()
-                                    .fg(app.settings.theme.accent_color)
+                                    .fg(app.settings.theme.accent_color.into())
                                     .add_modifier(Modifier::BOLD),
                             )
                         } else {
                             (
                                 "[ ] Push after commit",
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )
                         };
                         f.render_widget(Paragraph::new(Line::from(Span::styled(mark, style))), cb_area);
@@ -21817,8 +21346,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(56, h, f.area());
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -21856,8 +21385,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(60, h, f.area());
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -21877,14 +21406,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let commit_h = wrapped_text_height(&commit_info, 64).clamp(1, 2);
                 let commit_p = Paragraph::new(Line::from(Span::styled(
                     commit_info,
-                    Style::default().fg(app.settings.theme.muted_color),
+                    Style::default().fg(app.settings.theme.muted_color.into()),
                 )))
                 .wrap(Wrap { trim: false });
                 let last_tag_h: u16 = if modal.last_annotated_tag.is_some() { 1 } else { 0 };
                 let area = centered_fixed_rect(64, 10 + commit_h + last_tag_h, f.area());
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -21921,11 +21450,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Paragraph::new(Line::from(vec![
                                 Span::styled(
                                     "Last annotated tag: ",
-                                    Style::default().fg(app.settings.theme.muted_color),
+                                    Style::default().fg(app.settings.theme.muted_color.into()),
                                 ),
                                 Span::styled(
                                     last_tag.as_str(),
-                                    Style::default().fg(app.settings.theme.accent_color),
+                                    Style::default().fg(app.settings.theme.accent_color.into()),
                                 ),
                             ])),
                             chunks[1],
@@ -21946,10 +21475,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let name_prefix = "Tag: ";
                     let name_prefix_style = if modal.active_field == TagModalField::Name {
                         Style::default()
-                            .fg(app.settings.theme.accent_color)
+                            .fg(app.settings.theme.accent_color.into())
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(app.settings.theme.muted_color)
+                        Style::default().fg(app.settings.theme.muted_color.into())
                     };
                     let name_prefix_w = (name_prefix.chars().count() as u16).min(name_area.width);
                     let name_label_rect =
@@ -21990,10 +21519,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let msg_prefix = "Message (optional): ";
                     let msg_prefix_style = if modal.active_field == TagModalField::Message {
                         Style::default()
-                            .fg(app.settings.theme.accent_color)
+                            .fg(app.settings.theme.accent_color.into())
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(app.settings.theme.muted_color)
+                        Style::default().fg(app.settings.theme.muted_color.into())
                     };
                     let msg_prefix_w = (msg_prefix.chars().count() as u16).min(msg_area.width);
                     let msg_label_rect =
@@ -22057,13 +21586,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             (
                                 "[x] Push tag to remote",
                                 Style::default()
-                                    .fg(app.settings.theme.accent_color)
+                                    .fg(app.settings.theme.accent_color.into())
                                     .add_modifier(Modifier::BOLD),
                             )
                         } else {
                             (
                                 "[ ] Push tag to remote",
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )
                         };
                         f.render_widget(
@@ -22080,8 +21609,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let prompt_p = Paragraph::new(prompt_text.as_str()).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(64, 4 + prompt_h + 2, f.area());
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -22128,13 +21657,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             (
                                 "[x] Force push (--force-with-lease)",
                                 Style::default()
-                                    .fg(app.settings.theme.stop_color)
+                                    .fg(app.settings.theme.stop_color.into())
                                     .add_modifier(Modifier::BOLD),
                             )
                         } else {
                             (
                                 "[ ] Force push (--force-with-lease)",
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )
                         };
                         f.render_widget(
@@ -22173,8 +21702,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
                 let area = centered_fixed_rect(56, h, f.area());
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -22193,8 +21722,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     WorktreeModalMode::List => {
                         let area = centered_rect(72, 60, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -22234,14 +21763,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Span::styled(
                                 "› ",
                                 Style::default()
-                                    .fg(app.settings.theme.accent_color)
+                                    .fg(app.settings.theme.accent_color.into())
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::raw(modal.query.as_str()),
                         ]))
                         .block(
                             Block::default().borders(Borders::BOTTOM).border_style(
-                                Style::default().fg(app.settings.theme.divider_color),
+                                Style::default().fg(app.settings.theme.divider_color.into()),
                             ),
                         );
                         f.render_widget(query_widget, chunks[0]);
@@ -22256,7 +21785,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 };
                             vec![ListItem::new(Span::styled(
                                 empty_label,
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             ))]
                         } else {
                             filtered
@@ -22267,13 +21796,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         spans.push(Span::styled(
                                             "[CURRENT] ",
                                             Style::default()
-                                                .fg(app.settings.theme.accent_color)
+                                                .fg(app.settings.theme.accent_color.into())
                                                 .add_modifier(Modifier::BOLD),
                                         ));
                                     } else if entry.is_main {
                                         spans.push(Span::styled(
                                             "[MAIN] ",
-                                            Style::default().fg(app.settings.theme.muted_color),
+                                            Style::default().fg(app.settings.theme.muted_color.into()),
                                         ));
                                     }
                                     spans.push(Span::styled(
@@ -22283,24 +21812,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if entry.is_dirty {
                                         spans.push(Span::styled(
                                             " [dirty]",
-                                            Style::default().fg(app.settings.theme.stop_color),
+                                            Style::default().fg(app.settings.theme.stop_color.into()),
                                         ));
                                     }
                                     if entry.is_locked {
                                         spans.push(Span::styled(
                                             " [locked]",
-                                            Style::default().fg(app.settings.theme.muted_color),
+                                            Style::default().fg(app.settings.theme.muted_color.into()),
                                         ));
                                     }
                                     if entry.is_prunable {
                                         spans.push(Span::styled(
                                             " [prunable]",
-                                            Style::default().fg(app.settings.theme.muted_color),
+                                            Style::default().fg(app.settings.theme.muted_color.into()),
                                         ));
                                     }
                                     spans.push(Span::styled(
                                         format!("  {}", entry.path.display()),
-                                        Style::default().fg(app.settings.theme.muted_color),
+                                        Style::default().fg(app.settings.theme.muted_color.into()),
                                     ));
                                     ListItem::new(Line::from(spans))
                                 })
@@ -22310,8 +21839,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let list = List::new(items)
                             .highlight_style(
                                 Style::default()
-                                    .bg(app.settings.theme.palette_select_bg)
-                                    .fg(app.settings.theme.palette_select_fg)
+                                    .bg(app.settings.theme.palette_select_bg.into())
+                                    .fg(app.settings.theme.palette_select_fg.into())
                                     .add_modifier(Modifier::BOLD),
                             )
                             .highlight_symbol("› ");
@@ -22324,7 +21853,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(ref err) = modal.error {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
-                                Style::default().fg(app.settings.theme.stop_color),
+                                Style::default().fg(app.settings.theme.stop_color.into()),
                             ))
                             .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
@@ -22333,8 +21862,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     WorktreeModalMode::ConfirmUnsavedSwitch { target_path } => {
                         let area = centered_rect(60, 22, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -22345,13 +21874,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )),
                             Line::from(Span::styled(
                                 target_path.display().to_string(),
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )),
                         ];
                         if let Some(ref err) = modal.error {
                             lines.push(Line::from(Span::styled(
                                 err.as_str(),
-                                Style::default().fg(app.settings.theme.stop_color),
+                                Style::default().fg(app.settings.theme.stop_color.into()),
                             )));
                         }
                         let confirm_box =
@@ -22375,13 +21904,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Line::from(format!("Remove worktree \"{}\"?", target.branch)),
                             Line::from(Span::styled(
                                 target.path.display().to_string(),
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )),
                         ];
                         if target.is_dirty {
                             lines.push(Line::from(Span::styled(
                                 "Warning: worktree has uncommitted changes!",
-                                Style::default().fg(app.settings.theme.stop_color),
+                                Style::default().fg(app.settings.theme.stop_color.into()),
                             )));
                         }
                         lines.push(Line::from(format!(
@@ -22397,19 +21926,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if is_deleting {
                             lines.push(Line::from(Span::styled(
                                 "Removing worktree...",
-                                Style::default().fg(app.settings.theme.accent_color),
+                                Style::default().fg(app.settings.theme.accent_color.into()),
                             )));
                         } else if let Some(ref err) = modal.error {
                             lines.push(Line::from(Span::styled(
                                 err.as_str(),
-                                Style::default().fg(app.settings.theme.stop_color),
+                                Style::default().fg(app.settings.theme.stop_color.into()),
                             )));
                         }
                         let h = 4 + wrapped_lines_height(&lines, 64);
                         let area = centered_fixed_rect(64, h, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -22442,8 +21971,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     BranchDiffModalMode::View => {
                         let area = centered_rect(90, 82, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -22499,7 +22028,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             f.render_widget(
                                 Paragraph::new(Span::styled(
                                     err.as_str(),
-                                    Style::default().fg(app.settings.theme.stop_color),
+                                    Style::default().fg(app.settings.theme.stop_color.into()),
                                 ))
                                 .wrap(Wrap { trim: false }),
                                 vchunks[1],
@@ -22519,7 +22048,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Left pane: changed files list (minimalist, right divider only)
                         let left_container = Block::default()
                             .borders(Borders::RIGHT)
-                            .border_style(Style::default().fg(app.settings.theme.divider_color))
+                            .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
                             .padding(Padding::new(0, 1, 0, 0));
                         let left_inner = left_container.inner(panes[0]);
                         f.render_widget(left_container, panes[0]);
@@ -22545,7 +22074,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let file_items: Vec<ListItem> = if modal.files.is_empty() {
                             vec![ListItem::new(Span::styled(
                                 empty_msg,
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             ))]
                         } else {
                             modal
@@ -22574,7 +22103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                             Span::styled(
                                                 format!("{} ", entry.badge),
                                                 Style::default()
-                                                    .fg(badge_color)
+                                                    .fg(badge_color.into())
                                                     .add_modifier(Modifier::BOLD),
                                             ),
                                             Span::raw(entry.path.clone()),
@@ -22632,7 +22161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .unwrap_or_else(|| {
                                 vec![Line::from(Span::styled(
                                     "Select a file to inspect its diff",
-                                    Style::default().fg(app.settings.theme.muted_color),
+                                    Style::default().fg(app.settings.theme.muted_color.into()),
                                 ))]
                             });
                         let diff_para = Paragraph::new(diff_lines).scroll((
@@ -22652,8 +22181,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } => {
                         let area = centered_rect(60, 55, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -22679,14 +22208,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Span::styled(
                                 "› ",
                                 Style::default()
-                                    .fg(app.settings.theme.accent_color)
+                                    .fg(app.settings.theme.accent_color.into())
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::raw(query.as_str()),
                         ]))
                         .block(
                             Block::default().borders(Borders::BOTTOM).border_style(
-                                Style::default().fg(app.settings.theme.divider_color),
+                                Style::default().fg(app.settings.theme.divider_color.into()),
                             ),
                         );
                         f.render_widget(query_widget, chunks[0]);
@@ -22696,7 +22225,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let items: Vec<ListItem> = if filtered.is_empty() {
                             vec![ListItem::new(Span::styled(
                                 "  No matching branches",
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             ))]
                         } else {
                             filtered
@@ -22707,7 +22236,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         spans.push(Span::styled(
                                             "  [ACTIVE]",
                                             Style::default()
-                                                .fg(app.settings.theme.accent_color)
+                                                .fg(app.settings.theme.accent_color.into())
                                                 .add_modifier(Modifier::BOLD),
                                         ));
                                     }
@@ -22717,8 +22246,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         };
                         let list = List::new(items).highlight_style(
                             Style::default()
-                                .bg(app.settings.theme.palette_select_bg)
-                                .fg(app.settings.theme.palette_select_fg)
+                                .bg(app.settings.theme.palette_select_bg.into())
+                                .fg(app.settings.theme.palette_select_fg.into())
                                 .add_modifier(Modifier::BOLD),
                         );
                         let mut state = ListState::default();
@@ -22736,8 +22265,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ref mut modal) = app.commit_detail_modal {
                 let area = centered_rect(72, 65, f.area());
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -22773,44 +22302,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Line::from(vec![
                         Span::styled(
                             "Author: ",
-                            Style::default().fg(app.settings.theme.status_color),
+                            Style::default().fg(app.settings.theme.status_color.into()),
                         ),
                         Span::styled(
                             modal.author.as_str(),
-                            Style::default().fg(app.settings.theme.fg_color),
+                            Style::default().fg(app.settings.theme.fg_color.into()),
                         ),
                         Span::styled(
                             "   Date: ",
-                            Style::default().fg(app.settings.theme.status_color),
+                            Style::default().fg(app.settings.theme.status_color.into()),
                         ),
                         Span::styled(
                             modal.date.as_str(),
-                            Style::default().fg(app.settings.theme.fg_color),
+                            Style::default().fg(app.settings.theme.fg_color.into()),
                         ),
                     ]),
                     Line::from(vec![
                         Span::styled(
                             "Branch: ",
-                            Style::default().fg(app.settings.theme.status_color),
+                            Style::default().fg(app.settings.theme.status_color.into()),
                         ),
                         Span::styled(
                             modal.branch.as_str(),
-                            Style::default().fg(app.settings.theme.accent_color),
+                            Style::default().fg(app.settings.theme.accent_color.into()),
                         ),
                         Span::styled(
                             "   Hash: ",
-                            Style::default().fg(app.settings.theme.status_color),
+                            Style::default().fg(app.settings.theme.status_color.into()),
                         ),
                         Span::styled(
                             modal.hash.as_str(),
-                            Style::default().fg(app.settings.theme.fg_color),
+                            Style::default().fg(app.settings.theme.fg_color.into()),
                         ),
                     ]),
                 ];
                 let meta_widget = Paragraph::new(meta_lines).block(
                     Block::default()
                         .borders(Borders::BOTTOM)
-                        .border_style(Style::default().fg(app.settings.theme.divider_color)),
+                        .border_style(Style::default().fg(app.settings.theme.divider_color.into())),
                 );
                 f.render_widget(meta_widget, chunks[0]);
 
@@ -22838,7 +22367,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     modal.scroll_x = modal.scroll_x.min(modal.max_scroll_x);
                 }
                 let mut msg_widget = Paragraph::new(modal.message.as_str())
-                    .style(Style::default().fg(app.settings.theme.fg_color))
+                    .style(Style::default().fg(app.settings.theme.fg_color.into()))
                     .scroll((modal.scroll_y, modal.scroll_x));
                 if modal.wrap {
                     msg_widget = msg_widget.wrap(Wrap { trim: false });
@@ -22857,8 +22386,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     centered_rect(82, 82, f.area())
                 };
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -22961,14 +22490,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .title_bottom(
                     Line::from(Span::styled(
                         bottom_left,
-                        Style::default().fg(app.settings.theme.muted_color),
+                        Style::default().fg(app.settings.theme.muted_color.into()),
                     ))
                     .alignment(Alignment::Left),
                 )
                 .title_bottom(
                     Line::from(Span::styled(
                         bottom_right,
-                        Style::default().fg(app.settings.theme.muted_color),
+                        Style::default().fg(app.settings.theme.muted_color.into()),
                     ))
                     .alignment(Alignment::Right),
                 );
@@ -23029,7 +22558,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let files_active = modal.focus == MarkdownPreviewFocus::Files;
                     let files_block = Block::default()
                         .borders(Borders::RIGHT)
-                        .border_style(Style::default().fg(app.settings.theme.divider_color))
+                        .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
                         .padding(Padding::new(0, 1, 0, 0));
                     let files_inner = files_block.inner(files_pane);
                     f.render_widget(files_block, files_pane);
@@ -23058,7 +22587,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             ListItem::new(Line::from(Span::styled(
                                 truncated,
-                                Style::default().fg(app.settings.theme.fg_color),
+                                Style::default().fg(app.settings.theme.fg_color.into()),
                             )))
                         })
                         .collect();
@@ -23088,7 +22617,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let summary_active = modal.focus == MarkdownPreviewFocus::Summary;
                     let summary_block = Block::default()
                         .borders(Borders::RIGHT)
-                        .border_style(Style::default().fg(app.settings.theme.divider_color))
+                        .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
                         .padding(Padding::new(0, 1, 0, 0));
                     let summary_inner = summary_block.inner(summary_pane);
                     f.render_widget(summary_block, summary_pane);
@@ -23099,7 +22628,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         vec![ListItem::new(Span::styled(
                             "No headings",
                             Style::default()
-                                .fg(app.settings.theme.muted_color)
+                                .fg(app.settings.theme.muted_color.into())
                                 .add_modifier(Modifier::ITALIC),
                         ))]
                     } else {
@@ -23125,7 +22654,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else {
                                     full
                                 };
-                                let style = Style::default().fg(app.settings.theme.fg_color);
+                                let style = Style::default().fg(app.settings.theme.fg_color.into());
                                 ListItem::new(Line::from(Span::styled(truncated, style)))
                             })
                             .collect()
@@ -23168,10 +22697,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|idx| {
                         let style = if active_match_line == Some(idx) {
                             Style::default()
-                                .fg(app.settings.theme.accent_color)
+                                .fg(app.settings.theme.accent_color.into())
                                 .add_modifier(Modifier::BOLD)
                         } else {
-                            Style::default().fg(app.settings.theme.muted_color)
+                            Style::default().fg(app.settings.theme.muted_color.into())
                         };
                         let label = match modal.rendered_source_lines.get(idx).copied().flatten() {
                             Some(src_ln) => format!(" {:>width$} ", src_ln, width = digits),
@@ -23204,7 +22733,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 let preview_widget = Paragraph::new(display_lines)
-                    .style(Style::default().fg(app.settings.theme.fg_color))
+                    .style(Style::default().fg(app.settings.theme.fg_color.into()))
                     .scroll((modal.scroll_y, modal.scroll_x));
                 f.render_widget(preview_widget, content_rect);
 
@@ -23221,18 +22750,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Span::styled(
                                     "Open ",
                                     Style::default()
-                                        .fg(app.settings.theme.accent_color)
+                                        .fg(app.settings.theme.accent_color.into())
                                         .add_modifier(Modifier::BOLD),
                                 ),
                                 Span::styled(
                                     label,
                                     Style::default()
-                                        .fg(app.settings.theme.palette_color)
+                                        .fg(app.settings.theme.palette_color.into())
                                         .add_modifier(Modifier::UNDERLINED),
                                 ),
                                 Span::styled(
                                     format!("?{actions}"),
-                                    Style::default().fg(app.settings.theme.muted_color),
+                                    Style::default().fg(app.settings.theme.muted_color.into()),
                                 ),
                             ]);
                             f.render_widget(Paragraph::new(prompt_line), p_area);
@@ -23261,7 +22790,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 Paragraph::new(Line::from(Span::styled(
                                     prefix,
                                     Style::default()
-                                        .fg(app.settings.theme.accent_color)
+                                        .fg(app.settings.theme.accent_color.into())
                                         .add_modifier(Modifier::BOLD),
                                 ))),
                                 label_rect,
@@ -23289,8 +22818,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ProjectModalMode::List => {
                         let area = centered_rect(72, 60, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -23326,14 +22855,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Span::styled(
                                 "› ",
                                 Style::default()
-                                    .fg(app.settings.theme.accent_color)
+                                    .fg(app.settings.theme.accent_color.into())
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::raw(modal.query.as_str()),
                         ]))
                         .block(
                             Block::default().borders(Borders::BOTTOM).border_style(
-                                Style::default().fg(app.settings.theme.divider_color),
+                                Style::default().fg(app.settings.theme.divider_color.into()),
                             ),
                         );
                         f.render_widget(query_widget, chunks[0]);
@@ -23347,7 +22876,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             vec![ListItem::new(Span::styled(
                                 empty_msg,
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             ))]
                         } else {
                             filtered
@@ -23358,7 +22887,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         spans.push(Span::styled(
                                             "[LAST] ",
                                             Style::default()
-                                                .fg(app.settings.theme.palette_color)
+                                                .fg(app.settings.theme.palette_color.into())
                                                 .add_modifier(Modifier::BOLD),
                                         ));
                                     }
@@ -23366,7 +22895,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         spans.push(Span::styled(
                                             "[CURRENT] ",
                                             Style::default()
-                                                .fg(app.settings.theme.accent_color)
+                                                .fg(app.settings.theme.accent_color.into())
                                                 .add_modifier(Modifier::BOLD),
                                         ));
                                     }
@@ -23377,12 +22906,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if !entry.exists {
                                         spans.push(Span::styled(
                                             " [missing]",
-                                            Style::default().fg(app.settings.theme.stop_color),
+                                            Style::default().fg(app.settings.theme.stop_color.into()),
                                         ));
                                     }
                                     spans.push(Span::styled(
                                         format!("  {}", entry.path.display()),
-                                        Style::default().fg(app.settings.theme.muted_color),
+                                        Style::default().fg(app.settings.theme.muted_color.into()),
                                     ));
                                     ListItem::new(Line::from(spans))
                                 })
@@ -23392,8 +22921,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let list = List::new(items)
                             .highlight_style(
                                 Style::default()
-                                    .bg(app.settings.theme.palette_select_bg)
-                                    .fg(app.settings.theme.palette_select_fg)
+                                    .bg(app.settings.theme.palette_select_bg.into())
+                                    .fg(app.settings.theme.palette_select_fg.into())
                                     .add_modifier(Modifier::BOLD),
                             )
                             .highlight_symbol("› ");
@@ -23406,14 +22935,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(ref err) = modal.error {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
-                                Style::default().fg(app.settings.theme.stop_color),
+                                Style::default().fg(app.settings.theme.stop_color.into()),
                             ))
                             .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
                         } else if let Some(ref status) = modal.status {
                             let status_line = Paragraph::new(Span::styled(
                                 status.as_str(),
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             ));
                             f.render_widget(status_line, chunks[2]);
                         }
@@ -23421,8 +22950,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     ProjectModalMode::ConfirmUnsavedSwitch { target_path } => {
                         let area = centered_rect(60, 22, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -23433,13 +22962,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             )),
                             Line::from(Span::styled(
                                 target_path.display().to_string(),
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )),
                         ];
                         if let Some(ref err) = modal.error {
                             lines.push(Line::from(Span::styled(
                                 err.as_str(),
-                                Style::default().fg(app.settings.theme.stop_color),
+                                Style::default().fg(app.settings.theme.stop_color.into()),
                             )));
                         }
                         let confirm_box =
@@ -23458,15 +22987,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Line::from(format!("Remove project \"{}\" from list?", entry.name)),
                             Line::from(Span::styled(
                                 entry.path.display().to_string(),
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )),
                         ];
                         let h = 4 + wrapped_lines_height(&lines, 58);
                         let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
                         let area = centered_fixed_rect(58, h, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -23487,8 +23016,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     TerminalCommandsModalMode::List => {
                         let area = centered_rect(70, 58, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -23519,14 +23048,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Span::styled(
                                 "› ",
                                 Style::default()
-                                    .fg(app.settings.theme.accent_color)
+                                    .fg(app.settings.theme.accent_color.into())
                                     .add_modifier(Modifier::BOLD),
                             ),
                             Span::raw(modal.query.as_str()),
                         ]))
                         .block(
                             Block::default().borders(Borders::BOTTOM).border_style(
-                                Style::default().fg(app.settings.theme.divider_color),
+                                Style::default().fg(app.settings.theme.divider_color.into()),
                             ),
                         );
                         f.render_widget(query_widget, chunks[0]);
@@ -23543,7 +23072,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             };
                             vec![ListItem::new(Span::styled(
                                 empty_msg,
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             ))]
                         } else {
                             filtered
@@ -23552,7 +23081,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let mut spans = vec![
                                         Span::styled(
                                             format!("[{idx}] "),
-                                            Style::default().fg(app.settings.theme.palette_color),
+                                            Style::default().fg(app.settings.theme.palette_color.into()),
                                         ),
                                         Span::styled(
                                             cmd.name.clone(),
@@ -23562,7 +23091,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     if cmd.name != cmd.command {
                                         spans.push(Span::styled(
                                             format!("  {}", cmd.command),
-                                            Style::default().fg(app.settings.theme.muted_color),
+                                            Style::default().fg(app.settings.theme.muted_color.into()),
                                         ));
                                     }
                                     ListItem::new(Line::from(spans))
@@ -23573,8 +23102,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let list = List::new(items)
                             .highlight_style(
                                 Style::default()
-                                    .bg(app.settings.theme.palette_select_bg)
-                                    .fg(app.settings.theme.palette_select_fg)
+                                    .bg(app.settings.theme.palette_select_bg.into())
+                                    .fg(app.settings.theme.palette_select_fg.into())
                                     .add_modifier(Modifier::BOLD),
                             )
                             .highlight_symbol("› ");
@@ -23587,14 +23116,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(ref err) = modal.error {
                             let err_line = Paragraph::new(Span::styled(
                                 err.as_str(),
-                                Style::default().fg(app.settings.theme.stop_color),
+                                Style::default().fg(app.settings.theme.stop_color.into()),
                             ))
                             .wrap(Wrap { trim: false });
                             f.render_widget(err_line, chunks[2]);
                         } else if let Some(ref status) = modal.status {
                             let status_line = Paragraph::new(Span::styled(
                                 status.as_str(),
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             ));
                             f.render_widget(status_line, chunks[2]);
                         }
@@ -23609,8 +23138,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } => {
                         let area = centered_rect(64, 28, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -23644,17 +23173,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             let alias_label = "Alias (optional): ";
                             let cmd_label_style = if !*focus_alias {
                                 Style::default()
-                                    .fg(app.settings.theme.accent_color)
+                                    .fg(app.settings.theme.accent_color.into())
                                     .add_modifier(Modifier::BOLD)
                             } else {
-                                Style::default().fg(app.settings.theme.muted_color)
+                                Style::default().fg(app.settings.theme.muted_color.into())
                             };
                             let alias_label_style = if *focus_alias {
                                 Style::default()
-                                    .fg(app.settings.theme.accent_color)
+                                    .fg(app.settings.theme.accent_color.into())
                                     .add_modifier(Modifier::BOLD)
                             } else {
-                                Style::default().fg(app.settings.theme.muted_color)
+                                Style::default().fg(app.settings.theme.muted_color.into())
                             };
 
                             let cmd_area = chunks[0];
@@ -23725,7 +23254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 f.render_widget(
                                     Paragraph::new(Line::from(Span::styled(
                                         err.as_str(),
-                                        Style::default().fg(app.settings.theme.stop_color),
+                                        Style::default().fg(app.settings.theme.stop_color.into()),
                                     )))
                                     .wrap(Wrap { trim: false }),
                                     chunks[4],
@@ -23762,15 +23291,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if command != name {
                             lines.push(Line::from(Span::styled(
                                 command.as_str(),
-                                Style::default().fg(app.settings.theme.muted_color),
+                                Style::default().fg(app.settings.theme.muted_color.into()),
                             )));
                         }
                         let h = 4 + wrapped_lines_height(&lines, 58);
                         let confirm_p = Paragraph::new(lines).wrap(Wrap { trim: false });
                         let area = centered_fixed_rect(58, h, f.area());
                         f.render_widget(Clear, area);
-                        if app.settings.theme.bg_color != Color::Reset
-                            || app.settings.theme.fg_color != Color::Reset
+                        if app.settings.theme.bg_color != DomainColor::Reset
+                            || app.settings.theme.fg_color != DomainColor::Reset
                         {
                             f.render_widget(Block::default().style(base_style), area);
                         }
@@ -23793,8 +23322,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.area(),
                 );
                 f.render_widget(Clear, area);
-                if app.settings.theme.bg_color != Color::Reset
-                    || app.settings.theme.fg_color != Color::Reset
+                if app.settings.theme.bg_color != DomainColor::Reset
+                    || app.settings.theme.fg_color != DomainColor::Reset
                 {
                     f.render_widget(Block::default().style(base_style), area);
                 }
@@ -23817,7 +23346,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Span::styled(
                         "› ",
                         Style::default()
-                            .fg(app.settings.theme.palette_color)
+                            .fg(app.settings.theme.palette_color.into())
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(app.palette_query.as_str()),
@@ -23825,7 +23354,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .block(
                     Block::default()
                         .borders(Borders::BOTTOM)
-                        .border_style(Style::default().fg(app.settings.theme.divider_color)),
+                        .border_style(Style::default().fg(app.settings.theme.divider_color.into())),
                 );
                 f.render_widget(query_widget, chunks[0]);
 
@@ -23834,7 +23363,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let items: Vec<ListItem> = if matches.is_empty() {
                     vec![ListItem::new(Span::styled(
                         "  No matching commands",
-                        Style::default().fg(app.settings.theme.muted_color),
+                        Style::default().fg(app.settings.theme.muted_color.into()),
                     ))]
                 } else {
                     matches
@@ -23854,8 +23383,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let list = List::new(items)
                     .highlight_style(
                         Style::default()
-                            .bg(app.settings.theme.palette_select_bg)
-                            .fg(app.settings.theme.palette_select_fg)
+                            .bg(app.settings.theme.palette_select_bg.into())
+                            .fg(app.settings.theme.palette_select_fg.into())
                             .add_modifier(Modifier::BOLD),
                     )
                     .highlight_symbol("› ");
@@ -25027,7 +24556,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     needs_redraw = true;
                     // 0a. If the command palette is open (works on top of any modal or panel)
                     if app.palette_open {
-                        let is_palette_toggle = app.settings.shortcuts.palette.matches(&key);
+                        let is_palette_toggle = app.settings.shortcuts.palette.matches_crossterm(&key);
                         if is_palette_toggle || key.code == KeyCode::Esc {
                             app.palette_open = false;
                             app.palette_query.clear();
@@ -25117,7 +24646,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         continue;
                     }
                     if !app.is_agent_passthrough_active()
-                        && app.settings.shortcuts.palette.matches(&key)
+                        && app.settings.shortcuts.palette.matches_crossterm(&key)
                     {
                         app.palette_open = true;
                         app.palette_query.clear();
@@ -25126,7 +24655,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     // 0. If the worktree modal is open
                     if let Some(mode) = app.worktree_modal.as_ref().map(|m| m.mode.clone()) {
-                        let is_worktree_toggle = app.settings.shortcuts.worktrees.matches(&key);
+                        let is_worktree_toggle = app.settings.shortcuts.worktrees.matches_crossterm(&key);
                         match mode {
                             WorktreeModalMode::List => {
                                 if is_worktree_toggle || key.code == KeyCode::Esc {
@@ -26191,7 +25720,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // 0c. If the local terminal favorite commands modal is open
                     if let Some(mode) = app.terminal_commands_modal.as_ref().map(|m| m.mode.clone())
                     {
-                        let is_toggle = app.settings.shortcuts.terminal_commands.matches(&key);
+                        let is_toggle = app.settings.shortcuts.terminal_commands.matches_crossterm(&key);
                         match mode {
                             TerminalCommandsModalMode::List => {
                                 if is_toggle || key.code == KeyCode::Esc {
@@ -26530,63 +26059,63 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if app.handle_global_focus_shortcut(&key) {
                             continue;
                         }
-                        if app.settings.shortcuts.focus_prev.matches(&key) {
+                        if app.settings.shortcuts.focus_prev.matches_crossterm(&key) {
                             app.focus_prev();
                             continue;
                         }
-                        if app.settings.shortcuts.focus_next.matches(&key) {
+                        if app.settings.shortcuts.focus_next.matches_crossterm(&key) {
                             app.focus_next();
                             continue;
                         }
-                        if app.settings.shortcuts.quit.matches(&key) {
+                        if app.settings.shortcuts.quit.matches_crossterm(&key) {
                             break;
                         }
-                        if app.settings.shortcuts.commit.matches(&key) {
+                        if app.settings.shortcuts.commit.matches_crossterm(&key) {
                             app.commit_popup = true;
                             app.commit_cursor =
                                 clamp_char_boundary(&app.commit_msg, app.commit_msg.len());
                             app.commit_selection_anchor = None;
                             continue;
                         }
-                        if app.settings.shortcuts.push.matches(&key) {
+                        if app.settings.shortcuts.push.matches_crossterm(&key) {
                             app.request_push();
                             continue;
                         }
-                        if app.settings.shortcuts.pull.matches(&key) {
+                        if app.settings.shortcuts.pull.matches_crossterm(&key) {
                             app.run_git_cmd(&["pull"]);
                             continue;
                         }
-                        if app.settings.shortcuts.toggle_mouse.matches(&key) {
+                        if app.settings.shortcuts.toggle_mouse.matches_crossterm(&key) {
                             app.toggle_mouse();
                             continue;
                         }
-                        if app.settings.shortcuts.toggle_agent.matches(&key) {
+                        if app.settings.shortcuts.toggle_agent.matches_crossterm(&key) {
                             app.toggle_agent_panel();
                             continue;
                         }
                         if app.agent_active_launcher.is_some()
                             && app.active_status_hint()
                                 == Some(StatusHintAction::SetAgentAutoLaunch)
-                            && app.settings.shortcuts.set_agent_auto_launch.matches(&key)
+                            && app.settings.shortcuts.set_agent_auto_launch.matches_crossterm(&key)
                         {
                             app.set_active_agent_as_auto_launch();
                             continue;
                         }
                         if app.active_status_hint() == Some(StatusHintAction::AddProject)
-                            && app.settings.shortcuts.add_project.matches(&key)
+                            && app.settings.shortcuts.add_project.matches_crossterm(&key)
                         {
                             app.add_current_project();
                             continue;
                         }
-                        if app.settings.shortcuts.worktrees.matches(&key) {
+                        if app.settings.shortcuts.worktrees.matches_crossterm(&key) {
                             app.open_worktree_modal();
                             continue;
                         }
-                        if app.settings.shortcuts.terminal_commands.matches(&key) {
+                        if app.settings.shortcuts.terminal_commands.matches_crossterm(&key) {
                             app.open_terminal_commands_modal();
                             continue;
                         }
-                        if app.settings.shortcuts.toggle_term_maximize.matches(&key) {
+                        if app.settings.shortcuts.toggle_term_maximize.matches_crossterm(&key) {
                             app.toggle_term_maximize();
                             continue;
                         }
@@ -26595,7 +26124,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // 4. Controls for the active panel
                     match app.focus {
                         Focus::Files => {
-                            if app.settings.shortcuts.open_folder.matches(&key) {
+                            if app.settings.shortcuts.open_folder.matches_crossterm(&key) {
                                 app.open_repo_folder();
                             } else if let Some(dir) = page_nav_direction(&key, true) {
                                 let step = if files_list_area.height > 0 {
@@ -26664,7 +26193,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                         Focus::Diff => {
-                            if app.settings.shortcuts.open_folder.matches(&key) {
+                            if app.settings.shortcuts.open_folder.matches_crossterm(&key) {
                                 app.open_repo_folder();
                             } else if let Some(dir) = page_nav_direction(&key, true) {
                                 let step = app.diff_viewport_height.saturating_sub(1).max(1);
@@ -27115,10 +26644,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
+    use super::domain::input::ALT_MOD_LABEL;
+    use super::domain::style::parse_color;
     use super::{
-        AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats, EditorPrompt, FileEntry,
+        AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats, DomainColor,
+        EditorPrompt, FileEntry,
         FileStatus, Focus, FolderOpenSpec, OPEN_FOLDER_PALETTE_LABEL, PALETTE_ITEMS, PaletteAction,
-        ParentDiffStats, Settings, ShortcutsConfig, Theme, WorktreeEntry, WorktreeModalMode,
+        ParentDiffStats, Settings, ShortcutMatchExt, ShortcutsConfig, Theme, WorktreeEntry,
+        WorktreeModalMode,
         WorktreeModalState, build_external_terminal_spec, build_new_instance_spec,
         build_open_file_spec, build_open_folder_spec, commit_web_url_from_remote,
         commit_web_url_from_remote_with_resolver, compute_parent_diff_stats,
@@ -27129,7 +26662,7 @@ mod tests {
         format_palette_item_line, get_git_history_from_repo, highlight_editor_line,
         is_relevant_git_event, is_relevant_path, is_worktree_dirty, line_col_from_offset,
         max_vertical_scroll, next_char_boundary, normalize_path, offset_from_line_col,
-        parent_summary_line, parse_color, parse_worktree_list_porcelain, prev_char_boundary,
+        parent_summary_line, parse_worktree_list_porcelain, prev_char_boundary,
         resolve_commit_web_url, resolve_repo_root, resolve_repo_web_url, revert_all_in_repo,
         revert_file_in_repo, spawn_open_folder,
     };
@@ -27292,10 +26825,10 @@ mod tests {
 
     #[test]
     fn parses_named_and_hex_colors() {
-        assert_eq!(parse_color("yellow").unwrap(), Color::Yellow);
-        assert_eq!(parse_color("DarkGray").unwrap(), Color::DarkGray);
-        assert_eq!(parse_color("#ff8800").unwrap(), Color::Rgb(255, 136, 0));
-        assert_eq!(parse_color("42").unwrap(), Color::Indexed(42));
+        assert_eq!(parse_color("yellow").unwrap(), DomainColor::Yellow);
+        assert_eq!(parse_color("DarkGray").unwrap(), DomainColor::DarkGray);
+        assert_eq!(parse_color("#ff8800").unwrap(), DomainColor::Rgb(255, 136, 0));
+        assert_eq!(parse_color("42").unwrap(), DomainColor::Indexed(42));
         assert!(parse_color("notacolor").is_err());
     }
 
@@ -27306,19 +26839,19 @@ mod tests {
             "divider_color": "blue"
         }"##;
         let t = Theme::from_json_str(json).unwrap();
-        assert_eq!(t.bg_color, Color::Reset);
-        assert_eq!(t.fg_color, Color::Reset);
-        assert_eq!(t.accent_color, Color::Rgb(0, 215, 255));
-        assert_eq!(t.divider_color, Color::Blue);
-        assert_eq!(t.palette_color, Color::Cyan);
+        assert_eq!(t.bg_color, DomainColor::Reset);
+        assert_eq!(t.fg_color, DomainColor::Reset);
+        assert_eq!(t.accent_color, DomainColor::Rgb(0, 215, 255));
+        assert_eq!(t.divider_color, DomainColor::Blue);
+        assert_eq!(t.palette_color, DomainColor::Cyan);
 
         let full_json = r##"{
             "bg_color": "#1e1e2e",
             "fg_color": "#cdd6f4"
         }"##;
         let ft = Theme::from_json_str(full_json).unwrap();
-        assert_eq!(ft.bg_color, Color::Rgb(30, 30, 46));
-        assert_eq!(ft.fg_color, Color::Rgb(205, 214, 244));
+        assert_eq!(ft.bg_color, DomainColor::Rgb(30, 30, 46));
+        assert_eq!(ft.fg_color, DomainColor::Rgb(205, 214, 244));
     }
 
     #[test]
@@ -27360,9 +26893,9 @@ mod tests {
 
         let (loaded, warn) = Settings::load_from_file(&settings_path).unwrap();
         assert!(warn.is_none());
-        assert_eq!(loaded.theme.bg_color, Color::Rgb(17, 17, 27));
-        assert_eq!(loaded.theme.fg_color, Color::Reset);
-        assert_eq!(loaded.theme.accent_color, Color::Rgb(243, 139, 168));
+        assert_eq!(loaded.theme.bg_color, DomainColor::Rgb(17, 17, 27));
+        assert_eq!(loaded.theme.fg_color, DomainColor::Reset);
+        assert_eq!(loaded.theme.accent_color, DomainColor::Rgb(243, 139, 168));
 
         // Missing theme falls back to defaults with warning
         std::fs::write(&settings_path, r#"{ "theme": "missing.json" }"#).unwrap();
@@ -28230,7 +27763,7 @@ mod tests {
         assert_eq!(FileStatus::from_git2(Status::WT_NEW), FileStatus::New);
         assert_eq!(FileStatus::from_git2(Status::INDEX_NEW), FileStatus::New);
         assert_eq!(FileStatus::New.badge(), "A");
-        assert_eq!(FileStatus::New.color(&theme), theme.diff_add_color);
+        assert_eq!(FileStatus::New.color(&theme), theme.diff_add_color.into());
 
         assert_eq!(
             FileStatus::from_git2(Status::WT_MODIFIED),
@@ -28241,7 +27774,7 @@ mod tests {
             FileStatus::Modified
         );
         assert_eq!(FileStatus::Modified.badge(), "M");
-        assert_eq!(FileStatus::Modified.color(&theme), theme.accent_color);
+        assert_eq!(FileStatus::Modified.color(&theme), theme.accent_color.into());
 
         assert_eq!(
             FileStatus::from_git2(Status::WT_DELETED),
@@ -28252,7 +27785,7 @@ mod tests {
             FileStatus::Deleted
         );
         assert_eq!(FileStatus::Deleted.badge(), "D");
-        assert_eq!(FileStatus::Deleted.color(&theme), theme.diff_del_color);
+        assert_eq!(FileStatus::Deleted.color(&theme), theme.diff_del_color.into());
 
         assert_eq!(
             FileStatus::from_git2(Status::INDEX_DELETED | Status::WT_NEW),
@@ -28512,9 +28045,9 @@ mod tests {
 
         let empty = files_summary_line(0, DiffStats::default(), &theme);
         assert_eq!(empty.to_string(), "  0 files · +0 -0");
-        assert_eq!(empty.spans[0].style.fg, Some(theme.status_color));
-        assert_eq!(empty.spans[2].style.fg, Some(theme.muted_color));
-        assert_eq!(empty.spans[4].style.fg, Some(theme.muted_color));
+        assert_eq!(empty.spans[0].style.fg, Some(theme.status_color.into()));
+        assert_eq!(empty.spans[2].style.fg, Some(theme.muted_color.into()));
+        assert_eq!(empty.spans[4].style.fg, Some(theme.muted_color.into()));
 
         let single_add = files_summary_line(
             1,
@@ -28525,9 +28058,9 @@ mod tests {
             &theme,
         );
         assert_eq!(single_add.to_string(), "  1 file · +7 -0");
-        assert_eq!(single_add.spans[0].style.fg, Some(theme.status_color));
-        assert_eq!(single_add.spans[2].style.fg, Some(theme.diff_add_color));
-        assert_eq!(single_add.spans[4].style.fg, Some(theme.muted_color));
+        assert_eq!(single_add.spans[0].style.fg, Some(theme.status_color.into()));
+        assert_eq!(single_add.spans[2].style.fg, Some(theme.diff_add_color.into()));
+        assert_eq!(single_add.spans[4].style.fg, Some(theme.muted_color.into()));
 
         let mixed = files_summary_line(
             3,
@@ -28538,9 +28071,9 @@ mod tests {
             &theme,
         );
         assert_eq!(mixed.to_string(), "  3 files · +120 -45");
-        assert_eq!(mixed.spans[0].style.fg, Some(theme.status_color));
-        assert_eq!(mixed.spans[2].style.fg, Some(theme.diff_add_color));
-        assert_eq!(mixed.spans[4].style.fg, Some(theme.diff_del_color));
+        assert_eq!(mixed.spans[0].style.fg, Some(theme.status_color.into()));
+        assert_eq!(mixed.spans[2].style.fg, Some(theme.diff_add_color.into()));
+        assert_eq!(mixed.spans[4].style.fg, Some(theme.diff_del_color.into()));
     }
 
     #[test]
@@ -28584,9 +28117,9 @@ mod tests {
         };
         let line_empty = parent_summary_line(&empty_pr, 40, &theme);
         assert_eq!(line_empty.to_string(), "  vs main (0) · +0 -0");
-        assert_eq!(line_empty.spans[0].style.fg, Some(theme.status_color));
-        assert_eq!(line_empty.spans[2].style.fg, Some(theme.muted_color));
-        assert_eq!(line_empty.spans[4].style.fg, Some(theme.muted_color));
+        assert_eq!(line_empty.spans[0].style.fg, Some(theme.status_color.into()));
+        assert_eq!(line_empty.spans[2].style.fg, Some(theme.muted_color.into()));
+        assert_eq!(line_empty.spans[4].style.fg, Some(theme.muted_color.into()));
 
         let active_pr = ParentDiffStats {
             base_branch: "main".into(),
@@ -28598,9 +28131,9 @@ mod tests {
         };
         let line_active = parent_summary_line(&active_pr, 40, &theme);
         assert_eq!(line_active.to_string(), "  vs main (7) · +1299 -445");
-        assert_eq!(line_active.spans[0].style.fg, Some(theme.status_color));
-        assert_eq!(line_active.spans[2].style.fg, Some(theme.diff_add_color));
-        assert_eq!(line_active.spans[4].style.fg, Some(theme.diff_del_color));
+        assert_eq!(line_active.spans[0].style.fg, Some(theme.status_color.into()));
+        assert_eq!(line_active.spans[2].style.fg, Some(theme.diff_add_color.into()));
+        assert_eq!(line_active.spans[4].style.fg, Some(theme.diff_del_color.into()));
 
         let long_branch_pr = ParentDiffStats {
             base_branch: "feature/very-long-parent-branch-name".into(),
@@ -29044,19 +28577,19 @@ mod tests {
         let ctx = format_diff_line(' ', Some(10), Some(12), "unchanged", 2, &theme).unwrap();
         assert_eq!(ctx.spans.len(), 2);
         assert_eq!(ctx.spans[0].content.as_ref(), "  10   12 │ ");
-        assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color));
+        assert_eq!(ctx.spans[0].style.fg, Some(theme.muted_color.into()));
         assert_eq!(ctx.spans[1].content.as_ref(), " unchanged");
         assert_eq!(ctx.spans[1].style.fg, Some(Color::Reset));
 
         let add = format_diff_line('+', None, Some(13), "\tadded", 4, &theme).unwrap();
         assert_eq!(add.spans[0].content.as_ref(), "       13 │ ");
         assert_eq!(add.spans[1].content.as_ref(), "+    added");
-        assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color));
+        assert_eq!(add.spans[1].style.fg, Some(theme.diff_add_color.into()));
 
         let del = format_diff_line('-', Some(11), None, "removed", 2, &theme).unwrap();
         assert_eq!(del.spans[0].content.as_ref(), "  11      │ ");
         assert_eq!(del.spans[1].content.as_ref(), "-removed");
-        assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color));
+        assert_eq!(del.spans[1].style.fg, Some(theme.diff_del_color.into()));
 
         let hdr = format_diff_line(
             'H',
@@ -29154,7 +28687,7 @@ struct PendingAgentQueueSend {
 
 struct App {"
         );
-        assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color));
+        assert_eq!(hdr.spans[0].style.fg, Some(theme.diff_hunk_color.into()));
 
         let hdr_no_ctx = format_diff_line('H', None, None, "@@ -1,3 +1,3 @@", 2, &theme).unwrap();
         assert_eq!(hdr_no_ctx.spans[0].content.as_ref(), "─────────");
@@ -29173,7 +28706,7 @@ struct App {"
                 eofnl.spans[0].content.as_ref(),
                 "\\ No newline at end of file"
             );
-            assert_eq!(eofnl.spans[0].style.fg, Some(theme.muted_color));
+            assert_eq!(eofnl.spans[0].style.fg, Some(theme.muted_color.into()));
         }
     }
 
@@ -29335,10 +28868,10 @@ struct App {"
             ]
         );
         // Continuation lines preserve gutter muted style and content diff color.
-        assert_eq!(wrapped[5].spans[0].style.fg, Some(theme.muted_color));
-        assert_eq!(wrapped[5].spans[1].style.fg, Some(theme.diff_add_color));
-        assert_eq!(wrapped[9].spans[0].style.fg, Some(theme.muted_color));
-        assert_eq!(wrapped[9].spans[1].style.fg, Some(theme.diff_del_color));
+        assert_eq!(wrapped[5].spans[0].style.fg, Some(theme.muted_color.into()));
+        assert_eq!(wrapped[5].spans[1].style.fg, Some(theme.diff_add_color.into()));
+        assert_eq!(wrapped[9].spans[0].style.fg, Some(theme.muted_color.into()));
+        assert_eq!(wrapped[9].spans[1].style.fg, Some(theme.diff_del_color.into()));
         assert_eq!(super::wrapped_lines_row_count(&lines, 24), wrapped.len());
     }
 
@@ -29436,29 +28969,29 @@ struct App {"
 
         assert_eq!(cfg.palette.display, "Ctrl+P");
         assert_eq!(cfg.commit.display, "Ctrl+M");
-        assert_eq!(cfg.push.display, format!("{}+P", super::ALT_MOD_LABEL));
-        assert_eq!(cfg.pull.display, format!("{}+L", super::ALT_MOD_LABEL));
+        assert_eq!(cfg.push.display, format!("{}+P", ALT_MOD_LABEL));
+        assert_eq!(cfg.pull.display, format!("{}+L", ALT_MOD_LABEL));
         assert_eq!(cfg.focus_files.display, "F3");
         assert_eq!(cfg.quit.display, "");
 
         // Mod+P matches both Ctrl+P and Super+P.
         assert!(
             cfg.palette
-                .matches(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
+                .matches_crossterm(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
         );
         assert!(
             cfg.palette
-                .matches(&KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SUPER))
+                .matches_crossterm(&KeyEvent::new(KeyCode::Char('P'), KeyModifiers::SUPER))
         );
         assert!(
             !cfg.palette
-                .matches(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT))
+                .matches_crossterm(&KeyEvent::new(KeyCode::Char('p'), KeyModifiers::ALT))
         );
 
         // Unbound shortcut never matches.
         assert!(
             !cfg.quit
-                .matches(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
+                .matches_crossterm(&KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL))
         );
 
         // Linux platform override applies on linux and not mac.
@@ -29473,18 +29006,18 @@ struct App {"
         .unwrap();
         assert_eq!(
             linux_cfg.commit.display,
-            format!("{}+C, F10", super::ALT_MOD_LABEL)
+            format!("{}+C, F10", ALT_MOD_LABEL)
         );
         assert_eq!(linux_cfg.push.display, "F11");
         assert!(
             linux_cfg
                 .commit
-                .matches(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT))
+                .matches_crossterm(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::ALT))
         );
         assert!(
             linux_cfg
                 .commit
-                .matches(&KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE))
+                .matches_crossterm(&KeyEvent::new(KeyCode::F(10), KeyModifiers::NONE))
         );
 
         // Invalid shortcut in any platform block fails validation.
@@ -29547,11 +29080,11 @@ struct App {"
         let mut app = test_app();
         assert_eq!(
             app.settings.shortcuts.focus_prev.display,
-            format!("{}+J", super::ALT_MOD_LABEL)
+            format!("{}+J", ALT_MOD_LABEL)
         );
         assert_eq!(
             app.settings.shortcuts.focus_next.display,
-            format!("{}+K", super::ALT_MOD_LABEL)
+            format!("{}+K", ALT_MOD_LABEL)
         );
         assert_eq!(app.settings.shortcuts.focus_agent_queue.display, "F7");
         assert_eq!(app.settings.shortcuts.toggle_mouse.display, "");
@@ -29632,7 +29165,7 @@ struct App {"
             false,
         );
         let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(rendered.contains(&format!("{}+Space Palette", super::ALT_MOD_LABEL)));
+        assert!(rendered.contains(&format!("{}+Space Palette", ALT_MOD_LABEL)));
         assert!(!rendered.contains("Quit"));
 
         // Missing or invalid keybindings file falls back to defaults with a warning.
@@ -29749,9 +29282,9 @@ struct App {"
         let theme = Theme::default();
         let local_line = format_history_line(local_entry, &theme);
         assert_eq!(local_line.spans[0].content.as_ref(), "↑ ");
-        assert_eq!(local_line.spans[0].style.fg, Some(theme.accent_color));
+        assert_eq!(local_line.spans[0].style.fg, Some(theme.accent_color.into()));
         assert_eq!(local_line.spans[1].content.as_ref(), "local only commit");
-        assert_eq!(local_line.spans[1].style.fg, Some(theme.fg_color));
+        assert_eq!(local_line.spans[1].style.fg, Some(theme.fg_color.into()));
 
         let inherited_entry = all_feat_entries
             .iter()
@@ -29759,16 +29292,16 @@ struct App {"
             .unwrap();
         let inherited_line = format_history_line(inherited_entry, &theme);
         assert_eq!(inherited_line.spans[0].content.as_ref(), "  ");
-        assert_eq!(inherited_line.spans[1].style.fg, Some(theme.status_color));
+        assert_eq!(inherited_line.spans[1].style.fg, Some(theme.status_color.into()));
 
         let remote_line = format_history_line(remote_entry, &theme);
         assert_eq!(remote_line.spans[0].content.as_ref(), "↓ ");
-        assert_eq!(remote_line.spans[0].style.fg, Some(theme.diff_hunk_color));
+        assert_eq!(remote_line.spans[0].style.fg, Some(theme.diff_hunk_color.into()));
         assert_eq!(remote_line.spans[1].content.as_ref(), "remote only commit");
 
         let both_line = format_history_line(both_entry, &theme);
         assert_eq!(both_line.spans[0].content.as_ref(), "✓ ");
-        assert_eq!(both_line.spans[0].style.fg, Some(theme.diff_add_color));
+        assert_eq!(both_line.spans[0].style.fg, Some(theme.diff_add_color.into()));
         assert_eq!(both_line.spans[1].content.as_ref(), "base commit");
 
         assert_eq!(format_git_time(&git2::Time::new(0, 60)), "1970-01-01 01:00");
@@ -33164,12 +32697,12 @@ Host *.internal !excluded
         let defaults = ShortcutsConfig::from_json_val(ShortcutsConfig::default_json()).unwrap();
         assert_eq!(
             defaults.toggle_agent_passthrough.primary_display(),
-            format!("{}+A", super::ALT_MOD_LABEL)
+            format!("{}+A", ALT_MOD_LABEL)
         );
         assert!(
             defaults
                 .toggle_agent_passthrough
-                .matches(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT))
+                .matches_crossterm(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT))
         );
 
         let custom =
@@ -33201,7 +32734,7 @@ Host *.internal !excluded
         assert!(agent_idle.contains("Palette"));
 
         let agent_running = line_text(Focus::Agent, false, true, false);
-        assert!(agent_running.contains(&format!("{}+A Passthrough", super::ALT_MOD_LABEL)));
+        assert!(agent_running.contains(&format!("{}+A Passthrough", ALT_MOD_LABEL)));
         assert!(agent_running.contains("Palette"));
 
         let queue_list = line_text(Focus::AgentQueue, false, false, false);
@@ -33215,7 +32748,7 @@ Host *.internal !excluded
 
         let pass_text = line_text(Focus::Agent, true, true, false);
         assert!(pass_text.contains("PASSTHROUGH ON"));
-        assert!(pass_text.contains(&format!("{}+A Exit", super::ALT_MOD_LABEL)));
+        assert!(pass_text.contains(&format!("{}+A Exit", ALT_MOD_LABEL)));
 
         // When passthrough is enabled but another panel has focus, IDE shortcuts & status bar remain active.
         let unfocused_pass = line_text(Focus::Files, true, true, false);
@@ -35585,17 +35118,17 @@ fn main() {}
         assert!(
             rust_spans
                 .iter()
-                .any(|s| s.content == "fn" && s.style.fg == Some(theme.palette_color))
+                .any(|s| s.content == "fn" && s.style.fg == Some(theme.palette_color.into()))
         );
         assert!(
             rust_spans
                 .iter()
-                .any(|s| s.content == "\"hi\"" && s.style.fg == Some(theme.diff_add_color))
+                .any(|s| s.content == "\"hi\"" && s.style.fg == Some(theme.diff_add_color.into()))
         );
         assert!(
             rust_spans
                 .iter()
-                .any(|s| s.content == "// ok" && s.style.fg == Some(theme.muted_color))
+                .any(|s| s.content == "// ok" && s.style.fg == Some(theme.muted_color.into()))
         );
         assert!(joined.contains("ℹ NOTE"));
         assert!(joined.contains("Important callout message."));
@@ -36324,12 +35857,12 @@ fn main() {}
             .add_project
             .primary_display()
             .to_string();
-        assert_eq!(key, format!("{}+B", super::ALT_MOD_LABEL));
+        assert_eq!(key, format!("{}+B", ALT_MOD_LABEL));
         assert!(
             app.settings
                 .shortcuts
                 .add_project
-                .matches(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT))
+                .matches_crossterm(&KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT))
         );
 
         // Already configured project -> no hint
