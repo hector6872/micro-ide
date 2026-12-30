@@ -14,6 +14,7 @@ use crate::domain::{
 };
 
 pub const GITHUB_REPO: &str = "hector6872/micro-ide";
+pub const PROJECT_URL: &str = "https://github.com/hector6872/micro-ide";
 pub const LATEST_RELEASE_URL: &str = "https://github.com/hector6872/micro-ide/releases/latest";
 pub const UPDATE_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
 pub const NO_UPDATE_CHECK_ENV: &str = "MICRO_IDE_NO_UPDATE_CHECK";

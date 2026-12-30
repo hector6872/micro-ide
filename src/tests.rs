@@ -4804,6 +4804,24 @@ fn persist_current_folder_as_last_on_exit_saves_any_folder_unless_modal_open() {
 }
 
 #[test]
+fn visit_project_page_palette_entry_has_no_shortcut() {
+    let item = PALETTE_ITEMS
+        .iter()
+        .find(|i| i.action == PaletteAction::VisitProjectPage)
+        .expect("VisitProjectPage item should exist in PALETTE_ITEMS");
+    assert_eq!(item.label, "App: micro-ide Home");
+    assert_eq!(item.shortcut, "");
+    assert_eq!(
+        ShortcutsConfig::default().palette_shortcut(PaletteAction::VisitProjectPage, item.shortcut),
+        ""
+    );
+    assert_eq!(
+        crate::domain::update::PROJECT_URL,
+        "https://github.com/hector6872/micro-ide"
+    );
+}
+
+#[test]
 fn projects_palette_entry_has_no_shortcut_and_opens_modal() {
     let item = PALETTE_ITEMS
         .iter()

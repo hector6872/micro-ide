@@ -1386,6 +1386,7 @@ impl App {
             PaletteAction::EditSettingsLocal => self.open_local_settings_editor(),
             PaletteAction::ReloadSettings => self.reload_settings(),
             PaletteAction::CheckForUpdates => self.start_update_check(true),
+            PaletteAction::VisitProjectPage => self.open_project_page(),
             PaletteAction::NewInstance => self.launch_new_instance(),
             PaletteAction::Quit => self.should_quit = true,
             // Modal-specific actions

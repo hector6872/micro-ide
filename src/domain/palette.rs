@@ -64,6 +64,7 @@ pub enum PaletteAction {
     EditSettingsLocal,
     ReloadSettings,
     CheckForUpdates,
+    VisitProjectPage,
     NewInstance,
     Quit,
     // Modal-specific actions
@@ -540,6 +541,11 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         label: "App: Check for Updates",
         shortcut: "",
         action: PaletteAction::CheckForUpdates,
+    },
+    PaletteItem {
+        label: "App: micro-ide Home",
+        shortcut: "",
+        action: PaletteAction::VisitProjectPage,
     },
     PaletteItem {
         label: "App: New Instance",
