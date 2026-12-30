@@ -9,7 +9,15 @@ use ratatui::{
 use crate::domain::input::{
     KeyCode as DomainKeyCode, KeyEvent as DomainKeyEvent, KeyModifiers as DomainKeyModifiers,
 };
-use crate::domain::style::{DomainColor, StyledLine, StyledSpan, TextModifier, TextStyle};
+use crate::domain::style::{
+    DomainColor, StyledLine, StyledSpan, TextModifier, TextStyle, ViewportRect,
+};
+
+impl From<ratatui::layout::Rect> for ViewportRect {
+    fn from(rect: ratatui::layout::Rect) -> Self {
+        Self::new(rect.x, rect.y, rect.width, rect.height)
+    }
+}
 
 impl From<DomainColor> for Color {
     fn from(color: DomainColor) -> Self {

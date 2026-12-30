@@ -8,12 +8,13 @@ use domain::{
         build_open_folder_spec, default_file_manager_name, default_shell, expand_project_path,
         files_open_button_label, format_osc7_sequence, format_terminal_title, is_apple_terminal,
         normalize_path, project_display_name, resolve_repo_root, resolve_repo_root_from,
-        shell_display_name, shell_quote_path, spawn_open_folder,
+        shell_display_name, spawn_open_folder,
     },
     palette::{
         PALETTE_ITEMS, PaletteAction, PaletteContext, PaletteEntry, PaletteItem,
         REVERT_ALL_SHORTCUT, format_palette_shortcut,
     },
+    pty::{PtySession, outer_supports_truecolor, process_cwd},
     settings::{
         AgentLauncher, AgentPanelPosition, AgentQueueEditMode, Settings, SettingsValidationError,
         TerminalCommand, TerminalMaximized, absolutize_settings_path,
@@ -23,10 +24,14 @@ use domain::{
         project_settings_path, resolve_agent_launch_command, settings_file_path, upsert_json_value,
     },
     shortcuts::ShortcutsConfig,
+    ssh::{RemoteHostHit, RemoteTermState, SshHostEntry, load_ssh_config_hosts},
     style::DomainColor,
     theme::Theme,
 };
-use ui::mapper::ShortcutMatchExt;
+use ui::{
+    mapper::ShortcutMatchExt,
+    pty_view::{PtyCrosstermExt, quantize_buffer_rgb_to_256, render_pty_widget},
+};
 
 use crossterm::{
     event::{
@@ -39,7 +44,6 @@ use crossterm::{
 };
 use git2::{DiffFormat, DiffOptions, IndexAddOption, Repository, Status, StatusOptions};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout, Position, Rect},
     style::{Color, Modifier, Style},
@@ -52,26 +56,17 @@ use ratatui::{
 use std::{
     collections::HashSet,
     fs,
-    io::{Read, Write},
-    num::NonZeroU16,
+    io::Write,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 use vt100::Parser;
-
-fn vt100_dim(v: u16) -> NonZeroU16 {
-    NonZeroU16::new(v).unwrap_or(NonZeroU16::MIN)
-}
-
-fn new_vt100_parser(rows: u16, cols: u16, scrollback: usize) -> Parser {
-    Parser::new(vt100_dim(rows), vt100_dim(cols), scrollback)
-}
 
 fn apply_terminal_title(root: &Path, last_title: &mut String) {
     let apple_terminal = is_apple_terminal();
@@ -123,28 +118,6 @@ enum Focus {
     RemoteTerm,
     Agent,
     AgentQueue,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct SshHostEntry {
-    alias: String,
-    detail: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum RemoteTermState {
-    Selecting,
-    EnteringHost,
-    Connected { host: String },
-    Local,
-    Exited { host: String, code: u32 },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RemoteHostHit {
-    Host(usize),
-    Custom,
-    Local,
 }
 
 fn format_palette_item_line_with_badge(
@@ -3533,104 +3506,6 @@ fn filtered_terminal_commands<'a>(
                 || cmd.command.to_lowercase().contains(&q)
         })
         .collect()
-}
-
-fn parse_ssh_config_str(content: &str) -> Vec<SshHostEntry> {
-    let mut entries: Vec<SshHostEntry> = Vec::new();
-    let mut current_aliases: Vec<String> = Vec::new();
-    let mut current_hostname: Option<String> = None;
-    let mut current_user: Option<String> = None;
-
-    let flush_block = |entries: &mut Vec<SshHostEntry>,
-                       aliases: &mut Vec<String>,
-                       hostname: &mut Option<String>,
-                       user: &mut Option<String>| {
-        if aliases.is_empty() {
-            *hostname = None;
-            *user = None;
-            return;
-        }
-        let detail = match (user.take(), hostname.take()) {
-            (Some(u), Some(h)) => Some(format!("{u}@{h}")),
-            (None, Some(h)) => Some(h),
-            (Some(u), None) => Some(format!("{u}@")),
-            (None, None) => None,
-        };
-        for alias in aliases.drain(..) {
-            if !entries.iter().any(|e| e.alias == alias) {
-                let block_detail = detail
-                    .as_ref()
-                    .filter(|d| d.as_str() != alias.as_str())
-                    .cloned();
-                entries.push(SshHostEntry {
-                    alias,
-                    detail: block_detail,
-                });
-            }
-        }
-    };
-
-    for raw_line in content.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(keyword) = parts.next() else {
-            continue;
-        };
-        let rest: Vec<&str> = parts.collect();
-        if rest.is_empty() {
-            continue;
-        }
-        if keyword.eq_ignore_ascii_case("Host") {
-            flush_block(
-                &mut entries,
-                &mut current_aliases,
-                &mut current_hostname,
-                &mut current_user,
-            );
-            for pat in rest {
-                if !pat.contains('*') && !pat.contains('?') && !pat.starts_with('!') {
-                    current_aliases.push(pat.to_string());
-                }
-            }
-        } else if keyword.eq_ignore_ascii_case("Match") {
-            flush_block(
-                &mut entries,
-                &mut current_aliases,
-                &mut current_hostname,
-                &mut current_user,
-            );
-        } else if keyword.eq_ignore_ascii_case("HostName") {
-            if current_hostname.is_none() {
-                current_hostname = Some(rest[0].to_string());
-            }
-        } else if keyword.eq_ignore_ascii_case("User") && current_user.is_none() {
-            current_user = Some(rest[0].to_string());
-        }
-    }
-    flush_block(
-        &mut entries,
-        &mut current_aliases,
-        &mut current_hostname,
-        &mut current_user,
-    );
-    entries
-}
-
-fn load_ssh_config_hosts() -> Vec<SshHostEntry> {
-    let home = std::env::var("HOME")
-        .ok()
-        .or_else(|| std::env::var("USERPROFILE").ok());
-    let Some(home) = home else {
-        return Vec::new();
-    };
-    let path = PathBuf::from(home).join(".ssh").join("config");
-    match fs::read_to_string(path) {
-        Ok(content) => parse_ssh_config_str(&content),
-        Err(_) => Vec::new(),
-    }
 }
 
 struct PendingAgentQueueSend {
@@ -14145,93 +14020,6 @@ fn format_history_line<'a>(entry: &'a HistoryEntry, theme: &Theme) -> Line<'a> {
     Line::from(spans)
 }
 
-fn map_vt100_color(color: vt100::Color) -> Color {
-    match color {
-        vt100::Color::Default => Color::Reset,
-        vt100::Color::Idx(i) => Color::Indexed(i),
-        vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
-    }
-}
-
-fn draw_vt100_screen(screen: &vt100::Screen, area: Rect, buf: &mut ratatui::buffer::Buffer) {
-    for row in 0..area.height {
-        for col in 0..area.width {
-            let Some(screen_cell) = screen.cell(row, col) else {
-                continue;
-            };
-            let buf_cell = &mut buf[(area.x + col, area.y + row)];
-            if screen_cell.has_contents() {
-                buf_cell.set_symbol(screen_cell.contents());
-            }
-            let mut modifier = Modifier::empty();
-            if screen_cell.bold() {
-                modifier |= Modifier::BOLD;
-            }
-            if screen_cell.italic() {
-                modifier |= Modifier::ITALIC;
-            }
-            if screen_cell.underline() {
-                modifier |= Modifier::UNDERLINED;
-            }
-            if screen_cell.inverse() {
-                modifier |= Modifier::REVERSED;
-            }
-            if screen_cell.dim() {
-                modifier |= Modifier::DIM;
-            }
-            buf_cell.set_style(
-                Style::reset()
-                    .fg(map_vt100_color(screen_cell.fgcolor()))
-                    .bg(map_vt100_color(screen_cell.bgcolor()))
-                    .add_modifier(modifier),
-            );
-        }
-    }
-}
-
-fn render_pty_screen(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    screen: &vt100::Screen,
-    is_focused: bool,
-    allow_real_cursor: bool,
-    unfocused_cursor_bg: Color,
-) {
-    let mut use_real_cursor = false;
-    let cursor_pos = if !screen.hide_cursor() && screen.scrollback() == 0 {
-        let (c_row, c_col) = screen.cursor_position();
-        if c_row < area.height && c_col < area.width {
-            Some(Position::new(area.x + c_col, area.y + c_row))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    if is_focused
-        && allow_real_cursor
-        && let Some(pos) = cursor_pos
-    {
-        f.set_cursor_position(pos);
-        use_real_cursor = true;
-    }
-    // Never write a block glyph ('█', '▁', '▏') into the buffer:
-    // selecting/copying from the terminal would copy that glyph instead of the
-    // underlying character or space. Highlight the unfocused cursor cell with
-    // a subtle underline instead of a solid background so it is clearly distinct
-    // from the active native cursor on both light and dark themes.
-    draw_vt100_screen(screen, area, f.buffer_mut());
-    if !use_real_cursor
-        && let Some(pos) = cursor_pos
-        && let Some(cell) = f.buffer_mut().cell_mut(pos)
-    {
-        if cell.symbol() == " " {
-            cell.set_fg(unfocused_cursor_bg);
-        }
-        cell.set_style(cell.style().add_modifier(Modifier::UNDERLINED));
-    }
-}
-
 fn compute_agent_panel_body_width(
     term_width: u16,
     width_percent: u16,
@@ -14252,26 +14040,6 @@ fn compute_agent_panel_body_width(
     };
     // 1 side border + 2 horizontal padding columns
     panel_w.saturating_sub(3).max(1)
-}
-
-fn render_pty_widget(
-    f: &mut ratatui::Frame,
-    area: Rect,
-    pty: &mut PtySession,
-    is_focused: bool,
-    allow_real_cursor: bool,
-    unfocused_cursor_bg: Color,
-) {
-    pty.resize_if_needed(area.height, area.width);
-    let parser = pty.parser.lock().unwrap();
-    render_pty_screen(
-        f,
-        area,
-        parser.screen(),
-        is_focused,
-        allow_real_cursor,
-        unfocused_cursor_bg,
-    );
 }
 
 fn diff_panel_title(ignore_whitespace: bool, diff_wrap: bool) -> &'static str {
@@ -15199,1171 +14967,6 @@ fn start_git_watcher() -> Option<(RecommendedWatcher, Arc<AtomicBool>)> {
     }
 
     Some((watcher, dirty))
-}
-
-const SYNC_BEGIN: &[u8] = b"\x1b[?2026h";
-const SYNC_END: &[u8] = b"\x1b[?2026l";
-const SYNC_MAX_BYTES: usize = 256 * 1024;
-const SYNC_MAX_DURATION: Duration = Duration::from_millis(50);
-
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn trailing_prefix_len(data: &[u8], needle: &[u8]) -> usize {
-    let max_len = data.len().min(needle.len().saturating_sub(1));
-    for len in (1..=max_len).rev() {
-        if data[data.len() - len..] == needle[..len] {
-            return len;
-        }
-    }
-    0
-}
-
-fn trailing_incomplete_escape_len(data: &[u8]) -> usize {
-    let start = data.len().saturating_sub(64);
-    let tail = &data[start..];
-    let Some(rel_esc) = tail.iter().rposition(|&b| b == 0x1b) else {
-        return 0;
-    };
-    let esc_pos = start + rel_esc;
-    if esc_pos + 1 == data.len() {
-        return 1;
-    }
-    if data[esc_pos + 1] == b'['
-        && data[esc_pos + 2..]
-            .iter()
-            .all(|&b| matches!(b, 0x20..=0x3f))
-    {
-        return data.len() - esc_pos;
-    }
-    0
-}
-
-fn sgr_needs_normalization(params: &[u8]) -> bool {
-    if params.contains(&b':') {
-        return true;
-    }
-    params
-        .split(|&b| b == b';')
-        .any(|p| p == b"58" || p == b"59")
-}
-
-fn csi_cursor_alias(final_byte: u8) -> Option<u8> {
-    match final_byte {
-        b'`' => Some(b'G'), // HPA -> CHA
-        b'a' => Some(b'C'), // HPR -> CUF
-        b'e' => Some(b'B'), // VPR -> CUD
-        b'f' => Some(b'H'), // HVP -> CUP
-        b'j' => Some(b'D'), // HPB -> CUB
-        b'k' => Some(b'A'), // VPB -> CUU
-        _ => None,
-    }
-}
-
-fn needs_vt100_normalization(data: &[u8]) -> bool {
-    let mut i = 0;
-    while i + 1 < data.len() {
-        if data[i] == 0x1b && data[i + 1] == b'[' {
-            if i + 2 < data.len() && (data[i + 2] == b's' || data[i + 2] == b'u') {
-                return true;
-            }
-            let mut j = i + 2;
-            while j < data.len() && matches!(data[j], b'0'..=b'9' | b';' | b':') {
-                j += 1;
-            }
-            if j < data.len() {
-                if data[j] == b'm' && sgr_needs_normalization(&data[i + 2..j]) {
-                    return true;
-                }
-                if csi_cursor_alias(data[j]).is_some() && !data[i + 2..j].contains(&b':') {
-                    return true;
-                }
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn push_rgb_sgr(out: &mut Vec<String>, code: &str, r: &str, g: &str, b: &str) {
-    out.push(code.to_string());
-    out.push("2".to_string());
-    out.push(if r.is_empty() { "0" } else { r }.to_string());
-    out.push(if g.is_empty() { "0" } else { g }.to_string());
-    out.push(if b.is_empty() { "0" } else { b }.to_string());
-}
-
-fn normalize_sgr_params(params: &[u8], out: &mut Vec<u8>) {
-    let s = std::str::from_utf8(params).unwrap_or("");
-    let parts: Vec<&str> = s.split(';').collect();
-    let mut normalized: Vec<String> = Vec::with_capacity(parts.len());
-    let mut idx = 0;
-    while idx < parts.len() {
-        let p = parts[idx];
-        if p.contains(':') {
-            let sub: Vec<&str> = p.split(':').collect();
-            match sub.as_slice() {
-                ["38", "2", _, r, g, b] | ["38", "2", r, g, b] => {
-                    push_rgb_sgr(&mut normalized, "38", r, g, b);
-                }
-                ["48", "2", _, r, g, b] | ["48", "2", r, g, b] => {
-                    push_rgb_sgr(&mut normalized, "48", r, g, b);
-                }
-                ["38", "5", n] => {
-                    normalized.push("38".to_string());
-                    normalized.push("5".to_string());
-                    normalized.push(if n.is_empty() { "0" } else { n }.to_string());
-                }
-                ["48", "5", n] => {
-                    normalized.push("48".to_string());
-                    normalized.push("5".to_string());
-                    normalized.push(if n.is_empty() { "0" } else { n }.to_string());
-                }
-                ["4", "0"] => normalized.push("24".to_string()),
-                ["4", "1" | "2" | "3" | "4" | "5"] => normalized.push("4".to_string()),
-                ["58", ..] => {}
-                _ => normalized.push(p.to_string()),
-            }
-            idx += 1;
-        } else if p == "58" {
-            if idx + 4 < parts.len() && parts[idx + 1] == "2" {
-                idx += 5;
-            } else if idx + 2 < parts.len() && parts[idx + 1] == "5" {
-                idx += 3;
-            } else {
-                idx += 1;
-            }
-        } else if p == "59" {
-            idx += 1;
-        } else {
-            normalized.push(p.to_string());
-            idx += 1;
-        }
-    }
-    if !normalized.is_empty() {
-        out.extend_from_slice(b"\x1b[");
-        out.extend_from_slice(normalized.join(";").as_bytes());
-        out.push(b'm');
-    }
-}
-
-fn normalize_vt100_sequences(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if !needs_vt100_normalization(data) {
-        return std::borrow::Cow::Borrowed(data);
-    }
-    let mut out = Vec::with_capacity(data.len());
-    let mut i = 0;
-    while i < data.len() {
-        if i + 1 < data.len() && data[i] == 0x1b && data[i + 1] == b'[' {
-            if i + 2 < data.len() && data[i + 2] == b's' {
-                out.extend_from_slice(b"\x1b7");
-                i += 3;
-                continue;
-            }
-            if i + 2 < data.len() && data[i + 2] == b'u' {
-                out.extend_from_slice(b"\x1b8");
-                i += 3;
-                continue;
-            }
-            let mut j = i + 2;
-            while j < data.len() && matches!(data[j], b'0'..=b'9' | b';' | b':') {
-                j += 1;
-            }
-            if j < data.len() && data[j] == b'm' && sgr_needs_normalization(&data[i + 2..j]) {
-                normalize_sgr_params(&data[i + 2..j], &mut out);
-                i = j + 1;
-                continue;
-            }
-            if j < data.len()
-                && !data[i + 2..j].contains(&b':')
-                && let Some(mapped) = csi_cursor_alias(data[j])
-            {
-                out.extend_from_slice(&data[i..j]);
-                out.push(mapped);
-                i = j + 1;
-                continue;
-            }
-        }
-        out.push(data[i]);
-        i += 1;
-    }
-    std::borrow::Cow::Owned(out)
-}
-
-#[derive(Default)]
-struct Vt100StreamState {
-    insert_mode: bool,
-}
-
-/// Process PTY output through `normalize_vt100_sequences` and emulate ANSI
-/// sequences that `vt100` 0.16 ignores (`CBT`/`CHT` tab stops and `IRM` insert mode).
-#[cfg(test)]
-fn process_vt100_bytes(parser: &mut Parser, data: &[u8]) {
-    let mut state = Vt100StreamState::default();
-    process_vt100_bytes_with_state(parser, &mut state, data);
-}
-
-fn process_vt100_bytes_with_state(parser: &mut Parser, state: &mut Vt100StreamState, data: &[u8]) {
-    let normalized = normalize_vt100_sequences(data);
-    let bytes = normalized.as_ref();
-    let mut last = 0;
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'[' => {
-                    let mut j = i + 2;
-                    while j < bytes.len() && matches!(bytes[j], 0x30..=0x3f) {
-                        j += 1;
-                    }
-                    let params_end = j;
-                    while j < bytes.len() && matches!(bytes[j], 0x20..=0x2f) {
-                        j += 1;
-                    }
-                    if j < bytes.len() && matches!(bytes[j], 0x40..=0x7e) {
-                        let params = &bytes[i + 2..params_end];
-                        let has_intermediates = params_end != j;
-                        let final_byte = bytes[j];
-                        if !has_intermediates
-                            && matches!(final_byte, b'Z' | b'I')
-                            && params.iter().all(|b| b.is_ascii_digit())
-                        {
-                            if i > last {
-                                parser.process(&bytes[last..i]);
-                            }
-                            let param = std::str::from_utf8(params)
-                                .ok()
-                                .and_then(|s| {
-                                    if s.is_empty() {
-                                        Some(1usize)
-                                    } else {
-                                        s.parse::<usize>().ok()
-                                    }
-                                })
-                                .unwrap_or(1)
-                                .max(1);
-                            let (_, col) = parser.screen().cursor_position();
-                            let col = col as usize;
-                            let (_, cols) = parser.screen().size();
-                            let cols = cols.get();
-                            let target_col = if final_byte == b'Z' {
-                                if col == 0 {
-                                    0
-                                } else {
-                                    ((col - 1) / 8).saturating_sub(param - 1).saturating_mul(8)
-                                }
-                            } else {
-                                (col / 8)
-                                    .saturating_add(param)
-                                    .saturating_mul(8)
-                                    .min((cols as usize).saturating_sub(1))
-                            };
-                            let cha = format!("\x1b[{}G", target_col + 1);
-                            parser.process(cha.as_bytes());
-                            last = j + 1;
-                            i = last;
-                            continue;
-                        }
-                        if !has_intermediates
-                            && matches!(final_byte, b'h' | b'l')
-                            && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
-                            && params.split(|&b| b == b';').any(|p| p == b"4")
-                        {
-                            if i > last {
-                                parser.process(&bytes[last..i]);
-                            }
-                            state.insert_mode = final_byte == b'h';
-                            if params == b"4" {
-                                last = j + 1;
-                                i = last;
-                                continue;
-                            }
-                            parser.process(&bytes[i..=j]);
-                            last = j + 1;
-                            i = last;
-                            continue;
-                        }
-                        i = j + 1;
-                        continue;
-                    }
-                    i += 2;
-                    continue;
-                }
-                b']' | b'P' | b'^' | b'_' | b'X' => {
-                    let mut j = i + 2;
-                    while j < bytes.len() {
-                        if bytes[j] == 0x07 || bytes[j] == 0x9c {
-                            j += 1;
-                            break;
-                        }
-                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            j += 2;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    i = j;
-                    continue;
-                }
-                _ => {
-                    let mut j = i + 1;
-                    while j < bytes.len() && matches!(bytes[j], 0x20..=0x2f) {
-                        j += 1;
-                    }
-                    if j < bytes.len() {
-                        if j == i + 1 && bytes[j] == b'c' {
-                            if i > last {
-                                parser.process(&bytes[last..i]);
-                            }
-                            state.insert_mode = false;
-                            parser.process(&bytes[i..=j]);
-                            last = j + 1;
-                            i = last;
-                            continue;
-                        }
-                        i = j + 1;
-                        continue;
-                    }
-                    i += 1;
-                    continue;
-                }
-            }
-        }
-        if state.insert_mode && bytes[i] >= 0x20 && bytes[i] != 0x7f {
-            if i > last {
-                parser.process(&bytes[last..i]);
-            }
-            let (char_len, width) = if bytes[i] < 0x80 {
-                (1, 1)
-            } else if let Ok(s) = std::str::from_utf8(&bytes[i..]) {
-                let ch = s.chars().next().unwrap();
-                let len = ch.len_utf8();
-                let w = ratatui::text::Span::raw(&s[..len]).width();
-                (len, w)
-            } else {
-                // Decode up to 4 bytes in case valid UTF-8 starts with a multi-byte char
-                // followed by non-UTF-8 later in the slice.
-                let max_len = (bytes.len() - i).min(4);
-                let mut found = (1, 1);
-                for len in 2..=max_len {
-                    if let Ok(s) = std::str::from_utf8(&bytes[i..i + len])
-                        && let Some(ch) = s.chars().next()
-                        && ch.len_utf8() == len
-                    {
-                        found = (len, ratatui::text::Span::raw(s).width());
-                        break;
-                    }
-                }
-                found
-            };
-            if width == 1 {
-                parser.process(b"\x1b[@");
-            } else if width > 1 {
-                let ich = format!("\x1b[{width}@");
-                parser.process(ich.as_bytes());
-            }
-            parser.process(&bytes[i..i + char_len]);
-            last = i + char_len;
-            i = last;
-            continue;
-        }
-        i += 1;
-    }
-    if last < bytes.len() {
-        parser.process(&bytes[last..]);
-    }
-}
-
-/// Buffers PTY output between synchronized-update markers (`CSI ? 2026 h` / `l`)
-/// so `vt100` processes complete TUI redraws atomically without mid-frame tearing.
-struct SyncOutputBuffer {
-    buf: Vec<u8>,
-    in_sync: bool,
-    sync_started: Instant,
-}
-
-impl SyncOutputBuffer {
-    fn new() -> Self {
-        Self {
-            buf: Vec::new(),
-            in_sync: false,
-            sync_started: Instant::now(),
-        }
-    }
-
-    fn push(&mut self, data: &[u8], mut emit: impl FnMut(&[u8])) {
-        self.buf.extend_from_slice(data);
-        loop {
-            if !self.in_sync {
-                if let Some(pos) = find_subslice(&self.buf, SYNC_BEGIN) {
-                    if pos > 0 {
-                        emit(&self.buf[..pos]);
-                    }
-                    self.buf.drain(..pos + SYNC_BEGIN.len());
-                    self.in_sync = true;
-                    self.sync_started = Instant::now();
-                } else {
-                    let keep = trailing_prefix_len(&self.buf, SYNC_BEGIN)
-                        .max(trailing_incomplete_escape_len(&self.buf));
-                    let emit_len = self.buf.len() - keep;
-                    if emit_len > 0 {
-                        emit(&self.buf[..emit_len]);
-                        self.buf.drain(..emit_len);
-                    }
-                    break;
-                }
-            } else if let Some(pos) = find_subslice(&self.buf, SYNC_END) {
-                if pos > 0 {
-                    emit(&self.buf[..pos]);
-                }
-                self.buf.drain(..pos + SYNC_END.len());
-                self.in_sync = false;
-            } else {
-                if self.buf.len() >= SYNC_MAX_BYTES
-                    || self.sync_started.elapsed() >= SYNC_MAX_DURATION
-                {
-                    if !self.buf.is_empty() {
-                        emit(&self.buf);
-                        self.buf.clear();
-                    }
-                    self.in_sync = false;
-                }
-                break;
-            }
-        }
-    }
-}
-
-/// Detects standalone BEL (`0x07`) bytes across chunked PTY reads while ignoring
-/// `0x07` used as the string terminator for OSC/DCS/SOS/PM/APC sequences.
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum BelDetectorState {
-    #[default]
-    Normal,
-    Esc,
-    InString,
-    InStringEsc,
-}
-
-#[derive(Default)]
-struct StandaloneBelDetector {
-    state: BelDetectorState,
-}
-
-impl StandaloneBelDetector {
-    fn feed_byte(&mut self, b: u8) -> bool {
-        match (self.state, b) {
-            (BelDetectorState::Normal, 0x1b) => {
-                self.state = BelDetectorState::Esc;
-                false
-            }
-            (BelDetectorState::Normal, 0x07) => true,
-            (BelDetectorState::Normal, _) => false,
-            (BelDetectorState::Esc, b']' | b'P' | b'^' | b'_' | b'X') => {
-                self.state = BelDetectorState::InString;
-                false
-            }
-            (BelDetectorState::Esc, 0x1b) => false,
-            (BelDetectorState::Esc, 0x07) => {
-                self.state = BelDetectorState::Normal;
-                true
-            }
-            (BelDetectorState::Esc, _) => {
-                self.state = BelDetectorState::Normal;
-                false
-            }
-            (BelDetectorState::InString, 0x07 | 0x18 | 0x1a) => {
-                self.state = BelDetectorState::Normal;
-                false
-            }
-            (BelDetectorState::InString, 0x1b) => {
-                self.state = BelDetectorState::InStringEsc;
-                false
-            }
-            (BelDetectorState::InString, _) => false,
-            (BelDetectorState::InStringEsc, b'\\' | 0x07 | 0x18 | 0x1a) => {
-                self.state = BelDetectorState::Normal;
-                false
-            }
-            (BelDetectorState::InStringEsc, 0x1b) => false,
-            (BelDetectorState::InStringEsc, _) => {
-                self.state = BelDetectorState::InString;
-                false
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn feed(&mut self, bytes: &[u8]) -> bool {
-        let mut seen = false;
-        for &b in bytes {
-            if self.feed_byte(b) {
-                seen = true;
-            }
-        }
-        seen
-    }
-}
-
-struct PtySession {
-    master: Box<dyn portable_pty::MasterPty + Send>,
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    child: Box<dyn portable_pty::Child + Send + Sync>,
-    parser: Arc<Mutex<Parser>>,
-    reader_done: Arc<AtomicBool>,
-    output_seq: Arc<AtomicU64>,
-    bel_seen: Arc<AtomicBool>,
-    size: (u16, u16),
-}
-
-fn process_cwd(pid: u32) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let output = Command::new("lsof")
-            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            if let Some(path_str) = line.strip_prefix('n') {
-                let path = PathBuf::from(path_str);
-                if path.is_dir() {
-                    return Some(path);
-                }
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "linux")]
-    {
-        fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .filter(|p| p.is_dir())
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = pid;
-        None
-    }
-}
-
-fn outer_supports_truecolor() -> bool {
-    static SUPPORTS_TRUECOLOR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SUPPORTS_TRUECOLOR.get_or_init(|| {
-        if let Ok(ct) = std::env::var("COLORTERM") {
-            let ct = ct.trim().to_ascii_lowercase();
-            if ct == "truecolor" || ct == "24bit" {
-                return true;
-            }
-        }
-        if let Ok(term) = std::env::var("TERM")
-            && (term.contains("direct") || term.contains("truecolor"))
-        {
-            return true;
-        }
-        if let Ok(tp) = std::env::var("TERM_PROGRAM") {
-            if tp == "Apple_Terminal" {
-                return false;
-            }
-            if matches!(
-                tp.as_str(),
-                "iTerm.app"
-                    | "WezTerm"
-                    | "ghostty"
-                    | "Alacritty"
-                    | "vscode"
-                    | "Hyper"
-                    | "Tabby"
-                    | "WarpTerminal"
-            ) {
-                return true;
-            }
-        }
-        std::env::var_os("KITTY_WINDOW_ID").is_some()
-            || std::env::var_os("WT_SESSION").is_some()
-            || std::env::var_os("KONSOLE_VERSION").is_some()
-    })
-}
-
-fn rgb_to_xterm256(r: u8, g: u8, b: u8) -> u8 {
-    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    let nearest_cube_axis = |v: u8| -> u8 {
-        let mut best_i = 0u8;
-        let mut best_d = u16::MAX;
-        for (i, &c) in CUBE.iter().enumerate() {
-            let d = v.abs_diff(c) as u16;
-            if d < best_d {
-                best_d = d;
-                best_i = i as u8;
-            }
-        }
-        best_i
-    };
-    let ri = nearest_cube_axis(r);
-    let gi = nearest_cube_axis(g);
-    let bi = nearest_cube_axis(b);
-    let cube_idx = 16 + 36 * ri + 6 * gi + bi;
-    let sq = |a: u8, b: u8| -> u32 {
-        let d = a.abs_diff(b) as u32;
-        d * d
-    };
-    let cube_dist = sq(r, CUBE[ri as usize]) + sq(g, CUBE[gi as usize]) + sq(b, CUBE[bi as usize]);
-
-    let avg = ((r as u16 + g as u16 + b as u16) / 3) as u8;
-    let gray_step = avg.saturating_sub(8).saturating_add(5) / 10;
-    let gray_step = gray_step.min(23);
-    let gv = 8 + 10 * gray_step;
-    let gray_idx = 232 + gray_step;
-    let gray_dist = sq(r, gv) + sq(g, gv) + sq(b, gv);
-
-    if gray_dist < cube_dist {
-        gray_idx
-    } else {
-        cube_idx
-    }
-}
-
-fn quantize_color_to_256(c: Color) -> Color {
-    match c {
-        Color::Rgb(r, g, b) => Color::Indexed(rgb_to_xterm256(r, g, b)),
-        other => other,
-    }
-}
-
-fn quantize_buffer_rgb_to_256(buf: &mut ratatui::buffer::Buffer) {
-    let area = buf.area;
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            let cell = &mut buf[(x, y)];
-            cell.fg = quantize_color_to_256(cell.fg);
-            cell.bg = quantize_color_to_256(cell.bg);
-        }
-    }
-}
-
-impl PtySession {
-    fn spawn(command: Option<&str>, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::spawn_in_dir(command, size, None)
-    }
-
-    fn spawn_in_dir(
-        command: Option<&str>,
-        size: (u16, u16),
-        cwd: Option<&Path>,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        let shell_cmd = default_shell();
-        let mut cmd = if let Some(command_str) = command {
-            #[cfg(windows)]
-            {
-                let mut c = CommandBuilder::new("cmd.exe");
-                c.args(["/D", "/C", command_str]);
-                c
-            }
-            #[cfg(not(windows))]
-            {
-                let mut c = CommandBuilder::new(&shell_cmd);
-                c.args(["-lc", command_str]);
-                c
-            }
-        } else {
-            CommandBuilder::new(&shell_cmd)
-        };
-        let target_cwd = match cwd {
-            Some(dir) if dir.is_dir() => dir.to_path_buf(),
-            _ => std::env::current_dir()?,
-        };
-        cmd.cwd(target_cwd);
-        Self::spawn_builder(cmd, size)
-    }
-
-    fn current_cwd(&self) -> Option<PathBuf> {
-        self.child.process_id().and_then(process_cwd)
-    }
-
-    fn spawn_ssh(host: &str, size: (u16, u16)) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut cmd = CommandBuilder::new("ssh");
-        cmd.arg(host);
-        cmd.cwd(std::env::current_dir()?);
-        Self::spawn_builder(cmd, size)
-    }
-
-    fn spawn_builder(
-        mut cmd: CommandBuilder,
-        size: (u16, u16),
-    ) -> Result<Self, Box<dyn std::error::Error>> {
-        // Emulate a standard xterm-256color environment so child TUI agents do not
-        // enable outer-terminal protocols (Kitty keyboard, proprietary queries, etc.)
-        // that vt100::Parser does not support.
-        cmd.env("TERM", "xterm-256color");
-        if outer_supports_truecolor() {
-            cmd.env("COLORTERM", "truecolor");
-        } else {
-            cmd.env_remove("COLORTERM");
-        }
-        for var in [
-            "TERM_PROGRAM",
-            "TERM_PROGRAM_VERSION",
-            "KITTY_WINDOW_ID",
-            "KITTY_PID",
-            "KITTY_PUBLIC_KEY",
-            "WEZTERM_PANE",
-            "WEZTERM_EXECUTABLE",
-            "GHOSTTY_RESOURCES_DIR",
-            "GHOSTTY_BIN_DIR",
-            "ITERM_SESSION_ID",
-            "ITERM_PROFILE",
-            "KONSOLE_VERSION",
-            "ALACRITTY_SOCKET",
-            "ALACRITTY_LOG",
-            "WT_SESSION",
-        ] {
-            cmd.env_remove(var);
-        }
-
-        let pty_system = native_pty_system();
-        let rows = size.0.max(1);
-        let cols = size.1.max(1);
-        let portable_pty::PtyPair { master, slave } = pty_system.openpty(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })?;
-
-        let child = slave.spawn_command(cmd)?;
-        drop(slave);
-
-        let mut reader = master.try_clone_reader()?;
-        let writer = Arc::new(Mutex::new(master.take_writer()?));
-        let writer_clone = Arc::clone(&writer);
-        const PTY_SCROLLBACK_LEN: usize = 10_000;
-        let parser = Arc::new(Mutex::new(new_vt100_parser(rows, cols, PTY_SCROLLBACK_LEN)));
-        let parser_clone = Arc::clone(&parser);
-        let reader_done = Arc::new(AtomicBool::new(false));
-        let reader_done_clone = Arc::clone(&reader_done);
-        let output_seq = Arc::new(AtomicU64::new(0));
-        let output_seq_clone = Arc::clone(&output_seq);
-        let bel_seen = Arc::new(AtomicBool::new(false));
-        let bel_seen_clone = Arc::clone(&bel_seen);
-
-        thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let mut dsr_state: u8 = 0;
-            let mut bel_detector = StandaloneBelDetector::default();
-            let mut sync_buf = SyncOutputBuffer::new();
-            let mut vt_state = Vt100StreamState::default();
-            while let Ok(n) = reader.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                let mut dsr_requests = 0usize;
-                for &b in &buf[..n] {
-                    if bel_detector.feed_byte(b) {
-                        bel_seen_clone.store(true, Ordering::Release);
-                    }
-                    dsr_state = match (dsr_state, b) {
-                        (_, 0x1b) => 1,
-                        (1, b'[') => 2,
-                        (2, b'6') => 3,
-                        (3, b'n') => {
-                            dsr_requests += 1;
-                            0
-                        }
-                        _ => 0,
-                    };
-                }
-                let mut emitted = false;
-                sync_buf.push(&buf[..n], |chunk| {
-                    if !chunk.is_empty() {
-                        process_vt100_bytes_with_state(
-                            &mut parser_clone.lock().unwrap(),
-                            &mut vt_state,
-                            chunk,
-                        );
-                        emitted = true;
-                    }
-                });
-                if emitted {
-                    output_seq_clone.fetch_add(1, Ordering::Release);
-                }
-                if dsr_requests > 0 {
-                    let (row, col) = parser_clone.lock().unwrap().screen().cursor_position();
-                    if let Ok(mut w) = writer_clone.lock() {
-                        for _ in 0..dsr_requests {
-                            let _ = write!(w, "\x1b[{};{}R", row + 1, col + 1);
-                        }
-                        let _ = w.flush();
-                    }
-                }
-            }
-            reader_done_clone.store(true, Ordering::Release);
-        });
-
-        Ok(Self {
-            master,
-            writer,
-            child,
-            parser,
-            reader_done,
-            output_seq,
-            bel_seen,
-            size: (rows, cols),
-        })
-    }
-
-    fn output_seq(&self) -> u64 {
-        self.output_seq.load(Ordering::Acquire)
-    }
-
-    fn take_bel_seen(&self) -> bool {
-        self.bel_seen.swap(false, Ordering::AcqRel)
-    }
-
-    fn try_wait_exit(&mut self) -> Option<portable_pty::ExitStatus> {
-        self.child.try_wait().ok().flatten()
-    }
-
-    fn has_exited(&mut self) -> bool {
-        self.try_wait_exit().is_some()
-    }
-
-    /// Wait briefly for the PTY reader thread to flush trailing error output, then return non-empty lines.
-    fn collect_output_summary(&self) -> String {
-        let start = Instant::now();
-        while !self.reader_done.load(Ordering::Acquire)
-            && start.elapsed() < Duration::from_millis(50)
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
-        let screen = self.parser.lock().unwrap();
-        let contents = screen.screen().contents();
-        let lines: Vec<&str> = contents
-            .lines()
-            .map(str::trim_end)
-            .filter(|l| !l.trim().is_empty())
-            .collect();
-        let keep = lines.len().saturating_sub(6);
-        lines[keep..].join("\n")
-    }
-
-    fn send_cd(&self, path: &Path) {
-        #[cfg(windows)]
-        let cmd = format!(
-            "cd /d \"{}\"\r",
-            path.to_string_lossy().replace('"', "\"\"")
-        );
-        #[cfg(not(windows))]
-        let cmd = format!(" cd {}\r", shell_quote_path(path));
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = w.write_all(cmd.as_bytes());
-            let _ = w.flush();
-        }
-    }
-
-    fn resize_if_needed(&mut self, rows: u16, cols: u16) {
-        let rows = rows.max(1);
-        let cols = cols.max(1);
-        if (rows, cols) != self.size {
-            self.size = (rows, cols);
-            let _ = self.master.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
-            self.parser
-                .lock()
-                .unwrap()
-                .screen_mut()
-                .set_size(vt100_dim(rows), vt100_dim(cols));
-        }
-    }
-
-    fn kill(&mut self) {
-        let _ = self.child.kill();
-    }
-
-    fn write_key(&mut self, key: &crossterm::event::KeyEvent) {
-        let app_cursor = {
-            let mut parser = self.parser.lock().unwrap();
-            parser.screen_mut().set_scrollback(0);
-            parser.screen().application_cursor()
-        };
-        if let Ok(mut w) = self.writer.lock() {
-            write_key_to_writer_with_mode(&mut **w, key, app_cursor);
-            let _ = w.flush();
-        }
-    }
-
-    fn write_paste(&mut self, text: &str) {
-        self.parser.lock().unwrap().screen_mut().set_scrollback(0);
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = write!(w, "\x1b[200~{text}\x1b[201~");
-            let _ = w.flush();
-        }
-    }
-
-    fn write_command(&mut self, command: &str) {
-        self.parser.lock().unwrap().screen_mut().set_scrollback(0);
-        if let Ok(mut w) = self.writer.lock() {
-            let _ = write!(w, "{command}\r");
-            let _ = w.flush();
-        }
-    }
-
-    /// Scroll the PTY viewport like a terminal: forward mouse-wheel events when
-    /// the child enabled mouse reporting, send arrow keys in alternate-screen
-    /// pagers, or adjust the vt100 scrollback buffer in normal screen mode.
-    fn scroll_mouse(&mut self, up: bool, lines: usize, area: Rect, col: u16, row: u16) {
-        scroll_pty_mouse(&self.parser, &self.writer, up, lines, area, col, row);
-    }
-
-    /// Scroll the vt100 scrollback buffer by a page when in normal screen mode
-    /// (without mouse reporting). Returns `true` if handled locally, or `false`
-    /// if the key should be forwarded to the child PTY instead.
-    fn scroll_page(&mut self, up: bool, lines: usize) -> bool {
-        scroll_pty_page(&self.parser, up, lines)
-    }
-}
-
-fn scroll_pty_page(parser: &Arc<Mutex<Parser>>, up: bool, lines: usize) -> bool {
-    let mut parser = parser.lock().unwrap();
-    let screen = parser.screen();
-    if screen.alternate_screen() || screen.mouse_protocol_mode() != vt100::MouseProtocolMode::None {
-        return false;
-    }
-    let step = lines.max(1);
-    let cur = screen.scrollback();
-    let next = if up {
-        cur.saturating_add(step)
-    } else {
-        cur.saturating_sub(step)
-    };
-    parser.screen_mut().set_scrollback(next);
-    true
-}
-
-fn scroll_pty_mouse(
-    parser: &Arc<Mutex<Parser>>,
-    writer: &Arc<Mutex<Box<dyn Write + Send>>>,
-    up: bool,
-    lines: usize,
-    area: Rect,
-    col: u16,
-    row: u16,
-) {
-    enum Action {
-        None,
-        ForwardSgr { btn: u8, cx: u16, cy: u16 },
-        ForwardLegacy { btn: u8, cx: u16, cy: u16 },
-        SendArrows { seq: &'static str, count: usize },
-    }
-
-    let action = {
-        let mut parser = parser.lock().unwrap();
-        let screen = parser.screen();
-        let mode = screen.mouse_protocol_mode();
-        if mode != vt100::MouseProtocolMode::None {
-            let cx = col.saturating_sub(area.x) + 1;
-            let cy = row.saturating_sub(area.y) + 1;
-            let btn = if up { 64 } else { 65 };
-            if screen.mouse_protocol_encoding() == vt100::MouseProtocolEncoding::Sgr {
-                Action::ForwardSgr { btn, cx, cy }
-            } else {
-                Action::ForwardLegacy { btn, cx, cy }
-            }
-        } else if screen.alternate_screen() {
-            let seq = match (up, screen.application_cursor()) {
-                (true, true) => "\x1bOA",
-                (true, false) => "\x1b[A",
-                (false, true) => "\x1bOB",
-                (false, false) => "\x1b[B",
-            };
-            Action::SendArrows { seq, count: lines }
-        } else {
-            let cur = screen.scrollback();
-            let next = if up {
-                cur.saturating_add(lines)
-            } else {
-                cur.saturating_sub(lines)
-            };
-            parser.screen_mut().set_scrollback(next);
-            Action::None
-        }
-    };
-
-    match action {
-        Action::None => {}
-        Action::ForwardSgr { btn, cx, cy } => {
-            if let Ok(mut w) = writer.lock() {
-                let _ = write!(w, "\x1b[<{btn};{cx};{cy}M");
-                let _ = w.flush();
-            }
-        }
-        Action::ForwardLegacy { btn, cx, cy } => {
-            if cx <= 223
-                && cy <= 223
-                && let Ok(mut w) = writer.lock()
-            {
-                let _ =
-                    w.write_all(&[0x1b, b'[', b'M', btn + 32, (cx as u8) + 32, (cy as u8) + 32]);
-                let _ = w.flush();
-            }
-        }
-        Action::SendArrows { seq, count } => {
-            if let Ok(mut w) = writer.lock() {
-                for _ in 0..count {
-                    let _ = w.write_all(seq.as_bytes());
-                }
-                let _ = w.flush();
-            }
-        }
-    }
-}
-
-fn xterm_modifier(mods: KeyModifiers) -> u8 {
-    let mut m = 1u8;
-    if mods.contains(KeyModifiers::SHIFT) {
-        m += 1;
-    }
-    if mods.contains(KeyModifiers::ALT) {
-        m += 2;
-    }
-    if mods.contains(KeyModifiers::CONTROL) {
-        m += 4;
-    }
-    m
-}
-
-fn write_csi_letter(writer: &mut dyn Write, m: u8, final_byte: char) {
-    if m > 1 {
-        let _ = write!(writer, "\x1b[1;{m}{final_byte}");
-    } else {
-        let _ = write!(writer, "\x1b[{final_byte}");
-    }
-}
-
-fn write_csi_tilde(writer: &mut dyn Write, code: u8, m: u8) {
-    if m > 1 {
-        let _ = write!(writer, "\x1b[{code};{m}~");
-    } else {
-        let _ = write!(writer, "\x1b[{code}~");
-    }
-}
-
-fn write_csi_or_ss3(writer: &mut dyn Write, m: u8, final_byte: char, application_cursor: bool) {
-    if application_cursor && m == 1 {
-        let _ = write!(writer, "\x1bO{final_byte}");
-    } else {
-        write_csi_letter(writer, m, final_byte);
-    }
-}
-
-#[cfg(test)]
-fn write_key_to_writer(writer: &mut dyn Write, key: &crossterm::event::KeyEvent) {
-    write_key_to_writer_with_mode(writer, key, false);
-}
-
-fn write_key_to_writer_with_mode(
-    writer: &mut dyn Write,
-    key: &crossterm::event::KeyEvent,
-    application_cursor: bool,
-) {
-    let m = xterm_modifier(key.modifiers);
-    match key.code {
-        KeyCode::Char(c) => {
-            if key.modifiers.contains(KeyModifiers::CONTROL) {
-                let ctrl = match c {
-                    ' ' | '@' => Some(0x00u8),
-                    'a'..='z' => Some(c as u8 - b'a' + 1),
-                    'A'..='Z' => Some(c as u8 - b'A' + 1),
-                    '[' => Some(0x1bu8),
-                    '\\' => Some(0x1cu8),
-                    ']' => Some(0x1du8),
-                    '^' | '6' => Some(0x1eu8),
-                    '_' | '/' => Some(0x1fu8),
-                    _ => None,
-                };
-                if let Some(byte) = ctrl {
-                    if key.modifiers.contains(KeyModifiers::ALT) {
-                        let _ = writer.write_all(&[0x1b, byte]);
-                    } else {
-                        let _ = writer.write_all(&[byte]);
-                    }
-                    return;
-                }
-            }
-            if key.modifiers.contains(KeyModifiers::ALT) {
-                let _ = write!(writer, "\x1b{c}");
-            } else {
-                let _ = write!(writer, "{c}");
-            }
-        }
-        KeyCode::Enter => {
-            if key.modifiers.contains(KeyModifiers::ALT) {
-                let _ = write!(writer, "\x1b\r");
-            } else {
-                let _ = write!(writer, "\r");
-            }
-        }
-        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
-            let _ = write!(writer, "\x1b[Z");
-        }
-        KeyCode::Tab => {
-            if key.modifiers.contains(KeyModifiers::ALT) {
-                let _ = write!(writer, "\x1b\t");
-            } else {
-                let _ = write!(writer, "\t");
-            }
-        }
-        KeyCode::BackTab => {
-            let _ = write!(writer, "\x1b[Z");
-        }
-        KeyCode::Backspace => {
-            if key.modifiers.contains(KeyModifiers::ALT) {
-                let _ = write!(writer, "\x1b\x7f");
-            } else if key.modifiers.contains(KeyModifiers::CONTROL) {
-                let _ = write!(writer, "\x08");
-            } else {
-                let _ = write!(writer, "\x7f");
-            }
-        }
-        KeyCode::Up => write_csi_or_ss3(writer, m, 'A', application_cursor),
-        KeyCode::Down => write_csi_or_ss3(writer, m, 'B', application_cursor),
-        KeyCode::Right => write_csi_or_ss3(writer, m, 'C', application_cursor),
-        KeyCode::Left => write_csi_or_ss3(writer, m, 'D', application_cursor),
-        KeyCode::Home => write_csi_or_ss3(writer, m, 'H', application_cursor),
-        KeyCode::End => write_csi_or_ss3(writer, m, 'F', application_cursor),
-        KeyCode::Insert => write_csi_tilde(writer, 2, m),
-        KeyCode::Delete => write_csi_tilde(writer, 3, m),
-        KeyCode::PageUp => write_csi_tilde(writer, 5, m),
-        KeyCode::PageDown => write_csi_tilde(writer, 6, m),
-        KeyCode::F(n) => match n {
-            1..=4 => {
-                let ch = (b'P' + (n - 1)) as char;
-                if m > 1 {
-                    let _ = write!(writer, "\x1b[1;{m}{ch}");
-                } else {
-                    let _ = write!(writer, "\x1bO{ch}");
-                }
-            }
-            5..=12 => {
-                const F_CODES: [u8; 8] = [15, 17, 18, 19, 20, 21, 23, 24];
-                write_csi_tilde(writer, F_CODES[(n - 5) as usize], m);
-            }
-            _ => {}
-        },
-        KeyCode::Esc => {
-            let _ = write!(writer, "\x1b");
-        }
-        _ => {}
-    }
 }
 
 fn cycle_index(current: usize, len: usize, forward: bool) -> usize {
@@ -21538,7 +20141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     app.select_agent_queue(next);
                                 } else if agent_body_area.contains(pos) {
                                     if let Some(ref mut pty) = agent_pty {
-                                        pty.scroll_mouse(
+                                        pty.scroll_mouse_rect(
                                             up,
                                             3,
                                             agent_body_area,
@@ -21547,7 +20150,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         );
                                     }
                                 } else if term_body_area.contains(pos) {
-                                    main_pty.scroll_mouse(
+                                    main_pty.scroll_mouse_rect(
                                         up,
                                         3,
                                         term_body_area,
@@ -21556,7 +20159,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     );
                                 } else if remote_body_area.contains(pos) {
                                     if let Some(ref mut pty) = remote_pty {
-                                        pty.scroll_mouse(
+                                        pty.scroll_mouse_rect(
                                             up,
                                             3,
                                             remote_body_area,
@@ -23306,10 +21909,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             if let Some(dir) = pty_scrollback_page_dir(&key) {
                                 let step = term_body_area.height.saturating_sub(1).max(1) as usize;
                                 if !main_pty.scroll_page(dir == PageDir::Up, step) {
-                                    main_pty.write_key(&key);
+                                    main_pty.write_crossterm_key(&key);
                                 }
                             } else {
-                                main_pty.write_key(&key);
+                                main_pty.write_crossterm_key(&key);
                             }
                         }
                         Focus::RemoteTerm => {
@@ -23318,10 +21921,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     let step =
                                         remote_body_area.height.saturating_sub(1).max(1) as usize;
                                     if !pty.scroll_page(dir == PageDir::Up, step) {
-                                        pty.write_key(&key);
+                                        pty.write_crossterm_key(&key);
                                     }
                                 } else {
-                                    pty.write_key(&key);
+                                    pty.write_crossterm_key(&key);
                                 }
                             } else {
                                 match app.remote_term_state.clone() {
@@ -23458,7 +22061,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         continue;
                                     }
                                 }
-                                pty.write_key(&key);
+                                pty.write_crossterm_key(&key);
                                 app.clear_agent_done_notify();
                                 if app.status_msg.ends_with(" finished") {
                                     app.status_msg.clear();
@@ -23716,7 +22319,15 @@ mod tests {
         extract_agent_executable, merge_missing_default_settings, migrate_settings_json,
         upsert_json_bool,
     };
+    use super::domain::pty::{
+        StandaloneBelDetector, SyncOutputBuffer, Vt100StreamState, new_vt100_parser,
+        normalize_vt100_sequences, process_vt100_bytes, process_vt100_bytes_with_state,
+        scroll_pty_mouse, scroll_pty_page, write_key_to_writer, write_key_to_writer_with_mode,
+    };
+    use super::domain::ssh::parse_ssh_config_str;
     use super::domain::style::parse_color;
+    use super::ui::mapper::from_crossterm_key_event;
+    use super::ui::pty_view::{render_pty_screen, rgb_to_xterm256};
     use super::{
         AgentLauncher, AgentPanelPosition, App, CommitLocation, DiffStats, DomainColor,
         EditorPrompt, FileEntry, FileStatus, Focus, PALETTE_ITEMS, PaletteAction,
@@ -24762,45 +23373,45 @@ mod tests {
     #[test]
     fn scroll_pty_page_adjusts_normal_scrollback_and_skips_alt_screen() {
         let parser =
-            std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
+            std::sync::Arc::new(std::sync::Mutex::new(new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 0..20 {
                 p.process(format!("line {i}\r\n").as_bytes());
             }
         }
-        assert!(super::scroll_pty_page(&parser, true, 5));
+        assert!(scroll_pty_page(&parser, true, 5));
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 5);
-        assert!(super::scroll_pty_page(&parser, false, 3));
+        assert!(scroll_pty_page(&parser, false, 3));
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 2);
-        assert!(super::scroll_pty_page(&parser, false, 10));
+        assert!(scroll_pty_page(&parser, false, 10));
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
 
         // Alternate screen should NOT be intercepted so pagers/editors handle it
         parser.lock().unwrap().process(b"\x1b[?1049h");
-        assert!(!super::scroll_pty_page(&parser, true, 5));
+        assert!(!scroll_pty_page(&parser, true, 5));
     }
 
     #[test]
     fn csi_3j_clears_pty_scrollback() {
         let parser =
-            std::sync::Arc::new(std::sync::Mutex::new(super::new_vt100_parser(4, 20, 100)));
+            std::sync::Arc::new(std::sync::Mutex::new(new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 0..20 {
-                super::process_vt100_bytes(&mut p, format!("line {i}\r\n").as_bytes());
+                process_vt100_bytes(&mut p, format!("line {i}\r\n").as_bytes());
             }
         }
-        assert!(super::scroll_pty_page(&parser, true, 5));
+        assert!(scroll_pty_page(&parser, true, 5));
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 5);
 
         {
             let mut p = parser.lock().unwrap();
-            super::process_vt100_bytes(&mut p, b"\x1b[2J\x1b[3J\x1b[H");
+            process_vt100_bytes(&mut p, b"\x1b[2J\x1b[3J\x1b[H");
         }
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
         // After CSI 3 J, scrollback is empty so scrolling up stays at 0.
-        assert!(super::scroll_pty_page(&parser, true, 5));
+        assert!(scroll_pty_page(&parser, true, 5));
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
     }
 
@@ -27548,7 +26159,7 @@ Host staging bastion
 Host *.internal !excluded
     User nobody
 "#;
-        let hosts = super::parse_ssh_config_str(cfg);
+        let hosts = parse_ssh_config_str(cfg);
         assert_eq!(
             hosts,
             vec![
@@ -28689,18 +27300,25 @@ Host *.internal !excluded
     fn write_key_forwards_shift_tab_as_backtab_escape() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut buf = Vec::new();
-        super::write_key_to_writer(
+        write_key_to_writer(
             &mut buf,
-            &KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            &from_crossterm_key_event(&KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
+                .unwrap(),
         );
         assert_eq!(buf, b"\x1b[Z");
 
         buf.clear();
-        super::write_key_to_writer(&mut buf, &KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+        write_key_to_writer(
+            &mut buf,
+            &from_crossterm_key_event(&KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)).unwrap(),
+        );
         assert_eq!(buf, b"\x1b[Z");
 
         buf.clear();
-        super::write_key_to_writer(&mut buf, &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        write_key_to_writer(
+            &mut buf,
+            &from_crossterm_key_event(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)).unwrap(),
+        );
         assert_eq!(buf, b"\t");
     }
 
@@ -28709,7 +27327,10 @@ Host *.internal !excluded
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let encode = |code, mods| {
             let mut buf = Vec::new();
-            super::write_key_to_writer(&mut buf, &KeyEvent::new(code, mods));
+            write_key_to_writer(
+                &mut buf,
+                &from_crossterm_key_event(&KeyEvent::new(code, mods)).unwrap(),
+            );
             buf
         };
 
@@ -28744,7 +27365,11 @@ Host *.internal !excluded
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let encode_app = |code, mods| {
             let mut buf = Vec::new();
-            super::write_key_to_writer_with_mode(&mut buf, &KeyEvent::new(code, mods), true);
+            write_key_to_writer_with_mode(
+                &mut buf,
+                &from_crossterm_key_event(&KeyEvent::new(code, mods)).unwrap(),
+                true,
+            );
             buf
         };
 
@@ -28849,7 +27474,7 @@ Host *.internal !excluded
 
     #[test]
     fn standalone_bel_detector_ignores_osc_and_string_terminators() {
-        let mut detector = super::StandaloneBelDetector::default();
+        let mut detector = StandaloneBelDetector::default();
 
         // OSC title updates (e.g. Claude spinner) terminated with BEL must not trigger.
         assert!(!detector.feed(b"\x1b]0;\xe2\xa0\x8b Thinking...\x07"));
@@ -29026,7 +27651,7 @@ Host *.internal !excluded
 
     #[test]
     fn sync_output_buffer_batches_frames_across_split_chunks() {
-        let mut sync = super::SyncOutputBuffer::new();
+        let mut sync = SyncOutputBuffer::new();
         let mut emitted: Vec<Vec<u8>> = Vec::new();
 
         // Normal text followed by partial SYNC_BEGIN ("\x1b[?20")
@@ -29047,9 +27672,9 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_maps_csi_save_restore_cursor() {
-        let mut parser = super::new_vt100_parser(5, 20, 0);
+        let mut parser = new_vt100_parser(5, 20, 0);
         let raw = b"> /\x1b[s\r\n  /help\r\n  /clear\x1b[uc";
-        let norm = super::normalize_vt100_sequences(raw);
+        let norm = normalize_vt100_sequences(raw);
         parser.process(&norm);
         assert_eq!(parser.screen().contents().lines().next(), Some("> /c"));
         assert_eq!(parser.screen().cursor_position(), (0, 4));
@@ -29057,11 +27682,11 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_handles_colon_truecolor_underline_and_underline_color() {
-        let mut parser = super::new_vt100_parser(3, 30, 0);
+        let mut parser = new_vt100_parser(3, 30, 0);
         // Colon-separated truecolor fg+bg + curly underline, then underline color 58;2;0;128;255
         // (which without normalization would trigger dim=2 and reset=0 in vt100 0.16), then 4:0.
         let raw = b"\x1b[38:2::100:150:200;48:2::20:30:40;4:3mA\x1b[58;2;0;128;255mB\x1b[4:0;59mC";
-        let norm = super::normalize_vt100_sequences(raw);
+        let norm = normalize_vt100_sequences(raw);
         parser.process(&norm);
         let screen = parser.screen();
 
@@ -29081,17 +27706,17 @@ Host *.internal !excluded
         // Fast path borrows unchanged sequences.
         let plain = b"\x1b[38;2;1;2;3mhello\x1b[0m";
         assert!(matches!(
-            super::normalize_vt100_sequences(plain),
+            normalize_vt100_sequences(plain),
             std::borrow::Cow::Borrowed(_)
         ));
     }
 
     #[test]
     fn rgb_to_xterm256_quantizes_colors_and_buffer() {
-        assert_eq!(super::rgb_to_xterm256(0, 0, 0), 16);
-        assert_eq!(super::rgb_to_xterm256(255, 255, 255), 231);
-        assert_eq!(super::rgb_to_xterm256(255, 0, 0), 196);
-        assert_eq!(super::rgb_to_xterm256(128, 128, 128), 244);
+        assert_eq!(rgb_to_xterm256(0, 0, 0), 16);
+        assert_eq!(rgb_to_xterm256(255, 255, 255), 231);
+        assert_eq!(rgb_to_xterm256(255, 0, 0), 196);
+        assert_eq!(rgb_to_xterm256(128, 128, 128), 244);
 
         let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 2, 1));
         buf[(0, 0)].fg = Color::Rgb(255, 0, 0);
@@ -29105,10 +27730,10 @@ Host *.internal !excluded
 
     #[test]
     fn normalize_vt100_sequences_maps_ecma48_cursor_aliases() {
-        let mut parser = super::new_vt100_parser(4, 30, 0);
+        let mut parser = new_vt100_parser(4, 30, 0);
         // Write "auto mode", then use HPA (`) + EL (K) to replace the line, and HVP (f) to move.
         let raw = b"auto mode\x1b[1`\x1b[2Kplan mode\x1b[2;3fhi\x1b[2e\x1b[1k\x1b[4a\x1b[2j!";
-        let norm = super::normalize_vt100_sequences(raw);
+        let norm = normalize_vt100_sequences(raw);
         parser.process(&norm);
         let contents = parser.screen().contents();
         let lines: Vec<&str> = contents.lines().collect();
@@ -29120,31 +27745,31 @@ Host *.internal !excluded
 
     #[test]
     fn process_vt100_bytes_handles_cbt_and_cht_tab_stops() {
-        let mut parser = super::new_vt100_parser(4, 30, 0);
+        let mut parser = new_vt100_parser(4, 30, 0);
         // Write 23 chars (cursor at col 23), then CBT 3 (\x1b[3Z) -> 23 -> 16 -> 8 -> 0.
-        super::process_vt100_bytes(&mut parser, b"> ok esto es una preuba\x1b[3Z");
+        process_vt100_bytes(&mut parser, b"> ok esto es una preuba\x1b[3Z");
         assert_eq!(parser.screen().cursor_position(), (0, 0));
 
         // CHT 2 (\x1b[2I) from col 0 -> col 16, then CBT 1 (\x1b[Z) -> col 8.
-        super::process_vt100_bytes(&mut parser, b"\x1b[2I");
+        process_vt100_bytes(&mut parser, b"\x1b[2I");
         assert_eq!(parser.screen().cursor_position(), (0, 16));
-        super::process_vt100_bytes(&mut parser, b"\x1b[Z");
+        process_vt100_bytes(&mut parser, b"\x1b[Z");
         assert_eq!(parser.screen().cursor_position(), (0, 8));
 
         // CHT from col 20 clamps at last column (29).
-        super::process_vt100_bytes(&mut parser, b"\x1b[21G\x1b[5I");
+        process_vt100_bytes(&mut parser, b"\x1b[21G\x1b[5I");
         assert_eq!(parser.screen().cursor_position(), (0, 29));
     }
 
     #[test]
     fn process_vt100_bytes_emulates_irm_insert_mode_for_nano() {
-        let mut parser = super::new_vt100_parser(4, 30, 0);
-        let mut state = super::Vt100StreamState::default();
+        let mut parser = new_vt100_parser(4, 30, 0);
+        let mut state = Vt100StreamState::default();
 
         // Initial text on row 0: "hola mundo"
-        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"hola mundo");
+        process_vt100_bytes_with_state(&mut parser, &mut state, b"hola mundo");
         // Move cursor to col 5 ("m") and insert "gran " using IRM (\x1b[4h ... \x1b[4l) like nano.
-        super::process_vt100_bytes_with_state(
+        process_vt100_bytes_with_state(
             &mut parser,
             &mut state,
             b"\x1b[1;6H\x1b[4hg\x1b[4l\x1b[1;7H\x1b[4hr\x1b[4l\x1b[1;8H\x1b[4ha\x1b[4l\x1b[1;9H\x1b[4hn\x1b[4l\x1b[1;10H\x1b[4h \x1b[4l",
@@ -29156,10 +27781,10 @@ Host *.internal !excluded
         assert!(!state.insert_mode);
 
         // Insert mode persists across chunks and handles multi-byte UTF-8 characters.
-        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[1;1H\x1b[4h");
+        process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[1;1H\x1b[4h");
         assert!(state.insert_mode);
-        super::process_vt100_bytes_with_state(&mut parser, &mut state, "¡".as_bytes());
-        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[4l");
+        process_vt100_bytes_with_state(&mut parser, &mut state, "¡".as_bytes());
+        process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[4l");
         assert!(!state.insert_mode);
         assert_eq!(
             parser.screen().contents().lines().next(),
@@ -29167,14 +27792,14 @@ Host *.internal !excluded
         );
 
         // RIS (\x1bc) resets insert mode.
-        super::process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[4h\x1bc");
+        process_vt100_bytes_with_state(&mut parser, &mut state, b"\x1b[4h\x1bc");
         assert!(!state.insert_mode);
     }
 
     #[test]
     fn sync_output_buffer_holds_split_csi_sequences_for_normalization() {
-        let mut sync = super::SyncOutputBuffer::new();
-        let mut parser = super::new_vt100_parser(4, 20, 0);
+        let mut sync = SyncOutputBuffer::new();
+        let mut parser = new_vt100_parser(4, 20, 0);
 
         // Split "\x1b[s" and "\x1b[u" across read chunks.
         for chunk in [
@@ -29183,7 +27808,7 @@ Host *.internal !excluded
             b"ud".as_slice(),
         ] {
             sync.push(chunk, |c| {
-                let norm = super::normalize_vt100_sequences(c);
+                let norm = normalize_vt100_sequences(c);
                 parser.process(&norm);
             });
         }
@@ -29389,12 +28014,12 @@ Host *.internal !excluded
 
     #[test]
     fn unfocused_pty_render_uses_underline_without_cursor_glyph() {
-        use super::{PanelSelection, extract_panel_selection_text, render_pty_screen};
+        use super::{PanelSelection, extract_panel_selection_text};
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         use ratatui::style::{Color, Modifier};
 
-        let mut parser = super::new_vt100_parser(4, 20, 0);
+        let mut parser = new_vt100_parser(4, 20, 0);
         parser.process(b"$ ls");
         let backend = TestBackend::new(20, 4);
         let mut terminal = Terminal::new(backend).unwrap();
@@ -29526,7 +28151,7 @@ Host *.internal !excluded
         use super::{PanelSelection, SelectionTarget, extract_pty_selection_text};
         use std::sync::{Arc, Mutex};
 
-        let mut parser = super::new_vt100_parser(3, 20, 50);
+        let mut parser = new_vt100_parser(3, 20, 50);
         for i in 0..8 {
             parser.process(format!("row_{i}\r\n").as_bytes());
         }
@@ -29879,7 +28504,7 @@ Host *.internal !excluded
         let shared = SharedBuf::default();
         let writer: Arc<Mutex<Box<dyn Write + Send>>> =
             Arc::new(Mutex::new(Box::new(shared.clone())));
-        let parser = Arc::new(Mutex::new(super::new_vt100_parser(4, 20, 100)));
+        let parser = Arc::new(Mutex::new(new_vt100_parser(4, 20, 100)));
         {
             let mut p = parser.lock().unwrap();
             for i in 1..=10 {
@@ -29889,7 +28514,7 @@ Host *.internal !excluded
 
         let area = Rect::new(10, 5, 20, 4);
         // 1. Normal screen: scrolling up adjusts vt100 scrollback and hides cursor.
-        super::scroll_pty_mouse(&parser, &writer, true, 3, area, 12, 6);
+        scroll_pty_mouse(&parser, &writer, true, 3, (area).into(), 12, 6);
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 3);
         {
             let backend = TestBackend::new(20, 4);
@@ -29897,7 +28522,7 @@ Host *.internal !excluded
             let p = parser.lock().unwrap();
             terminal
                 .draw(|f| {
-                    super::render_pty_screen(
+                    render_pty_screen(
                         f,
                         f.area(),
                         p.screen(),
@@ -29912,20 +28537,20 @@ Host *.internal !excluded
             assert_ne!(buf[(0, 3)].bg, ratatui::style::Color::DarkGray);
         }
 
-        super::scroll_pty_mouse(&parser, &writer, false, 2, area, 12, 6);
+        scroll_pty_mouse(&parser, &writer, false, 2, (area).into(), 12, 6);
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 1);
-        super::scroll_pty_mouse(&parser, &writer, false, 5, area, 12, 6);
+        scroll_pty_mouse(&parser, &writer, false, 5, (area).into(), 12, 6);
         assert_eq!(parser.lock().unwrap().screen().scrollback(), 0);
 
         // 2. Alternate screen without mouse protocol sends Up/Down arrow keys.
         parser.lock().unwrap().process(b"\x1b[?1049h");
-        super::scroll_pty_mouse(&parser, &writer, true, 2, area, 12, 6);
+        scroll_pty_mouse(&parser, &writer, true, 2, (area).into(), 12, 6);
         assert_eq!(shared.0.lock().unwrap().as_slice(), b"\x1b[A\x1b[A");
         shared.0.lock().unwrap().clear();
 
         // 3. Mouse protocol enabled (SGR): forwards SGR wheel sequence with relative coords.
         parser.lock().unwrap().process(b"\x1b[?1000h\x1b[?1006h");
-        super::scroll_pty_mouse(&parser, &writer, false, 3, area, 12, 6);
+        scroll_pty_mouse(&parser, &writer, false, 3, (area).into(), 12, 6);
         assert_eq!(shared.0.lock().unwrap().as_slice(), b"\x1b[<65;3;2M");
     }
 
