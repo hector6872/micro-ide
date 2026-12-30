@@ -34,6 +34,13 @@ impl App {
                 matches!(self.focus, Focus::Term | Focus::RemoteTerm)
             }
             PaletteAction::ToggleAgentPassthrough => self.focus == Focus::Agent,
+            PaletteAction::SetAgentAutoLaunch => {
+                self.agent_active_launcher.is_some()
+                    && self.active_status_hint() == Some(StatusHintAction::SetAgentAutoLaunch)
+            }
+            PaletteAction::ProjectAddCurrent => {
+                self.active_status_hint() == Some(StatusHintAction::AddProject)
+            }
             PaletteAction::LaunchSelectedAgent
             | PaletteAction::LaunchSelectedAgentNew
             | PaletteAction::LaunchSelectedAgentResume => {
@@ -755,6 +762,9 @@ impl App {
                 ),
                 PaletteAction::BackToRemoteList => {
                     matches!(self.remote_term_state, RemoteTermState::Local)
+                }
+                PaletteAction::ReloadSshHosts => {
+                    matches!(self.remote_term_state, RemoteTermState::Selecting)
                 }
                 PaletteAction::EditSelected | PaletteAction::OpenSelectedInApp => {
                     has_modified_files

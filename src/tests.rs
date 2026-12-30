@@ -3522,18 +3522,39 @@ fn palette_prioritizes_active_panel_actions_at_top() {
             .any(|e| e.action == PaletteAction::DisconnectRemoteTerm)
     );
     assert!(
+        !local_entries
+            .iter()
+            .any(|e| e.action == PaletteAction::ReloadSshHosts)
+    );
+    assert!(
         local_entries
             .iter()
             .any(|e| e.action == PaletteAction::BackToRemoteList)
     );
 
-    // ProjectAddCurrent is hidden when current path is already in projects (global + modal)
+    // ProjectAddCurrent is hidden when current path is already in projects (global + modal),
+    // and its shortcut only shows in the palette while the AddProject status hint is active.
     let cur_root = app.current_project_root();
     app.settings.projects.clear();
     assert!(
         app.context_palette_entries()
             .iter()
             .any(|e| e.action == PaletteAction::ProjectAddCurrent)
+    );
+    assert_eq!(
+        app.contextual_palette_shortcut(PaletteAction::ProjectAddCurrent, ""),
+        ""
+    );
+    app.status_msg = "Ready".into();
+    assert!(app.maybe_hint_add_project_for(&cur_root));
+    assert!(
+        !app.contextual_palette_shortcut(PaletteAction::ProjectAddCurrent, "")
+            .is_empty()
+    );
+    app.status_msg.clear();
+    assert_eq!(
+        app.contextual_palette_shortcut(PaletteAction::SetAgentAutoLaunch, ""),
+        ""
     );
     app.settings
         .projects

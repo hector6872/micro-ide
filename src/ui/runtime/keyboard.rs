@@ -1541,7 +1541,7 @@ impl TuiState {
             if app.settings.shortcuts.quit.matches_crossterm(&key) {
                 return true;
             }
-            if app.settings.shortcuts.commit.matches_crossterm(&key) {
+            if app.in_git_repo && app.settings.shortcuts.commit.matches_crossterm(&key) {
                 app.commit_popup = true;
                 app.commit_cursor = clamp_char_boundary(&app.commit_msg, app.commit_msg.len());
                 app.commit_selection_anchor = None;
