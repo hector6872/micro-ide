@@ -18,55 +18,11 @@ use std::fs;
 use vt100::Parser;
 
 use crate::domain::{
+    editor::char_display_width,
     input::{KeyCode, KeyEvent, KeyModifiers},
     os::{default_shell, shell_quote_path},
     style::ViewportRect,
 };
-
-/// Approximate terminal column width of a single Unicode scalar value without depending on `ratatui`.
-fn char_display_width(ch: char) -> usize {
-    let cp = ch as u32;
-    if cp == 0 || cp < 0x20 || (0x7f..0xa0).contains(&cp) {
-        return 0;
-    }
-    // Common zero-width combining marks and variation selectors
-    if matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x20D0..=0x20FF
-            | 0xFE00..=0xFE0F
-            | 0xFE20..=0xFE2F
-            | 0xE0100..=0xE01EF
-    ) {
-        return 0;
-    }
-    // East Asian Wide / Fullwidth and common emoji blocks
-    if matches!(
-        cp,
-        0x1100..=0x115F
-            | 0x2329..=0x232A
-            | 0x2E80..=0x303E
-            | 0x3040..=0x33FF
-            | 0x3400..=0x4DBF
-            | 0x4E00..=0xA4CF
-            | 0xA960..=0xA97F
-            | 0xAC00..=0xD7A3
-            | 0xF900..=0xFAFF
-            | 0xFE10..=0xFE19
-            | 0xFE30..=0xFE6F
-            | 0xFF00..=0xFF60
-            | 0xFFE0..=0xFFE6
-            | 0x1F300..=0x1FAFF
-            | 0x20000..=0x3FFFD
-    ) {
-        return 2;
-    }
-    1
-}
 
 pub fn vt100_dim(v: u16) -> NonZeroU16 {
     NonZeroU16::new(v).unwrap_or(NonZeroU16::MIN)

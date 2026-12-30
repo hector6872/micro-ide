@@ -74,7 +74,6 @@ pub fn parse_color(spec: &str) -> Result<DomainColor, String> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct TextModifier(u8);
 
-#[allow(dead_code)]
 impl TextModifier {
     pub const NONE: Self = Self(0);
     pub const BOLD: Self = Self(1 << 0);
@@ -114,7 +113,6 @@ pub struct TextStyle {
     pub modifiers: TextModifier,
 }
 
-#[allow(dead_code)]
 impl TextStyle {
     pub const fn new() -> Self {
         Self {
@@ -126,11 +124,6 @@ impl TextStyle {
 
     pub const fn fg(mut self, color: DomainColor) -> Self {
         self.fg = Some(color);
-        self
-    }
-
-    pub const fn bg(mut self, color: DomainColor) -> Self {
-        self.bg = Some(color);
         self
     }
 
@@ -146,7 +139,6 @@ pub struct StyledSpan {
     pub style: TextStyle,
 }
 
-#[allow(dead_code)]
 impl StyledSpan {
     pub fn raw(text: impl Into<String>) -> Self {
         Self {
@@ -175,7 +167,6 @@ pub struct ViewportRect {
     pub height: u16,
 }
 
-#[allow(dead_code)]
 impl ViewportRect {
     pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
         Self {
@@ -184,10 +175,6 @@ impl ViewportRect {
             width,
             height,
         }
-    }
-
-    pub const fn left(self) -> u16 {
-        self.x
     }
 
     pub const fn right(self) -> u16 {
@@ -209,7 +196,6 @@ pub struct ListSelection {
     offset: usize,
 }
 
-#[allow(dead_code)]
 impl ListSelection {
     pub fn selected(&self) -> Option<usize> {
         self.selected
@@ -229,16 +215,6 @@ impl ListSelection {
     pub fn offset_mut(&mut self) -> &mut usize {
         &mut self.offset
     }
-
-    pub fn with_selected(mut self, index: Option<usize>) -> Self {
-        self.select(index);
-        self
-    }
-
-    pub fn with_offset(mut self, offset: usize) -> Self {
-        self.offset = offset;
-        self
-    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -246,7 +222,6 @@ pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
 }
 
-#[allow(dead_code)]
 impl StyledLine {
     pub fn from_spans(spans: Vec<StyledSpan>) -> Self {
         Self { spans }

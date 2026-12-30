@@ -75,7 +75,6 @@ pub fn to_ratatui_color(color: DomainColor) -> Color {
     }
 }
 
-#[allow(dead_code)]
 pub fn to_ratatui_modifier(modifier: TextModifier) -> Modifier {
     let mut out = Modifier::empty();
     if modifier.contains(TextModifier::BOLD) {
@@ -99,7 +98,6 @@ pub fn to_ratatui_modifier(modifier: TextModifier) -> Modifier {
     out
 }
 
-#[allow(dead_code)]
 pub fn to_ratatui_style(style: TextStyle) -> Style {
     let mut out = Style::default();
     if let Some(fg) = style.fg {
@@ -114,7 +112,6 @@ pub fn to_ratatui_style(style: TextStyle) -> Style {
     out
 }
 
-#[allow(dead_code)]
 pub fn to_ratatui_span(span: &StyledSpan) -> Span<'static> {
     Span::styled(span.text.clone(), to_ratatui_style(span.style))
 }
