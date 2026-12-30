@@ -2,7 +2,12 @@
 //!
 //! Nothing inside `domain` may depend on `ratatui` or `crossterm`.
 
+pub mod cli;
 pub mod input;
 pub mod json;
+pub mod os;
+pub mod palette;
+pub mod settings;
+pub mod shortcuts;
 pub mod style;
 pub mod theme;
