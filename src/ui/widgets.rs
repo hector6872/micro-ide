@@ -121,6 +121,7 @@ pub fn format_status_bar_items(items: &[(&str, &str)], theme: &Theme) -> Line<'s
     Line::from(spans)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn format_status_bar_right(
     shortcuts: &ShortcutsConfig,
     theme: &Theme,
@@ -129,7 +130,24 @@ pub fn format_status_bar_right(
     agent_running: bool,
     agent_queue_editing: bool,
     selected_is_markdown: bool,
+    zoomed: bool,
+    resize_mode: bool,
 ) -> Line<'static> {
+    if resize_mode {
+        return Line::from(vec![
+            Span::styled(
+                " RESIZE MODE ",
+                Style::default()
+                    .fg(theme.accent_color.into())
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            ),
+            Span::styled("  ·  ", Style::default().fg(theme.muted_color.into())),
+            Span::styled(
+                "←/→/↑/↓ Resize · Tab Panel · = Reset · Esc Exit ",
+                Style::default().fg(theme.status_color.into()),
+            ),
+        ]);
+    }
     if !(agent_passthrough && focus == Focus::Agent) {
         let mut items: Vec<(&str, &str)> = Vec::new();
         match focus {
@@ -190,6 +208,10 @@ pub fn format_status_bar_right(
                     items.push(("d", "Del"));
                 }
             }
+        }
+        let zoom = shortcuts.toggle_panel_zoom.primary_display();
+        if !zoom.is_empty() {
+            items.push((zoom, if zoomed { "Unzoom" } else { "Zoom" }));
         }
         let palette = shortcuts.palette.primary_display();
         if !palette.is_empty() {

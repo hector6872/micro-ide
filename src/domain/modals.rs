@@ -8,7 +8,7 @@ use crate::domain::{
     settings::TerminalCommand,
 };
 
-#[derive(PartialEq, Clone, Copy, Debug)]
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
 pub enum Focus {
     Files,
     History,
@@ -17,6 +17,20 @@ pub enum Focus {
     RemoteTerm,
     Agent,
     AgentQueue,
+}
+
+impl Focus {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Focus::Files => "Files",
+            Focus::History => "History",
+            Focus::Diff => "Diff",
+            Focus::Term => "Local Terminal",
+            Focus::RemoteTerm => "Remote Terminal",
+            Focus::Agent => "Agent",
+            Focus::AgentQueue => "Agent Queue",
+        }
+    }
 }
 
 pub fn filtered_project_entries(modal: &ProjectModalState) -> Vec<&ProjectEntry> {

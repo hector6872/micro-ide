@@ -855,6 +855,46 @@ impl TuiState {
             f.render_widget(confirm_box, area);
         }
 
+        // Layout resize persist confirmation modal
+        if app.resize_persist_prompt {
+            let target = if app.is_global_settings_file_path(&app.settings_path) {
+                "settings.json"
+            } else {
+                ".micro-ide/settings.json"
+            };
+            let mut summary = format!(
+                "Top {}% · Sidebar {}% · Files {}%",
+                app.settings.top_height_percent,
+                app.settings.sidebar_width_percent,
+                app.settings.files_height_percent,
+            );
+            if app.agent_panel_open {
+                summary.push_str(&format!(
+                    " · Agent {}%",
+                    app.effective_agent_panel_width_percent()
+                ));
+            }
+            let prompt_text = format!(
+                "Save the resized panel layout to {target}?\n\n{summary}"
+            );
+            let h = 4 + wrapped_text_height(&prompt_text, 56);
+            let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
+            let area = centered_fixed_rect(56, h, f.area());
+            f.render_widget(Clear, area);
+            if app.settings.theme.bg_color != DomainColor::Reset
+                || app.settings.theme.fg_color != DomainColor::Reset
+            {
+                f.render_widget(Block::default().style(base_style), area);
+            }
+            let confirm_box = confirm_p.block(popup_block(
+                "SAVE LAYOUT",
+                Some("y / Enter: save | n / Esc: session only"),
+                app.settings.theme.accent_color,
+                app.settings.theme.muted_color,
+            ));
+            f.render_widget(confirm_box, area);
+        }
+
         // Worktrees modal popup
         if let Some(ref modal) = app.worktree_modal {
             match &modal.mode {

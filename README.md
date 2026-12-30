@@ -40,6 +40,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 - **Markdown Preview & Browser**: terminal-styled `.md` viewer (from files, diffs, commits, or recursive 3-pane browser) with synced heading outline, GFM tables, syntax-highlighted code blocks, GitHub alerts, clickable links, search, wrap/URL toggles, and quick jump to edit.
 
 ### Workspace & Customization
+- **Dynamic layout**: 100% zoom on any focused panel, interactive `Layout: Resize Mode` (with optional `SAVE LAYOUT` confirmation modal on exit), plus `Layout: Save` and `Layout: Reset` commands.
 - **Projects & Recents**: project switcher with live search, modification-time sorting, `[LAST]` tracking, automatic startup Recents modal (`-r`/`-R`), and `Alt+B` status-bar prompt to save new folders.
 - **Command Palette**: fuzzy-filterable global and modal-contextual commands with `[LAST]` action pinning.
 - **Mouse & multi-window**: panel-scoped drag/double-click text selection (with auto-copy toggle), wheel scrolling, and `App: New Instance`.

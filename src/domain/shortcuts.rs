@@ -30,6 +30,7 @@ pub struct ShortcutsConfig {
     pub worktrees: ShortcutBinding,
     pub terminal_commands: ShortcutBinding,
     pub toggle_term_maximize: ShortcutBinding,
+    pub toggle_panel_zoom: ShortcutBinding,
     pub quit: ShortcutBinding,
 }
 
@@ -57,7 +58,8 @@ impl Default for ShortcutsConfig {
             open_folder: ShortcutBinding::parse("F9").expect("valid default"),
             worktrees: ShortcutBinding::parse("none").expect("valid default"),
             terminal_commands: ShortcutBinding::parse("none").expect("valid default"),
-            toggle_term_maximize: ShortcutBinding::parse("F12").expect("valid default"),
+            toggle_term_maximize: ShortcutBinding::parse("Alt+M").expect("valid default"),
+            toggle_panel_zoom: ShortcutBinding::parse("F12").expect("valid default"),
             quit: ShortcutBinding::parse("Mod+Q").expect("valid default"),
         }
     }
@@ -87,7 +89,8 @@ impl ShortcutsConfig {
   "open_folder": "F9",
   "worktrees": "none",
   "terminal_commands": "none",
-  "toggle_term_maximize": "F12",
+  "toggle_term_maximize": "Alt+M",
+  "toggle_panel_zoom": "F12",
   "quit": "Mod+Q"
 }
 "#
@@ -134,6 +137,7 @@ impl ShortcutsConfig {
             "worktrees" => self.worktrees = binding,
             "terminal_commands" => self.terminal_commands = binding,
             "toggle_term_maximize" => self.toggle_term_maximize = binding,
+            "toggle_panel_zoom" => self.toggle_panel_zoom = binding,
             "quit" => self.quit = binding,
             _ => {}
         }
@@ -153,6 +157,7 @@ impl ShortcutsConfig {
 
         let mut cfg = Self::default();
         let mut platform_overrides: Option<&str> = None;
+        let mut has_toggle_panel_zoom = false;
 
         for entry in split_json_top_level(inner, ',')? {
             let entry = entry.trim();
@@ -184,7 +189,12 @@ impl ShortcutsConfig {
                         platform_overrides = Some(obj_inner);
                     }
                 }
-                _ => cfg.apply_field(key, v)?,
+                _ => {
+                    if key == "toggle_panel_zoom" {
+                        has_toggle_panel_zoom = true;
+                    }
+                    cfg.apply_field(key, v)?;
+                }
             }
         }
 
@@ -196,8 +206,19 @@ impl ShortcutsConfig {
                 }
                 let (sk_raw, sv_raw) = split_json_key_value(sub)?;
                 let sk = unquote_json(sk_raw.trim())?;
+                if sk == "toggle_panel_zoom" {
+                    has_toggle_panel_zoom = true;
+                }
                 cfg.apply_field(sk, sv_raw.trim())?;
             }
+        }
+
+        // Legacy keybindings.json files created before `toggle_panel_zoom` existed had
+        // `"toggle_term_maximize": "F12"`. Migrate that collision so F12 performs 100%
+        // panel zoom and Alt+M toggles the terminal split unless the user explicitly
+        // configured `toggle_panel_zoom`.
+        if !has_toggle_panel_zoom && cfg.toggle_term_maximize == cfg.toggle_panel_zoom {
+            cfg.toggle_term_maximize = ShortcutBinding::parse("Alt+M").expect("valid default");
         }
 
         Ok(cfg)
@@ -219,6 +240,7 @@ impl ShortcutsConfig {
             PaletteAction::FocusPrev => self.focus_prev.display.clone(),
             PaletteAction::FocusNext => self.focus_next.display.clone(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize.display.clone(),
+            PaletteAction::TogglePanelZoom => self.toggle_panel_zoom.display.clone(),
             PaletteAction::ToggleAgentPanel => self.toggle_agent.display.clone(),
             PaletteAction::ToggleAgentPassthrough => self.toggle_agent_passthrough.display.clone(),
             PaletteAction::SetAgentAutoLaunch => self.set_agent_auto_launch.display.clone(),

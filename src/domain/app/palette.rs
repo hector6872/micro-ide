@@ -808,6 +808,190 @@ impl App {
         self.persist_terminal_maximized();
     }
 
+    pub fn toggle_panel_zoom(&mut self) {
+        if self.resize_mode {
+            self.resize_mode = false;
+            self.resize_mode_changed = false;
+        }
+        self.resize_persist_prompt = false;
+        if let Some(zoomed) = self.zoomed_panel.take() {
+            self.status_msg = format!("{} unzoomed (layout restored)", zoomed.display_name());
+        } else {
+            let target = self.focus;
+            self.zoomed_panel = Some(target);
+            let key = self.settings.shortcuts.toggle_panel_zoom.primary_display();
+            if key.is_empty() {
+                self.status_msg = format!("{} zoomed 100%", target.display_name());
+            } else {
+                self.status_msg =
+                    format!("{} zoomed 100% ({key} to restore)", target.display_name());
+            }
+        }
+    }
+
+    pub fn resize_mode_status_msg(&self) -> String {
+        let mut msg = format!(
+            "Resize [{}]: Top {}% · Sidebar {}% · Files {}%",
+            self.focus.display_name(),
+            self.settings.top_height_percent,
+            self.settings.sidebar_width_percent,
+            self.settings.files_height_percent,
+        );
+        if self.agent_panel_open {
+            msg.push_str(&format!(
+                " · Agent {}%",
+                self.effective_agent_panel_width_percent()
+            ));
+        }
+        msg
+    }
+
+    pub fn enter_resize_mode(&mut self) {
+        self.zoomed_panel = None;
+        self.resize_persist_prompt = false;
+        self.resize_mode = true;
+        self.resize_mode_changed = false;
+        self.status_msg = self.resize_mode_status_msg();
+    }
+
+    pub fn exit_resize_mode(&mut self) {
+        if !self.resize_mode {
+            return;
+        }
+        self.resize_mode = false;
+        if self.resize_mode_changed {
+            self.resize_mode_changed = false;
+            self.resize_persist_prompt = true;
+            self.status_msg = "Resize mode exited".into();
+        } else {
+            self.status_msg = "Resize mode exited".into();
+        }
+    }
+
+    pub fn confirm_resize_persist(&mut self, save: bool) {
+        self.resize_persist_prompt = false;
+        if save {
+            self.save_layout();
+        } else {
+            self.status_msg =
+                "Layout kept for current session (run Layout: Save to persist)".into();
+        }
+    }
+
+    pub fn resize_active_panel(&mut self, dx: i16, dy: i16, fine: bool) {
+        let step: i16 = if fine { 1 } else { 5 };
+        let mut changed = false;
+        let apply = |val: &mut u16, delta: i16| -> bool {
+            let prev = *val;
+            let next = (*val as i16 + delta).clamp(20, 80) as u16;
+            *val = next;
+            next != prev
+        };
+        let adjust_agent_width = |app: &mut Self, delta: i16| -> bool {
+            let cur = app.effective_agent_panel_width_percent();
+            let next = (cur as i16 + delta).clamp(20, 80) as u16;
+            let did_change = next != cur || app.settings.agent_panel_width_percent != next;
+            app.settings.agent_panel_width_percent = next;
+            if let Some(idx) = app.agent_active_launcher
+                && let Some(launcher) = app.settings.agent_launchers.get_mut(idx)
+                && launcher.width_percent.is_some()
+            {
+                launcher.width_percent = Some(next);
+            }
+            did_change
+        };
+
+        if dx != 0 {
+            let delta = dx * step;
+            match self.focus {
+                Focus::Files | Focus::History | Focus::Diff => {
+                    changed |= apply(&mut self.settings.sidebar_width_percent, delta);
+                }
+                Focus::Agent | Focus::AgentQueue => {
+                    let dir = match self.settings.agent_panel_position {
+                        AgentPanelPosition::Right => -delta,
+                        AgentPanelPosition::Left => delta,
+                    };
+                    changed |= adjust_agent_width(self, dir);
+                }
+                Focus::Term | Focus::RemoteTerm => {
+                    if self.agent_panel_open {
+                        let dir = match self.settings.agent_panel_position {
+                            AgentPanelPosition::Right => -delta,
+                            AgentPanelPosition::Left => delta,
+                        };
+                        changed |= adjust_agent_width(self, dir);
+                    } else {
+                        changed |= apply(&mut self.settings.sidebar_width_percent, delta);
+                    }
+                }
+            }
+        }
+
+        if dy != 0 {
+            let delta = dy * step;
+            match self.focus {
+                Focus::Files | Focus::History => {
+                    changed |= apply(&mut self.settings.files_height_percent, delta);
+                }
+                Focus::Diff
+                | Focus::Term
+                | Focus::RemoteTerm
+                | Focus::Agent
+                | Focus::AgentQueue => {
+                    changed |= apply(&mut self.settings.top_height_percent, delta);
+                }
+            }
+        }
+
+        if changed {
+            self.resize_mode_changed = true;
+        }
+        self.status_msg = self.resize_mode_status_msg();
+    }
+
+    pub fn save_layout(&mut self) {
+        let top = self.settings.top_height_percent.to_string();
+        let sidebar = self.settings.sidebar_width_percent.to_string();
+        let files = self.settings.files_height_percent.to_string();
+        let agent = self.effective_agent_panel_width_percent();
+        self.settings.agent_panel_width_percent = agent;
+        let agent_str = agent.to_string();
+        self.persist_settings_value("top_height_percent", &top);
+        self.persist_settings_value("sidebar_width_percent", &sidebar);
+        self.persist_settings_value("files_height_percent", &files);
+        self.persist_settings_value("agent_panel_width_percent", &agent_str);
+        let target = if self.is_global_settings_file_path(&self.settings_path) {
+            "settings.json"
+        } else {
+            ".micro-ide/settings.json"
+        };
+        self.status_msg = format!(
+            "Layout saved ({target}): Top {top}% · Sidebar {sidebar}% · Files {files}% · Agent {agent_str}%"
+        );
+    }
+
+    pub fn reset_layout(&mut self) {
+        let defaults = Settings::default();
+        self.settings.top_height_percent = defaults.top_height_percent;
+        self.settings.sidebar_width_percent = defaults.sidebar_width_percent;
+        self.settings.files_height_percent = defaults.files_height_percent;
+        self.settings.agent_panel_width_percent = defaults.agent_panel_width_percent;
+        if let Some(idx) = self.agent_active_launcher
+            && let Some(launcher) = self.settings.agent_launchers.get_mut(idx)
+            && launcher.width_percent.is_some()
+        {
+            launcher.width_percent = None;
+        }
+        self.zoomed_panel = None;
+        if self.resize_mode {
+            self.resize_mode_changed = true;
+            self.status_msg = self.resize_mode_status_msg();
+        } else {
+            self.status_msg = "Layout reset to defaults (run Layout: Save to persist)".into();
+        }
+    }
+
     pub fn focus_local_term(&mut self) {
         if self.terminal_maximized == TerminalMaximized::Remote {
             self.terminal_maximized = TerminalMaximized::None;
@@ -893,6 +1077,7 @@ impl App {
             && self.confirm_push.is_none()
             && self.confirm_history_reset.is_none()
             && self.confirm_agent_queue_delete.is_none()
+            && !self.resize_persist_prompt
             && self.update_modal.is_none();
         if !no_blocking_modal {
             return false;
@@ -920,6 +1105,7 @@ impl App {
             || self.confirm_history_reset.is_some()
             || self.tag_modal.is_some()
             || self.confirm_agent_queue_delete.is_some()
+            || self.resize_persist_prompt
             || self.update_modal.is_some()
     }
 
@@ -1101,6 +1287,10 @@ impl App {
             PaletteAction::FocusRemoteTerm => self.focus_remote_term(),
             PaletteAction::OpenExternalTerminal => self.open_external_terminal(),
             PaletteAction::ToggleTermMaximize => self.toggle_term_maximize(),
+            PaletteAction::TogglePanelZoom => self.toggle_panel_zoom(),
+            PaletteAction::LayoutResizeMode => self.enter_resize_mode(),
+            PaletteAction::LayoutSave => self.save_layout(),
+            PaletteAction::LayoutReset => self.reset_layout(),
             PaletteAction::DisconnectRemoteTerm | PaletteAction::BackToRemoteList => {
                 self.remote_pending_disconnect = true;
             }

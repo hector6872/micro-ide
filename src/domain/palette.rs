@@ -27,6 +27,10 @@ pub enum PaletteAction {
     FocusRemoteTerm,
     OpenExternalTerminal,
     ToggleTermMaximize,
+    TogglePanelZoom,
+    LayoutResizeMode,
+    LayoutSave,
+    LayoutReset,
     DisconnectRemoteTerm,
     BackToRemoteList,
     ReloadSshHosts,
@@ -363,9 +367,29 @@ pub const PALETTE_ITEMS: &[PaletteItem] = &[
         action: PaletteAction::OpenExternalTerminal,
     },
     PaletteItem {
-        label: "Terminal: Maximize / Restore Active",
+        label: "Terminal: Toggle Maximize",
         shortcut: "",
         action: PaletteAction::ToggleTermMaximize,
+    },
+    PaletteItem {
+        label: "Layout: Toggle Panel Zoom",
+        shortcut: "",
+        action: PaletteAction::TogglePanelZoom,
+    },
+    PaletteItem {
+        label: "Layout: Resize Mode",
+        shortcut: "",
+        action: PaletteAction::LayoutResizeMode,
+    },
+    PaletteItem {
+        label: "Layout: Save",
+        shortcut: "",
+        action: PaletteAction::LayoutSave,
+    },
+    PaletteItem {
+        label: "Layout: Reset",
+        shortcut: "",
+        action: PaletteAction::LayoutReset,
     },
     PaletteItem {
         label: "Terminal: Disconnect Remote",

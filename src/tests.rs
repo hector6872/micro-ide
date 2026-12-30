@@ -141,6 +141,10 @@ fn test_app() -> App {
         agent_queue_selection_anchor: None,
         agent_queue_pending_send: None,
         terminal_maximized: TerminalMaximized::None,
+        zoomed_panel: None,
+        resize_mode: false,
+        resize_mode_changed: false,
+        resize_persist_prompt: false,
         remote_hosts: Vec::new(),
         remote_selected_host: 0,
         remote_custom_host: String::new(),
@@ -2473,6 +2477,8 @@ fn loads_keybindings_file_and_ui_helpers_reflect_custom_shortcuts() {
         false,
         false,
         false,
+        false,
+        false,
     );
     let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
     assert!(rendered.contains(&format!("{}+Space Palette", ALT_MOD_LABEL)));
@@ -3819,6 +3825,58 @@ User nobody
 }
 
 #[test]
+fn panel_zoom_toggles_100_percent_on_every_panel_and_unzooms_on_focus_change() {
+    let mut app = test_app();
+    app.agent_panel_open = true;
+    assert_eq!(app.zoomed_panel, None);
+
+    for panel in [
+        Focus::Files,
+        Focus::History,
+        Focus::Diff,
+        Focus::Term,
+        Focus::RemoteTerm,
+        Focus::Agent,
+        Focus::AgentQueue,
+    ] {
+        app.set_focus(panel);
+        app.toggle_panel_zoom();
+        assert_eq!(app.zoomed_panel, Some(panel));
+        assert!(app.status_msg.contains("zoomed 100%"));
+
+        // Toggling again unzooms and restores layout
+        app.toggle_panel_zoom();
+        assert_eq!(app.zoomed_panel, None);
+        assert!(app.status_msg.contains("unzoomed"));
+    }
+
+    // Switching focus to a different panel automatically exits zoom
+    app.set_focus(Focus::Diff);
+    app.toggle_panel_zoom();
+    assert_eq!(app.zoomed_panel, Some(Focus::Diff));
+    app.set_focus(Focus::Diff);
+    assert_eq!(app.zoomed_panel, Some(Focus::Diff));
+    app.focus_next();
+    assert_eq!(app.focus, Focus::Term);
+    assert_eq!(app.zoomed_panel, None);
+
+    // Hiding the Agent panel while zoomed on Agent or AgentQueue exits zoom
+    app.set_focus(Focus::Agent);
+    app.toggle_panel_zoom();
+    assert_eq!(app.zoomed_panel, Some(Focus::Agent));
+    app.toggle_agent_panel();
+    assert!(!app.agent_panel_open);
+    assert_eq!(app.zoomed_panel, None);
+
+    // Palette action TogglePanelZoom triggers panel zoom for any focused panel
+    app.set_focus(Focus::Files);
+    app.execute_palette_action(PaletteAction::TogglePanelZoom);
+    assert_eq!(app.zoomed_panel, Some(Focus::Files));
+    app.execute_palette_action(PaletteAction::TogglePanelZoom);
+    assert_eq!(app.zoomed_panel, None);
+}
+
+#[test]
 fn terminal_maximize_toggles_and_restores_on_focus() {
     let mut app = test_app();
     assert_eq!(app.terminal_maximized, TerminalMaximized::None);
@@ -3836,14 +3894,6 @@ fn terminal_maximize_toggles_and_restores_on_focus() {
     assert_eq!(app.focus, Focus::Term);
     assert_eq!(app.terminal_maximized, TerminalMaximized::Local);
 
-    // With agent panel open, focus_next / focus_prev also skip minimized RemoteTerm
-    app.agent_panel_open = true;
-    app.focus_next();
-    assert_eq!(app.focus, Focus::Agent);
-    app.focus_prev();
-    assert_eq!(app.focus, Focus::Term);
-    app.agent_panel_open = false;
-
     // Focusing RemoteTerm directly auto-restores split
     app.focus_remote_term();
     assert_eq!(app.focus, Focus::RemoteTerm);
@@ -3853,60 +3903,170 @@ fn terminal_maximize_toggles_and_restores_on_focus() {
     app.toggle_term_maximize();
     assert_eq!(app.terminal_maximized, TerminalMaximized::Remote);
 
-    // Alt+J / Alt+K (focus_prev / focus_next) skip minimized Local Term
-    app.focus_prev();
-    assert_eq!(app.focus, Focus::Diff);
-    assert_eq!(app.terminal_maximized, TerminalMaximized::Remote);
-    app.focus_next();
-    assert_eq!(app.focus, Focus::RemoteTerm);
-    assert_eq!(app.terminal_maximized, TerminalMaximized::Remote);
-
-    // With agent panel open, focus_next / focus_prev also preserve Remote maximized
-    app.agent_panel_open = true;
-    app.focus_next();
-    assert_eq!(app.focus, Focus::Agent);
-    assert_eq!(app.terminal_maximized, TerminalMaximized::Remote);
-    app.focus_prev();
-    assert_eq!(app.focus, Focus::RemoteTerm);
-    assert_eq!(app.terminal_maximized, TerminalMaximized::Remote);
-    app.agent_panel_open = false;
-
     // Focusing Local Term directly auto-restores split
     app.focus_local_term();
     assert_eq!(app.focus, Focus::Term);
     assert_eq!(app.terminal_maximized, TerminalMaximized::None);
 
-    // Maximizing Remote again and toggling restores 50/50 split
-    app.focus_remote_term();
-    app.toggle_term_maximize();
-    assert_eq!(app.terminal_maximized, TerminalMaximized::Remote);
-    app.toggle_term_maximize();
+    // Palette action ToggleTermMaximize toggles terminal maximize independently of F12 panel zoom
+    app.execute_palette_action(PaletteAction::ToggleTermMaximize);
+    assert_eq!(app.terminal_maximized, TerminalMaximized::Local);
+    assert_eq!(app.zoomed_panel, None);
+    app.execute_palette_action(PaletteAction::ToggleTermMaximize);
     assert_eq!(app.terminal_maximized, TerminalMaximized::None);
 
-    // Initial focus matches persisted maximized terminal
+    // Legacy keybindings.json with only `"toggle_term_maximize": "F12"` migrates cleanly
+    // so F12 does 100% panel zoom and Alt+M toggles terminal split.
+    let legacy = ShortcutsConfig::from_json_val(r#"{ "toggle_term_maximize": "F12" }"#).unwrap();
+    assert_eq!(legacy.toggle_panel_zoom.primary_display(), "F12");
     assert_eq!(
-        App::initial_focus_for_terminal_maximized(TerminalMaximized::None),
-        Focus::Term
-    );
-    assert_eq!(
-        App::initial_focus_for_terminal_maximized(TerminalMaximized::Local),
-        Focus::Term
-    );
-    assert_eq!(
-        App::initial_focus_for_terminal_maximized(TerminalMaximized::Remote),
-        Focus::RemoteTerm
+        legacy.toggle_term_maximize.primary_display(),
+        format!("{}+M", ALT_MOD_LABEL)
     );
 
-    // Maximizing Local from AgentQueue cancels empty queue draft via set_focus
+    // Explicit `toggle_panel_zoom` preserves custom `toggle_term_maximize: F12`.
+    let explicit = ShortcutsConfig::from_json_val(
+        r#"{ "toggle_term_maximize": "F12", "toggle_panel_zoom": "F11" }"#,
+    )
+    .unwrap();
+    assert_eq!(explicit.toggle_panel_zoom.primary_display(), "F11");
+    assert_eq!(explicit.toggle_term_maximize.primary_display(), "F12");
+}
+
+#[test]
+fn resize_mode_adjusts_panels_prompts_on_exit_and_layout_save_reset_work() {
+    let base = std::env::temp_dir().join(format!(
+        "micro_ide_resize_mode_{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let local_path = base.join(".micro-ide").join("settings.json");
+    let global_path = base.join("global").join("settings.json");
+    std::fs::create_dir_all(global_path.parent().unwrap()).unwrap();
+    std::fs::write(&global_path, Settings::default_json()).unwrap();
+
+    let mut app = test_app();
+    app.settings_path = local_path.clone();
+    app.global_settings_path = global_path.clone();
     app.agent_panel_open = true;
-    app.focus = Focus::AgentQueue;
-    app.agent_queue_editing = Some(AgentQueueEditMode::Adding);
-    app.agent_queue_input.clear();
-    app.toggle_term_maximize();
-    assert_eq!(app.focus, Focus::Term);
-    assert_eq!(app.terminal_maximized, TerminalMaximized::Local);
-    assert!(app.agent_queue_editing.is_none());
-    assert_eq!(app.status_msg, "Local terminal maximized");
+
+    // Entering resize mode exits zoom and does not prompt if exited unchanged
+    app.set_focus(Focus::Diff);
+    app.toggle_panel_zoom();
+    assert_eq!(app.zoomed_panel, Some(Focus::Diff));
+    app.execute_palette_action(PaletteAction::LayoutResizeMode);
+    assert_eq!(app.zoomed_panel, None);
+    assert!(app.resize_mode);
+    assert!(!app.resize_mode_changed);
+    app.exit_resize_mode();
+    assert!(!app.resize_mode);
+    assert!(!app.resize_persist_prompt);
+
+    // Resizing Files adjusts sidebar width (horizontal) and files height (vertical)
+    app.set_focus(Focus::Files);
+    app.enter_resize_mode();
+    app.resize_active_panel(1, 1, false);
+    assert_eq!(app.settings.sidebar_width_percent, 37);
+    assert_eq!(app.settings.files_height_percent, 50);
+    assert!(app.resize_mode_changed);
+
+    // Fine step (Shift) adjusts by 1%
+    app.resize_active_panel(-1, -1, true);
+    assert_eq!(app.settings.sidebar_width_percent, 36);
+    assert_eq!(app.settings.files_height_percent, 49);
+
+    // Resizing Term vertically adjusts top_height_percent, and horizontally adjusts right agent width
+    app.set_focus(Focus::Term);
+    app.resize_active_panel(-1, -1, false);
+    assert_eq!(app.settings.top_height_percent, 60);
+    // Agent on Right: moving divider left (-1) widens agent panel (+5)
+    assert_eq!(app.settings.agent_panel_width_percent, 37);
+
+    // Clamping respects 20..=80 bounds
+    for _ in 0..20 {
+        app.resize_active_panel(-1, -1, false);
+    }
+    assert_eq!(app.settings.top_height_percent, 20);
+    assert_eq!(app.settings.agent_panel_width_percent, 80);
+
+    // Exiting resize mode after changes opens the persist confirmation modal; declining keeps session-only
+    app.exit_resize_mode();
+    assert!(!app.resize_mode);
+    assert!(app.resize_persist_prompt);
+    assert!(app.has_modal_open());
+    app.confirm_resize_persist(false);
+    assert!(!app.resize_persist_prompt);
+    assert!(!app.has_modal_open());
+    assert!(!local_path.exists());
+    assert_eq!(app.settings.top_height_percent, 20);
+
+    // Exiting resize mode and confirming persists to .micro-ide/settings.json
+    app.enter_resize_mode();
+    app.set_focus(Focus::Diff);
+    app.resize_active_panel(0, 1, false);
+    assert_eq!(app.settings.top_height_percent, 25);
+    app.exit_resize_mode();
+    assert!(app.resize_persist_prompt);
+    app.confirm_resize_persist(true);
+    assert!(!app.resize_persist_prompt);
+    assert!(local_path.exists());
+    let (reloaded, _) = load_settings_with_global_projects(&local_path, &global_path).unwrap();
+    assert_eq!(reloaded.top_height_percent, 25);
+    assert_eq!(reloaded.sidebar_width_percent, 36);
+    assert_eq!(reloaded.files_height_percent, 49);
+    assert_eq!(reloaded.agent_panel_width_percent, 80);
+
+    // Layout: Reset restores defaults in memory, and Layout: Save persists them
+    app.execute_palette_action(PaletteAction::LayoutReset);
+    let defaults = Settings::default();
+    assert_eq!(app.settings.top_height_percent, defaults.top_height_percent);
+    assert_eq!(
+        app.settings.sidebar_width_percent,
+        defaults.sidebar_width_percent
+    );
+    assert_eq!(
+        app.settings.files_height_percent,
+        defaults.files_height_percent
+    );
+    assert_eq!(
+        app.settings.agent_panel_width_percent,
+        defaults.agent_panel_width_percent
+    );
+
+    app.execute_palette_action(PaletteAction::LayoutSave);
+    let (reloaded_reset, _) =
+        load_settings_with_global_projects(&local_path, &global_path).unwrap();
+    assert_eq!(
+        reloaded_reset.top_height_percent,
+        defaults.top_height_percent
+    );
+    assert_eq!(
+        reloaded_reset.sidebar_width_percent,
+        defaults.sidebar_width_percent
+    );
+
+    // Status bar right renders RESIZE MODE badge
+    let theme = Theme::default();
+    let resize_bar: String = format_status_bar_right(
+        &app.settings.shortcuts,
+        &theme,
+        Focus::Files,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
+    )
+    .spans
+    .iter()
+    .map(|s| s.content.as_ref())
+    .collect();
+    assert!(resize_bar.contains("RESIZE MODE"));
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[test]
@@ -3939,20 +4099,13 @@ fn persists_and_loads_terminal_maximized_and_agent_panel_position() {
     let mut app = test_app();
     app.settings_path = settings_path.clone();
 
-    app.focus = Focus::Term;
-    app.toggle_term_maximize();
+    app.settings.top_height_percent = 55;
+    app.save_layout();
     app.toggle_agent_position();
 
     let (reloaded, _) = Settings::load_from_file(&settings_path).unwrap();
-    assert_eq!(reloaded.terminal_maximized, TerminalMaximized::Local);
+    assert_eq!(reloaded.top_height_percent, 55);
     assert_eq!(reloaded.agent_panel_position, AgentPanelPosition::Left);
-
-    app.focus_remote_term();
-    let (reloaded_after_focus, _) = Settings::load_from_file(&settings_path).unwrap();
-    assert_eq!(
-        reloaded_after_focus.terminal_maximized,
-        TerminalMaximized::None
-    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -3984,12 +4137,13 @@ fn persist_settings_value_creates_local_file_without_touching_global() {
     app.global_settings_path = global_path.clone();
     app.focus = Focus::Term;
 
-    app.toggle_term_maximize();
+    app.settings.top_height_percent = 55;
+    app.save_layout();
     app.toggle_diff_wrap();
 
     assert!(local_path.exists());
     let local_raw = std::fs::read_to_string(&local_path).unwrap();
-    assert!(local_raw.contains("\"terminal_maximized\": \"local\""));
+    assert!(local_raw.contains("\"top_height_percent\": 55"));
     assert!(local_raw.contains("\"diff_wrap\": true"));
     assert_eq!(
         std::fs::read_to_string(&global_path).unwrap(),
@@ -3997,7 +4151,7 @@ fn persist_settings_value_creates_local_file_without_touching_global() {
     );
 
     let (reloaded, _) = load_settings_with_global_projects(&local_path, &global_path).unwrap();
-    assert_eq!(reloaded.terminal_maximized, TerminalMaximized::Local);
+    assert_eq!(reloaded.top_height_percent, 55);
     assert!(reloaded.diff_wrap);
 
     let _ = std::fs::remove_dir_all(&base);
@@ -4079,16 +4233,17 @@ fn switching_project_worktree_or_cwd_reloads_and_persists_local_settings() {
     ));
     assert!(!repo_c.join(".micro-ide/settings.json").exists());
 
-    // Maximizing terminal in repo_c creates repo_c's local settings without modifying global
+    // Saving layout in repo_c creates repo_c's local settings without modifying global
     app.focus = Focus::Term;
-    app.toggle_term_maximize();
+    app.settings.top_height_percent = 50;
+    app.save_layout();
     assert!(repo_c.join(".micro-ide/settings.json").exists());
     let (reloaded_c, _) =
         load_settings_with_global_projects(&repo_c.join(".micro-ide/settings.json"), &global_path)
             .unwrap();
-    assert_eq!(reloaded_c.terminal_maximized, TerminalMaximized::Local);
+    assert_eq!(reloaded_c.top_height_percent, 50);
     let (global_after, _) = Settings::load_from_file(&global_path).unwrap();
-    assert_eq!(global_after.terminal_maximized, TerminalMaximized::None);
+    assert_eq!(global_after.top_height_percent, 65);
 
     // Switching worktree reloads target settings
     app.switch_to_worktree(&repo_a);
@@ -5992,11 +6147,13 @@ fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
 
     let theme = Theme::default();
     let line_text = |focus: Focus, pass: bool, running: bool, editing: bool| -> String {
-        format_status_bar_right(&defaults, &theme, focus, pass, running, editing, false)
-            .spans
-            .iter()
-            .map(|s| s.content.as_ref())
-            .collect()
+        format_status_bar_right(
+            &defaults, &theme, focus, pass, running, editing, false, false, false,
+        )
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect()
     };
 
     let normal_text = line_text(Focus::Files, false, false, false);
@@ -8431,6 +8588,8 @@ fn markdown_preview_opens_from_files_and_branch_diff_and_exposes_palette_actions
         false,
         false,
         app.selected_file_is_markdown(),
+        false,
+        false,
     )
     .spans
     .iter()

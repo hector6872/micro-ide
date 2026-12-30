@@ -85,72 +85,275 @@ impl TuiState {
             ])
             .split(f.area());
 
-        let (ide_area, opt_agent_area) = if app.agent_panel_open {
-            let w = app.effective_agent_panel_width_percent();
-            match app.settings.agent_panel_position {
-                AgentPanelPosition::Left => {
-                    let h = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([Constraint::Percentage(w), Constraint::Fill(1)])
-                        .split(root_rows[0]);
-                    (h[1], Some(h[0]))
+        *files_area = Rect::default();
+        *files_list_area = Rect::default();
+        *files_open_hit = Rect::default();
+        *history_area = Rect::default();
+        *history_list_area = Rect::default();
+        history_row_items.clear();
+        *history_open_hit = Rect::default();
+        *diff_area = Rect::default();
+        *diff_body_area = Rect::default();
+        *term_area = Rect::default();
+        *term_body_area = Rect::default();
+        *local_term_external_hit = Rect::default();
+        *remote_term_area = Rect::default();
+        *remote_body_area = Rect::default();
+        *minimized_term_tab_area = Rect::default();
+        *remote_exit_hit = Rect::default();
+        remote_host_hits.clear();
+        *agent_area = Rect::default();
+        *agent_body_area = Rect::default();
+        *agent_passthrough_hit = Rect::default();
+        *status_passthrough_hit = Rect::default();
+        *status_update_hit = Rect::default();
+        *commit_push_checkbox_hit = Rect::default();
+        *commit_input_area = Rect::default();
+        *commit_input_scroll_y = 0;
+        *push_force_checkbox_hit = Rect::default();
+        *tag_push_checkbox_hit = Rect::default();
+        *tag_name_field_hit = Rect::default();
+        *tag_name_input_area = Rect::default();
+        *tag_name_scroll_x = 0;
+        *tag_message_field_hit = Rect::default();
+        *tag_message_input_area = Rect::default();
+        *tag_message_scroll_x = 0;
+        agent_quick_hits.clear();
+        *agent_queue_area = Rect::default();
+        *agent_queue_list_area = Rect::default();
+        agent_queue_item_heights.clear();
+
+        let zoomed_panel = app.zoomed_panel;
+        let (
+            opt_files_rect,
+            opt_history_rect,
+            opt_diff_rect,
+            opt_local_rect,
+            opt_remote_rect,
+            remote_has_left_border,
+            opt_agent_rect,
+            agent_has_side_border,
+            opt_zoomed_queue_rect,
+        ) = if let Some(zoomed) = zoomed_panel {
+            let zoom_inner = Block::default()
+                .padding(Padding::horizontal(1))
+                .inner(root_rows[0]);
+            match zoomed {
+                Focus::Files => {
+                    *files_area = root_rows[0];
+                    (
+                        Some(zoom_inner),
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                    )
                 }
-                AgentPanelPosition::Right => {
-                    let h = Layout::default()
-                        .direction(Direction::Horizontal)
-                        .constraints([Constraint::Fill(1), Constraint::Percentage(w)])
-                        .split(root_rows[0]);
-                    (h[0], Some(h[1]))
+                Focus::History => {
+                    *history_area = root_rows[0];
+                    (
+                        None,
+                        Some(zoom_inner),
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                    )
+                }
+                Focus::Diff => {
+                    *diff_area = root_rows[0];
+                    (
+                        None,
+                        None,
+                        Some(zoom_inner),
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                    )
+                }
+                Focus::Term => {
+                    *term_area = root_rows[0];
+                    (
+                        None,
+                        None,
+                        None,
+                        Some(zoom_inner),
+                        None,
+                        false,
+                        None,
+                        false,
+                        None,
+                    )
+                }
+                Focus::RemoteTerm => {
+                    *remote_term_area = root_rows[0];
+                    (
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(zoom_inner),
+                        false,
+                        None,
+                        false,
+                        None,
+                    )
+                }
+                Focus::Agent => {
+                    *agent_area = root_rows[0];
+                    (
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        Some(zoom_inner),
+                        false,
+                        None,
+                    )
+                }
+                Focus::AgentQueue => {
+                    *agent_queue_area = root_rows[0];
+                    (
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                        false,
+                        Some(zoom_inner),
+                    )
                 }
             }
         } else {
-            (root_rows[0], None)
+            let (ide_area, opt_agent_area) = if app.agent_panel_open {
+                let w = app.effective_agent_panel_width_percent();
+                match app.settings.agent_panel_position {
+                    AgentPanelPosition::Left => {
+                        let h = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Percentage(w), Constraint::Fill(1)])
+                            .split(root_rows[0]);
+                        (h[1], Some(h[0]))
+                    }
+                    AgentPanelPosition::Right => {
+                        let h = Layout::default()
+                            .direction(Direction::Horizontal)
+                            .constraints([Constraint::Fill(1), Constraint::Percentage(w)])
+                            .split(root_rows[0]);
+                        (h[0], Some(h[1]))
+                    }
+                }
+            } else {
+                (root_rows[0], None)
+            };
+
+            let main_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(app.settings.top_height_percent), // Top area: Files + History + Diff
+                    Constraint::Fill(1),                                     // Bottom terminal
+                ])
+                .split(ide_area);
+
+            // 1. Top columns
+            let cols = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([
+                    Constraint::Percentage(app.settings.sidebar_width_percent), // Left: Files + History
+                    Constraint::Fill(1),                                        // Right: Git Diff
+                ])
+                .split(main_rows[0]);
+
+            // Single vertical divider between left sidebar and diff
+            let left_block = Block::default()
+                .borders(Borders::RIGHT)
+                .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
+                .padding(Padding::horizontal(1));
+            let left_inner = left_block.inner(cols[0]);
+            f.render_widget(left_block, cols[0]);
+
+            let left_rows = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Percentage(app.settings.files_height_percent), // Modified files
+                    Constraint::Length(1),                                     // Breathing room
+                    Constraint::Fill(1),                                       // History
+                ])
+                .split(left_inner);
+
+            let diff_block = Block::default().padding(Padding::horizontal(1));
+            let diff_inner = diff_block.inner(cols[1]);
+
+            *files_area = left_rows[0];
+            *history_area = left_rows[2];
+            *diff_area = cols[1];
+
+            // 2. Integrated terminals (Local + Remote split 50/50, or maximized with bottom tab)
+            let term_block = Block::default()
+                .borders(Borders::TOP)
+                .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
+                .padding(Padding::horizontal(1));
+            let term_inner = term_block.inner(main_rows[1]);
+            f.render_widget(term_block, main_rows[1]);
+
+            let (opt_local_rect, opt_remote_rect) = match app.terminal_maximized {
+                TerminalMaximized::None => {
+                    let term_cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(term_inner);
+                    *term_area = term_cols[0];
+                    *remote_term_area = term_cols[1];
+                    (Some(term_cols[0]), Some(term_cols[1]))
+                }
+                TerminalMaximized::Local => {
+                    *term_area = term_inner;
+                    *remote_term_area = Rect::default();
+                    (Some(term_inner), None)
+                }
+                TerminalMaximized::Remote => {
+                    *term_area = Rect::default();
+                    *remote_term_area = term_inner;
+                    (None, Some(term_inner))
+                }
+            };
+
+            (
+                Some(left_rows[0]),
+                Some(left_rows[2]),
+                Some(diff_inner),
+                opt_local_rect,
+                opt_remote_rect,
+                app.terminal_maximized == TerminalMaximized::None,
+                opt_agent_area,
+                true,
+                None,
+            )
         };
 
-        let main_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Percentage(app.settings.top_height_percent), // Top area: Files + History + Diff
-                Constraint::Fill(1),                                     // Bottom terminal
-            ])
-            .split(ide_area);
-
-        // 1. Top columns
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Percentage(app.settings.sidebar_width_percent), // Left: Files + History
-                Constraint::Fill(1),                                        // Right: Git Diff
-            ])
-            .split(main_rows[0]);
-
-        // Single vertical divider between left sidebar and diff
-        let left_block = Block::default()
-            .borders(Borders::RIGHT)
-            .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
-            .padding(Padding::horizontal(1));
-        let left_inner = left_block.inner(cols[0]);
-        f.render_widget(left_block, cols[0]);
-
-        let left_rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Percentage(app.settings.files_height_percent), // Modified files
-                Constraint::Length(1),                                     // Breathing room
-                Constraint::Fill(1),                                       // History
-            ])
-            .split(left_inner);
-
-        let diff_block = Block::default().padding(Padding::horizontal(1));
-        let diff_inner = diff_block.inner(cols[1]);
-
-        *files_area = left_rows[0];
-        *history_area = left_rows[2];
-        *diff_area = cols[1];
-
         // Modified files panel
+        if let Some(files_rect) = opt_files_rect {
         let (files_header_row, files_parent_row, files_local_row, files_body) =
-            files_panel_rows(left_rows[0], app.parent_diff_stats.is_some());
+            files_panel_rows(files_rect, app.parent_diff_stats.is_some());
+        let files_title = if zoomed_panel == Some(Focus::Files) {
+            "FILES [ZOOM]"
+        } else {
+            "FILES"
+        };
 
         let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
         let open_w = open_label.chars().count() as u16;
@@ -162,7 +365,7 @@ impl TuiState {
             split_panel_with_header(
                 f,
                 header_cols[0],
-                "FILES",
+                files_title,
                 None,
                 app.focus == Focus::Files,
                 &app.settings.theme,
@@ -179,7 +382,7 @@ impl TuiState {
             split_panel_with_header(
                 f,
                 files_header_row,
-                "FILES",
+                files_title,
                 None,
                 app.focus == Focus::Files,
                 &app.settings.theme,
@@ -261,21 +464,24 @@ impl TuiState {
         let mut files_state = to_ratatui_list_state(&app.files_list_state);
         f.render_stateful_widget(files_widget, files_body, &mut files_state);
         sync_from_ratatui_list_state(&mut app.files_list_state, &files_state);
+        }
 
         // History panel
-        let history_title = if app.history_branch_only {
-            "HISTORY (branch)"
-        } else {
-            "HISTORY"
+        if let Some(history_rect) = opt_history_rect {
+        let history_title = match (app.history_branch_only, zoomed_panel == Some(Focus::History)) {
+            (true, true) => "HISTORY (branch) [ZOOM]",
+            (true, false) => "HISTORY (branch)",
+            (false, true) => "HISTORY [ZOOM]",
+            (false, false) => "HISTORY",
         };
-        let (history_header_row, history_body_full) = if left_rows[2].height >= 2 {
+        let (history_header_row, history_body_full) = if history_rect.height >= 2 {
             let rows = Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Length(1), Constraint::Fill(1)])
-                .split(left_rows[2]);
+                .split(history_rect);
             (Some(rows[0]), rows[1])
         } else {
-            (None, left_rows[2])
+            (None, history_rect)
         };
         let history_open_label = "↗ Open";
         let history_open_w = history_open_label.chars().count() as u16;
@@ -383,13 +589,20 @@ impl TuiState {
             app.history_list_state.offset(),
             history_body.height,
         );
+        }
 
         // Git Diff panel
-        let diff_title = diff_panel_title(app.settings.diff_ignore_whitespace, app.diff_wrap);
+        if let Some(diff_inner) = opt_diff_rect {
+        let base_diff_title = diff_panel_title(app.settings.diff_ignore_whitespace, app.diff_wrap);
+        let diff_title = if zoomed_panel == Some(Focus::Diff) {
+            format!("{base_diff_title} [ZOOM]")
+        } else {
+            base_diff_title.to_string()
+        };
         let diff_body = split_panel_with_header(
             f,
             diff_inner,
-            diff_title,
+            &diff_title,
             None,
             app.focus == Focus::Diff,
             &app.settings.theme,
@@ -408,40 +621,7 @@ impl TuiState {
             if app.diff_wrap { 0 } else { app.diff_h_scroll },
         ));
         f.render_widget(diff_widget, diff_body);
-
-        // 2. Integrated terminals (Local + Remote split 50/50, or maximized with bottom tab)
-        let term_block = Block::default()
-            .borders(Borders::TOP)
-            .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
-            .padding(Padding::horizontal(1));
-        let term_inner = term_block.inner(main_rows[1]);
-        f.render_widget(term_block, main_rows[1]);
-
-        remote_host_hits.clear();
-        *remote_exit_hit = Rect::default();
-        *local_term_external_hit = Rect::default();
-        *minimized_term_tab_area = Rect::default();
-        let (opt_local_rect, opt_remote_rect) = match app.terminal_maximized {
-            TerminalMaximized::None => {
-                let cols = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                    .split(term_inner);
-                *term_area = cols[0];
-                *remote_term_area = cols[1];
-                (Some(cols[0]), Some(cols[1]))
-            }
-            TerminalMaximized::Local => {
-                *term_area = term_inner;
-                *remote_term_area = Rect::default();
-                (Some(term_inner), None)
-            }
-            TerminalMaximized::Remote => {
-                *term_area = Rect::default();
-                *remote_term_area = term_inner;
-                (None, Some(term_inner))
-            }
-        };
+        }
 
         let remote_tab_title = match &app.remote_term_state {
             RemoteTermState::Connected { host } => format!("REMOTE · {host}"),
@@ -453,8 +633,13 @@ impl TuiState {
         };
 
         if let Some(local_rect) = opt_local_rect {
-            let local_title = format!("LOCAL · {shell_name}");
-            let min_tab = (app.terminal_maximized == TerminalMaximized::Local)
+            let local_title = if zoomed_panel == Some(Focus::Term) {
+                format!("LOCAL · {shell_name} [ZOOM]")
+            } else {
+                format!("LOCAL · {shell_name}")
+            };
+            let min_tab = (zoomed_panel.is_none()
+                && app.terminal_maximized == TerminalMaximized::Local)
                 .then_some(remote_tab_title.as_str());
             let (term_body, min_hit, ext_hit) = render_terminal_header(
                 f,
@@ -478,13 +663,10 @@ impl TuiState {
                 !app.has_modal_open(),
                 app.settings.theme.muted_color.into(),
             );
-        } else {
-            *term_body_area = Rect::default();
         }
 
-        *remote_body_area = Rect::default();
         if let Some(remote_rect) = opt_remote_rect {
-            let remote_inner = if app.terminal_maximized == TerminalMaximized::None {
+            let remote_inner = if remote_has_left_border {
                 let r_block = Block::default()
                     .borders(Borders::LEFT)
                     .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
@@ -497,14 +679,20 @@ impl TuiState {
             };
 
             let local_title = format!("LOCAL · {shell_name}");
-            let min_tab = (app.terminal_maximized == TerminalMaximized::Remote)
+            let min_tab = (zoomed_panel.is_none()
+                && app.terminal_maximized == TerminalMaximized::Remote)
                 .then_some(local_title.as_str());
+            let remote_title = if zoomed_panel == Some(Focus::RemoteTerm) {
+                format!("{remote_tab_title} [ZOOM]")
+            } else {
+                remote_tab_title.clone()
+            };
             let right_action = (app.remote_term_state == RemoteTermState::Local)
                 .then_some(("exit to return", app.settings.theme.muted_color.into()));
             let (remote_body, min_hit, exit_hit) = render_terminal_header(
                 f,
                 remote_inner,
-                &remote_tab_title,
+                &remote_title,
                 app.focus == Focus::RemoteTerm,
                 right_action,
                 min_tab,
@@ -709,38 +897,27 @@ impl TuiState {
         }
 
         // 2b. Optional collapsible Agent side panel
-        agent_quick_hits.clear();
-        *agent_passthrough_hit = Rect::default();
-        *status_passthrough_hit = Rect::default();
-        *status_update_hit = Rect::default();
-        *commit_push_checkbox_hit = Rect::default();
-        *commit_input_area = Rect::default();
-        *commit_input_scroll_y = 0;
-        *push_force_checkbox_hit = Rect::default();
-        *tag_push_checkbox_hit = Rect::default();
-        *tag_name_field_hit = Rect::default();
-        *tag_name_input_area = Rect::default();
-        *tag_name_scroll_x = 0;
-        *tag_message_field_hit = Rect::default();
-        *tag_message_input_area = Rect::default();
-        *tag_message_scroll_x = 0;
-        *agent_queue_area = Rect::default();
-        *agent_queue_list_area = Rect::default();
-        agent_queue_item_heights.clear();
-        if let Some(a_area) = opt_agent_area {
+        let mut queue_render_area: Option<(Rect, bool)> =
+            opt_zoomed_queue_rect.map(|r| (r, false));
+        if let Some(a_area) = opt_agent_rect {
             *agent_area = a_area;
-            let side_border = match app.settings.agent_panel_position {
-                AgentPanelPosition::Left => Borders::RIGHT,
-                AgentPanelPosition::Right => Borders::LEFT,
+            let agent_inner = if agent_has_side_border {
+                let side_border = match app.settings.agent_panel_position {
+                    AgentPanelPosition::Left => Borders::RIGHT,
+                    AgentPanelPosition::Right => Borders::LEFT,
+                };
+                let agent_block = Block::default()
+                    .borders(side_border)
+                    .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
+                    .padding(Padding::horizontal(1));
+                let inner = agent_block.inner(a_area);
+                f.render_widget(agent_block, a_area);
+                inner
+            } else {
+                a_area
             };
-            let agent_block = Block::default()
-                .borders(side_border)
-                .border_style(Style::default().fg(app.settings.theme.divider_color.into()))
-                .padding(Padding::horizontal(1));
-            let agent_inner = agent_block.inner(a_area);
-            f.render_widget(agent_block, a_area);
 
-            let active_title = if agent_pty.is_some() {
+            let base_agent_title = if agent_pty.is_some() {
                 app.agent_active_launcher
                     .and_then(|i| app.settings.agent_launchers.get(i))
                     .map(|l| format!("AGENT · {}", l.name))
@@ -748,14 +925,23 @@ impl TuiState {
             } else {
                 "AGENT".to_string()
             };
+            let active_title = if zoomed_panel == Some(Focus::Agent) {
+                format!("{base_agent_title} [ZOOM]")
+            } else {
+                base_agent_title
+            };
 
-            let queue_h = desired_agent_queue_height(
-                &app.agent_queue,
-                app.agent_queue_selected,
-                app.agent_queue_editing.as_ref(),
-                agent_inner.width,
-                agent_inner.height,
-            );
+            let queue_h = if zoomed_panel == Some(Focus::Agent) {
+                0
+            } else {
+                desired_agent_queue_height(
+                    &app.agent_queue,
+                    app.agent_queue_selected,
+                    app.agent_queue_editing.as_ref(),
+                    agent_inner.width,
+                    agent_inner.height,
+                )
+            };
 
             let folder_diff = app.agent_folder_diff_label();
             let diff_h: u16 = if folder_diff.is_some() && agent_inner.height >= 6 {
@@ -951,10 +1137,16 @@ impl TuiState {
                 );
             }
 
-            // 2c. Bottom Agent Message Queue panel
             if queue_area.height > 0 {
-                *agent_queue_area = queue_area;
-                let q_active = app.focus == Focus::AgentQueue;
+                queue_render_area = Some((queue_area, true));
+            }
+        }
+
+        // 2c. Bottom Agent Message Queue panel (or 100% zoomed Agent Queue)
+        if let Some((queue_area, with_top_border)) = queue_render_area {
+            *agent_queue_area = queue_area;
+            let q_active = app.focus == Focus::AgentQueue;
+            let q_inner = if with_top_border {
                 let q_border_color = if q_active {
                     app.settings.theme.accent_color
                 } else {
@@ -963,41 +1155,49 @@ impl TuiState {
                 let q_block = Block::default()
                     .borders(Borders::TOP)
                     .border_style(Style::default().fg(q_border_color.into()));
-                let q_inner = q_block.inner(queue_area);
+                let inner = q_block.inner(queue_area);
                 f.render_widget(q_block, queue_area);
+                inner
+            } else {
+                queue_area
+            };
 
-                if q_inner.height > 0 {
-                    let show_bottom_input =
-                        matches!(app.agent_queue_editing, Some(AgentQueueEditMode::Adding));
-                    let q_rows = Layout::default()
-                        .direction(Direction::Vertical)
-                        .constraints(if show_bottom_input {
-                            vec![
-                                Constraint::Length(1),
-                                Constraint::Fill(1),
-                                Constraint::Length(1),
-                            ]
-                        } else {
-                            vec![
-                                Constraint::Length(1),
-                                Constraint::Fill(1),
-                                Constraint::Length(0),
-                            ]
-                        })
-                        .split(q_inner);
-                    let q_header = q_rows[0];
-                    let q_list_area = q_rows[1];
-                    let q_input_area = q_rows[2];
+            if q_inner.height > 0 {
+                let show_bottom_input =
+                    matches!(app.agent_queue_editing, Some(AgentQueueEditMode::Adding));
+                let q_rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints(if show_bottom_input {
+                        vec![
+                            Constraint::Length(1),
+                            Constraint::Fill(1),
+                            Constraint::Length(1),
+                        ]
+                    } else {
+                        vec![
+                            Constraint::Length(1),
+                            Constraint::Fill(1),
+                            Constraint::Length(0),
+                        ]
+                    })
+                    .split(q_inner);
+                let q_header = q_rows[0];
+                let q_list_area = q_rows[1];
+                let q_input_area = q_rows[2];
 
-                    // Clean Queue header without extra info
-                    split_panel_with_header(
-                        f,
-                        q_header,
-                        "LOCAL QUEUE",
-                        None,
-                        q_active,
-                        &app.settings.theme,
-                    );
+                let q_title = if zoomed_panel == Some(Focus::AgentQueue) {
+                    "LOCAL QUEUE [ZOOM]"
+                } else {
+                    "LOCAL QUEUE"
+                };
+                split_panel_with_header(
+                    f,
+                    q_header,
+                    q_title,
+                    None,
+                    q_active,
+                    &app.settings.theme,
+                );
 
                     // Queue items list or empty hint
                     if q_list_area.height > 0 {
@@ -1087,10 +1287,6 @@ impl TuiState {
                     }
                 }
             }
-        } else {
-            *agent_area = Rect::default();
-            *agent_body_area = Rect::default();
-        }
 
         // 3. Borderless bottom status & shortcuts bar
         let status_cols = Layout::default()
@@ -1106,7 +1302,7 @@ impl TuiState {
             Style::default()
                 .fg(app.settings.theme.accent_color.into())
                 .add_modifier(Modifier::REVERSED | Modifier::BOLD)
-        } else if app.agent_done_notify {
+        } else if app.agent_done_notify || app.resize_mode {
             Style::default()
                 .fg(app.settings.theme.accent_color.into())
                 .add_modifier(Modifier::BOLD)
@@ -1140,10 +1336,12 @@ impl TuiState {
             app.agent_active_launcher.is_some(),
             app.agent_queue_editing.is_some(),
             app.selected_file_is_markdown(),
+            app.zoomed_panel.is_some(),
+            app.resize_mode,
         ))
         .alignment(Alignment::Right);
         f.render_widget(shortcuts, status_cols[1]);
-        if app.is_agent_passthrough_active() {
+        if !app.resize_mode && app.is_agent_passthrough_active() {
             *status_passthrough_hit = status_cols[1];
         }
 
@@ -1154,6 +1352,7 @@ impl TuiState {
             || app.confirm_history_reset.is_some()
             || app.tag_modal.is_some()
             || app.confirm_agent_queue_delete.is_some()
+            || app.resize_persist_prompt
             || app.worktree_modal.is_some()
             || app.project_modal.is_some()
             || app.terminal_commands_modal.is_some()

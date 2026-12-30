@@ -651,7 +651,7 @@ impl App {
             self.terminal_maximized = TerminalMaximized::None;
             self.persist_terminal_maximized();
         }
-        if self.focus == Focus::History {
+        if self.focus == Focus::History && !self.resize_mode {
             self.update_history_status();
         }
     }

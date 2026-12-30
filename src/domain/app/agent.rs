@@ -61,6 +61,9 @@ impl App {
             self.status_msg = "Agent panel opened (F8 to hide)".into();
         } else {
             self.agent_passthrough = false;
+            if matches!(self.zoomed_panel, Some(Focus::Agent | Focus::AgentQueue)) {
+                self.zoomed_panel = None;
+            }
             if matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
                 self.set_focus(Focus::Files);
             }
@@ -464,7 +467,14 @@ impl App {
 
     pub fn on_focus_changed(&mut self, prev_focus: Focus) {
         if prev_focus != self.focus {
-            self.status_msg.clear();
+            if self.zoomed_panel.is_some_and(|z| z != self.focus) {
+                self.zoomed_panel = None;
+            }
+            if self.resize_mode {
+                self.status_msg = self.resize_mode_status_msg();
+            } else {
+                self.status_msg.clear();
+            }
         }
         if prev_focus == Focus::AgentQueue
             && self.focus != Focus::AgentQueue

@@ -1446,6 +1446,66 @@ impl TuiState {
             return false;
         }
 
+        // 2d. Optional persist prompt shown when exiting resize mode after changes
+        if app.resize_persist_prompt {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    app.confirm_resize_persist(true);
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                    app.confirm_resize_persist(false);
+                }
+                _ => {}
+            }
+            return false;
+        }
+
+        // 2e. Lightweight interactive layout resize mode
+        if app.resize_mode {
+            if app.settings.shortcuts.quit.matches_crossterm(&key) {
+                return true;
+            }
+            if app.handle_global_focus_shortcut_ct(&key) {
+                return false;
+            }
+            if app.settings.shortcuts.focus_prev.matches_crossterm(&key) {
+                app.focus_prev();
+                return false;
+            }
+            if app.settings.shortcuts.focus_next.matches_crossterm(&key) {
+                app.focus_next();
+                return false;
+            }
+            let fine = key.modifiers.contains(KeyModifiers::SHIFT);
+            match key.code {
+                KeyCode::Left | KeyCode::Char('h') | KeyCode::Char('H') => {
+                    app.resize_active_panel(-1, 0, fine);
+                }
+                KeyCode::Right | KeyCode::Char('l') | KeyCode::Char('L') => {
+                    app.resize_active_panel(1, 0, fine);
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('K') => {
+                    app.resize_active_panel(0, -1, fine);
+                }
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('J') => {
+                    app.resize_active_panel(0, 1, fine);
+                }
+                KeyCode::Tab => app.focus_next(),
+                KeyCode::BackTab => app.focus_prev(),
+                KeyCode::Char('=')
+                | KeyCode::Char('0')
+                | KeyCode::Char('r')
+                | KeyCode::Char('R') => {
+                    app.reset_layout();
+                }
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    app.exit_resize_mode();
+                }
+                _ => {}
+            }
+            return false;
+        }
+
         if app.focus == Focus::AgentQueue && app.agent_queue_editing.is_some() {
             app.handle_agent_queue_input_key_ct(&key);
             return false;
@@ -1531,6 +1591,15 @@ impl TuiState {
                 .matches_crossterm(&key)
             {
                 app.open_terminal_commands_modal();
+                return false;
+            }
+            if app
+                .settings
+                .shortcuts
+                .toggle_panel_zoom
+                .matches_crossterm(&key)
+            {
+                app.toggle_panel_zoom();
                 return false;
             }
             if app

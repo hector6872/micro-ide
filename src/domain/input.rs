@@ -170,6 +170,18 @@ impl KeyChord {
     }
 
     pub fn matches(&self, key: &KeyEvent) -> bool {
+        // Many terminals (xterm/rxvt/screen/Terminal.app) encode Shift+F1..F12 as F13..F24
+        // with no Shift modifier.
+        if self.modifiers == KeyModifiers::SHIFT
+            && !self.allow_super_as_mod
+            && let KeyCode::F(n) = self.code
+            && (1..=12).contains(&n)
+            && key.code == KeyCode::F(n + 12)
+            && key.modifiers.is_empty()
+        {
+            return true;
+        }
+
         let code_matches = match (self.code, key.code) {
             (KeyCode::Char(expected), KeyCode::Char(actual)) => {
                 if self

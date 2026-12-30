@@ -196,6 +196,10 @@ pub struct App {
     pub agent_queue_selection_anchor: Option<usize>,
     pub agent_queue_pending_send: Option<PendingAgentQueueSend>,
     pub terminal_maximized: TerminalMaximized,
+    pub zoomed_panel: Option<Focus>,
+    pub resize_mode: bool,
+    pub resize_mode_changed: bool,
+    pub resize_persist_prompt: bool,
     pub remote_hosts: Vec<SshHostEntry>,
     pub remote_selected_host: usize,
     pub remote_custom_host: String,
@@ -353,6 +357,10 @@ impl App {
             agent_queue_selection_anchor: None,
             agent_queue_pending_send: None,
             terminal_maximized: settings.terminal_maximized,
+            zoomed_panel: None,
+            resize_mode: false,
+            resize_mode_changed: false,
+            resize_persist_prompt: false,
             remote_hosts,
             remote_selected_host: 0,
             remote_custom_host: String::new(),
@@ -388,6 +396,11 @@ impl App {
         self.agent_panel_open = s.agent_panel_open;
         if !self.agent_panel_open && matches!(self.focus, Focus::Agent | Focus::AgentQueue) {
             self.focus = Focus::Files;
+        }
+        if !self.agent_panel_open
+            && matches!(self.zoomed_panel, Some(Focus::Agent | Focus::AgentQueue))
+        {
+            self.zoomed_panel = None;
         }
         self.terminal_maximized = s.terminal_maximized;
         if (self.focus == Focus::Term && self.terminal_maximized == TerminalMaximized::Remote)
