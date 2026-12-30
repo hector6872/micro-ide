@@ -347,280 +347,286 @@ impl TuiState {
 
         // Modified files panel
         if let Some(files_rect) = opt_files_rect {
-        let (files_header_row, files_parent_row, files_local_row, files_body) =
-            files_panel_rows(files_rect, app.parent_diff_stats.is_some());
-        let files_title = if zoomed_panel == Some(Focus::Files) {
-            "FILES [ZOOM]"
-        } else {
-            "FILES"
-        };
-
-        let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
-        let open_w = open_label.chars().count() as u16;
-        if files_header_row.width >= open_w + 10 {
-            let header_cols = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Fill(1), Constraint::Length(open_w)])
-                .split(files_header_row);
-            split_panel_with_header(
-                f,
-                header_cols[0],
-                files_title,
-                None,
-                app.focus == Focus::Files,
-                &app.settings.theme,
-            );
-            f.render_widget(
-                Paragraph::new(Span::styled(
-                    open_label,
-                    Style::default().fg(app.settings.theme.accent_color.into()),
-                )),
-                header_cols[1],
-            );
-            *files_open_hit = header_cols[1];
-        } else {
-            split_panel_with_header(
-                f,
-                files_header_row,
-                files_title,
-                None,
-                app.focus == Focus::Files,
-                &app.settings.theme,
-            );
-            *files_open_hit = Rect::default();
-        }
-        if let Some(parent_row) = files_parent_row
-            && let Some(ref parent_stats) = app.parent_diff_stats
-        {
-            f.render_widget(
-                Paragraph::new(parent_summary_line(
-                    parent_stats,
-                    parent_row.width,
-                    &app.settings.theme,
-                )),
-                parent_row,
-            );
-        }
-        if let Some(local_row) = files_local_row {
-            f.render_widget(
-                Paragraph::new(files_summary_line(
-                    app.files.len(),
-                    app.files_diff_stats,
-                    &app.settings.theme,
-                )),
-                local_row,
-            );
-        }
-        let file_items: Vec<ListItem> = if app.files.is_empty() {
-            vec![ListItem::new(Span::styled(
-                "  No changes",
-                Style::default().fg(app.settings.theme.muted_color.into()),
-            ))]
-        } else {
-            app.files
-                .iter()
-                .enumerate()
-                .map(|(idx, entry)| {
-                    let is_active_sel = app.focus == Focus::Files && idx == app.selected_file;
-                    if is_active_sel {
-                        ListItem::new(Line::from(format!(
-                            "{} {} · +{} -{}",
-                            entry.status.badge(),
-                            entry.path,
-                            entry.stats.insertions,
-                            entry.stats.deletions
-                        )))
-                    } else {
-                        let mut spans = vec![
-                            Span::styled(
-                                entry.status.badge(),
-                                Style::default()
-                                    .fg(entry.status.color(&app.settings.theme))
-                                    .add_modifier(Modifier::BOLD),
-                            ),
-                            Span::raw(" "),
-                            Span::raw(entry.path.as_str()),
-                        ];
-                        spans.extend(diff_stat_spans(entry.stats, &app.settings.theme));
-                        ListItem::new(Line::from(spans))
-                    }
-                })
-                .collect()
-        };
-        let files_widget = List::new(file_items)
-            .highlight_style(if app.focus == Focus::Files {
-                Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+            let (files_header_row, files_parent_row, files_local_row, files_body) =
+                files_panel_rows(files_rect, app.parent_diff_stats.is_some());
+            let files_title = if zoomed_panel == Some(Focus::Files) {
+                "FILES [ZOOM]"
             } else {
-                Style::default().add_modifier(Modifier::BOLD)
-            })
-            .highlight_symbol("› ");
-        *files_list_area = files_body;
-        if app.files.is_empty() {
-            app.files_list_state.select(None);
-            *app.files_list_state.offset_mut() = 0;
-        } else {
-            app.files_list_state.select(Some(app.selected_file));
-        }
-        let mut files_state = to_ratatui_list_state(&app.files_list_state);
-        f.render_stateful_widget(files_widget, files_body, &mut files_state);
-        sync_from_ratatui_list_state(&mut app.files_list_state, &files_state);
-        }
+                "FILES"
+            };
 
-        // History panel
-        if let Some(history_rect) = opt_history_rect {
-        let history_title = match (app.history_branch_only, zoomed_panel == Some(Focus::History)) {
-            (true, true) => "HISTORY (branch) [ZOOM]",
-            (true, false) => "HISTORY (branch)",
-            (false, true) => "HISTORY [ZOOM]",
-            (false, false) => "HISTORY",
-        };
-        let (history_header_row, history_body_full) = if history_rect.height >= 2 {
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Fill(1)])
-                .split(history_rect);
-            (Some(rows[0]), rows[1])
-        } else {
-            (None, history_rect)
-        };
-        let history_open_label = "↗ Open";
-        let history_open_w = history_open_label.chars().count() as u16;
-        if let Some(header_row) = history_header_row {
-            if header_row.width >= history_open_w + 10 {
+            let open_label = files_open_button_label(app.settings.open_folder_command.as_deref());
+            let open_w = open_label.chars().count() as u16;
+            if files_header_row.width >= open_w + 10 {
                 let header_cols = Layout::default()
                     .direction(Direction::Horizontal)
-                    .constraints([Constraint::Fill(1), Constraint::Length(history_open_w)])
-                    .split(header_row);
+                    .constraints([Constraint::Fill(1), Constraint::Length(open_w)])
+                    .split(files_header_row);
                 split_panel_with_header(
                     f,
                     header_cols[0],
-                    history_title,
+                    files_title,
                     None,
-                    app.focus == Focus::History,
+                    app.focus == Focus::Files,
                     &app.settings.theme,
                 );
                 f.render_widget(
                     Paragraph::new(Span::styled(
-                        history_open_label,
+                        open_label,
                         Style::default().fg(app.settings.theme.accent_color.into()),
                     )),
                     header_cols[1],
                 );
-                *history_open_hit = header_cols[1];
+                *files_open_hit = header_cols[1];
             } else {
                 split_panel_with_header(
                     f,
-                    header_row,
-                    history_title,
+                    files_header_row,
+                    files_title,
                     None,
-                    app.focus == Focus::History,
+                    app.focus == Focus::Files,
                     &app.settings.theme,
                 );
+                *files_open_hit = Rect::default();
+            }
+            if let Some(parent_row) = files_parent_row
+                && let Some(ref parent_stats) = app.parent_diff_stats
+            {
+                f.render_widget(
+                    Paragraph::new(parent_summary_line(
+                        parent_stats,
+                        parent_row.width,
+                        &app.settings.theme,
+                    )),
+                    parent_row,
+                );
+            }
+            if let Some(local_row) = files_local_row {
+                f.render_widget(
+                    Paragraph::new(files_summary_line(
+                        app.files.len(),
+                        app.files_diff_stats,
+                        &app.settings.theme,
+                    )),
+                    local_row,
+                );
+            }
+            let file_items: Vec<ListItem> = if app.files.is_empty() {
+                vec![ListItem::new(Span::styled(
+                    "  No changes",
+                    Style::default().fg(app.settings.theme.muted_color.into()),
+                ))]
+            } else {
+                app.files
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, entry)| {
+                        let is_active_sel = app.focus == Focus::Files && idx == app.selected_file;
+                        if is_active_sel {
+                            ListItem::new(Line::from(format!(
+                                "{} {} · +{} -{}",
+                                entry.status.badge(),
+                                entry.path,
+                                entry.stats.insertions,
+                                entry.stats.deletions
+                            )))
+                        } else {
+                            let mut spans = vec![
+                                Span::styled(
+                                    entry.status.badge(),
+                                    Style::default()
+                                        .fg(entry.status.color(&app.settings.theme))
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                                Span::raw(" "),
+                                Span::raw(entry.path.as_str()),
+                            ];
+                            spans.extend(diff_stat_spans(entry.stats, &app.settings.theme));
+                            ListItem::new(Line::from(spans))
+                        }
+                    })
+                    .collect()
+            };
+            let files_widget = List::new(file_items)
+                .highlight_style(if app.focus == Focus::Files {
+                    Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                } else {
+                    Style::default().add_modifier(Modifier::BOLD)
+                })
+                .highlight_symbol("› ");
+            *files_list_area = files_body;
+            if app.files.is_empty() {
+                app.files_list_state.select(None);
+                *app.files_list_state.offset_mut() = 0;
+            } else {
+                app.files_list_state.select(Some(app.selected_file));
+            }
+            let mut files_state = to_ratatui_list_state(&app.files_list_state);
+            f.render_stateful_widget(files_widget, files_body, &mut files_state);
+            sync_from_ratatui_list_state(&mut app.files_list_state, &files_state);
+        }
+
+        // History panel
+        if let Some(history_rect) = opt_history_rect {
+            let history_title = match (
+                app.history_branch_only,
+                zoomed_panel == Some(Focus::History),
+            ) {
+                (true, true) => "HISTORY (branch) [ZOOM]",
+                (true, false) => "HISTORY (branch)",
+                (false, true) => "HISTORY [ZOOM]",
+                (false, false) => "HISTORY",
+            };
+            let (history_header_row, history_body_full) = if history_rect.height >= 2 {
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .split(history_rect);
+                (Some(rows[0]), rows[1])
+            } else {
+                (None, history_rect)
+            };
+            let history_open_label = "↗ Open";
+            let history_open_w = history_open_label.chars().count() as u16;
+            if let Some(header_row) = history_header_row {
+                if header_row.width >= history_open_w + 10 {
+                    let header_cols = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Fill(1), Constraint::Length(history_open_w)])
+                        .split(header_row);
+                    split_panel_with_header(
+                        f,
+                        header_cols[0],
+                        history_title,
+                        None,
+                        app.focus == Focus::History,
+                        &app.settings.theme,
+                    );
+                    f.render_widget(
+                        Paragraph::new(Span::styled(
+                            history_open_label,
+                            Style::default().fg(app.settings.theme.accent_color.into()),
+                        )),
+                        header_cols[1],
+                    );
+                    *history_open_hit = header_cols[1];
+                } else {
+                    split_panel_with_header(
+                        f,
+                        header_row,
+                        history_title,
+                        None,
+                        app.focus == Focus::History,
+                        &app.settings.theme,
+                    );
+                    *history_open_hit = Rect::default();
+                }
+            } else {
                 *history_open_hit = Rect::default();
             }
-        } else {
-            *history_open_hit = Rect::default();
-        }
-        let (history_summary_row, history_body) = if history_body_full.height >= 2 {
-            let rows = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Length(1), Constraint::Fill(1)])
-                .split(history_body_full);
-            (Some(rows[0]), rows[1])
-        } else {
-            (None, history_body_full)
-        };
-        if let Some(summary_row) = history_summary_row {
-            let noun = if app.history_branch_commit_count == 1 {
-                "commit"
+            let (history_summary_row, history_body) = if history_body_full.height >= 2 {
+                let rows = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Fill(1)])
+                    .split(history_body_full);
+                (Some(rows[0]), rows[1])
             } else {
-                "commits"
+                (None, history_body_full)
             };
-            f.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    format!("  {} {noun}", app.history_branch_commit_count),
-                    Style::default().fg(app.settings.theme.status_color.into()),
-                ))),
-                summary_row,
-            );
-        }
-        app.history_viewport_height = history_body.height;
-        *history_list_area = history_body;
-        let history_content_width = history_body.width.saturating_sub(2).max(1);
-        let history_focused = app.focus == Focus::History;
-        let mut history_item_heights = Vec::with_capacity(app.history.len());
-        let history_items: Vec<ListItem> = app
-            .history
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                let item = if i == app.selected_history {
-                    ListItem::new(format_history_selected_lines(
-                        h,
-                        &app.settings.theme,
-                        history_content_width,
-                        history_focused,
-                    ))
+            if let Some(summary_row) = history_summary_row {
+                let noun = if app.history_branch_commit_count == 1 {
+                    "commit"
                 } else {
-                    ListItem::new(format_history_line(h, &app.settings.theme))
+                    "commits"
                 };
-                history_item_heights.push(item.height());
-                item
-            })
-            .collect();
-        let history_widget = if history_focused {
-            List::new(history_items)
-                .highlight_style(Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD))
-                .highlight_symbol("› ")
-        } else {
-            List::new(history_items).highlight_symbol("  ")
-        };
-        if app.history.is_empty() {
-            app.history_list_state.select(None);
-            *app.history_list_state.offset_mut() = 0;
-        } else {
-            app.history_list_state.select(Some(app.selected_history));
-        }
-        let mut history_state = to_ratatui_list_state(&app.history_list_state);
-        f.render_stateful_widget(history_widget, history_body, &mut history_state);
-        sync_from_ratatui_list_state(&mut app.history_list_state, &history_state);
-        *history_row_items = build_list_row_to_item_map(
-            &history_item_heights,
-            app.history_list_state.offset(),
-            history_body.height,
-        );
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!("  {} {noun}", app.history_branch_commit_count),
+                        Style::default().fg(app.settings.theme.status_color.into()),
+                    ))),
+                    summary_row,
+                );
+            }
+            app.history_viewport_height = history_body.height;
+            *history_list_area = history_body;
+            let history_content_width = history_body.width.saturating_sub(2).max(1);
+            let history_focused = app.focus == Focus::History;
+            let mut history_item_heights = Vec::with_capacity(app.history.len());
+            let history_items: Vec<ListItem> = app
+                .history
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let item = if i == app.selected_history {
+                        ListItem::new(format_history_selected_lines(
+                            h,
+                            &app.settings.theme,
+                            history_content_width,
+                            history_focused,
+                        ))
+                    } else {
+                        ListItem::new(format_history_line(h, &app.settings.theme))
+                    };
+                    history_item_heights.push(item.height());
+                    item
+                })
+                .collect();
+            let history_widget = if history_focused {
+                List::new(history_items)
+                    .highlight_style(
+                        Style::default().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    )
+                    .highlight_symbol("› ")
+            } else {
+                List::new(history_items).highlight_symbol("  ")
+            };
+            if app.history.is_empty() {
+                app.history_list_state.select(None);
+                *app.history_list_state.offset_mut() = 0;
+            } else {
+                app.history_list_state.select(Some(app.selected_history));
+            }
+            let mut history_state = to_ratatui_list_state(&app.history_list_state);
+            f.render_stateful_widget(history_widget, history_body, &mut history_state);
+            sync_from_ratatui_list_state(&mut app.history_list_state, &history_state);
+            *history_row_items = build_list_row_to_item_map(
+                &history_item_heights,
+                app.history_list_state.offset(),
+                history_body.height,
+            );
         }
 
         // Git Diff panel
         if let Some(diff_inner) = opt_diff_rect {
-        let base_diff_title = diff_panel_title(app.settings.diff_ignore_whitespace, app.diff_wrap);
-        let diff_title = if zoomed_panel == Some(Focus::Diff) {
-            format!("{base_diff_title} [ZOOM]")
-        } else {
-            base_diff_title.to_string()
-        };
-        let diff_body = split_panel_with_header(
-            f,
-            diff_inner,
-            &diff_title,
-            None,
-            app.focus == Focus::Diff,
-            &app.settings.theme,
-        );
-        *diff_body_area = diff_body;
-        app.diff_viewport_height = diff_body.height;
-        app.diff_viewport_width = diff_body.width;
-        app.clamp_diff_scroll();
-        let rendered_diff_lines = if app.diff_wrap {
-            wrap_diff_lines(&app.diff_lines, diff_body.width)
-        } else {
-            app.diff_lines.clone()
-        };
-        let diff_widget = Paragraph::new(to_ratatui_lines(&rendered_diff_lines)).scroll((
-            app.diff_scroll,
-            if app.diff_wrap { 0 } else { app.diff_h_scroll },
-        ));
-        f.render_widget(diff_widget, diff_body);
+            let base_diff_title =
+                diff_panel_title(app.settings.diff_ignore_whitespace, app.diff_wrap);
+            let diff_title = if zoomed_panel == Some(Focus::Diff) {
+                format!("{base_diff_title} [ZOOM]")
+            } else {
+                base_diff_title.to_string()
+            };
+            let diff_body = split_panel_with_header(
+                f,
+                diff_inner,
+                &diff_title,
+                None,
+                app.focus == Focus::Diff,
+                &app.settings.theme,
+            );
+            *diff_body_area = diff_body;
+            app.diff_viewport_height = diff_body.height;
+            app.diff_viewport_width = diff_body.width;
+            app.clamp_diff_scroll();
+            let rendered_diff_lines = if app.diff_wrap {
+                wrap_diff_lines(&app.diff_lines, diff_body.width)
+            } else {
+                app.diff_lines.clone()
+            };
+            let diff_widget = Paragraph::new(to_ratatui_lines(&rendered_diff_lines)).scroll((
+                app.diff_scroll,
+                if app.diff_wrap { 0 } else { app.diff_h_scroll },
+            ));
+            f.render_widget(diff_widget, diff_body);
         }
 
         let remote_tab_title = match &app.remote_term_state {
@@ -897,8 +903,7 @@ impl TuiState {
         }
 
         // 2b. Optional collapsible Agent side panel
-        let mut queue_render_area: Option<(Rect, bool)> =
-            opt_zoomed_queue_rect.map(|r| (r, false));
+        let mut queue_render_area: Option<(Rect, bool)> = opt_zoomed_queue_rect.map(|r| (r, false));
         if let Some(a_area) = opt_agent_rect {
             *agent_area = a_area;
             let agent_inner = if agent_has_side_border {
@@ -1190,103 +1195,96 @@ impl TuiState {
                 } else {
                     "LOCAL QUEUE"
                 };
-                split_panel_with_header(
-                    f,
-                    q_header,
-                    q_title,
-                    None,
-                    q_active,
-                    &app.settings.theme,
-                );
+                split_panel_with_header(f, q_header, q_title, None, q_active, &app.settings.theme);
 
-                    // Queue items list or empty hint
-                    if q_list_area.height > 0 {
-                        *agent_queue_list_area = q_list_area;
-                        app.agent_queue_viewport_height = q_list_area.height;
-                        if app.agent_queue.is_empty() {
-                            f.render_widget(
-                                Paragraph::new(Span::styled(
-                                    "  Empty",
-                                    Style::default().fg(app.settings.theme.muted_color.into()),
-                                )),
-                                q_list_area,
-                            );
-                        } else {
-                            let is_adding = show_bottom_input;
-                            let editing_idx = match app.agent_queue_editing {
-                                Some(AgentQueueEditMode::Editing(idx)) => Some(idx),
-                                _ => None,
-                            };
-                            let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
-                            let q_items = build_agent_queue_list_items(
-                                &app.agent_queue,
-                                &AgentQueueListParams {
-                                    sel,
-                                    is_adding,
-                                    editing_idx,
-                                    edit_input: &app.agent_queue_input,
-                                    edit_cursor: app.agent_queue_cursor,
-                                    edit_selection: app.agent_queue_selection_range(),
-                                    list_width: q_list_area.width,
-                                    list_height: q_list_area.height,
-                                    q_active,
-                                    theme: &app.settings.theme,
-                                },
-                            );
-                            *agent_queue_item_heights =
-                                q_items.iter().map(|item| item.height() as u16).collect();
-                            let max_offset = max_list_offset(&q_items, q_list_area.height);
-                            let q_list = if q_active && !is_adding && editing_idx.is_none() {
-                                List::new(q_items)
-                                    .highlight_style(
-                                        Style::default()
-                                            .add_modifier(Modifier::REVERSED | Modifier::BOLD),
-                                    )
-                                    .highlight_symbol("› ")
-                                    .highlight_spacing(HighlightSpacing::Always)
-                            } else if q_active && editing_idx.is_some() {
-                                List::new(q_items)
-                                    .highlight_symbol("› ")
-                                    .highlight_spacing(HighlightSpacing::Always)
-                            } else {
-                                List::new(q_items)
-                                    .highlight_symbol("  ")
-                                    .highlight_spacing(HighlightSpacing::Always)
-                            };
-                            if is_adding {
-                                app.agent_queue_list_state.select(None);
-                                *app.agent_queue_list_state.offset_mut() = max_offset;
-                            } else if let Some(idx) = editing_idx {
-                                app.agent_queue_list_state
-                                    .select(Some(idx.min(app.agent_queue.len() - 1)));
-                                *app.agent_queue_list_state.offset_mut() =
-                                    app.agent_queue_list_state.offset().min(max_offset);
-                            } else {
-                                app.agent_queue_list_state.select(Some(sel));
-                                *app.agent_queue_list_state.offset_mut() =
-                                    app.agent_queue_list_state.offset().min(max_offset);
-                            }
-                            let mut q_state = to_ratatui_list_state(&app.agent_queue_list_state);
-                            f.render_stateful_widget(q_list, q_list_area, &mut q_state);
-                            sync_from_ratatui_list_state(&mut app.agent_queue_list_state, &q_state);
-                        }
-                    }
-
-                    // Inline input bar at the bottom when adding
-                    if show_bottom_input && q_input_area.height > 0 {
-                        let input_line = build_queue_input_line(
-                            "+ ",
-                            &app.agent_queue_input,
-                            app.agent_queue_cursor,
-                            app.agent_queue_selection_range(),
-                            q_input_area.width,
-                            q_active,
-                            app.settings.theme.accent_color.into(),
+                // Queue items list or empty hint
+                if q_list_area.height > 0 {
+                    *agent_queue_list_area = q_list_area;
+                    app.agent_queue_viewport_height = q_list_area.height;
+                    if app.agent_queue.is_empty() {
+                        f.render_widget(
+                            Paragraph::new(Span::styled(
+                                "  Empty",
+                                Style::default().fg(app.settings.theme.muted_color.into()),
+                            )),
+                            q_list_area,
                         );
-                        f.render_widget(Paragraph::new(input_line), q_input_area);
+                    } else {
+                        let is_adding = show_bottom_input;
+                        let editing_idx = match app.agent_queue_editing {
+                            Some(AgentQueueEditMode::Editing(idx)) => Some(idx),
+                            _ => None,
+                        };
+                        let sel = app.agent_queue_selected.min(app.agent_queue.len() - 1);
+                        let q_items = build_agent_queue_list_items(
+                            &app.agent_queue,
+                            &AgentQueueListParams {
+                                sel,
+                                is_adding,
+                                editing_idx,
+                                edit_input: &app.agent_queue_input,
+                                edit_cursor: app.agent_queue_cursor,
+                                edit_selection: app.agent_queue_selection_range(),
+                                list_width: q_list_area.width,
+                                list_height: q_list_area.height,
+                                q_active,
+                                theme: &app.settings.theme,
+                            },
+                        );
+                        *agent_queue_item_heights =
+                            q_items.iter().map(|item| item.height() as u16).collect();
+                        let max_offset = max_list_offset(&q_items, q_list_area.height);
+                        let q_list = if q_active && !is_adding && editing_idx.is_none() {
+                            List::new(q_items)
+                                .highlight_style(
+                                    Style::default()
+                                        .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                                )
+                                .highlight_symbol("› ")
+                                .highlight_spacing(HighlightSpacing::Always)
+                        } else if q_active && editing_idx.is_some() {
+                            List::new(q_items)
+                                .highlight_symbol("› ")
+                                .highlight_spacing(HighlightSpacing::Always)
+                        } else {
+                            List::new(q_items)
+                                .highlight_symbol("  ")
+                                .highlight_spacing(HighlightSpacing::Always)
+                        };
+                        if is_adding {
+                            app.agent_queue_list_state.select(None);
+                            *app.agent_queue_list_state.offset_mut() = max_offset;
+                        } else if let Some(idx) = editing_idx {
+                            app.agent_queue_list_state
+                                .select(Some(idx.min(app.agent_queue.len() - 1)));
+                            *app.agent_queue_list_state.offset_mut() =
+                                app.agent_queue_list_state.offset().min(max_offset);
+                        } else {
+                            app.agent_queue_list_state.select(Some(sel));
+                            *app.agent_queue_list_state.offset_mut() =
+                                app.agent_queue_list_state.offset().min(max_offset);
+                        }
+                        let mut q_state = to_ratatui_list_state(&app.agent_queue_list_state);
+                        f.render_stateful_widget(q_list, q_list_area, &mut q_state);
+                        sync_from_ratatui_list_state(&mut app.agent_queue_list_state, &q_state);
                     }
                 }
+
+                // Inline input bar at the bottom when adding
+                if show_bottom_input && q_input_area.height > 0 {
+                    let input_line = build_queue_input_line(
+                        "+ ",
+                        &app.agent_queue_input,
+                        app.agent_queue_cursor,
+                        app.agent_queue_selection_range(),
+                        q_input_area.width,
+                        q_active,
+                        app.settings.theme.accent_color.into(),
+                    );
+                    f.render_widget(Paragraph::new(input_line), q_input_area);
+                }
             }
+        }
 
         // 3. Borderless bottom status & shortcuts bar
         let status_cols = Layout::default()

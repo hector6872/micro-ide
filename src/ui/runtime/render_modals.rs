@@ -874,9 +874,7 @@ impl TuiState {
                     app.effective_agent_panel_width_percent()
                 ));
             }
-            let prompt_text = format!(
-                "Save the resized panel layout to {target}?\n\n{summary}"
-            );
+            let prompt_text = format!("Save the resized panel layout to {target}?\n\n{summary}");
             let h = 4 + wrapped_text_height(&prompt_text, 56);
             let confirm_p = Paragraph::new(prompt_text).wrap(Wrap { trim: false });
             let area = centered_fixed_rect(56, h, f.area());
