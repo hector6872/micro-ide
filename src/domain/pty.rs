@@ -3,11 +3,12 @@
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 #[cfg(target_os = "linux")]
 use std::fs;
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::{
     io::{Read, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
-    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -17,10 +18,12 @@ use std::{
 };
 use vt100::Parser;
 
+#[cfg(not(windows))]
+use crate::domain::os::shell_quote_path;
 use crate::domain::{
     editor::char_display_width,
     input::{KeyCode, KeyEvent, KeyModifiers},
-    os::{default_shell, shell_quote_path},
+    os::default_shell,
     style::ViewportRect,
 };
 

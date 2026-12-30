@@ -30,6 +30,9 @@ impl App {
                 self.focus == Focus::RemoteTerm
                     && self.remote_term_state == RemoteTermState::Selecting
             }
+            PaletteAction::ToggleTermMaximize => {
+                matches!(self.focus, Focus::Term | Focus::RemoteTerm)
+            }
             PaletteAction::ToggleAgentPassthrough => self.focus == Focus::Agent,
             PaletteAction::LaunchSelectedAgent
             | PaletteAction::LaunchSelectedAgentNew
@@ -743,6 +746,9 @@ impl App {
                     can_reorder_queue
                 }
                 PaletteAction::ToggleAgentPassthrough => agent_running || self.agent_passthrough,
+                PaletteAction::ToggleTermMaximize => {
+                    matches!(self.focus, Focus::Term | Focus::RemoteTerm)
+                }
                 PaletteAction::DisconnectRemoteTerm => matches!(
                     self.remote_term_state,
                     RemoteTermState::Connected { .. } | RemoteTermState::Exited { .. }
@@ -789,6 +795,9 @@ impl App {
     }
 
     pub fn toggle_term_maximize(&mut self) {
+        if !matches!(self.focus, Focus::Term | Focus::RemoteTerm) {
+            return;
+        }
         match self.terminal_maximized {
             TerminalMaximized::None => {
                 if self.focus == Focus::RemoteTerm {
@@ -796,7 +805,6 @@ impl App {
                     self.status_msg = "Remote terminal maximized".into();
                 } else {
                     self.terminal_maximized = TerminalMaximized::Local;
-                    self.set_focus(Focus::Term);
                     self.status_msg = "Local terminal maximized".into();
                 }
             }

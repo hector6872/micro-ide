@@ -3909,11 +3909,35 @@ fn terminal_maximize_toggles_and_restores_on_focus() {
     assert_eq!(app.terminal_maximized, TerminalMaximized::None);
 
     // Palette action ToggleTermMaximize toggles terminal maximize independently of F12 panel zoom
+    assert!(
+        app.context_palette_entries()
+            .iter()
+            .any(|e| e.action == PaletteAction::ToggleTermMaximize)
+    );
+    assert!(
+        !app.contextual_palette_shortcut(PaletteAction::ToggleTermMaximize, "")
+            .is_empty()
+    );
     app.execute_palette_action(PaletteAction::ToggleTermMaximize);
     assert_eq!(app.terminal_maximized, TerminalMaximized::Local);
     assert_eq!(app.zoomed_panel, None);
     app.execute_palette_action(PaletteAction::ToggleTermMaximize);
     assert_eq!(app.terminal_maximized, TerminalMaximized::None);
+
+    // Contextual: outside Local/Remote Terminal, ToggleTermMaximize is hidden and a no-op
+    app.focus = Focus::Files;
+    assert!(
+        !app.context_palette_entries()
+            .iter()
+            .any(|e| e.action == PaletteAction::ToggleTermMaximize)
+    );
+    assert_eq!(
+        app.contextual_palette_shortcut(PaletteAction::ToggleTermMaximize, ""),
+        ""
+    );
+    app.toggle_term_maximize();
+    assert_eq!(app.terminal_maximized, TerminalMaximized::None);
+    assert_eq!(app.focus, Focus::Files);
 
     // Legacy keybindings.json with only `"toggle_term_maximize": "F12"` migrates cleanly
     // so F12 does 100% panel zoom and Alt+M toggles terminal split.

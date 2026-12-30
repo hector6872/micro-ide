@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use crate::domain::input::option_as_meta_panel_hint;
 use crate::domain::{
     cli::StartupRecentsOverride,

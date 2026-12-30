@@ -1602,11 +1602,12 @@ impl TuiState {
                 app.toggle_panel_zoom();
                 return false;
             }
-            if app
-                .settings
-                .shortcuts
-                .toggle_term_maximize
-                .matches_crossterm(&key)
+            if matches!(app.focus, Focus::Term | Focus::RemoteTerm)
+                && app
+                    .settings
+                    .shortcuts
+                    .toggle_term_maximize
+                    .matches_crossterm(&key)
             {
                 app.toggle_term_maximize();
                 return false;

@@ -5,12 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(windows))]
+use crate::domain::os::default_shell;
 use crate::domain::{
     json::{
         parse_json_string, split_json_key_value, split_json_top_level,
         split_json_top_level_with_offsets, unquote_json,
     },
-    os::{default_shell, normalize_path, resolve_repo_root},
+    os::{normalize_path, resolve_repo_root},
     shortcuts::ShortcutsConfig,
     theme::Theme,
 };
