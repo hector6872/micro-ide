@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "micro-ide"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
  "crossterm",
  "git2",
