@@ -1334,7 +1334,6 @@ impl TuiState {
             app.agent_active_launcher.is_some(),
             app.agent_queue_editing.is_some(),
             app.selected_file_is_markdown(),
-            app.zoomed_panel.is_some(),
             app.resize_mode,
         ))
         .alignment(Alignment::Right);

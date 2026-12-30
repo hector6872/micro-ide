@@ -130,7 +130,6 @@ pub fn format_status_bar_right(
     agent_running: bool,
     agent_queue_editing: bool,
     selected_is_markdown: bool,
-    zoomed: bool,
     resize_mode: bool,
 ) -> Line<'static> {
     if resize_mode {
@@ -208,10 +207,6 @@ pub fn format_status_bar_right(
                     items.push(("d", "Del"));
                 }
             }
-        }
-        let zoom = shortcuts.toggle_panel_zoom.primary_display();
-        if !zoom.is_empty() {
-            items.push((zoom, if zoomed { "Unzoom" } else { "Zoom" }));
         }
         let palette = shortcuts.palette.primary_display();
         if !palette.is_empty() {

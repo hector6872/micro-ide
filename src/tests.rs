@@ -2478,7 +2478,6 @@ fn loads_keybindings_file_and_ui_helpers_reflect_custom_shortcuts() {
         false,
         false,
         false,
-        false,
     );
     let rendered: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
     assert!(rendered.contains(&format!("{}+Space Palette", ALT_MOD_LABEL)));
@@ -3084,8 +3083,14 @@ fn worktree_delete_outcome_transitions_cleanly() {
         is_prunable: false,
     };
 
-    // Failed outcome keeps ConfirmDelete open and surfaces the error.
+    // Failed outcome surfaces the error in status_msg (and in modal.error if reopened).
     let mut app = test_app();
+    app.apply_worktree_delete_outcome(WorktreeDeleteOutcome::Failed {
+        error: "dirty worktree".into(),
+    });
+    assert!(app.worktree_modal.is_none());
+    assert_eq!(app.status_msg, "dirty worktree");
+
     app.worktree_modal = Some(WorktreeModalState {
         entries: vec![other_wt.clone()],
         selected: 0,
@@ -3106,6 +3111,7 @@ fn worktree_delete_outcome_transitions_cleanly() {
         WorktreeModalMode::ConfirmDelete { .. }
     ));
     assert_eq!(modal.error.as_deref(), Some("dirty worktree"));
+    assert_eq!(app.status_msg, "dirty worktree");
 
     // RemovedBranchFailed exits ConfirmDelete (so dialog is not stuck) and preserves status_msg.
     let mut app = test_app();
@@ -4102,7 +4108,6 @@ fn resize_mode_adjusts_panels_prompts_on_exit_and_layout_save_reset_work() {
         false,
         false,
         false,
-        false,
         true,
     )
     .spans
@@ -4803,6 +4808,24 @@ fn persist_current_folder_as_last_on_exit_saves_any_folder_unless_modal_open() {
     );
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn visit_project_page_palette_entry_has_no_shortcut() {
+    let item = PALETTE_ITEMS
+        .iter()
+        .find(|i| i.action == PaletteAction::VisitProjectPage)
+        .expect("VisitProjectPage item should exist in PALETTE_ITEMS");
+    assert_eq!(item.label, "App: micro-ide Home");
+    assert_eq!(item.shortcut, "");
+    assert_eq!(
+        ShortcutsConfig::default().palette_shortcut(PaletteAction::VisitProjectPage, item.shortcut),
+        ""
+    );
+    assert_eq!(
+        crate::domain::update::PROJECT_URL,
+        "https://github.com/hector6872/micro-ide"
+    );
 }
 
 #[test]
@@ -6193,7 +6216,7 @@ fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
     let theme = Theme::default();
     let line_text = |focus: Focus, pass: bool, running: bool, editing: bool| -> String {
         format_status_bar_right(
-            &defaults, &theme, focus, pass, running, editing, false, false, false,
+            &defaults, &theme, focus, pass, running, editing, false, false,
         )
         .spans
         .iter()
@@ -6206,6 +6229,8 @@ fn agent_passthrough_shortcut_parses_and_status_bar_reflects_mode() {
     assert!(normal_text.contains("r Revert"));
     assert!(normal_text.contains(&format!("{} Revert All", REVERT_ALL_SHORTCUT)));
     assert!(normal_text.contains("Palette"));
+    assert!(!normal_text.contains("Zoom"));
+    assert!(!normal_text.contains("F12"));
     assert!(!normal_text.contains("Quit"));
     assert!(!normal_text.contains("PASSTHROUGH ON"));
 
@@ -8633,7 +8658,6 @@ fn markdown_preview_opens_from_files_and_branch_diff_and_exposes_palette_actions
         false,
         false,
         app.selected_file_is_markdown(),
-        false,
         false,
     )
     .spans

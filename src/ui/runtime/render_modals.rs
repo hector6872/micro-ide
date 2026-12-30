@@ -1076,7 +1076,6 @@ impl TuiState {
                     force,
                     delete_branch,
                 } => {
-                    let is_deleting = app.pending_worktree_delete.is_some();
                     let mut lines = vec![
                         Line::from(format!("Remove worktree \"{}\"?", target.branch)),
                         Line::from(Span::styled(
@@ -1100,12 +1099,7 @@ impl TuiState {
                             if *delete_branch { "ON" } else { "OFF" }
                         )));
                     }
-                    if is_deleting {
-                        lines.push(Line::from(Span::styled(
-                            "Removing worktree...",
-                            Style::default().fg(app.settings.theme.accent_color.into()),
-                        )));
-                    } else if let Some(ref err) = modal.error {
+                    if let Some(ref err) = modal.error {
                         lines.push(Line::from(Span::styled(
                             err.as_str(),
                             Style::default().fg(app.settings.theme.stop_color.into()),
@@ -1119,17 +1113,12 @@ impl TuiState {
                     {
                         f.render_widget(Block::default().style(base_style), area);
                     }
-                    let footer = if is_deleting {
-                        "Removing worktree... | Esc: close"
-                    } else {
-                        "y / Enter: confirm | n / Esc: cancel"
-                    };
                     let confirm_box =
                         Paragraph::new(lines)
                             .wrap(Wrap { trim: false })
                             .block(popup_block(
                                 "DELETE WORKTREE",
-                                Some(footer),
+                                Some("y / Enter: confirm | n / Esc: cancel"),
                                 app.settings.theme.stop_color,
                                 app.settings.theme.muted_color,
                             ));

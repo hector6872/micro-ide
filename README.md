@@ -30,7 +30,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 - **Automatic & async refresh**: file-system watcher (including worktrees) and background Git operations so the UI never blocks.
 
 ### AI Agents & Terminals
-- **AI Agent side panel**: collapsible left/right PTY panel for `Claude`, `Antigravity`, `Codex`, `OpenCode`, `Pi`, or custom launchers, with new/resume session, per-project auto-launch (`Alt+S` prompt), folder-mismatch warning, and turn-completion notifications (bell + blink when unfocused).
+- **AI Agent side panel**: collapsible left/right PTY panel for `Claude`, `Antigravity`, `Codex`, `OpenCode`, `Pi`, or custom launchers, with new/resume session, per-project auto-launch (with status-bar prompt), folder-mismatch warning, and turn-completion notifications (bell + blink when unfocused).
 - **Agent Local Queue**: persistent per-project queue to draft, edit, reorder, copy, insert, or send prompts to the active agent.
 - **Agent Passthrough Mode**: forward all keystrokes straight to the running agent.
 - **Split Local & Remote terminals**: local shell side-by-side with SSH (auto-discovered from `~/.ssh/config`) or auxiliary local (`AUX`) shell, mouse scrollback, favorite commands modal, external OS terminal launch, and maximize/restore toggle.
@@ -41,7 +41,7 @@ A lightweight, cross-platform (macOS, Linux, and Windows) TUI written in Rust bu
 
 ### Workspace & Customization
 - **Dynamic layout**: 100% zoom on any focused panel, interactive `Layout: Resize Mode` (with optional `SAVE LAYOUT` confirmation modal on exit), plus `Layout: Save` and `Layout: Reset` commands.
-- **Projects & Recents**: project switcher with live search, modification-time sorting, `[LAST]` tracking, automatic startup Recents modal (`-r`/`-R`), and `Alt+B` status-bar prompt to save new folders.
+- **Projects & Recents**: project switcher with live search, modification-time sorting, `[LAST]` tracking, automatic startup Recents modal (`-r`/`-R`), and a status-bar prompt to save new folders.
 - **Command Palette**: fuzzy-filterable global and modal-contextual commands with `[LAST]` action pinning.
 - **Mouse & multi-window**: panel-scoped drag/double-click text selection (with auto-copy toggle), wheel scrolling, and `App: New Instance`.
 - **Layered configuration**: `Default → Global → Local` (`.micro-ide/settings.json`) with inline editor & live validation, custom keybindings (`keybindings.json` with per-OS overrides), and custom themes (`themes/*.json`).
@@ -89,7 +89,7 @@ micro-ide update           # Downloads the latest GitHub release, verifies SHA-2
 micro-ide --check-update   # Checks if a newer release is available without modifying anything
 ```
 
-If the binary is installed in a root-owned directory such as `/usr/local/bin`, run `sudo micro-ide update`. Inside the TUI, `micro-ide` also checks for updates in the background once every 24 hours (configurable via `check_for_updates` in `settings.json` or `MICRO_IDE_NO_UPDATE_CHECK=1`) and shows a clickable `[↑ vX.Y.Z]` badge in the status bar — or run `App: Check for Updates` from the Command Palette (`Ctrl+P`).
+If the binary is installed in a root-owned directory such as `/usr/local/bin`, run `sudo micro-ide update`. Inside the TUI, `micro-ide` also checks for updates in the background once every 24 hours (configurable via `check_for_updates` in `settings.json` or `MICRO_IDE_NO_UPDATE_CHECK=1`) and shows a clickable `[↑ vX.Y.Z]` badge in the status bar — or run `App: Check for Updates` from the Command Palette.
 
 ---
 

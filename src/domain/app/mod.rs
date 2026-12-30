@@ -67,7 +67,7 @@ use crate::domain::{
     ssh::{RemoteTermState, SshHostEntry, load_ssh_config_hosts},
     style::{ListSelection, StyledLine, ViewportRect},
     update::{
-        UpdateCheckOutcome, check_for_updates, dismiss_update_version,
+        PROJECT_URL, UpdateCheckOutcome, check_for_updates, dismiss_update_version,
         is_update_check_disabled_by_env, recommended_update_command, release_page_url,
         update_cache_path,
     },
@@ -626,6 +626,13 @@ impl App {
         match open_url(&url) {
             Ok(()) => self.status_msg = format!("Opened {url}"),
             Err(err) => self.status_msg = format!("Failed to open {url}: {err}"),
+        }
+    }
+
+    pub fn open_project_page(&mut self) {
+        match open_url(PROJECT_URL) {
+            Ok(()) => self.status_msg = format!("Opened {PROJECT_URL}"),
+            Err(err) => self.status_msg = format!("Failed to open {PROJECT_URL}: {err}"),
         }
     }
 }
