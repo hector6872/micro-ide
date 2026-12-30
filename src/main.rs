@@ -16827,7 +16827,12 @@ fn wrapped_single_line_byte_offset(
         .unwrap_or(text.len())
 }
 
-fn single_line_byte_offset_at_col(text: &str, input_area: Rect, scroll_x: usize, col: u16) -> usize {
+fn single_line_byte_offset_at_col(
+    text: &str,
+    input_area: Rect,
+    scroll_x: usize,
+    col: u16,
+) -> usize {
     if input_area.width == 0 {
         return text.len();
     }
@@ -16957,7 +16962,12 @@ fn build_char_wrapped_lines(
         }
         col_chars += 1;
     }
-    lines.push(build_selected_line_slice(text, row_start, text.len(), selection));
+    lines.push(build_selected_line_slice(
+        text,
+        row_start,
+        text.len(),
+        selection,
+    ));
     lines
 }
 
@@ -26733,9 +26743,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         _ => {}
                                     },
                                     RemoteTermState::EnteringHost => {
-                                        let ctrl_or_super = key
-                                            .modifiers
-                                            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER);
+                                        let ctrl_or_super = key.modifiers.intersects(
+                                            KeyModifiers::CONTROL | KeyModifiers::SUPER,
+                                        );
                                         if ctrl_or_super
                                             && !key.modifiers.contains(KeyModifiers::ALT)
                                             && matches!(
@@ -35281,24 +35291,15 @@ Host *.internal !excluded
 
         // Width 5 => rows: "abcde" (0..5), "fghij" (5..10), "kl" (10..12)
         // Up from col 2 on row 2 (index 12) -> index 7 ("h")
-        app.handle_commit_popup_key_with_width(
-            &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-            5,
-        );
+        app.handle_commit_popup_key_with_width(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 5);
         assert_eq!(app.commit_cursor, 7);
 
         // Up again -> index 2 ("c")
-        app.handle_commit_popup_key_with_width(
-            &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-            5,
-        );
+        app.handle_commit_popup_key_with_width(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 5);
         assert_eq!(app.commit_cursor, 2);
 
         // Up from first row clamps to 0
-        app.handle_commit_popup_key_with_width(
-            &KeyEvent::new(KeyCode::Up, KeyModifiers::NONE),
-            5,
-        );
+        app.handle_commit_popup_key_with_width(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), 5);
         assert_eq!(app.commit_cursor, 0);
 
         // Shift+Down selects from 0 to 5
@@ -35364,7 +35365,10 @@ Host *.internal !excluded
         app.tag_modal_paste_str("  rel- \n");
         assert_eq!(app.tag_modal.as_ref().unwrap().tag_name, "rel-v1.5");
         app.handle_tag_modal_key(&KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        assert_eq!(app.tag_modal.as_ref().unwrap().name_cursor, "rel-v1.5".len());
+        assert_eq!(
+            app.tag_modal.as_ref().unwrap().name_cursor,
+            "rel-v1.5".len()
+        );
 
         // Switch to message field with Tab and test cursor + selection + Esc
         app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
@@ -35386,10 +35390,19 @@ Host *.internal !excluded
 
         // Ctrl+A selects all; first Esc clears selection, second Esc closes modal
         app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
-        assert!(app.tag_modal.as_ref().unwrap().active_selection_range().is_some());
+        assert!(
+            app.tag_modal
+                .as_ref()
+                .unwrap()
+                .active_selection_range()
+                .is_some()
+        );
         app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.tag_modal.is_some());
-        assert_eq!(app.tag_modal.as_ref().unwrap().active_selection_range(), None);
+        assert_eq!(
+            app.tag_modal.as_ref().unwrap().active_selection_range(),
+            None
+        );
         app.handle_tag_modal_key(&KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.tag_modal.is_none());
     }
