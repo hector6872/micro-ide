@@ -11,9 +11,23 @@ use crate::domain::input::{
     KeyCode as DomainKeyCode, KeyEvent as DomainKeyEvent, KeyModifiers as DomainKeyModifiers,
 };
 use crate::domain::style::{
-    DomainColor, StyledLine, StyledSpan, TextModifier, TextStyle, ViewportRect,
+    DomainColor, ListSelection, StyledLine, StyledSpan, TextModifier, TextStyle, ViewportRect,
 };
 use crate::domain::theme::Theme;
+
+pub fn to_ratatui_list_state(sel: &ListSelection) -> ratatui::widgets::ListState {
+    ratatui::widgets::ListState::default()
+        .with_offset(sel.offset())
+        .with_selected(sel.selected())
+}
+
+pub fn sync_from_ratatui_list_state(
+    sel: &mut ListSelection,
+    state: &ratatui::widgets::ListState,
+) {
+    sel.select(state.selected());
+    *sel.offset_mut() = state.offset();
+}
 
 pub trait FileStatusUiExt {
     fn color(self, theme: &Theme) -> Color;

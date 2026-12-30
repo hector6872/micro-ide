@@ -177,6 +177,44 @@ impl ViewportRect {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct ListSelection {
+    selected: Option<usize>,
+    offset: usize,
+}
+
+#[allow(dead_code)]
+impl ListSelection {
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn select(&mut self, index: Option<usize>) {
+        self.selected = index;
+        if index.is_none() {
+            self.offset = 0;
+        }
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    pub fn offset_mut(&mut self) -> &mut usize {
+        &mut self.offset
+    }
+
+    pub fn with_selected(mut self, index: Option<usize>) -> Self {
+        self.select(index);
+        self
+    }
+
+    pub fn with_offset(mut self, offset: usize) -> Self {
+        self.offset = offset;
+        self
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct StyledLine {
     pub spans: Vec<StyledSpan>,
 }

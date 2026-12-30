@@ -6,6 +6,17 @@ use domain::{
         CliCommand, StartupRecentsOverride, apply_startup_dir, help_output, parse_cli_args,
         version_output,
     },
+    editor::{
+        EditorPrompt, PageDir, WordCharClass, char_display_width, clamp_char_boundary,
+        classify_word_char, cycle_index, desired_agent_queue_height, editor_gutter_width,
+        ensure_editor_cursor_visible, find_next_match, line_col_from_offset, max_vertical_scroll,
+        next_char_boundary, next_word_boundary, normalize_newlines, normalized_selection_range,
+        offset_from_line_col, page_index, prev_char_boundary, prev_word_boundary,
+        queue_item_index_at_row, sanitize_single_line_paste, single_line_byte_offset_at_col,
+        single_line_insert_str, slice_str_by_cols, split_str_by_display_width,
+        truncate_with_ellipsis, word_byte_bounds_at_offset, wrap_words_to_width,
+        wrapped_line_count, wrapped_single_line_byte_offset, wrapped_text_height,
+    },
     git::{
         CommitLocation, DiffPreviewSource, DiffStats, FileEntry, HistoryEntry, HistoryResetMode,
         HistoryResetTarget, ParentDiffStats, RevertTarget, WorktreeDeleteOutcome, WorktreeEntry,
@@ -24,6 +35,14 @@ use domain::{
         md_is_fence_close, md_is_horizontal_rule, md_parse_atx_heading, md_parse_fence,
         md_parse_list_item, md_parse_table_separator, md_split_table_row,
         md_strip_simple_html_tags, resolve_markdown_link_path,
+    },
+    modals::{
+        AgentQueueDeleteTarget, BranchDiffFocus, BranchDiffModalMode, CommitDetailModalState,
+        Focus, GitTagResult, HistoryLoadSnapshot, MarkdownHeading, MarkdownLinkSpan,
+        MarkdownPreviewFocus, MarkdownPreviewPrompt, MarkdownPreviewSource, PendingAgentQueueSend,
+        ProjectEntry, ProjectModalMode, ProjectModalState, StatusHintAction, TagModalField,
+        TagModalState, TerminalCommandsModalMode, TerminalCommandsModalState, WorktreeModalMode,
+        WorktreeModalState, filtered_project_entries, filtered_terminal_commands,
     },
     os::{
         build_external_terminal_spec, build_new_instance_spec, build_open_file_spec,
@@ -47,11 +66,13 @@ use domain::{
     },
     shortcuts::ShortcutsConfig,
     ssh::{RemoteHostHit, RemoteTermState, SshHostEntry, load_ssh_config_hosts},
-    style::DomainColor,
+    style::{DomainColor, ListSelection},
     theme::Theme,
 };
 use ui::{
-    mapper::{FileStatusUiExt, ShortcutMatchExt},
+    mapper::{
+        FileStatusUiExt, ShortcutMatchExt, sync_from_ratatui_list_state, to_ratatui_list_state,
+    },
     pty_view::{PtyCrosstermExt, quantize_buffer_rgb_to_256, render_pty_widget},
 };
 
@@ -110,33 +131,6 @@ fn apply_terminal_title(root: &Path, last_title: &mut String) {
     } else {
         let _ = execute!(stdout, SetTitle(last_title.as_str()));
     }
-}
-
-fn filtered_project_entries(modal: &ProjectModalState) -> Vec<&ProjectEntry> {
-    let q = modal.query.trim().to_lowercase();
-    if q.is_empty() {
-        return modal.entries.iter().collect();
-    }
-    modal
-        .entries
-        .iter()
-        .filter(|entry| {
-            entry.name.to_lowercase().contains(&q)
-                || entry.path.to_string_lossy().to_lowercase().contains(&q)
-                || entry.raw_path.to_lowercase().contains(&q)
-        })
-        .collect()
-}
-
-#[derive(PartialEq, Clone, Copy, Debug)]
-enum Focus {
-    Files,
-    History,
-    Diff,
-    Term,
-    RemoteTerm,
-    Agent,
-    AgentQueue,
 }
 
 fn format_palette_item_line_with_badge(
@@ -386,21 +380,6 @@ fn diff_stat_spans(stats: DiffStats, theme: &Theme) -> Vec<Span<'static>> {
     ]
 }
 
-fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    match max_chars {
-        0 => String::new(),
-        1 => "…".to_string(),
-        n => {
-            let mut out: String = s.chars().take(n - 1).collect();
-            out.push('…');
-            out
-        }
-    }
-}
-
 fn truncate_styled_segments(segments: Vec<(String, Style)>, max_chars: usize) -> Line<'static> {
     if max_chars == 0 {
         return Line::default();
@@ -545,97 +524,6 @@ fn files_panel_rows(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum EditorPrompt {
-    None,
-    GotoLine,
-    Search,
-    ConfirmSave,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum TagModalField {
-    Name,
-    Message,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct TagModalState {
-    hash: String,
-    summary: String,
-    tag_name: String,
-    name_cursor: usize,
-    name_selection_anchor: Option<usize>,
-    tag_message: String,
-    message_cursor: usize,
-    message_selection_anchor: Option<usize>,
-    active_field: TagModalField,
-    last_annotated_tag: Option<String>,
-    push_tag: bool,
-}
-
-impl TagModalState {
-    fn field_selection_range(&self, field: TagModalField) -> Option<(usize, usize)> {
-        match field {
-            TagModalField::Name => normalized_selection_range(
-                &self.tag_name,
-                self.name_selection_anchor,
-                self.name_cursor,
-            ),
-            TagModalField::Message => normalized_selection_range(
-                &self.tag_message,
-                self.message_selection_anchor,
-                self.message_cursor,
-            ),
-        }
-    }
-
-    fn active_selection_range(&self) -> Option<(usize, usize)> {
-        self.field_selection_range(self.active_field)
-    }
-
-    fn active_parts_mut(&mut self) -> (&mut String, &mut usize, &mut Option<usize>) {
-        match self.active_field {
-            TagModalField::Name => (
-                &mut self.tag_name,
-                &mut self.name_cursor,
-                &mut self.name_selection_anchor,
-            ),
-            TagModalField::Message => (
-                &mut self.tag_message,
-                &mut self.message_cursor,
-                &mut self.message_selection_anchor,
-            ),
-        }
-    }
-
-    fn delete_active_selection(&mut self) -> bool {
-        let Some((start, end)) = self.active_selection_range() else {
-            let (_, _, anchor) = self.active_parts_mut();
-            *anchor = None;
-            return false;
-        };
-        let (buf, cursor, anchor) = self.active_parts_mut();
-        buf.drain(start..end);
-        *cursor = start;
-        *anchor = None;
-        true
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum WorktreeModalMode {
-    List,
-    ConfirmUnsavedSwitch {
-        target_path: PathBuf,
-    },
-    ConfirmDelete {
-        target: WorktreeEntry,
-        force: bool,
-        delete_branch: bool,
-    },
-}
-
 struct GitRefreshSnapshot {
     generation: u64,
     in_git_repo: bool,
@@ -650,87 +538,11 @@ struct GitRefreshSnapshot {
     status_override: Option<String>,
 }
 
-struct HistoryLoadSnapshot {
-    generation: u64,
-    entries: Vec<HistoryEntry>,
-    has_more: bool,
-    branch_commit_count: usize,
-    reset_selected: bool,
-    branch_only_empty_hint: bool,
-}
-
 struct DiffLoadSnapshot {
     generation: u64,
     lines: Vec<Line<'static>>,
     reset_scroll: bool,
     clear_loading_status: bool,
-}
-
-#[derive(Clone, Debug)]
-struct WorktreeModalState {
-    entries: Vec<WorktreeEntry>,
-    selected: usize,
-    query: String,
-    mode: WorktreeModalMode,
-    error: Option<String>,
-}
-
-impl WorktreeModalState {
-    fn filtered_entries(&self) -> Vec<&WorktreeEntry> {
-        let q = self.query.trim().to_lowercase();
-        if q.is_empty() {
-            return self.entries.iter().collect();
-        }
-        self.entries
-            .iter()
-            .filter(|e| {
-                e.branch.to_lowercase().contains(&q)
-                    || e.path.to_string_lossy().to_lowercase().contains(&q)
-            })
-            .collect()
-    }
-
-    fn selected_entry(&self) -> Option<&WorktreeEntry> {
-        let filtered = self.filtered_entries();
-        if filtered.is_empty() {
-            None
-        } else {
-            filtered.get(self.selected.min(filtered.len() - 1)).copied()
-        }
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct ProjectEntry {
-    raw_path: String,
-    path: PathBuf,
-    name: String,
-    modified: Option<std::time::SystemTime>,
-    is_current: bool,
-    is_last: bool,
-    exists: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum AgentQueueDeleteTarget {
-    Selected { index: usize, preview: String },
-    All(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum BranchDiffFocus {
-    Files,
-    Diff,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum BranchDiffModalMode {
-    View,
-    SelectTarget {
-        query: String,
-        branches: Vec<String>,
-        selected: usize,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -740,58 +552,6 @@ struct BranchDiffFileEntry {
     insertions: usize,
     deletions: usize,
     diff_lines: Vec<Line<'static>>,
-}
-
-#[derive(Clone, Debug)]
-struct CommitDetailModalState {
-    hash: String,
-    author: String,
-    date: String,
-    branch: String,
-    message: String,
-    wrap: bool,
-    scroll_y: u16,
-    scroll_x: u16,
-    max_scroll_y: u16,
-    max_scroll_x: u16,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum MarkdownPreviewSource {
-    WorkingTree,
-    Commit { hash: String },
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum MarkdownPreviewPrompt {
-    None,
-    Search,
-    GotoLine,
-    OpenLink {
-        url: String,
-        local_md_path: Option<String>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MarkdownLinkSpan {
-    start_col: usize,
-    end_col: usize,
-    url: String,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MarkdownPreviewFocus {
-    Files,
-    Summary,
-    Content,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct MarkdownHeading {
-    level: usize,
-    title: String,
-    line_index: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -805,10 +565,10 @@ struct MarkdownPreviewModalState {
     focus: MarkdownPreviewFocus,
     browse_files: Vec<String>,
     selected_file: usize,
-    files_list_state: ListState,
+    files_list_state: ListSelection,
     headings: Vec<MarkdownHeading>,
     selected_heading: usize,
-    summary_list_state: ListState,
+    summary_list_state: ListSelection,
     rendered_width: u16,
     rendered_wrap: bool,
     rendered_show_link_urls: bool,
@@ -853,10 +613,10 @@ impl MarkdownPreviewModalState {
             },
             browse_files: Vec::new(),
             selected_file: 0,
-            files_list_state: ListState::default(),
+            files_list_state: ListSelection::default(),
             headings: Vec::new(),
             selected_heading: 0,
-            summary_list_state: ListState::default(),
+            summary_list_state: ListSelection::default(),
             rendered_width: 0,
             rendered_wrap: wrap,
             rendered_show_link_urls: show_link_urls,
@@ -925,7 +685,7 @@ impl MarkdownPreviewModalState {
         self.total_source_lines = 0;
         self.headings.clear();
         self.selected_heading = 0;
-        self.summary_list_state = ListState::default();
+        self.summary_list_state = ListSelection::default();
         self.scroll_y = 0;
         self.scroll_x = 0;
         self.max_scroll_y = 0;
@@ -2845,7 +2605,7 @@ struct BranchDiffModalState {
     total_deletions: usize,
     diff_viewport_height: u16,
     diff_viewport_width: u16,
-    files_list_state: ListState,
+    files_list_state: ListSelection,
     error: Option<String>,
     mode: BranchDiffModalMode,
 }
@@ -2872,7 +2632,7 @@ impl BranchDiffModalState {
             total_deletions: 0,
             diff_viewport_height: 0,
             diff_viewport_width: 0,
-            files_list_state: ListState::default(),
+            files_list_state: ListSelection::default(),
             error: Some(error.into()),
             mode: BranchDiffModalMode::View,
         }
@@ -2925,91 +2685,17 @@ impl BranchDiffModalState {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum ProjectModalMode {
-    List,
-    ConfirmUnsavedSwitch { target_path: PathBuf },
-    ConfirmDelete { entry: ProjectEntry },
-}
-
-#[derive(Clone, Debug)]
-struct ProjectModalState {
-    entries: Vec<ProjectEntry>,
-    query: String,
-    selected: usize,
-    mode: ProjectModalMode,
-    error: Option<String>,
-    status: Option<String>,
-    is_recents: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-enum TerminalCommandsModalMode {
-    List,
-    Form {
-        editing_index: Option<usize>,
-        command: String,
-        command_cursor: usize,
-        alias: String,
-        alias_cursor: usize,
-        focus_alias: bool,
-    },
-    ConfirmDelete {
-        index: usize,
-        name: String,
-        command: String,
-    },
-}
-
-#[derive(Clone, Debug)]
-struct TerminalCommandsModalState {
-    query: String,
-    selected: usize,
-    mode: TerminalCommandsModalMode,
-    error: Option<String>,
-    status: Option<String>,
-}
-
-fn filtered_terminal_commands<'a>(
-    commands: &'a [TerminalCommand],
-    query: &str,
-) -> Vec<(usize, &'a TerminalCommand)> {
-    let q = query.trim().to_lowercase();
-    commands
-        .iter()
-        .enumerate()
-        .filter(|(_, cmd)| {
-            q.is_empty()
-                || cmd.name.to_lowercase().contains(&q)
-                || cmd.command.to_lowercase().contains(&q)
-        })
-        .collect()
-}
-
-struct PendingAgentQueueSend {
-    text: String,
-    submit: bool,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StatusHintAction {
-    SetAgentAutoLaunch,
-    AddProject,
-}
-
-type GitTagResult = Result<(String, Option<String>), String>;
-
 struct App {
     in_git_repo: bool,
     files: Vec<FileEntry>,
     files_diff_stats: DiffStats,
     parent_diff_stats: Option<ParentDiffStats>,
     selected_file: usize,
-    files_list_state: ListState,
+    files_list_state: ListSelection,
     diff_lines: Vec<Line<'static>>,
     history: Vec<HistoryEntry>,
     selected_history: usize,
-    history_list_state: ListState,
+    history_list_state: ListSelection,
     history_limit: usize,
     history_has_more: bool,
     history_branch_only: bool,
@@ -3104,7 +2790,7 @@ struct App {
     agent_queue: Vec<String>,
     agent_queue_path: PathBuf,
     agent_queue_selected: usize,
-    agent_queue_list_state: ListState,
+    agent_queue_list_state: ListSelection,
     agent_queue_editing: Option<AgentQueueEditMode>,
     agent_queue_input: String,
     agent_queue_cursor: usize,
@@ -3162,11 +2848,11 @@ impl App {
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
             selected_file: 0,
-            files_list_state: ratatui::widgets::ListState::default(),
+            files_list_state: ListSelection::default(),
             diff_lines: Vec::new(),
             history: Vec::new(),
             selected_history: 0,
-            history_list_state: ratatui::widgets::ListState::default(),
+            history_list_state: ListSelection::default(),
             history_limit: 25,
             history_has_more: false,
             history_branch_only: false,
@@ -3258,7 +2944,7 @@ impl App {
             agent_queue,
             agent_queue_path,
             agent_queue_selected: 0,
-            agent_queue_list_state: ListState::default(),
+            agent_queue_list_state: ListSelection::default(),
             agent_queue_editing: None,
             agent_queue_input: String::new(),
             agent_queue_cursor: 0,
@@ -3719,7 +3405,7 @@ impl App {
                     &self.editor_buf,
                     self.editor_cursor,
                     &mut self.editor_scroll,
-                    editor_inner_area,
+                    editor_inner_area.into(),
                     tab_size,
                 );
             }
@@ -3735,7 +3421,7 @@ impl App {
                     &self.editor_buf,
                     self.editor_cursor,
                     &mut self.editor_scroll,
-                    editor_inner_area,
+                    editor_inner_area.into(),
                     tab_size,
                 );
             }
@@ -3756,7 +3442,7 @@ impl App {
                     &self.editor_buf,
                     self.editor_cursor,
                     &mut self.editor_scroll,
-                    editor_inner_area,
+                    editor_inner_area.into(),
                     tab_size,
                 );
             }
@@ -3771,7 +3457,7 @@ impl App {
                     &self.editor_buf,
                     self.editor_cursor,
                     &mut self.editor_scroll,
-                    editor_inner_area,
+                    editor_inner_area.into(),
                     tab_size,
                 );
             }
@@ -3798,7 +3484,7 @@ impl App {
                 &self.editor_buf,
                 self.editor_cursor,
                 &mut self.editor_scroll,
-                editor_inner_area,
+                editor_inner_area.into(),
                 tab_size,
             );
             return;
@@ -4064,7 +3750,7 @@ impl App {
                 &self.editor_buf,
                 self.editor_cursor,
                 &mut self.editor_scroll,
-                editor_inner_area,
+                editor_inner_area.into(),
                 tab_size,
             );
         }
@@ -4133,7 +3819,7 @@ impl App {
             &self.editor_buf,
             self.editor_cursor,
             &mut self.editor_scroll,
-            viewport,
+            viewport.into(),
             self.settings.tab_size,
         );
     }
@@ -4158,7 +3844,7 @@ impl App {
                 &self.editor_buf,
                 self.editor_cursor,
                 &mut self.editor_scroll,
-                viewport,
+                viewport.into(),
                 self.settings.tab_size,
             );
             let (row, col) =
@@ -9436,7 +9122,7 @@ impl App {
                             modal.rendered_links.clear();
                             modal.headings.clear();
                             modal.selected_heading = 0;
-                            modal.summary_list_state = ListState::default();
+                            modal.summary_list_state = ListSelection::default();
                             modal.scroll_y = 0;
                             modal.scroll_x = 0;
                             modal.max_scroll_y = 0;
@@ -10187,49 +9873,10 @@ impl App {
 
 const GIT_CLI_MISSING_MSG: &str = "git CLI is not installed (push/pull/worktrees unavailable)";
 
-fn max_vertical_scroll(line_count: usize, viewport_height: u16) -> u16 {
-    let visible = usize::from(viewport_height.max(1));
-    u16::try_from(line_count.saturating_sub(visible)).unwrap_or(u16::MAX)
-}
-
 fn max_horizontal_scroll(lines: &[Line<'_>], viewport_width: u16) -> u16 {
     let max_width = lines.iter().map(Line::width).max().unwrap_or(0);
     let visible = usize::from(viewport_width.max(1));
     u16::try_from(max_width.saturating_sub(visible)).unwrap_or(u16::MAX)
-}
-
-fn char_display_width(ch: char) -> usize {
-    if ch.is_ascii() && !ch.is_ascii_control() {
-        return 1;
-    }
-    let mut buf = [0u8; 4];
-    let s: &str = ch.encode_utf8(&mut buf);
-    Span::raw(s).width()
-}
-
-fn split_str_by_display_width(text: &str, first_w: usize, cont_w: usize) -> Vec<&str> {
-    let first_w = first_w.max(1);
-    let cont_w = cont_w.max(1);
-    if text.is_empty() {
-        return vec![""];
-    }
-    let mut chunks = Vec::new();
-    let mut chunk_start = 0;
-    let mut chunk_w = 0;
-    let mut limit = first_w;
-    for (byte_idx, ch) in text.char_indices() {
-        let ch_w = char_display_width(ch);
-        if chunk_w > 0 && chunk_w + ch_w > limit {
-            chunks.push(&text[chunk_start..byte_idx]);
-            chunk_start = byte_idx;
-            chunk_w = ch_w;
-            limit = cont_w;
-        } else {
-            chunk_w += ch_w;
-        }
-    }
-    chunks.push(&text[chunk_start..]);
-    chunks
 }
 
 fn wrap_plain_line(line: &Line<'static>, max_w: usize) -> Vec<Line<'static>> {
@@ -10619,7 +10266,7 @@ fn build_diff_modal_from_diff(
         total_deletions,
         diff_viewport_height: 0,
         diff_viewport_width: 0,
-        files_list_state: ListState::default(),
+        files_list_state: ListSelection::default(),
         error: None,
         mode: BranchDiffModalMode::View,
     }
@@ -10873,40 +10520,6 @@ fn build_commit_working_tree_diff_modal_state(
 const HISTORY_PAGE_SIZE: usize = 25;
 
 
-fn clamp_char_boundary(s: &str, offset: usize) -> usize {
-    let mut pos = offset.min(s.len());
-    while pos > 0 && !s.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    pos
-}
-
-fn normalized_selection_range(
-    s: &str,
-    anchor: Option<usize>,
-    cursor: usize,
-) -> Option<(usize, usize)> {
-    let anchor = clamp_char_boundary(s, anchor?);
-    let cursor = clamp_char_boundary(s, cursor);
-    if anchor == cursor {
-        None
-    } else if anchor < cursor {
-        Some((anchor, cursor))
-    } else {
-        Some((cursor, anchor))
-    }
-}
-
-fn normalize_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
-}
-
-fn sanitize_single_line_paste(text: &str) -> String {
-    text.chars()
-        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect()
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectionTarget {
     ScreenOnly,
@@ -10953,23 +10566,6 @@ fn register_left_click(
     false
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WordCharClass {
-    Word,
-    Punct,
-    Space,
-}
-
-fn classify_word_char(c: char) -> WordCharClass {
-    if is_word_char(c) {
-        WordCharClass::Word
-    } else if c.is_whitespace() {
-        WordCharClass::Space
-    } else {
-        WordCharClass::Punct
-    }
-}
-
 fn word_col_bounds_in_buffer(
     buf: &ratatui::buffer::Buffer,
     rect: Rect,
@@ -11006,41 +10602,6 @@ fn word_col_bounds_in_buffer(
     let mut end = col;
     while end < max_x && cell_class(end + 1) == target {
         end += 1;
-    }
-    Some((start, end))
-}
-
-fn word_byte_bounds_at_offset(buf: &str, offset: usize) -> Option<(usize, usize)> {
-    if buf.is_empty() {
-        return None;
-    }
-    let mut idx = offset.min(buf.len());
-    while idx > 0 && !buf.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    let ch = buf[idx..].chars().next()?;
-    if ch == '\n' {
-        return None;
-    }
-    let target = classify_word_char(ch);
-    if target == WordCharClass::Space {
-        return None;
-    }
-    let mut start = idx;
-    while start > 0 {
-        let prev = buf[..start].chars().next_back().unwrap();
-        if prev == '\n' || classify_word_char(prev) != target {
-            break;
-        }
-        start -= prev.len_utf8();
-    }
-    let mut end = idx + ch.len_utf8();
-    while end < buf.len() {
-        let next = buf[end..].chars().next().unwrap();
-        if next == '\n' || classify_word_char(next) != target {
-            break;
-        }
-        end += next.len_utf8();
     }
     Some((start, end))
 }
@@ -11244,22 +10805,6 @@ fn extract_panel_selection_text(
         }
     }
     lines.join("\n")
-}
-
-fn slice_str_by_cols(s: &str, start_col: usize, end_col: Option<usize>) -> String {
-    let mut out = String::new();
-    for (idx, ch) in s.chars().enumerate() {
-        if idx < start_col {
-            continue;
-        }
-        if let Some(end) = end_col
-            && idx > end
-        {
-            break;
-        }
-        out.push(ch);
-    }
-    out.trim_end_matches(' ').to_string()
 }
 
 fn extract_line_range_selection_text<I, S>(
@@ -11715,54 +11260,6 @@ fn start_panel_selection(
     }
 }
 
-fn wrapped_single_line_byte_offset(
-    text: &str,
-    area: Rect,
-    scroll_y: usize,
-    col: u16,
-    row: u16,
-) -> usize {
-    if area.width == 0 || area.height == 0 {
-        return text.len();
-    }
-    let clamped = clamp_pos_to_rect(col, row, area);
-    let rel_row = (clamped.1 - area.y) as usize + scroll_y;
-    let rel_col = (clamped.0 - area.x) as usize;
-    let target_char = rel_row
-        .saturating_mul(area.width as usize)
-        .saturating_add(rel_col);
-    text.char_indices()
-        .nth(target_char)
-        .map(|(idx, _)| idx)
-        .unwrap_or(text.len())
-}
-
-fn single_line_byte_offset_at_col(
-    text: &str,
-    input_area: Rect,
-    scroll_x: usize,
-    col: u16,
-) -> usize {
-    if input_area.width == 0 {
-        return text.len();
-    }
-    let rel_col = col.saturating_sub(input_area.x) as usize;
-    let target_char = scroll_x.saturating_add(rel_col);
-    text.char_indices()
-        .nth(target_char)
-        .map(|(idx, _)| idx)
-        .unwrap_or(text.len())
-}
-
-fn single_line_insert_str(buf: &mut String, cursor: &mut usize, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    let pos = clamp_char_boundary(buf, *cursor);
-    buf.insert_str(pos, text);
-    *cursor = pos + text.len();
-}
-
 fn handle_single_line_input_key(
     buf: &mut String,
     cursor: &mut usize,
@@ -11996,60 +11493,6 @@ fn history_entry_badge(entry: &HistoryEntry, theme: &Theme) -> (&'static str, Co
         CommitLocation::RemoteOnly => ("↓ ", theme.diff_hunk_color.into()),
         CommitLocation::Both => ("✓ ", theme.diff_add_color.into()),
     }
-}
-
-fn wrap_words_to_width(text: &str, max_width: usize) -> Vec<String> {
-    let width = max_width.max(1);
-    if text.is_empty() {
-        return vec![String::new()];
-    }
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_len = 0usize;
-
-    for word in text.split_whitespace() {
-        let word_len = word.chars().count();
-        if current.is_empty() {
-            if word_len <= width {
-                current.push_str(word);
-                current_len = word_len;
-            } else {
-                for ch in word.chars() {
-                    if current_len == width {
-                        lines.push(std::mem::take(&mut current));
-                        current_len = 0;
-                    }
-                    current.push(ch);
-                    current_len += 1;
-                }
-            }
-        } else if current_len + 1 + word_len <= width {
-            current.push(' ');
-            current.push_str(word);
-            current_len += 1 + word_len;
-        } else {
-            lines.push(std::mem::take(&mut current));
-            current_len = 0;
-            if word_len <= width {
-                current.push_str(word);
-                current_len = word_len;
-            } else {
-                for ch in word.chars() {
-                    if current_len == width {
-                        lines.push(std::mem::take(&mut current));
-                        current_len = 0;
-                    }
-                    current.push(ch);
-                    current_len += 1;
-                }
-            }
-        }
-    }
-
-    if !current.is_empty() || lines.is_empty() {
-        lines.push(current);
-    }
-    lines
 }
 
 fn format_history_selected_lines<'a>(
@@ -12372,38 +11815,6 @@ fn centered_fixed_rect(max_width: u16, height: u16, r: Rect) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-fn wrapped_text_height(text: &str, max_width: u16) -> u16 {
-    let w = max_width.saturating_sub(6).max(1) as usize;
-    let mut total = 0u16;
-    for raw_line in text.split('\n') {
-        if raw_line.is_empty() {
-            total = total.saturating_add(1);
-            continue;
-        }
-        let mut line_count = 1u16;
-        let mut cur = 0usize;
-        for word in raw_line.split_inclusive(' ') {
-            let word_len = word.chars().count();
-            if cur > 0 && cur + word_len > w {
-                line_count = line_count.saturating_add(1);
-                cur = 0;
-            }
-            if word_len > w {
-                let extra = (word_len - 1) / w;
-                line_count = line_count.saturating_add(extra as u16);
-                cur = word_len % w;
-                if cur == 0 {
-                    cur = w;
-                }
-            } else {
-                cur += word_len;
-            }
-        }
-        total = total.saturating_add(line_count);
-    }
-    total.max(1)
-}
-
 fn wrapped_lines_height(lines: &[Line<'_>], max_width: u16) -> u16 {
     let joined = lines
         .iter()
@@ -12411,163 +11822,6 @@ fn wrapped_lines_height(lines: &[Line<'_>], max_width: u16) -> u16 {
         .collect::<Vec<_>>()
         .join("\n");
     wrapped_text_height(&joined, max_width)
-}
-
-fn line_col_from_offset(buf: &str, offset: usize, tab_size: usize) -> (usize, usize) {
-    let mut clamped = offset.min(buf.len());
-    while clamped > 0 && !buf.is_char_boundary(clamped) {
-        clamped -= 1;
-    }
-    let before = &buf[..clamped];
-    let line = before.matches('\n').count();
-    let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let col = before[line_start..]
-        .chars()
-        .map(|c| if c == '\t' { tab_size } else { 1 })
-        .sum();
-    (line, col)
-}
-
-fn offset_from_line_col(
-    buf: &str,
-    target_line: usize,
-    target_col: usize,
-    tab_size: usize,
-) -> usize {
-    let mut offset = 0;
-    let lines: Vec<&str> = buf.split('\n').collect();
-    let line_idx = target_line.min(lines.len().saturating_sub(1));
-    for line in &lines[..line_idx] {
-        offset += line.len() + 1;
-    }
-    let line = lines[line_idx];
-    let mut col = 0;
-    let mut col_bytes = line.len();
-    for (idx, c) in line.char_indices() {
-        let w = if c == '\t' { tab_size } else { 1 };
-        if col + w > target_col {
-            col_bytes = idx;
-            break;
-        }
-        col += w;
-    }
-    offset + col_bytes
-}
-
-fn prev_char_boundary(buf: &str, offset: usize) -> usize {
-    let mut pos = offset.min(buf.len());
-    if pos == 0 {
-        return 0;
-    }
-    pos -= 1;
-    while pos > 0 && !buf.is_char_boundary(pos) {
-        pos -= 1;
-    }
-    pos
-}
-
-fn next_char_boundary(buf: &str, offset: usize) -> usize {
-    let mut pos = offset.min(buf.len());
-    if pos >= buf.len() {
-        return buf.len();
-    }
-    pos += 1;
-    while pos < buf.len() && !buf.is_char_boundary(pos) {
-        pos += 1;
-    }
-    pos
-}
-
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn prev_word_boundary(buf: &str, offset: usize) -> usize {
-    let mut pos = offset.min(buf.len());
-    while pos > 0 {
-        let ch = buf[..pos].chars().next_back().unwrap();
-        if is_word_char(ch) {
-            break;
-        }
-        pos -= ch.len_utf8();
-    }
-    while pos > 0 {
-        let ch = buf[..pos].chars().next_back().unwrap();
-        if !is_word_char(ch) {
-            break;
-        }
-        pos -= ch.len_utf8();
-    }
-    pos
-}
-
-fn next_word_boundary(buf: &str, offset: usize) -> usize {
-    let mut pos = offset.min(buf.len());
-    while pos < buf.len() {
-        let ch = buf[pos..].chars().next().unwrap();
-        if is_word_char(ch) {
-            break;
-        }
-        pos += ch.len_utf8();
-    }
-    while pos < buf.len() {
-        let ch = buf[pos..].chars().next().unwrap();
-        if !is_word_char(ch) {
-            break;
-        }
-        pos += ch.len_utf8();
-    }
-    pos
-}
-
-/// Maps a viewport-relative row in a variable-height list to the item index.
-fn queue_item_index_at_row(offset: usize, heights: &[u16], rel_row: u16) -> Option<usize> {
-    let mut y = 0u16;
-    for (idx, &h) in heights.iter().enumerate().skip(offset) {
-        let next_y = y.saturating_add(h.max(1));
-        if rel_row < next_y {
-            return Some(idx);
-        }
-        y = next_y;
-    }
-    None
-}
-
-/// Computes the total height (including border and optional input row) for `LOCAL QUEUE`.
-fn desired_agent_queue_height(
-    queue: &[String],
-    selected: usize,
-    editing: Option<&AgentQueueEditMode>,
-    agent_inner_width: u16,
-    agent_inner_height: u16,
-) -> u16 {
-    if agent_inner_height < 5 {
-        return 0;
-    }
-    let editing_h: u16 = if matches!(editing, Some(AgentQueueEditMode::Adding)) {
-        1
-    } else {
-        0
-    };
-    let list_h: u16 = if queue.is_empty() {
-        if editing_h > 0 { 0 } else { 1 }
-    } else {
-        let sel = selected.min(queue.len() - 1);
-        let is_editing_item = matches!(editing, Some(AgentQueueEditMode::Editing(_)));
-        let sel_lines = if editing_h == 0 && !is_editing_item {
-            let content_width = usize::from(agent_inner_width.saturating_sub(2)).max(1);
-            let prefix_w = format!("[{}] ", sel + 1).chars().count();
-            let body_width = content_width.saturating_sub(prefix_w).max(1);
-            wrap_words_to_width(&queue[sel], body_width).len() as u16
-        } else {
-            1
-        };
-        let other_items = (queue.len().saturating_sub(1) as u16).min(4);
-        other_items.saturating_add(sel_lines)
-    };
-    let desired_queue_h = 2 + editing_h + list_h;
-    let max_queue_h = agent_inner_height.saturating_sub(4).max(3);
-    desired_queue_h.min(max_queue_h)
 }
 
 struct AgentQueueListParams<'a> {
@@ -12755,30 +12009,6 @@ fn build_queue_input_line(
     Line::from(spans)
 }
 
-fn editor_gutter_width(total_lines: usize) -> u16 {
-    let digits = total_lines.max(1).to_string().len();
-    (digits + 2) as u16
-}
-
-fn find_next_match(buf: &str, query: &str, start: usize) -> Option<usize> {
-    if query.is_empty() || buf.len() < query.len() {
-        return None;
-    }
-    let b = buf.as_bytes();
-    let q = query.as_bytes();
-    let max_start = buf.len() - q.len();
-    let mut clamped = start.min(buf.len());
-    while clamped > 0 && !buf.is_char_boundary(clamped) {
-        clamped -= 1;
-    }
-    for idx in (clamped..=max_start).chain(0..clamped.min(max_start + 1)) {
-        if buf.is_char_boundary(idx) && b[idx..idx + q.len()].eq_ignore_ascii_case(q) {
-            return Some(idx);
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 fn highlight_editor_line(line: &str, query: &str, tab_size: usize, theme: &Theme) -> Line<'static> {
     highlight_editor_line_with_selection(line, query, None, tab_size, theme)
@@ -12917,62 +12147,6 @@ fn highlight_editor_line_search_only(
     Line::from(spans)
 }
 
-fn ensure_editor_cursor_visible(
-    buf: &str,
-    cursor: usize,
-    scroll: &mut (u16, u16),
-    viewport: Rect,
-    tab_size: usize,
-) {
-    if viewport.width == 0 || viewport.height == 0 {
-        return;
-    }
-    let (row, col) = line_col_from_offset(buf, cursor, tab_size);
-    let vh = viewport.height as usize;
-    let vw = viewport.width as usize;
-
-    let mut sy = scroll.0 as usize;
-    if row < sy {
-        sy = row;
-    } else if row >= sy + vh {
-        sy = row - vh + 1;
-    }
-
-    let mut sx = scroll.1 as usize;
-    if col < sx {
-        sx = col;
-    } else if col >= sx + vw {
-        sx = col - vw + 1;
-    }
-
-    scroll.0 = sy as u16;
-    scroll.1 = sx as u16;
-}
-
-fn cycle_index(current: usize, len: usize, forward: bool) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let current = current.min(len - 1);
-    if forward {
-        (current + 1) % len
-    } else if current == 0 {
-        len - 1
-    } else {
-        current - 1
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PageDir {
-    Up,
-    Down,
-}
-
-/// Detect page-up / page-down navigation keys in non-PTY panels, editors, and modals.
-/// Accepts `PageUp`/`PageDown` (including `Shift+PageUp`/`Shift+PageDown`, which macOS
-/// Terminal.app sends for `Shift+Fn+↑`/`↓`) and, when `allow_alt_arrows` is `true`,
-/// `Alt+Up`/`Alt+Down` (`Opt+↑`/`Opt+↓` on macOS).
 fn page_nav_direction(key: &KeyEvent, allow_alt_arrows: bool) -> Option<PageDir> {
     match key.code {
         KeyCode::PageUp
@@ -13010,30 +12184,6 @@ fn pty_scrollback_page_dir(key: &KeyEvent) -> Option<PageDir> {
         KeyCode::PageDown => Some(PageDir::Down),
         _ => None,
     }
-}
-
-fn page_index(current: usize, len: usize, step: usize, down: bool) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let current = current.min(len - 1);
-    let step = step.max(1);
-    if down {
-        current.saturating_add(step).min(len - 1)
-    } else {
-        current.saturating_sub(step)
-    }
-}
-
-fn wrapped_line_count(text: &str, width: u16) -> u16 {
-    let w = width.max(1) as usize;
-    text.lines()
-        .map(|line| {
-            let len = line.chars().count();
-            if len == 0 { 1 } else { len.div_ceil(w) as u16 }
-        })
-        .sum::<u16>()
-        .max(1)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -13755,7 +12905,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app.files_list_state.select(Some(app.selected_file));
             }
-            f.render_stateful_widget(files_widget, files_body, &mut app.files_list_state);
+            let mut files_state = to_ratatui_list_state(&app.files_list_state);
+            f.render_stateful_widget(files_widget, files_body, &mut files_state);
+            sync_from_ratatui_list_state(&mut app.files_list_state, &files_state);
 
             // History panel
             let history_title = if app.history_branch_only {
@@ -13872,7 +13024,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 app.history_list_state.select(Some(app.selected_history));
             }
-            f.render_stateful_widget(history_widget, history_body, &mut app.history_list_state);
+            let mut history_state = to_ratatui_list_state(&app.history_list_state);
+            f.render_stateful_widget(history_widget, history_body, &mut history_state);
+            sync_from_ratatui_list_state(&mut app.history_list_state, &history_state);
             history_row_items = build_list_row_to_item_map(
                 &history_item_heights,
                 app.history_list_state.offset(),
@@ -14565,10 +13719,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     *app.agent_queue_list_state.offset_mut() =
                                         app.agent_queue_list_state.offset().min(max_offset);
                                 }
-                                f.render_stateful_widget(
-                                    q_list,
-                                    q_list_area,
+                                let mut q_state =
+                                    to_ratatui_list_state(&app.agent_queue_list_state);
+                                f.render_stateful_widget(q_list, q_list_area, &mut q_state);
+                                sync_from_ratatui_list_state(
                                     &mut app.agent_queue_list_state,
+                                    &q_state,
                                 );
                             }
                         }
@@ -15781,11 +14937,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } else {
                             modal.files_list_state.select(None);
                         }
-                        f.render_stateful_widget(
-                            files_list,
-                            left_chunks[1],
-                            &mut modal.files_list_state,
-                        );
+                        let mut files_state = to_ratatui_list_state(&modal.files_list_state);
+                        f.render_stateful_widget(files_list, left_chunks[1], &mut files_state);
+                        sync_from_ratatui_list_state(&mut modal.files_list_state, &files_state);
 
                         // Right pane: selected file diff (minimalist, no box border or duplicate header)
                         let right_container = Block::default().padding(Padding::new(1, 0, 0, 0));
@@ -16253,11 +15407,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let files_list = List::new(items)
                         .highlight_style(highlight_style)
                         .highlight_symbol("› ");
-                    f.render_stateful_widget(
-                        files_list,
-                        files_inner,
-                        &mut modal.files_list_state,
-                    );
+                    let mut files_state = to_ratatui_list_state(&modal.files_list_state);
+                    f.render_stateful_widget(files_list, files_inner, &mut files_state);
+                    sync_from_ratatui_list_state(&mut modal.files_list_state, &files_state);
                 }
 
                 if let Some(summary_pane) = summary_pane_opt {
@@ -16321,11 +15473,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let summary_list = List::new(items)
                         .highlight_style(highlight_style)
                         .highlight_symbol("› ");
-                    f.render_stateful_widget(
-                        summary_list,
-                        summary_inner,
-                        &mut modal.summary_list_state,
-                    );
+                    let mut summary_state = to_ratatui_list_state(&modal.summary_list_state);
+                    f.render_stateful_widget(summary_list, summary_inner, &mut summary_state);
+                    sync_from_ratatui_list_state(&mut modal.summary_list_state, &summary_state);
                 }
 
                 let cols = Layout::default()
@@ -17729,7 +16879,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         &app.editor_buf,
                                         app.editor_cursor,
                                         &mut app.editor_scroll,
-                                        editor_inner_area,
+                                        editor_inner_area.into(),
                                         app.settings.tab_size,
                                     );
                                 }
@@ -17819,7 +16969,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         clamp_char_boundary(&app.commit_msg, app.commit_cursor);
                                     let clicked_offset = wrapped_single_line_byte_offset(
                                         &app.commit_msg,
-                                        commit_input_area,
+                                        commit_input_area.into(),
                                         commit_input_scroll_y,
                                         mouse.column,
                                         mouse.row,
@@ -17858,7 +17008,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 {
                                     app.commit_cursor = wrapped_single_line_byte_offset(
                                         &app.commit_msg,
-                                        commit_input_area,
+                                        commit_input_area.into(),
                                         commit_input_scroll_y,
                                         mouse.column,
                                         mouse.row,
@@ -17898,7 +17048,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 modal.name_cursor = if mouse.column >= tag_name_input_area.x {
                                     single_line_byte_offset_at_col(
                                         &modal.tag_name,
-                                        tag_name_input_area,
+                                        tag_name_input_area.into(),
                                         tag_name_scroll_x,
                                         mouse.column,
                                     )
@@ -17912,7 +17062,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 modal.message_cursor = if mouse.column >= tag_message_input_area.x {
                                     single_line_byte_offset_at_col(
                                         &modal.tag_message,
-                                        tag_message_input_area,
+                                        tag_message_input_area.into(),
                                         tag_message_scroll_x,
                                         mouse.column,
                                     )
@@ -20236,7 +19386,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 &app.editor_buf,
                                 app.editor_cursor,
                                 &mut app.editor_scroll,
-                                editor_inner_area,
+                                editor_inner_area.into(),
                                 app.settings.tab_size,
                             );
                         }
@@ -20312,7 +19462,7 @@ mod tests {
         scroll_pty_mouse, scroll_pty_page, write_key_to_writer, write_key_to_writer_with_mode,
     };
     use super::domain::ssh::parse_ssh_config_str;
-    use super::domain::style::parse_color;
+    use super::domain::style::{ListSelection, parse_color};
     use super::ui::mapper::{FileStatusUiExt, from_crossterm_key_event};
     use super::ui::pty_view::{render_pty_screen, rgb_to_xterm256};
     use super::{
@@ -20344,11 +19494,11 @@ mod tests {
             files_diff_stats: DiffStats::default(),
             parent_diff_stats: None,
             selected_file: 0,
-            files_list_state: ratatui::widgets::ListState::default(),
+            files_list_state: ListSelection::default(),
             diff_lines: Vec::new(),
             history: Vec::new(),
             selected_history: 0,
-            history_list_state: ratatui::widgets::ListState::default(),
+            history_list_state: ListSelection::default(),
             history_limit: 25,
             history_has_more: false,
             history_branch_only: false,
@@ -20440,7 +19590,7 @@ mod tests {
             agent_queue: Vec::new(),
             agent_queue_path: PathBuf::new(),
             agent_queue_selected: 0,
-            agent_queue_list_state: ratatui::widgets::ListState::default(),
+            agent_queue_list_state: ListSelection::default(),
             agent_queue_editing: None,
             agent_queue_input: String::new(),
             agent_queue_cursor: 0,
@@ -20604,11 +19754,11 @@ mod tests {
         let viewport = Rect::new(0, 0, 10, 3);
         let mut scroll = (0, 0);
         let cursor_line5 = offset_from_line_col(buf, 5, 0, 4);
-        ensure_editor_cursor_visible(buf, cursor_line5, &mut scroll, viewport, 4);
+        ensure_editor_cursor_visible(buf, cursor_line5, &mut scroll, viewport.into(), 4);
         assert_eq!(scroll, (3, 0));
 
         let cursor_line1 = offset_from_line_col(buf, 1, 0, 4);
-        ensure_editor_cursor_visible(buf, cursor_line1, &mut scroll, viewport, 4);
+        ensure_editor_cursor_visible(buf, cursor_line1, &mut scroll, viewport.into(), 4);
         assert_eq!(scroll, (1, 0));
     }
 
@@ -26161,7 +25311,7 @@ Host *.internal !excluded
     fn preview_modals_support_panel_selection_and_wrapped_commit_offset() {
         use super::{
             BranchDiffFileEntry, BranchDiffFocus, BranchDiffModalMode, BranchDiffModalState,
-            CommitDetailModalState, DiffPreviewSource, Line, ListState, PanelSelection,
+            CommitDetailModalState, DiffPreviewSource, Line, PanelSelection,
             SelectionTarget, extract_diff_selection_text, wrapped_single_line_byte_offset,
         };
 
@@ -26193,7 +25343,7 @@ Host *.internal !excluded
             total_deletions: 0,
             diff_viewport_height: 2,
             diff_viewport_width: 30,
-            files_list_state: ListState::default(),
+            files_list_state: ListSelection::default(),
             error: None,
             mode: BranchDiffModalMode::View,
         });
@@ -26246,14 +25396,14 @@ Host *.internal !excluded
 
         let area = Rect::new(10, 5, 5, 3);
         let msg = "abcde12345ñxy";
-        assert_eq!(wrapped_single_line_byte_offset(msg, area, 0, 10, 5), 0);
-        assert_eq!(wrapped_single_line_byte_offset(msg, area, 0, 12, 6), 7);
+        assert_eq!(wrapped_single_line_byte_offset(msg, area.into(), 0, 10, 5), 0);
+        assert_eq!(wrapped_single_line_byte_offset(msg, area.into(), 0, 12, 6), 7);
         assert_eq!(
-            wrapped_single_line_byte_offset(msg, area, 0, 11, 7),
+            wrapped_single_line_byte_offset(msg, area.into(), 0, 11, 7),
             "abcde12345ñ".len()
         );
         assert_eq!(
-            wrapped_single_line_byte_offset(msg, area, 0, 14, 7),
+            wrapped_single_line_byte_offset(msg, area.into(), 0, 14, 7),
             msg.len()
         );
     }
@@ -27085,7 +26235,7 @@ Host *.internal !excluded
             total_deletions: 0,
             diff_viewport_height: 0,
             diff_viewport_width: 0,
-            files_list_state: ratatui::widgets::ListState::default(),
+            files_list_state: ListSelection::default(),
             error: None,
             mode: BranchDiffModalMode::View,
         });
@@ -27780,7 +26930,7 @@ Host *.internal !excluded
             total_deletions: 0,
             diff_viewport_height: 0,
             diff_viewport_width: 0,
-            files_list_state: ratatui::widgets::ListState::default(),
+            files_list_state: ListSelection::default(),
             error: None,
             mode: BranchDiffModalMode::View,
         });
@@ -28965,7 +28115,7 @@ fn main() {}
             total_deletions: 0,
             diff_viewport_height: 20,
             diff_viewport_width: 80,
-            files_list_state: ratatui::widgets::ListState::default(),
+            files_list_state: ListSelection::default(),
             error: None,
             mode: super::BranchDiffModalMode::View,
         });
