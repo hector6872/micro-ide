@@ -3083,8 +3083,14 @@ fn worktree_delete_outcome_transitions_cleanly() {
         is_prunable: false,
     };
 
-    // Failed outcome keeps ConfirmDelete open and surfaces the error.
+    // Failed outcome surfaces the error in status_msg (and in modal.error if reopened).
     let mut app = test_app();
+    app.apply_worktree_delete_outcome(WorktreeDeleteOutcome::Failed {
+        error: "dirty worktree".into(),
+    });
+    assert!(app.worktree_modal.is_none());
+    assert_eq!(app.status_msg, "dirty worktree");
+
     app.worktree_modal = Some(WorktreeModalState {
         entries: vec![other_wt.clone()],
         selected: 0,
@@ -3105,6 +3111,7 @@ fn worktree_delete_outcome_transitions_cleanly() {
         WorktreeModalMode::ConfirmDelete { .. }
     ));
     assert_eq!(modal.error.as_deref(), Some("dirty worktree"));
+    assert_eq!(app.status_msg, "dirty worktree");
 
     // RemovedBranchFailed exits ConfirmDelete (so dialog is not stuck) and preserves status_msg.
     let mut app = test_app();

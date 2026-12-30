@@ -1144,11 +1144,11 @@ impl App {
         delete_branch: bool,
     ) {
         if self.pending_worktree_delete.is_some() {
+            self.status_msg = "Worktree removal already in progress...".into();
             return;
         }
-        if let Some(ref mut modal) = self.worktree_modal {
-            modal.error = None;
-        }
+        self.worktree_modal = None;
+        self.status_msg = format!("Removing worktree {}...", target.branch);
         let branch_to_delete = if delete_branch {
             target.branch_ref.clone()
         } else {
@@ -1188,8 +1188,9 @@ impl App {
             }
             WorktreeDeleteOutcome::Failed { error } => {
                 if let Some(ref mut modal) = self.worktree_modal {
-                    modal.error = Some(error);
+                    modal.error = Some(error.clone());
                 }
+                self.status_msg = error;
             }
         }
     }

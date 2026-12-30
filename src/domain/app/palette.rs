@@ -1536,10 +1536,6 @@ impl App {
                 }
             }
             PaletteAction::WorktreeCancelSubmode => {
-                if self.pending_worktree_delete.is_some() {
-                    self.worktree_modal = None;
-                    return;
-                }
                 if let Some(ref mut modal) = self.worktree_modal {
                     modal.mode = WorktreeModalMode::List;
                     modal.error = None;

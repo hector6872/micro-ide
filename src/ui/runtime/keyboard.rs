@@ -286,12 +286,6 @@ impl TuiState {
                     force,
                     delete_branch,
                 } => {
-                    if app.pending_worktree_delete.is_some() {
-                        if matches!(key.code, KeyCode::Esc) {
-                            app.worktree_modal = None;
-                        }
-                        return false;
-                    }
                     match key.code {
                         KeyCode::Char('f') | KeyCode::Char('F') => {
                             if let Some(ref mut modal) = app.worktree_modal {
