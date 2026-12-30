@@ -175,6 +175,7 @@ pub struct ViewportRect {
     pub height: u16,
 }
 
+#[allow(dead_code)]
 impl ViewportRect {
     pub const fn new(x: u16, y: u16, width: u16, height: u16) -> Self {
         Self {
@@ -183,6 +184,22 @@ impl ViewportRect {
             width,
             height,
         }
+    }
+
+    pub const fn left(self) -> u16 {
+        self.x
+    }
+
+    pub const fn right(self) -> u16 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub const fn top(self) -> u16 {
+        self.y
+    }
+
+    pub const fn bottom(self) -> u16 {
+        self.y.saturating_add(self.height)
     }
 }
 

@@ -2,6 +2,11 @@
 
 use std::ops::{BitOr, BitOrAssign};
 
+use crate::domain::editor::{
+    PageDir, clamp_char_boundary, next_char_boundary, next_word_boundary, prev_char_boundary,
+    prev_word_boundary,
+};
+
 #[cfg(target_os = "macos")]
 pub const ALT_MOD_LABEL: &str = "Opt";
 #[cfg(not(target_os = "macos"))]
@@ -311,3 +316,192 @@ impl ShortcutBinding {
             .unwrap_or("")
     }
 }
+
+
+pub fn is_text_input_char(key: &KeyEvent, c: char) -> bool {
+    if key.modifiers.contains(KeyModifiers::SUPER) || c.is_ascii_control() {
+        return false;
+    }
+    if !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return true;
+    }
+    // Allow composed symbols / non-ASCII chars produced via macOS Option+key (ALT)
+    // or Windows/Linux AltGr (CONTROL | ALT), e.g. Option+3 -> '#', Option+2 -> '@',
+    // Option+ñ -> '~', while still rejecting ASCII letter/digit shortcuts (Alt+C, Ctrl+S, etc.).
+    key.modifiers.contains(KeyModifiers::ALT) && !c.is_ascii_alphanumeric()
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub fn option_as_meta_panel_hint(key: &KeyEvent) -> Option<String> {
+    if let KeyCode::Char(c) = key.code
+        && !c.is_ascii()
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+    {
+        return Some(format!(
+            "Opt shortcut? Terminal sent '{c}' — enable 'Option as Meta' (or rebind in keybindings.json)"
+        ));
+    }
+    None
+}
+
+pub fn option_meta_symbol_hint(key: &KeyEvent) -> Option<String> {
+    if !key.modifiers.contains(KeyModifiers::ALT)
+        || key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+    {
+        return None;
+    }
+    if let KeyCode::Char(c) = key.code
+        && c.is_ascii_digit()
+    {
+        return Some(format!(
+            "Opt+{c} captured as Meta — disable Option as Meta (or keep Right Option normal) to type symbols"
+        ));
+    }
+    None
+}
+
+pub fn macos_option_meta_hint(key: &KeyEvent) -> Option<String> {
+    if cfg!(target_os = "macos") {
+        option_meta_symbol_hint(key)
+    } else {
+        None
+    }
+}
+
+
+pub fn handle_single_line_input_key(
+    buf: &mut String,
+    cursor: &mut usize,
+    key: &KeyEvent,
+    digits_only: bool,
+) -> bool {
+    *cursor = clamp_char_boundary(buf, *cursor);
+    let word_mod = key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL);
+    let super_mod = key.modifiers.contains(KeyModifiers::SUPER);
+
+    // Delete previous word: Ctrl+W
+    if key.modifiers.contains(KeyModifiers::CONTROL)
+        && !key.modifiers.contains(KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W'))
+    {
+        if *cursor > 0 {
+            let prev = prev_word_boundary(buf, *cursor);
+            buf.drain(prev..*cursor);
+            *cursor = prev;
+        }
+        return true;
+    }
+
+    match key.code {
+        KeyCode::Left => {
+            *cursor = if super_mod {
+                0
+            } else if word_mod {
+                prev_word_boundary(buf, *cursor)
+            } else {
+                prev_char_boundary(buf, *cursor)
+            };
+            true
+        }
+        KeyCode::Right => {
+            *cursor = if super_mod {
+                buf.len()
+            } else if word_mod {
+                next_word_boundary(buf, *cursor)
+            } else {
+                next_char_boundary(buf, *cursor)
+            };
+            true
+        }
+        KeyCode::Home => {
+            *cursor = 0;
+            true
+        }
+        KeyCode::End => {
+            *cursor = buf.len();
+            true
+        }
+        KeyCode::Backspace => {
+            if *cursor > 0 {
+                let prev = if super_mod {
+                    0
+                } else if word_mod {
+                    prev_word_boundary(buf, *cursor)
+                } else {
+                    prev_char_boundary(buf, *cursor)
+                };
+                buf.drain(prev..*cursor);
+                *cursor = prev;
+            }
+            true
+        }
+        KeyCode::Delete => {
+            if *cursor < buf.len() {
+                let next = if word_mod {
+                    next_word_boundary(buf, *cursor)
+                } else {
+                    next_char_boundary(buf, *cursor)
+                };
+                buf.drain(*cursor..next);
+            }
+            true
+        }
+        KeyCode::Char(c) if is_text_input_char(key, c) && (!digits_only || c.is_ascii_digit()) => {
+            let pos = clamp_char_boundary(buf, *cursor);
+            buf.insert(pos, c);
+            *cursor = pos + c.len_utf8();
+            true
+        }
+        _ => false,
+    }
+}
+
+
+pub fn page_nav_direction(key: &KeyEvent, allow_alt_arrows: bool) -> Option<PageDir> {
+    match key.code {
+        KeyCode::PageUp
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            Some(PageDir::Up)
+        }
+        KeyCode::PageDown
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+        {
+            Some(PageDir::Down)
+        }
+        KeyCode::Up if allow_alt_arrows && key.modifiers == KeyModifiers::ALT => Some(PageDir::Up),
+        KeyCode::Down if allow_alt_arrows && key.modifiers == KeyModifiers::ALT => {
+            Some(PageDir::Down)
+        }
+        _ => None,
+    }
+}
+
+/// Detect page-up / page-down scrollback keys inside a live PTY panel.
+/// Uses `Shift+PageUp`/`Shift+PageDown` (standard across terminals) and
+/// `Alt+PageUp`/`Alt+PageDown` (`Opt+Fn+↑`/`Opt+Fn+↓` on macOS when the host
+/// terminal intercepts `Shift+PageUp`/`PageDown`).
+pub fn pty_scrollback_page_dir(key: &KeyEvent) -> Option<PageDir> {
+    if key.modifiers != KeyModifiers::SHIFT && key.modifiers != KeyModifiers::ALT {
+        return None;
+    }
+    match key.code {
+        KeyCode::PageUp => Some(PageDir::Up),
+        KeyCode::PageDown => Some(PageDir::Down),
+        _ => None,
+    }
+}
+

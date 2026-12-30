@@ -191,3 +191,125 @@ impl ShortcutMatchExt for crate::domain::input::KeyChord {
         from_crossterm_key_event(key).is_some_and(|ev| self.matches(&ev))
     }
 }
+
+pub fn is_text_input_char_ct(key: &ct::KeyEvent, c: char) -> bool {
+    from_crossterm_key_event(key)
+        .is_some_and(|ev| crate::domain::input::is_text_input_char(&ev, c))
+}
+
+#[cfg(test)]
+pub fn option_as_meta_panel_hint_ct(key: &ct::KeyEvent) -> Option<String> {
+    from_crossterm_key_event(key)
+        .and_then(|ev| crate::domain::input::option_as_meta_panel_hint(&ev))
+}
+
+#[cfg(test)]
+pub fn option_meta_symbol_hint_ct(key: &ct::KeyEvent) -> Option<String> {
+    from_crossterm_key_event(key)
+        .and_then(|ev| crate::domain::input::option_meta_symbol_hint(&ev))
+}
+
+pub fn page_nav_direction_ct(
+    key: &ct::KeyEvent,
+    allow_alt_arrows: bool,
+) -> Option<crate::domain::editor::PageDir> {
+    from_crossterm_key_event(key)
+        .and_then(|ev| crate::domain::input::page_nav_direction(&ev, allow_alt_arrows))
+}
+
+pub fn pty_scrollback_page_dir_ct(key: &ct::KeyEvent) -> Option<crate::domain::editor::PageDir> {
+    from_crossterm_key_event(key)
+        .and_then(|ev| crate::domain::input::pty_scrollback_page_dir(&ev))
+}
+
+pub fn macos_option_meta_hint_ct(key: &ct::KeyEvent) -> Option<String> {
+    from_crossterm_key_event(key).and_then(|ev| crate::domain::input::macos_option_meta_hint(&ev))
+}
+
+pub fn handle_single_line_input_key_ct(
+    buf: &mut String,
+    cursor: &mut usize,
+    key: &ct::KeyEvent,
+    digits_only: bool,
+) -> bool {
+    from_crossterm_key_event(key).is_some_and(|ev| {
+        crate::domain::input::handle_single_line_input_key(buf, cursor, &ev, digits_only)
+    })
+}
+
+pub trait AppCrosstermExt {
+    fn handle_editor_key_ct(
+        &mut self,
+        key: &ct::KeyEvent,
+        path: &str,
+        editor_inner_area: ratatui::layout::Rect,
+    );
+    fn matches_agent_passthrough_shortcut_ct(&self, key: &ct::KeyEvent) -> bool;
+    fn handle_agent_queue_key_ct(&mut self, key: &ct::KeyEvent);
+    fn handle_agent_queue_input_key_ct(&mut self, key: &ct::KeyEvent);
+    fn maybe_hint_macos_option_as_meta_ct(&mut self, key: &ct::KeyEvent);
+    fn handle_global_focus_shortcut_ct(&mut self, key: &ct::KeyEvent) -> bool;
+    fn handle_tag_modal_key_ct(&mut self, key: &ct::KeyEvent);
+    #[cfg(test)]
+    fn handle_commit_popup_key_ct(&mut self, key: &ct::KeyEvent);
+    fn handle_commit_popup_key_with_width_ct(&mut self, key: &ct::KeyEvent, wrap_width: usize);
+}
+
+impl AppCrosstermExt for crate::domain::app::App {
+    fn handle_editor_key_ct(
+        &mut self,
+        key: &ct::KeyEvent,
+        path: &str,
+        editor_inner_area: ratatui::layout::Rect,
+    ) {
+        if let Some(ev) = from_crossterm_key_event(key) {
+            self.handle_editor_key(&ev, path, editor_inner_area.into());
+        }
+    }
+
+    fn matches_agent_passthrough_shortcut_ct(&self, key: &ct::KeyEvent) -> bool {
+        from_crossterm_key_event(key)
+            .is_some_and(|ev| self.matches_agent_passthrough_shortcut(&ev))
+    }
+
+    fn handle_agent_queue_key_ct(&mut self, key: &ct::KeyEvent) {
+        if let Some(ev) = from_crossterm_key_event(key) {
+            self.handle_agent_queue_key(&ev);
+        }
+    }
+
+    fn handle_agent_queue_input_key_ct(&mut self, key: &ct::KeyEvent) {
+        if let Some(ev) = from_crossterm_key_event(key) {
+            self.handle_agent_queue_input_key(&ev);
+        }
+    }
+
+    fn maybe_hint_macos_option_as_meta_ct(&mut self, key: &ct::KeyEvent) {
+        if let Some(ev) = from_crossterm_key_event(key) {
+            self.maybe_hint_macos_option_as_meta(&ev);
+        }
+    }
+
+    fn handle_global_focus_shortcut_ct(&mut self, key: &ct::KeyEvent) -> bool {
+        from_crossterm_key_event(key).is_some_and(|ev| self.handle_global_focus_shortcut(&ev))
+    }
+
+    fn handle_tag_modal_key_ct(&mut self, key: &ct::KeyEvent) {
+        if let Some(ev) = from_crossterm_key_event(key) {
+            self.handle_tag_modal_key(&ev);
+        }
+    }
+
+    #[cfg(test)]
+    fn handle_commit_popup_key_ct(&mut self, key: &ct::KeyEvent) {
+        if let Some(ev) = from_crossterm_key_event(key) {
+            self.handle_commit_popup_key(&ev);
+        }
+    }
+
+    fn handle_commit_popup_key_with_width_ct(&mut self, key: &ct::KeyEvent, wrap_width: usize) {
+        if let Some(ev) = from_crossterm_key_event(key) {
+            self.handle_commit_popup_key_with_width(&ev, wrap_width);
+        }
+    }
+}
